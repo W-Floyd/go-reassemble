@@ -1,0 +1,16 @@
+[package]
+name = "preflate_ffi"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+# Pinned: corrections written by one preflate-rs version are only guaranteed to rebuild with it.
+preflate-rs = { git = "https://github.com/microsoft/preflate-rs", rev = "4c1c8332eac4dd2b19fbd083907cab080cb017de" }
+
+[profile.release]
+panic = "unwind"
+codegen-units = 1

@@ -1,0 +1,749 @@
+# Plan: library, CLI and recipe format
+
+## Goal
+
+Ingest arbitrary files, decompose each down to the content it holds (decrypt,
+decompress, unpack, recursively), store every distinct piece once by SHA-256, and rebuild
+any ingested object byte-exact on demand, cheaply. When a new format is learned, objects
+already stored whole are decomposed after the fact.
+
+The library knows nothing about any one kind of content: everything format-specific is an
+op or analyzer in the registry, and the built-in ones have no privileges a consumer's lack.
+Archive update archives are the first use and set the priorities below, not the design.
+
+## Core model
+
+Two kinds of entry share one address space, the SHA-256 of the bytes:
+
+- **Blob**: the bytes themselves.
+- **Recipe**: how to build those bytes from other objects with one *op*.
+
+Every object's MD5 and SHA-1 are recorded too, as lookup keys only (see
+[Other digests](#other-digests)).
+
+An object is any hash that has a blob, at least one recipe, or both. Objects that exist
+only as recipes (a deflate stream inside a zip, the zero-filled base of an ext4 image) are
+*virtual*: addressable and deduplicated like any other, but never stored as bytes.
+
+Each recipe applies one op to its inputs, and each input is another hash, so a package is
+a graph of recipes that bottoms out in blobs. One op per recipe, rather than a nested tree in
+one document, is what lets a tar inside two different zips, or a deflate stream inside two
+gzips, be stored and described once.
+
+A hash may have several recipes, plus a blob. Rebuilding picks the cheapest resolvable one
+(see [Resolution](#resolution)).
+
+**Recipes run both ways.** Analyzing a zip records how to *pack* it (the zip from its
+members' deflate streams, each stream from its file plus preflate corrections) and how to
+*unpack* it (each stream as a byte range of the zip, each file as that stream inflated). So
+the graph has cycles, and which of its objects hold bytes is a separate decision. Neither
+the most decomposed form nor the original is always right:
+
+- Unpacking is usually far cheaper than repacking. Inflate runs at hundreds of MB/s;
+  rebuilding the exact deflate stream with preflate ran at about 22 MB/s in the spike. A
+  zip stored whole is read with no build at all, and its files can still be extracted
+  from it when something needs them.
+- The unpacked form earns its place when it is *useful*: its contents are shared with
+  other containers that packed them differently, or are a good delta base for a file in
+  another release. Or when it is *expensive to unpack*: xz and LZMA decode slowly, an
+  encrypted layer needs a key, and a file nested five layers deep takes five decodes.
+
+[Choosing what to store](#choosing-what-to-store) decides which objects are stored as
+bytes. Analysis records every recipe it can verify, in both directions, either way.
+
+### Ops and analyzers are separate
+
+The user's "packer/unpacker" splits into two interfaces with very different compatibility
+rules:
+
+| | **Op** (packer) | **Analyzer** (unpacker) |
+| --- | --- | --- |
+| Does | builds bytes from inputs + params, deterministically | inspects bytes, proposes a recipe and emits its children |
+| Named | `name@N`, written into every recipe it builds | `name@N`, recorded only as provenance |
+| Compatibility | **frozen forever**: a recipe written in 2027 must build in 2040 | free to change: its output is verified before it is stored |
+| Missing at rebuild | that object cannot be built: hard error | nothing breaks |
+
+Every proposed recipe is built and its hash checked against the original *before* it is
+stored. An analyzer bug therefore costs at most a missed decomposition, never a corrupt
+archive, and the eternal-compatibility burden sits only on ops. That is deliberate: it
+keeps the frozen surface small. Old analyzer versions may be deleted; old op versions may
+not.
+
+### Op versioning rules
+
+- A version is a positive integer, not semver. Any change that could alter one output
+  byte, for any params and inputs, is a new version. There is no "compatible" bump.
+- A released `op@N` is never removed or changed. Refactoring its code is allowed only
+  while its golden fixtures still pass (see [Compatibility](#compatibility-enforcement)).
+- Ops must be deterministic: no clock, no map iteration order, no dependence on
+  GOMAXPROCS, environment or host libraries. An op that compresses pins the exact encoder
+  implementation inside the module (vendored source, not a system `libz`), because
+  encoder output differs across library versions.
+- Ops that only *decode* a stable format (zstd frames, AES) may use a library, since the
+  format fixes the output. Ops that *encode* may not shell out to an external binary.
+- Built-in op names have no dot (`splice`). Third-party names must contain one, in
+  reverse-DNS or module form (`example.com/vendorpkg`), so they never collide with ours.
+
+## Recipe format
+
+A recipe is one JSON document. Schema version 1:
+
+```json
+{
+  "reassemble": 1,
+  "target": { "sha256": "9f2c…", "size": 41873408, "sha1": "c3d0…", "md5": "7e1a…" },
+  "op": "splice@1",
+  "params": { },
+  "inputs": [
+    { "sha256": "41aa…", "size": 1024 },
+    { "data": "UEsDBBQAAAAIAA==" }
+  ],
+  "meta": { }
+}
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `reassemble` | yes | Envelope schema version. Readers must support every version ever written. |
+| `target.sha256` | yes | Lowercase hex SHA-256 of the bytes this recipe builds. |
+| `target.size` | yes | Byte length of the output. Used to preallocate, to estimate cost, and to fail early. |
+| `target.sha1`, `target.md5` | yes | Lowercase hex digests of the same bytes, for lookup. Checked by `verify`. |
+| `op` | yes | `name@N`. Must be registered to build. |
+| `params` | yes (may be `{}`) | Op-specific. Its schema belongs to `op@N` and is frozen with it. |
+| `inputs` | yes (may be `[]`) | Positional; their meaning is defined by `op@N`. Each is a reference or inline data. |
+| `inputs[].sha256`, `inputs[].size` | | A reference to another object. `size` lets the resolver check and plan without opening it. |
+| `inputs[].data` | | Inline bytes, standard base64, at most 4 KiB decoded. Anything larger must be an object. |
+| `meta` | no | Not used to build. Provenance and browsing aids (below). |
+
+`meta` holds:
+
+```json
+"meta": {
+  "analyzer": "zip@3",
+  "tool": "reassemble v0.4.0",
+  "created": "2026-12-11T15:20:12Z",
+  "entries": [ { "input": 2, "path": "system/lib/libc.so", "mode": "0644" } ]
+}
+```
+
+`entries` names inputs as their container named them, so the CLI can browse a package and
+answer "which packages contain this file", without that information being part of the
+build.
+
+**Canonical form and recipe ID.** Recipes are encoded as RFC 8785 (JCS) canonical JSON:
+sorted keys, no insignificant whitespace, integers only. A recipe's ID is the SHA-256 of
+the canonical encoding of the document *without* `meta`, so the same recipe found by two
+analyzers or two tool versions is stored once. Stored recipes are zstd-compressed at rest.
+
+**Large params.** Params that grow with the content (block-map runs, tar headers) go into
+an input object when they exceed a few KiB, rather than into `params`, so they are
+deduplicated and compressed like any other content. Each op version defines which.
+
+### Built-in ops for the first release
+
+Each row is a frozen contract once released; params are listed in full.
+
+**`splice@1`**: concatenation of byte ranges. Covers tar, cpio, stored zip members,
+partition tables, gzip and zlib headers and trailers, ar, any fixed header, and a slice of one
+object.
+
+```json
+"params": { "segments": [ [0, 0, 30], [1, 0, 81920], [-1, 0, 512], [2, 4096, 100] ] }
+```
+
+Each segment is `[input, offset, length]`: `length` bytes of input `input` from `offset`.
+Input `-1` means zeros (offset must be 0). Output is the segments in order; their lengths
+sum to `target.size`.
+
+**`blockmap@1`**: a filesystem image as zeros overlaid with runs of its files' blocks.
+This is today's `BlockMap`.
+
+```json
+"params": { "block_size": 4096, "runs": [ [2, 0, 0, 5], [10, 1, 0, 4] ] }
+```
+
+Each run is `[block, input, input_block, count]`: `count` blocks of the output from
+`block` are blocks of input `input` from `input_block`. An input's last partial block is
+zero-padded. Runs are sorted by `block` and do not overlap. Everything else is zero. When
+`runs` is large it is moved into input 0 as a blob of little-endian int64 quadruples and
+params becomes `{ "block_size": 4096, "runs_input": 0 }`.
+
+**`zstd-patch@1`**: `inputs: [base, delta]`; output is `delta` decoded as a zstd frame
+with `base` as its raw-content dictionary (what `zstd -d --patch-from=base` does).
+`params: { "window_log": 31 }`. Decoded in-process (klauspost/compress), so building does
+not depend on a zstd binary: its decoder accepts windows far past 2 GiB. Its encoder stops
+at 512 MiB, so deltas over larger bases are made with the zstd CLI. Encoding happens only
+at analysis, where tool versions do not matter. The analyzer only proposes it when `base`
+fits the window.
+
+An ext4 image is then two recipes:
+
+```
+image.img     = zstd-patch@1(base, delta)
+base          = blockmap@1(file1, file2, ...)      # virtual: never stored
+```
+
+**`zlib@1`**: `inputs: [uncompressed]`; output is that data deflated by the vendored zlib
+pinned in this module, with `params: { "format": "raw"|"zlib", "level": 0-9,
+"window_bits": 9-15, "mem_level": 1-9, "strategy": 0-4 }`. The analyzer tries the common
+parameter sets and proposes this only on an exact match: most deflate in the wild is plain
+zlib at level 6 or 9, so this covers it with a recipe of a few dozen bytes. gzip is
+`splice@1` of an inline header, a `zlib@1` (raw) object, and an inline 8-byte trailer.
+
+**`preflate@1`**: `inputs: [uncompressed, corrections]` for deflate streams no zlib
+setting reproduces. Spiked in `spike/preflate` (preflate-rs linked statically): 0.54% of
+the compressed size across 1,479 real streams.
+
+**`inflate@1`**: the unpack direction. `inputs: [source]`, `params: { "offset": n,
+"length": n }`; output is the raw deflate stream at that range of `source`, decompressed.
+A zip member's file is `inflate@1(zip)` at the member's data range, with no intermediate
+object. Decode ops like this (and `zstd-decode`, `xz-decode`, `aes-decrypt` later) are
+easy to freeze: the format fixes their output, so any correct decoder gives the same
+bytes.
+
+**`aes@1`**: `inputs: [plaintext]`, `params: { "mode": "cbc"|"ctr"|"gcm", "key_id": "…",
+"iv": "base64", "padding": "pkcs7"|"none" }`. Keys are never in the store: `key_id` is
+looked up in a `Keyring` the caller supplies. An object whose key is unavailable falls back
+to its blob, if one is kept.
+
+## Store layout (filesystem)
+
+```
+STORE/
+  reassemble.json                        {"format": 1}
+  blobs/9f/9f2c…[.zst]                   raw bytes, optionally zstd at rest
+  recipes/9f/9f2c…/<recipe-id>.json.zst  one file per recipe for that target
+  refs/<name>                            "sha256:9f2c…": named roots, e.g. releases/v1.2.3
+  index/md5/7e/7e1a…                     sha256 of every object with that MD5, one per line
+  index/sha1/c3/c3d0…                    the same for SHA-1
+  state/analyzed.db                      which analyzer@N has tried which object, with result
+  state/sketches.db                      similarity sketch per blob, for finding delta bases
+  state/placed.db                        planner@N that last placed each object, and its cost estimate
+  state/costs.db                         measured build speed per op@N; access history per object
+  cache/9f/9f2c…                         built copies kept for speed, evictable (see below)
+```
+
+Lookup is two `stat`s: `blobs/9f/9f2c…`, else `recipes/9f/9f2c…/`. Writes are temp file +
+rename, so concurrent ingests are safe and writing the same content twice is harmless.
+`state/` is a cache: losing it only means analyzers retry. The `format` number is a frozen
+contract like an op version: readers support every format ever written.
+
+Hash agility is not built in beyond the `sha256` key names, which leave room for another
+algorithm later.
+
+### Other digests
+
+SHA-256 is the only address, but the digests people already hold for a file are often
+MD5 or SHA-1: vendor release manifests, `md5sums` in deb packages, RPM headers, download
+pages, security advisories. So every object also has those two, and the store can be
+asked "which object has MD5 x?" without the user ever computing a SHA-256.
+
+- They are computed in the same pass as SHA-256: at ingest for blobs, and while the
+  verifying build runs for virtual objects. Ingest is not the hot path, so the extra
+  hashing is acceptable.
+- They are in the recipe's `target`, so the index can be rebuilt from the recipes alone
+  (`reassemble reindex`), with no virtual object built. Blob-only objects are rehashed.
+- They are never identity. Both have practical collisions, so an index entry holds a list,
+  and a lookup that matches more than one object returns all of them rather than guessing.
+  Recipe inputs and refs name objects by SHA-256 only.
+- `get` checks only SHA-256 as it builds; `verify` checks all three.
+
+The same index lets analyzers skip work. A container that records its members' digests
+(deb `md5sums`, RPM headers, Android OTA manifests) can look each one up through the
+`Emitter`. A member already stored is referenced by its SHA-256 without being extracted
+or hashed again, and the verifying build still proves the reference right.
+
+## Resolution
+
+Building hash H:
+
+1. Collect H's options: its blob (if any) and each recipe whose op is registered.
+2. Cost of an option = the time to build it: the op's startup time plus `target.size`
+   over its throughput, plus the cost of its inputs, computed recursively and memoized.
+   A blob or a cached copy costs a disk read. Op speeds are measured (see
+   [Build cost and caching](#build-cost-and-caching)). Ties break by recipe ID, so the choice
+   is deterministic.
+3. The graph may have cycles (a gzip built from its contents, and those contents with a
+   recipe built from the gzip), so the search carries a visiting set and skips any option
+   that leads back to a hash already on the path.
+4. Build streams: each op writes its output to an `io.Writer` as it goes. An input the op
+   needs at random (`blockmap` sources, a `zstd-patch` base) is read directly if it is a
+   blob or cached, and otherwise built into the cache first.
+5. Every node's output is hashed as it streams. A mismatch (store corruption) fails that
+   option and the resolver tries the next cheapest.
+
+## Build cost and caching
+
+Every recipe trades disk space for build time. How much time varies widely between ops.
+In the preflate spike, rebuilding deflate ran at about 22 MB/s of compressed output, and
+analyzing it at about 8.5 MB/s. `splice` and `blockmap` are limited only by disk reads.
+So the store keeps built copies while it has room, and when it runs short gives up the
+ones least worth their space.
+
+**Measured costs.** Each op declares an initial estimate of its throughput and startup
+latency. After that, every real build records what it took per `op@N`, per byte, as a
+moving average in `state/costs.db`, so the resolver plans with this machine's numbers.
+Time to first byte is kept separately from throughput. An op that must read all its
+input before writing (preflate rebuilds a whole stream) has high time to first byte
+even when its throughput is good, and a caller streaming a download cares about that.
+
+**The cache.** A built copy of any object, whether a requested package or an
+intermediate, can be kept under `cache/`, addressed by SHA-256 like a blob. To the resolver
+it is one more option for that hash, costing a disk read. It is never the only copy of
+anything: everything in `cache/` can be rebuilt, so evicting it is always safe.
+
+**Keep while there is space, cull when there is not.** Every built copy is admitted: the
+packages and archives a read rebuilt, and the intermediates built on the way. An ingested
+original that is not chosen as an anchor also goes to the cache, instead of being deleted. So until space runs short, anything ingested or read recently is served
+straight from disk. Only when the budget below is reached does the cache cull, lowest value
+first:
+
+```
+value(x) = (expected reads of x per day) × (build time saved per read) / size(x)
+```
+
+- *Expected reads* combine access frequency and age: each read adds one to a count that
+  decays with a half-life (proposed: 7 days). An object read often but not lately loses
+  value, and so does one read once long ago. Reading a package counts as a read of every
+  intermediate object built to serve it. An original that was just ingested starts with one
+  read.
+- *Build time saved* is the resolver's cost without the cache minus a disk read. A
+  `splice` of blobs saves almost nothing; a long delta chain or a preflate stream saves a
+  lot.
+- *Size* is the space culling frees. Dividing by it means one 2 GB image is culled before
+  a thousand hot 2 MB files that are worth more together.
+
+This is GreedyDual-Size-Frequency, a standard web-cache policy that weighs miss cost,
+frequency and size. There is no admission filter while space remains; value only orders
+the cull.
+
+**Intermediates are cached, not just results.** Under pressure, the entry most worth
+keeping is often not the requested package but something under it: the base of a hot delta
+chain, or a deflate stream shared by every release. A read touches a whole tree, and the
+value formula keeps the right nodes: those that are expensive to build and shared by much
+of what is read. A cheap parent (a `splice` of cached or stored parts) is culled before
+its expensive children.
+
+**Disk budget.** The cache is bounded by the smallest of three limits:
+- `--cache-max`: a byte cap.
+- `--min-free`: the cache stops growing when the volume's free space falls below this
+  watermark (proposed: 10% of the volume), and evicts down to a higher watermark when free
+  space falls further because of anything else on the disk.
+- The store's own growth: ingests and `pack` have priority over the cache, which yields
+  space to them.
+
+Free space is read from the filesystem (`statfs`) when the cache admits an entry, and at
+least once a minute while builds run.
+
+**Pins.** `reassemble cache pin REF` holds a ref's built copy regardless of value, for a
+release that must be served instantly. Pins count against the budget, and when pins alone
+exceed it the CLI says so instead of evicting other pins.
+
+**Concurrency.** Concurrent requests for the same hash share one build. The first caller
+streams it and the rest read its output as it is written to the cache.
+
+## Choosing what to store
+
+Every object reachable from a ref has to be buildable from what is in `blobs/`. Within
+that, the store chooses which objects to keep as bytes (the *anchors*) to minimize
+
+```
+stored bytes + rate × Σ (expected reads × build time)
+```
+
+`rate` is an exchange rate between space and time, set per store (proposed default: 1 MB
+stored is worth 1 s of build time per expected read). Cached copies do not count: they
+come and go with free space. This is the long-term layout the cache sits on top of.
+
+The exact optimization is a hard problem on a graph this size. A greedy pass is enough:
+
+1. **Identical bytes are shared first, in the form they arrive in.** A zip, deflate stream
+   or file seen before is already stored, whatever its form. Two zips that carry the same
+   member compressed the same way share that deflate stream as one object, with no
+   preflate involved.
+2. **The packed form is the default anchor.** A container whose contents nothing else
+   uses is kept whole. Reading it needs no build, and its contents stay addressable
+   through unpack recipes (the same files can be found by hash, MD5 or path).
+3. **The unpacked form becomes the anchor when its sharing pays for the repacking.** Some
+   content is also needed elsewhere in plain form (the same file inside an ext4 image), or
+   packed differently (zlib -9 in one zip, -6 in another). The choice for the archive is
+   then between:
+   - keeping it whole, with every other user of those files unpacking them from it on
+     each read; and
+   - storing the shared files unpacked and the archive as a recipe, so that reading the
+     archive pays for repacking (preflate) instead.
+
+   The more containers share the files, and the more they are read, the more the second
+   wins: the files are stored once rather than once per packed form, and unpacking stops
+   being repeated for every user. An archive whose files are shared little stays whole.
+4. **Content expensive to unpack is kept unpacked** if it is read often, by the same
+   rate: a hot file under xz, or under an encrypted layer, is worth storing plain.
+5. **Whole-container deltas compete with unpacking.** For an uncompressed container with a
+   similar predecessor, the candidates are the container deltaed whole and the container
+   unpacked (its contents shared or deltaed one by one). Both are priced with the same
+   formula. A whole delta is usually cheaper to build: one decode instead of a block map
+   over thousands of files. It is often smaller too, when the files stayed at the same
+   offsets. Unpacking wins when the contents are shared with other containers, or when
+   the files moved around inside the image, so that a delta finds little in place.
+6. **Small wins are not taken.** Running preflate on a lone 742-byte stream, to save 7%,
+   costs a build on every read for 50 bytes. The rate rejects it: the stream stays an
+   anchor, and its contents remain addressable through `inflate@1`.
+
+**Example: two releases of a zip.** Release 1, `a.zip`, arrives first: nothing else
+shares its contents, so it is stored whole. Release 2, `b.zip`, differs in a few files:
+
+```
+b.zip = splice@1(a.zip, headers', D2')    # unchanged members' streams are ranges of a.zip
+D2'   = preflate@1(F2', corrections)      # the changed member's deflate stream
+F2'   = zstd-patch@1(F2, delta)           # its file, as a delta against release 1's
+F2    = inflate@1(a.zip, offset, length)  # release 1's file, unpacked on demand
+```
+
+`headers'` holds b.zip's local headers and central directory, as an object since it is
+over 4 KiB.
+
+Storing `b.zip` costs its headers, one set of preflate corrections and one small delta.
+`a.zip` was never decomposed and still reads at disk speed. Each read of `b.zip` costs
+inflating one member of `a.zip` and one preflate rebuild. If `b.zip` becomes the hot
+release, the cache or re-anchoring by `pack` makes it cheap.
+
+**Anchors move.** `reassemble pack` reruns the greedy pass over the whole store as reads
+and new releases change the picture: it promotes a file to an anchor when a second
+container starts using it, and turns an anchor virtual when what replaces it has been
+built and verified. Before removing anything it checks that every ref is still buildable
+from what remains.
+
+## Re-planning
+
+Three things improve independently over a store's life: the choice of recipe at read time,
+the analyzers that find recipes, and the planner that chooses what to store. Each has its
+own way of reaching objects stored under an older version. None of them rewrites a stored
+recipe. Recipes are immutable, and their ops are frozen, so an old recipe stays valid.
+Improving means adding a better option, verifying it, then removing what it makes
+redundant.
+
+**Read-time choice needs no re-planning.** Which recipe builds an object is decided on
+every read, from the recipes that exist, the ops registered and the costs measured now. A
+faster op version, a newly cached input or better measurements apply at the next read.
+
+**Analyzers: rescan.** A recipe records the analyzer that found it (`meta.analyzer`), and
+`state/analyzed.db` records every analyzer version that tried each object. `rescan`
+targets:
+- blobs that the current version of some analyzer accepting them has not tried, which
+  includes the opaque leaves earlier analysis left behind (a zip's deflate streams, before
+  a deflate analyzer exists);
+- objects whose recipes all came from an older version of an analyzer that still accepts
+  them: `tar@2` may decompose sparse files that `tar@1` left in the residue. The new
+  recipe is added beside the old one, and the planner decides what the change frees.
+
+Priority goes to what pays most: the most stored bytes per object, reached by the most
+refs.
+
+**The planner: pack.** The storage planner (anchors, delta bases, permanent blobs) is
+versioned like an analyzer, `planner@N`. For each object, `state/` records the planner
+version that last placed it and the cost it estimated then. `pack` re-plans:
+- everything, when the planner version changes;
+- otherwise only what may have moved:
+  - new objects, and objects that rescan gave new recipes;
+  - objects under refs added or removed;
+  - objects whose read rate or measured build cost has drifted past a threshold
+    (proposed: 2×) from what their placement assumed.
+
+The planner's decisions are visible only as which blobs exist, so carrying out a new plan
+means promoting and demoting anchors, each verified before anything is deleted.
+
+Ingest decides with only what came before. Release 1 is kept whole because nothing yet
+shares its files, and `pack` revisits that when release 2 arrives. Greedy decisions at
+ingest are made globally good by later passes, not by ingest seeing the future.
+
+**Judging a change.** `pack --dry-run` reports stored bytes and expected build time
+before and after, so a new planner version can be measured on a real store, or a copy,
+before it moves anything. The same figures in `stats` show whether a release of the tool
+made a store smaller or faster.
+
+**Old recipes are kept.** A recipe nothing chooses costs a few hundred bytes, and it is a
+fallback when an op is unregistered or a key is lost. `gc --prune-recipes` drops recipes
+that a cheaper recipe for the same object dominates: one that needs no input the cheaper
+one does not also need. Recipes whose op is not registered are never pruned: the
+consumer that wrote them may register it again.
+
+## Ingest and rescan
+
+Ingest of a byte stream:
+
+1. Spool to a temp file while hashing. If the store already has the hash, stop.
+2. Run the registered analyzers whose `Sniff` accepts the first bytes and size (with any
+   filename hint from the parent's `entries`), in priority order.
+3. The first analyzer to return a proposal also emits its children (as section readers of
+   the original wherever possible, so nothing is copied), and the unpack recipe for each.
+   Each child is analyzed recursively, so each analyzer handles one layer: zip emits a
+   deflate stream, the deflate analyzer turns that into a file, the ext4 analyzer turns
+   that into files.
+4. Build the proposal and compare hashes. On a match, store the recipes in both directions.
+   On a mismatch or error, record the analyzer's failure in `state/`.
+5. Decide what to store as bytes (see [Choosing what to store](#choosing-what-to-store)).
+   Children that are not stored stay virtual, reachable through their unpack recipes.
+6. Limits apply throughout: depth, total expansion ratio, child count and memory. Ingested
+   files are untrusted: zip bombs and self-nesting archives are expected.
+
+**Rescan** runs ingest's steps 2–5 again on stored objects, for analyzers or analyzer
+versions that have not seen them. What it targets is under [Re-planning](#re-planning).
+This is how old objects benefit from a new format: register an analyzer, run
+`reassemble rescan`.
+
+**GC** keeps what the cheapest resolution of each ref needs, plus any blob that is the only
+resolvable path to something reachable. A blob is deleted only after the recipe replacing
+it has just been built and verified.
+
+## Deltas between similar objects
+
+Decomposition only shares content that is byte-identical. Most of what differs between
+two releases is a file that changed a little: `libfoo.so` rebuilt, a config with one line
+edited. Storing such a file as a delta against its predecessor is a second source of
+savings, and it needs nothing new in the recipe format: the delta is a recipe like any
+other, `zstd-patch@1(base, delta)`, verified before it is stored.
+
+Deltas need uncompressed bytes. Two compressed packages that differ a little have almost
+nothing in common byte for byte; the files inside them do. So a compressed container is
+never deltaed itself, only what unpacking it yields. The base need not be stored as bytes:
+it may be a file unpacked from a container kept whole, as in the zip example under
+[Choosing what to store](#choosing-what-to-store).
+
+An *uncompressed* container (ext4 or FAT image, tar, cpio, raw disk image) is different:
+it can be deltaed whole against its predecessor, and that is often cheaper than unpacking
+it. Release 2's ext4 image as `zstd-patch@1(release 1's image, delta)` is one recipe and
+one sequential decode, with the filesystem metadata covered by the same delta. The
+alternative is a block map over every file, a delta per changed file, and a metadata delta
+on top. Both are candidates, and the cheaper one by the store's cost function wins (rule 5
+under [Choosing what to store](#choosing-what-to-store)).
+
+**Finding a base.** For each new object (a file, or an uncompressed container), candidates
+come from two places, in order:
+
+1. Same path: an object whose `meta.entries` path matches, under an earlier ref of the same
+   name family (`releases/v1.2.2` for `releases/v1.2.3`). Cheap, and right most of the
+   time.
+2. Similar content: a sketch per blob (MinHash over its content-defined chunk hashes, a few
+   hundred bytes each) kept in `state/sketches.db`, queried for the nearest few.
+
+Each candidate is tried; the smallest delta is kept if it saves more than a threshold
+(proposed: the delta is under half the blob's compressed size).
+
+**Bounding rebuild cost.** A delta's base may itself be a delta. Chains are capped (proposed:
+depth 8, as git caps pack deltas), and the resolver's cost model already charges for every
+link. Bases are chosen among objects that are cheap to build. A hot base is kept in the
+cache. Which way the chain runs is an open question below.
+
+**Freezing is cheap.** Building a delta only decodes it, and the zstd format fixes the
+decoder's output. The encoder that chose the delta can change freely, and so can the
+base-selection logic, since neither runs at build time.
+
+**When it runs.** On ingest, only the same-path search, since it is cheap. `reassemble
+pack` runs the full search over the store, like `git gc`, and can re-delta objects
+against newly ingested bases.
+
+Other delta ops can follow as their own versions, for content zstd handles badly:
+executables whose code moved, so every address shifted (a bsdiff or Zucchini-style op), and
+files past zstd's window.
+
+## Library shape (Go)
+
+```
+reassemble/            Hash, Recipe, Op, Analyzer, Registry, Archive, Keyring
+reassemble/store/fs    filesystem Store; Store is an interface so S3 etc. can follow
+reassemble/ops/...     built-in ops, one package each; one file per frozen version
+reassemble/analyze/... built-in analyzers
+reassemble/optest      golden-fixture harness, exported for consumers' own ops
+reassemble/cli         the CLI as a function, so a consumer's binary is five lines
+cmd/reassemble         cli.Main(reassemble.DefaultRegistry())
+```
+
+```go
+type OpID struct{ Name string; Version int }  // "splice@1"
+
+type Op interface {
+	ID() OpID
+	Estimate() Speed // initial throughput and startup latency, until real builds are measured
+	// Check rejects params and input sizes this version cannot build, without building.
+	Check(params json.RawMessage, inputs []InputInfo, size int64) error
+	Build(ctx context.Context, env Env, params json.RawMessage, inputs []Input, w io.Writer) error
+}
+
+type Input interface {
+	Size() int64
+	Open() (io.ReadCloser, error)  // sequential
+	ReaderAt() (io.ReaderAt, error) // random; materializes a virtual input once
+}
+
+type Env interface {
+	Keyring() Keyring
+	TempDir() string
+}
+
+type Analyzer interface {
+	ID() OpID // provenance only
+	Sniff(head []byte, size int64, hint Hint) bool
+	Analyze(ctx context.Context, obj Object, emit Emitter) (*Proposal, error)
+}
+
+type Emitter interface {
+	// Child ingests r as a new object and returns the input that refers to it.
+	Child(r io.Reader, size int64, hint Hint) (InputRef, error)
+	Data(b []byte) InputRef // inline; Child is used past 4 KiB
+	// Known returns stored objects with this digest (md5, sha1 or sha256), so an analyzer
+	// whose container lists member digests can reference them without extracting.
+	Known(d Digest) ([]InputRef, error)
+}
+
+type Registry struct{ /* … */ }
+func (r *Registry) RegisterOp(Op) error             // duplicate ID is an error
+func (r *Registry) RegisterAnalyzer(Analyzer, priority int) error
+func DefaultRegistry() *Registry                    // every built-in, every version
+
+type Archive struct{ /* Store, Registry, Keyring, limits, cache */ }
+func Open(store Store, reg *Registry, opts ...Option) (*Archive, error)
+func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Hash, error)
+func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, error) // verifies as it reads
+func (a *Archive) Rescan(ctx context.Context, opts RescanOptions) (RescanReport, error)
+func (a *Archive) Lookup(ctx context.Context, d Digest) ([]Hash, error) // by md5, sha1 or sha256
+func (a *Archive) Verify(ctx context.Context, h Hash) error
+func (a *Archive) Unbuildable(ctx context.Context) ([]Missing, error) // recipes needing unregistered ops
+func (a *Archive) Pack(ctx context.Context, opts PackOptions) (PackReport, error)
+func (a *Archive) GC(ctx context.Context) (GCReport, error)
+```
+
+Consumers extend by registering ops and analyzers on a registry before opening the archive.
+A consumer's own CLI binary is:
+
+```go
+func main() {
+	reg := reassemble.DefaultRegistry()
+	reg.RegisterOp(vendorpkg.OpV1{})
+	reg.RegisterAnalyzer(vendorpkg.Analyzer{}, 100)
+	cli.Main(reg)
+}
+```
+
+An exec-plugin protocol (ops as separate processes) is left out: it would make
+determinism depend on whatever binary is on the path.
+
+## CLI
+
+All commands take `--store DIR` (or `REASSEMBLE_STORE`). A HASH argument may be
+`sha256:`, `sha1:` or `md5:` prefixed, or bare hex, recognized by length. One that matches
+several objects is an error listing them.
+
+```
+reassemble init                           create a store
+reassemble ingest [--ref NAME] FILE...    store and decompose; prints each hash
+reassemble get HASH|REF [-o OUT]          rebuild, verified; stdout by default
+reassemble ls HASH|REF                    the recipe tree: op, size, entry paths, shared-with counts
+reassemble recipe HASH                    print the recipes for a hash, canonical JSON
+reassemble find HASH|FILE                 objects with that digest (FILE: hashed first), and
+                                          every ref and path they appear under (found by
+                                          walking each ref's recipe tree)
+reassemble reindex                        rebuild index/ from recipes and blobs
+reassemble ref [NAME [HASH]]              list, show or set named roots
+reassemble rescan [--analyzer NAME]       decompose stored blobs with current analyzers
+reassemble verify [HASH|REF... | --all]   rebuild and check every reachable object
+reassemble pack                           delta similar blobs against each other
+reassemble gc [--dry-run]
+reassemble cache [stats | pin REF | unpin REF | warm REF | evict [HASH]]
+                                          what is cached, its value and hit rate; pins and warming
+reassemble stats                          logical vs stored bytes, by op and by ref
+reassemble ops                            registered ops and analyzers, with versions
+reassemble doctor                         objects that cannot be built with this registry
+reassemble debug blockmap|zstd-patch ...  today's map/build commands, for experiments
+```
+
+## Compatibility enforcement
+
+Five mechanisms, all in `go test`:
+
+1. **Golden fixtures per op version.** `testdata/ops/<name>/<N>/<case>/` holds
+   `recipe.json`, its input files, and `want.sha256`. A test builds every case with the
+   registered op and compares hashes. Each version needs cases covering every param value
+   class (each zlib level and strategy, each AES mode, zero-length inputs, partial blocks).
+2. **`ops.lock`**, committed: one line per released `op@N` and per fixture file, with that
+   file's SHA-256. The test fails if a locked op is not registered, if any fixture file's
+   hash differs from the lock (fixtures are append-only), or if a registered op has no
+   lock entry (an op cannot ship without fixtures). `go test -args -lock` appends new
+   entries and refuses to change existing ones.
+3. **Historical stores.** Each release adds `testdata/stores/vX.Y.Z/`: a small store
+   written by that release from a fixed corpus, with its refs' expected hashes. Every later
+   release must open and rebuild all of them. This covers the recipe envelope, the store
+   layout and canonical encoding, not just op behaviour.
+4. **Round-trip fuzzing** of every analyzer with every op: for each fuzzed or corpus input,
+   ingest then rebuild must give the same hash. This tests analyzers against the current
+   ops; fixtures (1) test ops against the past.
+5. **Effectiveness regression**: for a small corpus of real samples, the expected op tree
+   and stored-byte count are checked in, so a change that silently stops decomposing a
+   format fails, even though it would not corrupt anything.
+
+`optest.Golden(t, op, dir)` and `optest.Lock(t, reg, lockfile)` are exported so consumers
+hold their own ops to the same rules.
+
+## Phases
+
+1. **Core** (built): hash and recipe types with canonical encoding, filesystem store,
+   registry, resolver with streaming build and verification, `splice@1`, `blockmap@1`
+   (from today's `BlockMap`), `zstd-patch@1` in-process, `optest` and `ops.lock`. CLI
+   `init`, `ingest`, `get`, `verify`, `recipe`, `ref`, `ops`. Analyzers: tar, cpio, zip
+   (every member kept in its stored form). Where the build differs from this plan:
+   - The default registry is `builtin.Registry()`, not `reassemble.DefaultRegistry()`:
+     the root package defines `Op`, so it cannot import the ops.
+   - `Op.Build` is also given the target's size: `blockmap@1` needs it to pad the end.
+   - `Emitter.Raw` stores bytes without analyzing them, for container residue.
+   - Analysis records only the pack direction. Unpack recipes (`inflate@1`, and
+     `splice@1` slices of a container kept whole) come with phase 2 and the storage choice.
+   - A build that fails verification is an error; it does not yet fall back to the next
+     cheapest option, which needs the bytes materialized first.
+   - Blobs are stored raw, not zstd at rest, so ops can read them at random directly.
+2. **Compression**: vendored zlib and `zlib@1`, gzip and zip-deflate analyzers; then
+   bzip2 and xz/lzma by the same parameter search against pinned encoders.
+3. **Deltas**: same-path base search on ingest, sketches, `pack`. Content-agnostic, and it
+   pays off on every leaf the later phases expose.
+4. **Filesystems and disk images**: ext4, read in process with
+   [go-ext4](https://github.com/W-Floyd/go-ext4) (extent and indirect block maps, sparse
+   files, multi-group and hash-tree directories). Its file reader emits each file as a
+   child, and its logical-to-physical block mapping gives `blockmap@1` runs exactly,
+   replacing `blockmap.Map`'s block hashing. It needs an exported per-file extent call, and
+   a `recover` around every call, since it reports errors by panicking and images are
+   untrusted. FAT, ISO 9660, squashfs (per-block compression: `splice` of
+   `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
+5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
+   Intel HEX and S-record; `aes@1` with a keyring.
+6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
+   only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
+7. **Lifecycle**: `rescan`, `gc`, `stats`, `doctor`, `ls`; measured op costs, the cache
+   with its value-based eviction and disk watermarks, pins, and the exchange rate at ingest.
+8. **Range reads** for ops whose output offsets map to input offsets (`splice`,
+   `blockmap`), so a byte range can be served without building from the start.
+
+## Open questions
+
+- **Deltas over 2 GiB.** zstd's window caps `zstd-patch@1`. Options: split the image into
+  window-sized `splice` pieces each with its own patch, or a VCDIFF op with an unbounded
+  source window.
+- **Images whose free space is not zeroed.** Leftover data has no file to come from, so it
+  lands in the delta. Measure how often real images have it before designing for it.
+- **Keys.** Where the keyring lives and how keys are named across sources; whether an
+  object whose key may later be lost should keep its encrypted blob.
+- **Delta direction.** Forward (each release a delta of the last) is simplest at ingest
+  but makes the newest release the most expensive to build. Reverse (newest whole, older
+  ones re-delta'd against it by `pack`) favours the usual read, at the cost of rewriting
+  recipes as releases arrive. Proposed: forward on ingest, reverse in `pack`.
+- **Anchor choice.** The greedy pass is a heuristic. Measure it against a few real
+  release series before trusting it, and check whether `pack` re-anchoring churns as
+  releases arrive.
+- **The exchange rate's default.** 1 MB per second per expected read is a guess. Measure
+  it against real archives' read patterns, and against how much space the store has.
+- **Small objects on disk.** One file per blob and two index files per object cost a 4 KiB
+  filesystem block each: on two Go module tars and a cpio, the index's 1.2 MB of entries
+  took 7.7 MB on APFS. Small blobs and the index need packing (an append-only pack file, or
+  an embedded key-value store).
+- **casync.** Whether casync's `.caibx` (via desync) should be the format for the layout
+  layers, or an import/export format.
+- **Recipe encoding.** JSON is easy to inspect and diff; CBOR would be smaller for
+  20,000-member archives. Starting with JSON; the `reassemble` version field leaves room
+  to add CBOR as format 2.

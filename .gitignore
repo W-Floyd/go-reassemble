@@ -1,0 +1,6 @@
+# Never commit archive. This repo is the tool; point it at your own files.
+*.bin
+*.img
+*.zip
+*.zst
+/reassemble

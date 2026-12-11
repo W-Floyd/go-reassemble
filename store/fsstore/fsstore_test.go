@@ -1,0 +1,100 @@
+package fsstore
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+)
+
+func stream(seed byte, n int) []byte {
+	b := make([]byte, 0, n+32)
+	for i := 0; len(b) < n; i++ {
+		h := sha256.Sum256([]byte{seed, byte(i), byte(i >> 8), byte(i >> 16)})
+		b = append(b, h[:]...)
+	}
+	return b[:n]
+}
+
+func TestBlobs(t *testing.T) {
+	text := func(n int) []byte { return bytes.Repeat([]byte("firmware block "), n/15+1)[:n] }
+	tests := []struct {
+		name       string
+		data       []byte
+		compressed bool
+	}{
+		{"empty", nil, false},
+		{"one byte", []byte{7}, false},
+		{"text under a frame", text(chunkSize - 1), true},
+		{"text one frame", text(chunkSize), true},
+		{"text frames and a tail", text(2*chunkSize + chunkSize/2), true},
+		{"random", stream(1, chunkSize+100), false},
+		{"half random", append(stream(2, chunkSize), text(chunkSize)...), true},
+	}
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tf, err := s.CreateTemp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dg := reassemble.NewDigester()
+			io.MultiWriter(tf, dg).Write(tt.data)
+			d := dg.Sum()
+			if err := s.AdoptBlob(tf, d); err != nil {
+				t.Fatal(err)
+			}
+			_, err = os.Stat(s.blobPath(d.SHA256) + zstSuffix)
+			if got := err == nil; got != tt.compressed {
+				t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
+			}
+			b, err := s.OpenBlob(d.SHA256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			if b.Size() != int64(len(tt.data)) {
+				t.Fatalf("size %d, want %d", b.Size(), len(tt.data))
+			}
+			all, err := io.ReadAll(b)
+			if err != nil || !bytes.Equal(all, tt.data) {
+				t.Fatalf("sequential read differs (%v)", err)
+			}
+			// Reads that start, end and straddle frame boundaries.
+			for _, off := range []int64{0, 1, chunkSize - 3, chunkSize, chunkSize + 7, int64(len(tt.data)) - 2} {
+				if off < 0 || off >= int64(len(tt.data)) {
+					continue
+				}
+				p := make([]byte, 10)
+				n, err := b.ReadAt(p, off)
+				want := tt.data[off:min(off+10, int64(len(tt.data)))]
+				if !bytes.Equal(p[:n], want) || (n < len(p) && err != io.EOF) {
+					t.Errorf("ReadAt(%d) = %d bytes, %v", off, n, err)
+				}
+			}
+			if tt.compressed {
+				if _, err := exec.LookPath("zstd"); err == nil {
+					out, err := exec.Command("zstd", "-d", "-c", s.blobPath(d.SHA256)+zstSuffix).Output()
+					if err != nil || !bytes.Equal(out, tt.data) {
+						t.Errorf("zstd -d does not read the blob back (%v)", err)
+					}
+				}
+			}
+		})
+	}
+	var n int
+	if err := s.Blobs(func(reassemble.Hash, int64) error { n++; return nil }); err != nil || n != len(tests) {
+		t.Errorf("Blobs listed %d, want %d (%v)", n, len(tests), err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(s.TempDir(), "*")); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}

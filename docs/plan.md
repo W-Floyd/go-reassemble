@@ -201,10 +201,19 @@ object. Decode ops like this (and `zstd-decode`, `xz-decode`, `aes-decrypt` late
 easy to freeze: the format fixes their output, so any correct decoder gives the same
 bytes.
 
-**`aes@1`**: `inputs: [plaintext]`, `params: { "mode": "cbc"|"ctr"|"gcm", "key_id": "…",
-"iv": "base64", "padding": "pkcs7"|"none" }`. Keys are never in the store: `key_id` is
-looked up in a `Keyring` the caller supplies. An object whose key is unavailable falls back
-to its blob, if one is kept.
+**`aes@1`**: `inputs: [plaintext]`, `params: { "mode": "cbc"|"ctr"|"gcm"|"ecb", "key":
+"hex", "iv": "hex", "padding": "pkcs7"|"none" }`. The store is trusted storage, so the key
+is in the recipe: building an encrypted object needs nothing outside the store, and a key
+lost elsewhere does not strand what was stored with it.
+
+**Secrets for analysis.** Building needs no keys, but finding them does. The encryption
+analyzers read a secrets location given to the archive (`WithSecrets(dir)`, the CLI's
+`-secrets DIR` or `$REASSEMBLE_SECRETS`), in the layout go-unbrick uses: one hex file per
+key or IV, the file name its name, names pairing keys with IVs. An analyzer tries each
+plausible key on the object's head and accepts one that yields a known format or
+low-entropy bytes. The archive's verify step then proves the whole recipe byte-exact.
+Adding a secret is a reason to rescan: high-entropy blobs no key opened are recorded as
+tried with the keyring's version, and a new key makes them worth trying again.
 
 ## Store layout (filesystem)
 
@@ -549,7 +558,7 @@ files past zstd's window.
 ## Library shape (Go)
 
 ```
-reassemble/            Hash, Recipe, Op, Analyzer, Registry, Archive, Keyring
+reassemble/            Hash, Recipe, Op, Analyzer, Registry, Archive
 reassemble/store/fs    filesystem Store; Store is an interface so S3 etc. can follow
 reassemble/ops/...     built-in ops, one package each; one file per frozen version
 reassemble/analyze/... built-in analyzers
@@ -576,8 +585,7 @@ type Input interface {
 }
 
 type Env interface {
-	Keyring() Keyring
-	TempDir() string
+	CreateTemp() (TempFile, error) // scratch space from the store
 }
 
 type Analyzer interface {
@@ -600,7 +608,7 @@ func (r *Registry) RegisterOp(Op) error             // duplicate ID is an error
 func (r *Registry) RegisterAnalyzer(Analyzer, priority int) error
 func DefaultRegistry() *Registry                    // every built-in, every version
 
-type Archive struct{ /* Store, Registry, Keyring, limits, cache */ }
+type Archive struct{ /* Store, Registry, secrets location, limits, cache */ }
 func Open(store Store, reg *Registry, opts ...Option) (*Archive, error)
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Hash, error)
 func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, error) // verifies as it reads
@@ -698,9 +706,17 @@ hold their own ops to the same rules.
      `splice@1` slices of a container kept whole) come with phase 2 and the storage choice.
    - A build that fails verification is an error; it does not yet fall back to the next
      cheapest option, which needs the bytes materialized first.
-   - Blobs are stored raw, not zstd at rest, so ops can read them at random directly.
-2. **Compression**: vendored zlib and `zlib@1`, gzip and zip-deflate analyzers; then
-   bzip2 and xz/lzma by the same parameter search against pinned encoders.
+   - Blobs were stored raw; phase 2 compresses them at rest in a seekable format.
+2. **Compression** (deflate built): `inflate@1`, `preflate@1` (preflate-rs through cgo),
+   the gzip and deflate analyzers, blobs compressed at rest in zstd's seekable format,
+   and `rescan`. Then bzip2 and xz/lzma, by parameter search against pinned encoders.
+   Where the build differs from this plan:
+   - Every deflate stream is decomposed at ingest when its corrections are under a quarter
+     of the stream, rather than kept packed until its contents are shared. Keeping it
+     packed needs the storage planner (phase 7) to know about sharing that has not
+     arrived yet. The unpack direction is derivable from each `preflate@1` recipe
+     (`inflate@1` of the stream), so the planner can flip it later without re-analysis.
+   - Rescan retries every blob each run: `state/analyzed.db` is not built yet.
 3. **Deltas**: same-path base search on ingest, sketches, `pack`. Content-agnostic, and it
    pays off on every leaf the later phases expose.
 4. **Filesystems and disk images**: ext4, read in process with
@@ -712,13 +728,52 @@ hold their own ops to the same rules.
    untrusted. FAT, ISO 9660, squashfs (per-block compression: `splice` of
    `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
 5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
-   Intel HEX and S-record; `aes@1` with a keyring.
+   Intel HEX and S-record; `aes@1` with keys from the secrets location.
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
 7. **Lifecycle**: `rescan`, `gc`, `stats`, `doctor`, `ls`; measured op costs, the cache
    with its value-based eviction and disk watermarks, pins, and the exchange rate at ingest.
 8. **Range reads** for ops whose output offsets map to input offsets (`splice`,
    `blockmap`), so a byte range can be served without building from the start.
+
+## Lessons from go-unbrick
+
+[go-unbrick](../../go-unbrick), by the same author, carves archive without rebuilding it.
+Its history shows what the analyzers here will hit:
+
+- **Never buffer a whole stream-only member.** Holding an 11 GiB ext4 from a zip in memory
+  peaked at 36 GiB. Its `internal/inflate` and `internal/deflseek` read a deflate stream
+  at random from checkpoints (a bit offset and a 32 KiB window every 4 MiB), using under
+  1 GiB. Copy them (they need only the standard library) for random reads of `inflate@1`
+  output, such as an ext4 image's files read through `blockmap@1`, and keep the checkpoints
+  in `cache/`, keyed by the stream's SHA-256. `preflate@1` and the deflate analyzer here
+  hold a whole stream in memory: fine up to `PlainLimit`, and the next thing to stream
+  (preflate-rs has a chunked API).
+- **An opaque result is not a final one.** go-unbrick recorded images its old ext4 reader
+  could not open as complete leaves, and nothing retried them until a version bump.
+  `state/analyzed.db` records "tried by analyzer@N, left opaque" as its own state, so
+  `rescan` reaches it, and keys it by the hint too: the same bytes can be a deflate stream
+  under one container and nothing under another.
+- **Versions live beside the code.** Versions registered by the CLI read as 0 to embedders,
+  so caches were never re-keyed. Here they are on the `Analyzer` and `Op` interfaces.
+- **Host tools are not byte-safe.** pbzip2 reading a pipe with trailing bytes dropped output
+  silently. Ops never shell out; analyzers may, since their output is verified.
+- **Declared sizes lie.** Zip, sparse and vendor headers' sizes were trusted and allocated.
+  Every analyzer and op gets an output budget and a deadline, and checks lengths as it goes.
+- **Formats that need care:** Android sparse chunks overlay rather than concatenate;
+  super partitions are extent lists (`splice@1` with zero segments); Odin `.tar.md5`
+  appends an md5 line after the tar (the residue covers it); Telechips BL1 is a header
+  plus a body that a table lists separately; encrypted zip members must not be inflated.
+- **go-ext4 shares one seek position** between readers, so the ext4 analyzer reads one
+  file at a time.
+- **Globals block embedding.** go-unbrick's expanders and hooks are package globals, so two
+  configurations cannot run in one process. Registries and secrets here belong to an
+  `Archive`.
+- **Formats to port, in the order go-unbrick expands them:** zip, tar, cpio, gzip, bzip2,
+  lz4, OTA payload, Android sparse, super/lp, FAT, ext4, erofs, boot images, dtbo, UBI and
+  UBIFS, then vendor containers. Its `internal/sparse`, `lp`, `payload`, `filetype` and
+  `blankflash/singleimage.go` need only the standard library or small dependencies and
+  can be copied.
 
 ## Open questions
 
@@ -727,8 +782,6 @@ hold their own ops to the same rules.
   source window.
 - **Images whose free space is not zeroed.** Leftover data has no file to come from, so it
   lands in the delta. Measure how often real images have it before designing for it.
-- **Keys.** Where the keyring lives and how keys are named across sources; whether an
-  object whose key may later be lost should keep its encrypted blob.
 - **Delta direction.** Forward (each release a delta of the last) is simplest at ingest
   but makes the newest release the most expensive to build. Reverse (newest whole, older
   ones re-delta'd against it by `pack`) favours the usual read, at the cost of rewriting

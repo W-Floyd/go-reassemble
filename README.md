@@ -23,13 +23,23 @@ putting the container back together lets that content be shared. The design is i
 | --- | --- | --- |
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
 | filesystem image (ext4, any block-aligned) | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
-| deflate (zip members, gzip) | preflate-rs, statically linked | spiked in `spike/preflate` |
+| gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `zstd-patch@1` | op working; base search planned |
 | encryption | the same cipher, with the IV kept in the recipe | planned |
 
-Zip members are stored as they are in the zip: a deflated member is kept as its raw deflate
-stream, shared by any zip that compressed the same file the same way, until the deflate
-analyzer can decompose it.
+A deflate stream is decomposed into its content and preflate's corrections when those are
+under a quarter of the stream; otherwise it is kept as it is. Blobs are compressed at rest
+in zstd's seekable format, so they can still be read at random, and `zstd -d` reads them.
+
+## Build
+
+preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, Rust
+1.99 or later, and on macOS Homebrew's `llvm` (to strip bitcode Go refuses to link):
+
+```
+go generate ./ops/preflate
+go build ./cmd/reassemble
+```
 
 ## Use
 
@@ -39,6 +49,7 @@ reassemble -store DIR ingest -ref releases/v1 release-v1.tar
 reassemble -store DIR get -o out.tar releases/v1
 reassemble -store DIR get md5:7e1a…          # any object, by SHA-256, SHA-1 or MD5
 reassemble -store DIR verify -all
+reassemble -store DIR rescan                  # decompose what older versions stored whole
 reassemble -store DIR recipe releases/v1
 ```
 

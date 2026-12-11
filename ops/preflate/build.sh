@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds ffi/target/libpreflate_ffi.a, the archive preflate.go links.
+# Builds ffi/target/libpreflate_ffi.a, the archive cgo.go links. Run by go generate.
 set -eu
 cd "$(dirname "$0")/ffi"
 cargo build --release

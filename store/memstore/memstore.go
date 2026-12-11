@@ -111,6 +111,45 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	return nil
 }
 
+func (s *Store) DeleteBlob(h reassemble.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.blobs, h)
+	return nil
+}
+
+func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
+	s.mu.Lock()
+	sizes := make(map[reassemble.Hash]int64, len(s.blobs))
+	for h, b := range s.blobs {
+		sizes[h] = int64(len(b))
+	}
+	s.mu.Unlock()
+	for h, n := range sizes {
+		if err := fn(h, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) AllRecipes(fn func(*reassemble.Recipe) error) error {
+	s.mu.Lock()
+	var all []*reassemble.Recipe
+	for _, m := range s.recipes {
+		for _, r := range m {
+			all = append(all, r)
+		}
+	}
+	s.mu.Unlock()
+	for _, r := range all {
+		if err := fn(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

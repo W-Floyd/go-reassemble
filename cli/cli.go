@@ -40,6 +40,7 @@ sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
                                 store and decompose files; prints each one's SHA-256
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
   verify [-all] [OBJECT...]     rebuild and check every digest recorded; -all: every ref
+  rescan [-v]                   decompose stored blobs with the current analyzers
   recipe OBJECT                 print the recipes for an object
   ref [NAME [OBJECT]]           list refs, show one, or set one
   ops                           list registered ops and analyzers
@@ -91,6 +92,8 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return c.get(args)
 	case "verify":
 		return c.verify(args)
+	case "rescan":
+		return c.rescan(args)
 	case "recipe":
 		return c.recipe(args)
 	case "ref":
@@ -299,6 +302,30 @@ func (c *command) verify(args []string) error {
 		return fmt.Errorf("%d of %d failed", failed, len(targets))
 	}
 	return nil
+}
+
+func (c *command) rescan(args []string) error {
+	fs := c.flags("rescan")
+	verbose := fs.Bool("v", false, "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return usageError{"rescan takes no arguments"}
+	}
+	var opts []reassemble.Option
+	if *verbose {
+		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	}
+	_, a, err := c.open(opts...)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	rep, err := a.Rescan(c.ctx)
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d bytes freed, %s\n",
+		rep.Tried, rep.Decomposed, rep.Freed, time.Since(start).Round(time.Millisecond))
+	return err
 }
 
 func (c *command) recipe(args []string) error {

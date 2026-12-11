@@ -1,0 +1,20 @@
+{
+  "inputs": [
+    {
+      "sha256": "8cd2404ebd9a846d2b6adfa98068d26591ec9c3f49c55440b726a35c7d2e7bd5",
+      "size": 107
+    }
+  ],
+  "op": "inflate@1",
+  "params": {
+    "length": 107,
+    "offset": 0
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "2893447a8a05acbf5f8392ca15cd1cd1",
+    "sha1": "357ac895ac46b9e9f69e34eb3b64363e64dd0ecc",
+    "sha256": "710ad5e58575944ae1440f6ea52130dc6331acb826a5804ce60c5cdfe69d586d",
+    "size": 100
+  }
+}

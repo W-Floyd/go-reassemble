@@ -127,6 +127,7 @@ type Entry struct {
 	Input int    `json:"input"`
 	Path  string `json:"path"`
 	Mode  string `json:"mode,omitempty"`
+	Kind  string `json:"kind,omitempty"` // the Hint.Kind it was emitted with, for rescan
 }
 
 // Meta is provenance and browsing aids. It is not part of a recipe's ID.

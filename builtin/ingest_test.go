@@ -4,12 +4,15 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os/exec"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -86,6 +89,29 @@ func makeCpio(files []file) []byte {
 	return b.Bytes()
 }
 
+func makeGzip(b []byte) []byte {
+	var out bytes.Buffer
+	w := gzip.NewWriter(&out)
+	w.Write(b)
+	w.Close()
+	return out.Bytes()
+}
+
+// sysGzip compresses with the system's gzip, which is not Go's encoder, or with Go's if
+// there is none.
+func sysGzip(t *testing.T, b []byte) []byte {
+	if _, err := exec.LookPath("gzip"); err != nil {
+		return makeGzip(b)
+	}
+	cmd := exec.Command("gzip", "-9", "-c")
+	cmd.Stdin = bytes.NewReader(b)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func TestIngestRebuild(t *testing.T) {
 	files := corpus(1)
 	nested := makeZip([]file{{"inner.tar", makeTar(files)}, {"readme", []byte("hello")}}, zip.Store)
@@ -99,7 +125,10 @@ func TestIngestRebuild(t *testing.T) {
 		{"cpio", makeCpio(files), "splice@1", 3},
 		{"concatenated cpio", append(makeCpio(files[:2]), makeCpio(files[2:])...), "splice@1", 3},
 		{"zip stored", makeZip(files, zip.Store), "splice@1", 3},
-		{"zip deflated", makeZip(files, zip.Deflate), "splice@1", 0}, // members stay deflate streams
+		// Deflated members decompose through preflate, except streams too small to be worth it.
+		{"zip deflated", makeZip(files, zip.Deflate), "splice@1", 2},
+		{"tar.gz", makeGzip(makeTar(files)), "splice@1", 3},
+		{"tar.gz by system gzip", sysGzip(t, makeTar(files)), "splice@1", 3},
 		{"tar in zip", nested, "splice@1", 3},
 		{"not an archive", []byte("just some bytes"), "", 0},
 		{"empty", nil, "", 0},
@@ -200,5 +229,40 @@ func TestIngestDedup(t *testing.T) {
 	}
 	if stored != unique {
 		t.Errorf("stored %d bytes of files, want each distinct file once: %d", stored, unique)
+	}
+}
+
+// TestRescan stores with only phase 1's analyzers, then rescans with all of them: the
+// gzip and its deflate stream decompose, their blobs are freed, and every ref still builds.
+func TestRescan(t *testing.T) {
+	old := reassemble.NewRegistry()
+	for _, op := range Ops() {
+		old.RegisterOp(op)
+	}
+	old.RegisterAnalyzer(tarana.Analyzer{}, 1)
+	st := memstore.New()
+	ctx := context.Background()
+	data := makeGzip(makeTar(corpus(1)))
+	d, err := reassemble.New(st, old).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar.gz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BlobSize(d.SHA256); err != nil {
+		t.Fatal("without a gzip analyzer the file should be stored whole")
+	}
+	a := reassemble.New(st, Registry(), reassemble.WithLog(t.Logf))
+	rep, err := a.Rescan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Decomposed == 0 || rep.Freed < int64(len(data)) {
+		t.Errorf("rescan: %+v", rep)
+	}
+	if _, err := st.BlobSize(d.SHA256); err == nil {
+		t.Error("the gzip's bytes are still stored")
+	}
+	var got bytes.Buffer
+	if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+		t.Fatalf("rebuild after rescan: %v", err)
 	}
 }

@@ -100,7 +100,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err != nil {
 			return nil, err
 		}
-		b.Entry(b.Input(in, 0, h.Size), h.Name, strconv.FormatInt(h.Mode, 8))
+		b.Entry(b.Input(in, 0, h.Size), reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)})
 		done = start + h.Size
 		members++
 	}

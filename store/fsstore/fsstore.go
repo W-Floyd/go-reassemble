@@ -90,15 +90,20 @@ func (s *Store) blobPath(h reassemble.Hash) string {
 	return shard(filepath.Join(s.dir, "blobs"), h.String())
 }
 
+// A blob is stored raw at blobPath, or compressed at blobPath+".zst" (see seekable.go).
+const zstSuffix = ".zst"
+
+// minSaving is how much smaller compression must make a blob for it to be stored
+// compressed; below that, raw bytes are cheaper to read.
+const minSaving = 0.05
+
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
-	fi, err := os.Stat(s.blobPath(h))
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, reassemble.ErrNotFound
-	}
+	b, err := s.OpenBlob(h)
 	if err != nil {
 		return 0, err
 	}
-	return fi.Size(), nil
+	defer b.Close()
+	return b.Size(), nil
 }
 
 type blob struct {
@@ -109,9 +114,14 @@ type blob struct {
 func (b blob) Size() int64 { return b.size }
 
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
-	f, err := os.Open(s.blobPath(h))
+	p := s.blobPath(h)
+	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+		b, err := openSeekable(p + zstSuffix)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+		}
+		return b, err
 	}
 	if err != nil {
 		return nil, err
@@ -122,6 +132,59 @@ func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 		return nil, err
 	}
 	return blob{f, fi.Size()}, nil
+}
+
+func (s *Store) DeleteBlob(h reassemble.Hash) error {
+	for _, p := range []string{s.blobPath(h), s.blobPath(h) + zstSuffix} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
+	paths, err := filepath.Glob(filepath.Join(s.dir, "blobs", "*", "*"))
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		h, err := reassemble.ParseHash(strings.TrimSuffix(filepath.Base(p), zstSuffix))
+		if err != nil {
+			continue // not a blob
+		}
+		size, err := s.BlobSize(h)
+		if err != nil {
+			return err
+		}
+		if err := fn(h, size); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) AllRecipes(fn func(*reassemble.Recipe) error) error {
+	dirs, err := filepath.Glob(filepath.Join(s.dir, "recipes", "*", "*"))
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		h, err := reassemble.ParseHash(filepath.Base(d))
+		if err != nil {
+			continue
+		}
+		rs, err := s.Recipes(h)
+		if err != nil {
+			return err
+		}
+		for _, r := range rs {
+			if err := fn(r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type tempFile struct{ *os.File }
@@ -152,20 +215,58 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	dst := s.blobPath(d.SHA256)
-	if _, err := os.Stat(dst); err == nil {
+	if _, err := s.BlobSize(d.SHA256); err == nil {
 		return nil
 	}
+	dst := s.blobPath(d.SHA256)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := os.Chmod(path, 0o444); err != nil {
+	src, z, err := s.maybeCompress(path, d.Size)
+	if err != nil {
+		return err
+	}
+	if z {
+		defer os.Remove(src)
+		dst += zstSuffix
+	}
+	if err := os.Chmod(src, 0o444); err != nil {
 		return err
 	}
 	if err := s.index(d); err != nil {
 		return err
 	}
-	return os.Rename(path, dst)
+	return os.Rename(src, dst)
+}
+
+// maybeCompress writes path's contents compressed to a new temporary file, and returns that
+// file if it is enough smaller, or path otherwise.
+func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
+	if size == 0 {
+		return path, false, nil
+	}
+	in, err := os.Open(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(s.TempDir(), "zst-*")
+	if err != nil {
+		return "", false, err
+	}
+	w := bufio.NewWriterSize(out, 1<<20)
+	n, err := compress(w, in, size)
+	if err == nil {
+		err = w.Flush()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil || float64(n) > (1-minSaving)*float64(size) {
+		os.Remove(out.Name())
+		return path, false, err
+	}
+	return out.Name(), true, nil
 }
 
 // index records d's MD5 and SHA-1. It runs before the object becomes visible, so an object

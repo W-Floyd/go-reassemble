@@ -117,7 +117,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			if err != nil {
 				return nil, err
 			}
-			b.Entry(b.Input(in, 0, h.fileSize), path, strconv.FormatInt(h.mode&0o7777, 8))
+			b.Entry(b.Input(in, 0, h.fileSize), reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)})
 			done = data + h.fileSize
 			members++
 		}

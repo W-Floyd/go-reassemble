@@ -14,11 +14,17 @@ type Store interface {
 	// AdoptBlob makes f, whose digests are d, a blob. f is gone afterwards, whether or not
 	// the store already had it.
 	AdoptBlob(f TempFile, d Digests) error
+	// DeleteBlob removes h's bytes. The caller has checked h can still be built.
+	DeleteBlob(h Hash) error
+	// Blobs calls fn for every blob, in no particular order.
+	Blobs(fn func(h Hash, size int64) error) error
 
 	// Recipes returns every recipe for h, ordered by ID; none is not an error.
 	Recipes(h Hash) ([]*Recipe, error)
 	// PutRecipe stores r under its ID and indexes its target's digests.
 	PutRecipe(r *Recipe) (id Hash, err error)
+	// AllRecipes calls fn for every recipe, in no particular order.
+	AllRecipes(fn func(r *Recipe) error) error
 
 	// Lookup returns every object with digest d, stored as a blob or a recipe.
 	Lookup(d Digest) ([]Hash, error)

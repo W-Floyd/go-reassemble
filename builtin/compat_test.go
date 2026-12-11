@@ -3,6 +3,7 @@ package builtin
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -20,6 +21,8 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
+	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -56,18 +59,31 @@ func rnd(seed uint64, n int) []byte {
 	return b[:n]
 }
 
+// text is n bytes of words picked by rnd: compressible, unlike rnd itself.
+func text(seed uint64, n int) []byte {
+	words := []string{"boot", "image", "kernel", "partition", "update", "the", "of", "0x1f", "\n", "firmware", "block"}
+	r := rnd(seed, n)
+	var b bytes.Buffer
+	for i := 0; b.Len() < n; i++ {
+		b.WriteString(words[int(r[i%len(r)])%len(words)])
+		b.WriteByte(' ')
+	}
+	return b.Bytes()[:n]
+}
+
 // Fixture inputs regenerated rather than committed. Encoder output (deltas, Go's deflate
 // streams) is not here: a library upgrade may change it, so it is committed.
 var (
 	fixA, fixB       = rnd(1, 100), rnd(2, 50)
 	fixSrc0, fixSrc1 = rnd(3, 3*4096), rnd(4, 4096+100)
 	fixBase          = rnd(5, 20_000)
+	fixText          = text(6, 30_000)
 	fixRuns          = []blockmap.Run{{Block: 1, Input: 1, InputBlock: 0, Count: 3}, {Block: 6, Input: 2, InputBlock: 0, Count: 2}}
 )
 
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, blockmap.EncodeRuns(fixRuns)}
+	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, blockmap.EncodeRuns(fixRuns)}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -96,6 +112,9 @@ type fixture struct {
 	recipe *reassemble.Recipe
 	inputs [][]byte // the referenced ones; inline inputs are in the recipe
 	want   []byte   // the output, where it is known independently of the op
+	// genOnly: want comes from an encoder that may change (Go's deflate), so it is checked
+	// when the fixture is written, not on every run.
+	genOnly bool
 }
 
 // fixtures are created once, when an op version is: -gen-fixtures writes the ones missing,
@@ -112,18 +131,52 @@ func fixtures(t *testing.T) []fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Deflate streams: inflate@1 decodes them, preflate@1 rebuilds them.
+	flated := func(level int, p []byte) []byte {
+		var b bytes.Buffer
+		w, _ := flate.NewWriter(&b, level)
+		w.Write(p)
+		w.Close()
+		return b.Bytes()
+	}
+	text6, a0, empty6 := flated(6, fixText), flated(0, a), flated(6, nil)
+	ranged := slices.Concat([]byte("header!"), text6, []byte("trail"))
+	preflated := func(stream []byte) []byte {
+		_, corr, _, err := preflate.Analyze(stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return corr
+	}
+	corr6, corrEmpty := preflated(text6), preflated(empty6)
 	type seg = [3]int64
 	fs := []fixture{
-		{"ranges-zeros-backwards", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 10, 20}, {-1, 0, 7}, {1, 0, 50}, {0, 0, 10}}}, ref(a), ref(b)), [][]byte{a, b}, nil},
-		{"inline-data", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 0, 5}, {1, 90, 10}, {0, 1, 4}}}, reassemble.InputSpec{Data: []byte("hello")}, ref(a)), [][]byte{a}, nil},
-		{"empty", recipe(ID("splice", 1), map[string]any{"segments": []seg{}}), nil, nil},
-		{"empty-input-unused", recipe(ID("splice", 1), map[string]any{"segments": []seg{{-1, 0, 3}}}, ref(empty)), [][]byte{empty}, nil},
-		{"runs", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs": runs}, ref(a), ref(src0), ref(src1)), [][]byte{a, src0, src1}, nil},
-		{"runs-input", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs_input": 0}, ref(blockmap.EncodeRuns(runs)), ref(src0), ref(src1)), [][]byte{blockmap.EncodeRuns(runs), src0, src1}, nil},
-		{"unaligned-size", recipe(ID("blockmap", 1), map[string]any{"block_size": 512, "runs": []blockmap.Run{{Block: 2, Input: 0, InputBlock: 0, Count: 1}}}, ref(b)), [][]byte{b}, nil},
-		{"no-runs", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs": []blockmap.Run{}}), nil, nil},
-		{"edit", recipe(ID("zstd-patch", 1), dp, ref(base), ref(delta)), [][]byte{base, delta}, nil},
-		{"empty-target", recipe(ID("zstd-patch", 1), edp, ref(base), ref(emptyDelta)), [][]byte{base, emptyDelta}, nil},
+		{"ranges-zeros-backwards", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 10, 20}, {-1, 0, 7}, {1, 0, 50}, {0, 0, 10}}}, ref(a), ref(b)), [][]byte{a, b}, nil, false},
+		{"inline-data", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 0, 5}, {1, 90, 10}, {0, 1, 4}}}, reassemble.InputSpec{Data: []byte("hello")}, ref(a)), [][]byte{a}, nil, false},
+		{"empty", recipe(ID("splice", 1), map[string]any{"segments": []seg{}}), nil, nil, false},
+		{"empty-input-unused", recipe(ID("splice", 1), map[string]any{"segments": []seg{{-1, 0, 3}}}, ref(empty)), [][]byte{empty}, nil, false},
+		{"runs", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs": runs}, ref(a), ref(src0), ref(src1)), [][]byte{a, src0, src1}, nil, false},
+		{"runs-input", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs_input": 0}, ref(blockmap.EncodeRuns(runs)), ref(src0), ref(src1)), [][]byte{blockmap.EncodeRuns(runs), src0, src1}, nil, false},
+		{"unaligned-size", recipe(ID("blockmap", 1), map[string]any{"block_size": 512, "runs": []blockmap.Run{{Block: 2, Input: 0, InputBlock: 0, Count: 1}}}, ref(b)), [][]byte{b}, nil, false},
+		{"no-runs", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs": []blockmap.Run{}}), nil, nil, false},
+		{"edit", recipe(ID("zstd-patch", 1), dp, ref(base), ref(delta)), [][]byte{base, delta}, nil, false},
+		{"empty-target", recipe(ID("zstd-patch", 1), edp, ref(base), ref(emptyDelta)), [][]byte{base, emptyDelta}, nil, false},
+		{"range-with-trailing", recipe(ID("inflate", 1), inflate.Params{Offset: 7, Length: int64(len(text6)) + 5}, ref(ranged)), [][]byte{ranged}, fixText, false},
+		{"stored-blocks", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(a0))}, ref(a0)), [][]byte{a0}, a, false},
+		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6)), [][]byte{fixText, corr6}, text6, true},
+		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
+	}
+	// A stream from zlib by way of the system gzip, the commonest compressor in the wild.
+	if _, err := exec.LookPath("gzip"); err == nil {
+		cmd := exec.Command("gzip", "-9", "-n", "-c")
+		cmd.Stdin = bytes.NewReader(fixText)
+		gz, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := gz[10 : len(gz)-8] // -n: a bare 10-byte header
+		c := preflated(stream)
+		fs = append(fs, fixture{"system-gzip-9", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(c)), [][]byte{fixText, c}, stream, true})
 	}
 	// A patch made by the zstd CLI, which deltas over 512 MiB need: zstd-patch@1 must read it.
 	if _, err := exec.LookPath("zstd"); err == nil {
@@ -134,7 +187,7 @@ func fixtures(t *testing.T) []fixture {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fs = append(fs, fixture{"zstd-cli", recipe(ID("zstd-patch", 1), zstdpatch.Params{WindowLog: 27}, ref(base), ref(out)), [][]byte{base, out}, nil})
+		fs = append(fs, fixture{"zstd-cli", recipe(ID("zstd-patch", 1), zstdpatch.Params{WindowLog: 27}, ref(base), ref(out)), [][]byte{base, out}, nil, false})
 	}
 	want := map[string][]byte{
 		"ranges-zeros-backwards": slices.Concat(a[10:30], make([]byte, 7), b, a[:10]),
@@ -146,13 +199,20 @@ func fixtures(t *testing.T) []fixture {
 		"empty-target":           {},
 	}
 	for i := range fs {
-		fs[i].want = want[fs[i].name]
+		if w, ok := want[fs[i].name]; ok {
+			fs[i].want = w
+		}
 	}
 	// The output size is the recipe's, not something an op infers.
 	sizes := map[string]int64{
 		"ranges-zeros-backwards": 87, "inline-data": 19, "empty-input-unused": 3,
 		"runs": 10 * 4096, "runs-input": 10*4096 + 77, "unaligned-size": 3*512 + 9, "no-runs": 4096,
 		"edit": int64(len(target)), "zstd-cli": int64(len(target)),
+	}
+	for i := range fs {
+		if fs[i].want != nil {
+			sizes[fs[i].name] = int64(len(fs[i].want))
+		}
 	}
 	for i := range fs {
 		if s, ok := sizes[fs[i].name]; ok {
@@ -175,6 +235,10 @@ func TestGenerateFixtures(t *testing.T) {
 		}
 		if err := writeFixture(f); err != nil {
 			t.Errorf("%s/%s: %v", id, f.name, err)
+			continue
+		}
+		if f.want != nil && f.recipe.Target.SHA256 != ref(f.want).Ref.SHA256 {
+			t.Errorf("%s/%s: the op built something other than the expected output", id, f.name)
 		}
 	}
 }
@@ -183,7 +247,7 @@ func TestGenerateFixtures(t *testing.T) {
 // output, so that what the lock freezes was right to begin with.
 func TestFixtureOutputs(t *testing.T) {
 	for _, f := range fixtures(t) {
-		if f.want == nil {
+		if f.want == nil || f.genOnly {
 			continue
 		}
 		id, _ := f.recipe.OpID()
@@ -224,6 +288,7 @@ func storeCorpus() map[string][]byte {
 		"zip-deflate": makeZip(files, zip.Deflate),
 		"tar-in-zip":  makeZip([]file{{"inner.tar", makeTar(files)}}, zip.Store),
 		"plain":       []byte("not an archive\n"),
+		"tar-gz":      makeGzip(makeTar(files)),
 	}
 }
 
@@ -347,13 +412,16 @@ func blobPath(store string, h reassemble.Hash) string {
 	return filepath.Join(store, "blobs", h.String()[:2], h.String())
 }
 
-// dropRegenerable deletes the store's blobs that synthetic() can make, and lists them in
+// dropRegenerable deletes the store's raw blobs that synthetic() can make, and lists them in
 // list for restoreBlobs.
 func dropRegenerable(store, list string) error {
 	src := synthetic()
 	var dropped []string
 	paths, _ := filepath.Glob(filepath.Join(store, "blobs", "*", "*"))
 	for _, p := range paths {
+		if strings.HasSuffix(p, ".zst") {
+			continue // compressed by the store's encoder, which may change: it records the past
+		}
 		h, err := reassemble.ParseHash(filepath.Base(p))
 		if err != nil {
 			return err

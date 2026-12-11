@@ -59,6 +59,7 @@ type Object interface {
 	io.ReaderAt
 	Size() int64
 	Digests() Digests
+	Hint() Hint // what its container said about it
 }
 
 // Emitter is how an analyzer turns parts of its object into recipe inputs.

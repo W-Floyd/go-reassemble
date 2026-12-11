@@ -41,15 +41,27 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	active[d.SHA256] = true
 	defer delete(active, d.SHA256)
 
-	head := make([]byte, min(d.Size, headSize))
-	if _, err := f.ReadAt(head, 0); err != nil && err != io.EOF {
+	ok, err := a.decompose(ctx, &fileObject{f, d, hint}, depth, active)
+	if err != nil {
 		return Digests{}, err
 	}
-	obj := &fileObject{f, d}
+	if !ok || a.keepBlobs {
+		return adopt()
+	}
+	return d, nil
+}
+
+// decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.
+func (a *Archive) decompose(ctx context.Context, obj Object, depth int, active map[Hash]bool) (bool, error) {
+	d, hint := obj.Digests(), obj.Hint()
+	head := make([]byte, min(d.Size, headSize))
+	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
+		return false, err
+	}
 	em := &emitter{a: a, ctx: ctx, depth: depth + 1, active: active}
 	for _, an := range a.reg.Analyzers() {
 		if err := ctx.Err(); err != nil {
-			return Digests{}, err
+			return false, err
 		}
 		if !an.Sniff(head, d.Size, hint) {
 			continue
@@ -60,19 +72,16 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 			continue
 		}
 		if _, err := a.store.PutRecipe(rec); err != nil {
-			return Digests{}, err
+			return false, err
 		}
 		a.logf("%s %s: %s", d.SHA256, hint.Path, rec.Op)
-		if a.keepBlobs {
-			return adopt()
-		}
-		return d, nil
+		return true, nil
 	}
-	return adopt()
+	return false, nil
 }
 
 // propose runs an analyzer and verifies its proposal by building it.
-func (a *Archive) propose(ctx context.Context, an Analyzer, obj *fileObject, em *emitter) (*Recipe, error) {
+func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emitter) (*Recipe, error) {
 	p, err := an.Analyze(ctx, obj, em)
 	if err != nil {
 		return nil, err
@@ -93,7 +102,7 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj *fileObject, em 
 	}
 	rec := &Recipe{
 		Schema: SchemaVersion,
-		Target: TargetOf(obj.d),
+		Target: TargetOf(obj.Digests()),
 		Op:     p.Op.String(),
 		Params: params,
 		Inputs: inputs,
@@ -103,7 +112,7 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj *fileObject, em 
 	if err != nil {
 		return nil, err
 	}
-	if got != obj.d {
+	if got != obj.Digests() {
 		return nil, fmt.Errorf("built %s (%d bytes), not the original", got.SHA256, got.Size)
 	}
 	return rec, nil
@@ -124,13 +133,15 @@ func (a *Archive) spool(r io.Reader) (TempFile, Digests, error) {
 }
 
 type fileObject struct {
-	f TempFile
-	d Digests
+	f    TempFile
+	d    Digests
+	hint Hint
 }
 
 func (o *fileObject) ReadAt(p []byte, off int64) (int, error) { return o.f.ReadAt(p, off) }
 func (o *fileObject) Size() int64                             { return o.d.Size }
 func (o *fileObject) Digests() Digests                        { return o.d }
+func (o *fileObject) Hint() Hint                              { return o.hint }
 
 type emitter struct {
 	a      *Archive

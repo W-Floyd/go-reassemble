@@ -86,9 +86,10 @@ func (b *Builder) Input(in reassemble.InputSpec, off, n int64) int {
 	return i
 }
 
-// Entry names input i (as Input returned it) for browsing.
-func (b *Builder) Entry(i int, path, mode string) {
-	b.entries = append(b.entries, reassemble.Entry{Input: i, Path: path, Mode: mode})
+// Entry names input i (as Input returned it) for browsing; e.Input is ignored.
+func (b *Builder) Entry(i int, e reassemble.Entry) {
+	e.Input = i
+	b.entries = append(b.entries, e)
 }
 
 // add appends s, merging it into the last segment when they are contiguous.

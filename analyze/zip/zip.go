@@ -87,11 +87,12 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err := literal(m.off); err != nil {
 			return nil, err
 		}
-		in, err := emit.Child(io.NewSectionReader(obj, m.off, m.len), reassemble.Hint{Path: m.f.Name, Kind: Kind(m.f)})
+		hint := reassemble.Hint{Path: m.f.Name, Kind: Kind(m.f)}
+		in, err := emit.Child(io.NewSectionReader(obj, m.off, m.len), hint)
 		if err != nil {
 			return nil, err
 		}
-		b.Entry(b.Input(in, 0, m.len), m.f.Name, strconv.FormatUint(uint64(m.f.Mode()), 8))
+		b.Entry(b.Input(in, 0, m.len), reassemble.Entry{Path: hint.Path, Kind: hint.Kind, Mode: strconv.FormatUint(uint64(m.f.Mode()), 8)})
 		done = m.off + m.len
 		members++
 	}

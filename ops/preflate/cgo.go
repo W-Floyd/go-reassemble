@@ -1,7 +1,3 @@
-// Package preflate is a spike: rebuild deflate streams with preflate-rs, statically linked
-// through cgo so the Go binary stays self-contained. Build the library first:
-//
-//	spike/preflate/build.sh
 package preflate
 
 /*
@@ -16,7 +12,9 @@ import (
 	"unsafe"
 )
 
-// PlainLimit caps how much a stream may inflate to, against deflate bombs.
+//go:generate ./build.sh
+
+// PlainLimit caps how far a stream may inflate, against deflate bombs.
 const PlainLimit = 1 << 30
 
 func ptr(b []byte) *C.uint8_t {
@@ -26,13 +24,13 @@ func ptr(b []byte) *C.uint8_t {
 	return (*C.uint8_t)(unsafe.Pointer(&b[0]))
 }
 
-// take copies a Rust-owned buffer into Go memory and frees it.
+// take copies a buffer Rust allocated into Go memory and frees it.
 func take(b C.pf_buf) []byte {
 	defer C.pf_free(b)
 	return C.GoBytes(unsafe.Pointer(b.ptr), C.int(b.len))
 }
 
-// Analyze inflates the raw deflate stream at the start of data and returns its plain
+// Analyze inflates the raw deflate stream at the start of data, and returns its plain
 // content, the corrections that turn that content back into the stream, and how many bytes
 // of data the stream was.
 func Analyze(data []byte) (plain, corrections []byte, n int, err error) {

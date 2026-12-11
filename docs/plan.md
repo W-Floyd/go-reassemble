@@ -551,9 +551,52 @@ base-selection logic, since neither runs at build time.
 pack` runs the full search over the store, like `git gc`, and can re-delta objects
 against newly ingested bases.
 
-Other delta ops can follow as their own versions, for content zstd handles badly:
-executables whose code moved, so every address shifted (a bsdiff or Zucchini-style op), and
-files past zstd's window.
+### Executables: transform, then delta (from Courgette)
+
+A rebuilt executable differs all over, not in one place. Two builds of portable-ruby's
+`ruby` binary (4.0.8 and 4.0.9, 13.4 MB, arm64 Mach-O) are the same length, yet 46% of
+their bytes differ, because every reference to code or data that moved has a new address.
+A zstd delta still costs 405 KB: 11 times better than the 4.6 MB of storing it compressed,
+but most of it spent on addresses.
+
+Chromium's Courgette (and its successor Zucchini) shrinks that by changing what is
+deltaed. It *disassembles* both binaries just far enough to find every absolute and
+relative address (from the relocation table and branch instructions), replaces each with an
+index into a table of targets, and *adjusts* the new binary's indices to match the old
+one's, so that a call to the same function reads the same in both even though the function
+moved. The delta is taken between the two encoded programs and is small. Applying it
+reverses the steps: encode the old binary, patch, *assemble* back to machine code.
+
+That is three recipes, and it fits the split between ops and analyzers:
+
+```
+new.so      = assemble-elf-arm64@1(new.prog)         # pack: encoded program to binary
+new.prog    = zstd-patch@1(old.prog, delta)
+old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded program
+```
+
+- **Only the transforms are frozen.** `disassemble` and `assemble` must be exact inverses
+  and deterministic forever, like any op. The *adjustment*, which decides how well the
+  indices line up, runs only when the analyzer makes the delta: the new program records its
+  own index-to-address table, so assembling it needs no adjustment. A better matcher later
+  makes better deltas and never invalidates old ones.
+- **Verification covers the transform too.** Each candidate is built and checked like any
+  recipe, so a disassembler that misreads an instruction costs a larger delta or a
+  rejected recipe, never a wrong file.
+- **Per format and architecture.** Archive is mostly ELF on arm64 and arm32. Courgette
+  handles 32-bit x86 PE and ELF; Zucchini covers PE, ELF and DEX on x86, x64, ARM, AArch64
+  and Dalvik. Neither handles Mach-O, the format of the measurement above. These ops come
+  after plain deltas, in the order real archives show they pay, measured as delta size
+  against the plain zstd delta.
+- **Ensembles are already here.** Courgette's ensemble finds executables inside a larger
+  file and patches each. Decomposition does the same, recursively, so an executable
+  inside an ext4 image inside a zip is an object like any other.
+- **A cheaper middle step.** bsdiff's approximate matches (bytes added to a base, not only
+  copied) absorb addresses shifted by the same amount without parsing anything. A
+  `bsdiff@1` op is worth measuring against `zstd-patch@1` on the same binaries before
+  writing disassemblers.
+
+Other delta ops can follow as their own versions, for files past zstd's window.
 
 ## Library shape (Go)
 

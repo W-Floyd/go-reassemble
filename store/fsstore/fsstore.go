@@ -1,22 +1,18 @@
 // Package fsstore is a reassemble.Store in a directory:
 //
 //	reassemble.json                        {"format":1,"hash":"sha256"}
-//	blobs/9f/9f2c…                         raw bytes
+//	blobs/9f/9f2c…[.zst]                   bytes, raw or compressed (see seekable.go)
 //	recipes/9f/9f2c…/<recipe-id>.json.zst  one file per recipe for that target
 //	refs/<name>                            "sha256:9f2c…"
-//	index/md5/7e/7e1a…                     sha256 of each object with that MD5, one per line
-//	index/sha1/c3/c3d0…                    the same for SHA-1
+//	index.db                               MD5, SHA-1 and path index (see index.go)
 //	tmp/                                   files on their way in
-//
+
 // Writes go to tmp/ and are renamed into place, so concurrent writers are safe and writing
 // the same content twice is harmless.
 package fsstore
 
 import (
 	"bufio"
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,10 +20,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	bolt "go.etcd.io/bbolt"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -41,7 +37,10 @@ type manifest struct {
 	Hash   string `json:"hash"`
 }
 
-type Store struct{ dir string }
+type Store struct {
+	dir string
+	db  *bolt.DB
+}
 
 // Init creates a store in dir, which may exist but must not hold another store's layout.
 func Init(dir string) (*Store, error) {
@@ -52,7 +51,7 @@ func Init(dir string) (*Store, error) {
 	if _, err := os.Stat(p); err == nil {
 		return Open(dir)
 	}
-	for _, d := range []string{"blobs", "recipes", "refs", "index/md5", "index/sha1", "tmp"} {
+	for _, d := range []string{"blobs", "recipes", "refs", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			return nil, err
 		}
@@ -61,7 +60,7 @@ func Init(dir string) (*Store, error) {
 	if err := os.WriteFile(p, append(b, '\n'), 0o644); err != nil {
 		return nil, err
 	}
-	return &Store{dir}, nil
+	return Open(dir)
 }
 
 // Open opens an existing store.
@@ -80,7 +79,20 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "tmp"), 0o755); err != nil {
 		return nil, err
 	}
-	return &Store{dir}, nil
+	db, err := openIndex(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{dir, db}, nil
+}
+
+// Close releases the index; the store must not be used afterwards.
+func (s *Store) Close() error {
+	err := s.db.Sync()
+	if cerr := s.db.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func (s *Store) Dir() string     { return s.dir }
@@ -271,29 +283,6 @@ func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
 	return out.Name(), true, nil
 }
 
-// index records d's MD5 and SHA-1. It runs before the object becomes visible, so an object
-// can always be found by every digest; a crash in between leaves a harmless dangling line.
-func (s *Store) index(d reassemble.Digests) error {
-	for _, e := range []struct{ kind, hex string }{{"md5", d.MD5.String()}, {"sha1", d.SHA1.String()}} {
-		p := shard(filepath.Join(s.dir, "index", e.kind), e.hex)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return err
-		}
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
-		if err != nil {
-			return err
-		}
-		_, err = f.WriteString(d.SHA256.String() + "\n") // one short append: atomic on local filesystems
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (s *Store) recipeDir(h reassemble.Hash) string {
 	return shard(filepath.Join(s.dir, "recipes"), h.String())
 }
@@ -397,106 +386,7 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 		}
 		return nil, nil
 	}
-	b, err := os.ReadFile(shard(filepath.Join(s.dir, "index", string(d.Kind)), d.Hex))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var out []reassemble.Hash
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	for sc.Scan() {
-		h, err := reassemble.ParseHash(sc.Text())
-		if err != nil {
-			return nil, fmt.Errorf("fsstore: index %s: %w", d, err)
-		}
-		if !slices.Contains(out, h) {
-			out = append(out, h)
-		}
-	}
-	return out, nil
-}
-
-// Path index: index/path/<sha256 of key>, its first line the key, then one object per line
-// in the order added.
-func (s *Store) pathFile(key string) string {
-	h := sha256.Sum256([]byte(key))
-	return shard(filepath.Join(s.dir, "index", "path"), hex.EncodeToString(h[:]))
-}
-
-func (s *Store) AddPath(key string, h reassemble.Hash) error {
-	if strings.ContainsAny(key, "\n") {
-		return fmt.Errorf("fsstore: path key %q has a newline", key)
-	}
-	p := s.pathFile(key)
-	hs, err := s.Paths(key)
-	if err != nil {
-		return err
-	}
-	if slices.Contains(hs, h) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
-	if err != nil {
-		return err
-	}
-	line := h.String() + "\n"
-	if len(hs) == 0 {
-		line = key + "\n" + line
-	}
-	_, err = f.WriteString(line)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
-func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
-	_, hs, err := readPathFile(s.pathFile(key))
-	return hs, err
-}
-
-func readPathFile(p string) (string, []reassemble.Hash, error) {
-	b, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil, nil
-	}
-	if err != nil {
-		return "", nil, err
-	}
-	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-	var hs []reassemble.Hash
-	for _, l := range lines[1:] {
-		h, err := reassemble.ParseHash(l)
-		if err != nil {
-			return "", nil, fmt.Errorf("fsstore: %s: %w", p, err)
-		}
-		if !slices.Contains(hs, h) {
-			hs = append(hs, h)
-		}
-	}
-	return lines[0], hs, nil
-}
-
-func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
-	files, err := filepath.Glob(filepath.Join(s.dir, "index", "path", "*", "*"))
-	if err != nil {
-		return err
-	}
-	for _, p := range files {
-		_, hs, err := readPathFile(p)
-		if err != nil {
-			return err
-		}
-		if err := fn(hs); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.lookupIndex(d)
 }
 
 var refName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$`)

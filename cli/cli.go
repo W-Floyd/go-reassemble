@@ -84,6 +84,11 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	}
 	cmd, args := args[0], args[1:]
 	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, stdout: stdout, stderr: stderr}
+	defer func() {
+		if c.st != nil {
+			c.st.Close()
+		}
+	}()
 	switch cmd {
 	case "init":
 		return c.init(args)
@@ -117,6 +122,7 @@ type command struct {
 	reg            *reassemble.Registry
 	storeDir       string
 	stdout, stderr io.Writer
+	st             *fsstore.Store // opened by open, closed when the command ends
 }
 
 func (c *command) flags(name string) *flag.FlagSet {
@@ -140,6 +146,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 	if err != nil {
 		return nil, nil, err
 	}
+	c.st = st
 	opts = append([]reassemble.Option{reassemble.WithTool("reassemble")}, opts...)
 	return st, reassemble.New(st, c.reg, opts...), nil
 }
@@ -173,8 +180,11 @@ func (c *command) init(args []string) error {
 	if c.storeDir == "" {
 		return usageError{"no store: pass -store DIR or set REASSEMBLE_STORE"}
 	}
-	_, err := fsstore.Init(c.storeDir)
-	return err
+	st, err := fsstore.Init(c.storeDir)
+	if err != nil {
+		return err
+	}
+	return st.Close()
 }
 
 func (c *command) ingest(args []string) error {

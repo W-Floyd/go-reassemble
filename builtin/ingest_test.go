@@ -142,6 +142,7 @@ func TestIngestRebuild(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { s.Close() })
 			return s
 		},
 	}

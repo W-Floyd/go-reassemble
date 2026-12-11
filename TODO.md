@@ -1,8 +1,9 @@
 # TODO
 
-- Pack small blobs and the digest and path indexes: one file per entry costs a 4 KiB block
-  on APFS. Three portable-ruby releases: 546 KB of index entries in 6,344 files take 25 MB,
-  more than the 14 MB of blobs. See `store/fsstore`.
+- Small blobs are a file each: three portable-ruby releases' 14 MB of blobs take 18.8 MB on
+  APFS. Candidate: blobs under ~16 KB as values in `index.db`.
+- `index.db` runs with bbolt's NoSync, synced on Close; a power loss mid-ingest can damage
+  it. Add `reindex` (from recipe targets, entries and blob hashes) to rebuild it.
 - Ingest leaves children of a rejected proposal stored and unreferenced; GC (phase 5) must
   collect them.
 - `Archive.plan` falls back to the next cheapest option only before building; a build that

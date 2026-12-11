@@ -324,6 +324,7 @@ func TestHistoricalStores(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer st.Close()
 			a := reassemble.New(st, Registry())
 			refs, err := st.Refs()
 			if err != nil {
@@ -338,8 +339,13 @@ func TestHistoricalStores(t *testing.T) {
 					t.Errorf("ref %s = %s, %v; want %s", name, h, err, hex)
 					continue
 				}
-				if _, err := a.Verify(context.Background(), h); err != nil {
+				d, err := a.Verify(context.Background(), h)
+				if err != nil {
 					t.Errorf("ref %s: %v", name, err)
+					continue
+				}
+				if hs, err := a.Lookup(reassemble.Digest{Kind: reassemble.KindMD5, Hex: d.MD5.String()}); err != nil || !slices.Contains(hs, h) {
+					t.Errorf("ref %s: not found by its MD5 (%v)", name, err)
 				}
 			}
 		})
@@ -367,6 +373,9 @@ func writeStore(t *testing.T, dir string) {
 		want[name] = d.SHA256.String()
 	}
 	os.RemoveAll(st.TempDir())
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := dropRegenerable(filepath.Join(dir, "store"), filepath.Join(dir, "regenerated-blobs.txt")); err != nil {
 		t.Fatal(err)
 	}

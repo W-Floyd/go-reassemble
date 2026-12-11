@@ -126,3 +126,13 @@ func Encode(base, target []byte) ([]byte, Params, error) {
 	defer e.Close()
 	return e.EncodeAll(target, nil), Params{WindowLog: wl}, nil
 }
+
+// Differ makes zstd-patch@1 deltas for the archive's delta search.
+type Differ struct{}
+
+func (Differ) Op() reassemble.OpID { return ID }
+
+func (Differ) Diff(base, target []byte) ([]byte, any, error) {
+	delta, p, err := Encode(base, target)
+	return delta, p, err
+}

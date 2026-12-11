@@ -15,6 +15,8 @@ package fsstore
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -414,6 +416,87 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 		}
 	}
 	return out, nil
+}
+
+// Path index: index/path/<sha256 of key>, its first line the key, then one object per line
+// in the order added.
+func (s *Store) pathFile(key string) string {
+	h := sha256.Sum256([]byte(key))
+	return shard(filepath.Join(s.dir, "index", "path"), hex.EncodeToString(h[:]))
+}
+
+func (s *Store) AddPath(key string, h reassemble.Hash) error {
+	if strings.ContainsAny(key, "\n") {
+		return fmt.Errorf("fsstore: path key %q has a newline", key)
+	}
+	p := s.pathFile(key)
+	hs, err := s.Paths(key)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(hs, h) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	line := h.String() + "\n"
+	if len(hs) == 0 {
+		line = key + "\n" + line
+	}
+	_, err = f.WriteString(line)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
+	_, hs, err := readPathFile(s.pathFile(key))
+	return hs, err
+}
+
+func readPathFile(p string) (string, []reassemble.Hash, error) {
+	b, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	var hs []reassemble.Hash
+	for _, l := range lines[1:] {
+		h, err := reassemble.ParseHash(l)
+		if err != nil {
+			return "", nil, fmt.Errorf("fsstore: %s: %w", p, err)
+		}
+		if !slices.Contains(hs, h) {
+			hs = append(hs, h)
+		}
+	}
+	return lines[0], hs, nil
+}
+
+func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
+	files, err := filepath.Glob(filepath.Join(s.dir, "index", "path", "*", "*"))
+	if err != nil {
+		return err
+	}
+	for _, p := range files {
+		_, hs, err := readPathFile(p)
+		if err != nil {
+			return err
+		}
+		if err := fn(hs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var refName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$`)

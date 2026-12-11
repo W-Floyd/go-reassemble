@@ -24,7 +24,7 @@ putting the container back together lets that content be shared. The design is i
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
 | filesystem image (ext4, any block-aligned) | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
-| deltas between similar files | `zstd-patch@1` | op working; base search planned |
+| deltas between similar files | `zstd-patch@1`, against the same path in other releases | working; content-similarity search planned |
 | encryption | the same cipher, with the IV kept in the recipe | planned |
 
 A deflate stream is decomposed into its content and preflate's corrections when those are
@@ -50,6 +50,7 @@ reassemble -store DIR get -o out.tar releases/v1
 reassemble -store DIR get md5:7e1a…          # any object, by SHA-256, SHA-1 or MD5
 reassemble -store DIR verify -all
 reassemble -store DIR rescan                  # decompose what older versions stored whole
+reassemble -store DIR pack                    # delta blobs against other releases' files
 reassemble -store DIR recipe releases/v1
 ```
 

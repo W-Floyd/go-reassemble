@@ -36,11 +36,12 @@ The store is -store, or $REASSEMBLE_STORE. An OBJECT is a ref name, or a digest:
 sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
 
   init                          create a store
-  ingest [-ref NAME] [-keep-blobs] [-v] FILE...
+  ingest [-ref NAME] [-keep-blobs] [-no-deltas] [-v] FILE...
                                 store and decompose files; prints each one's SHA-256
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
   verify [-all] [OBJECT...]     rebuild and check every digest recorded; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
+  pack [-v]                     store blobs as deltas of other releases' files
   recipe OBJECT                 print the recipes for an object
   ref [NAME [OBJECT]]           list refs, show one, or set one
   ops                           list registered ops and analyzers
@@ -94,6 +95,8 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return c.verify(args)
 	case "rescan":
 		return c.rescan(args)
+	case "pack":
+		return c.pack(args)
 	case "recipe":
 		return c.recipe(args)
 	case "ref":
@@ -178,6 +181,7 @@ func (c *command) ingest(args []string) error {
 	fs := c.flags("ingest")
 	ref := fs.String("ref", "", "")
 	keep := fs.Bool("keep-blobs", false, "")
+	noDeltas := fs.Bool("no-deltas", false, "")
 	verbose := fs.Bool("v", false, "")
 	if err := c.parse(fs, args); err != nil {
 		return err
@@ -185,7 +189,7 @@ func (c *command) ingest(args []string) error {
 	if fs.NArg() == 0 || (*ref != "" && fs.NArg() != 1) {
 		return usageError{"ingest takes files, and -ref only with one"}
 	}
-	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep)}
+	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(!*noDeltas)}
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
@@ -302,6 +306,30 @@ func (c *command) verify(args []string) error {
 		return fmt.Errorf("%d of %d failed", failed, len(targets))
 	}
 	return nil
+}
+
+func (c *command) pack(args []string) error {
+	fs := c.flags("pack")
+	verbose := fs.Bool("v", false, "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return usageError{"pack takes no arguments"}
+	}
+	var opts []reassemble.Option
+	if *verbose {
+		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	}
+	_, a, err := c.open(opts...)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	rep, err := a.Pack(c.ctx)
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d stored as deltas, %d bytes freed, %s\n",
+		rep.Tried, rep.Deltas, rep.Freed, time.Since(start).Round(time.Millisecond))
+	return err
 }
 
 func (c *command) rescan(args []string) error {

@@ -31,9 +31,17 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	}
 	defer f.Discard()
 	if ok, err := a.Exists(d.SHA256); err != nil || ok {
+		if err == nil {
+			err = a.recordPath(hint, d.SHA256)
+		}
 		return d, err
 	}
-	adopt := func() (Digests, error) { return d, a.store.AdoptBlob(f, d) }
+	adopt := func() (Digests, error) {
+		if err := a.store.AdoptBlob(f, d); err != nil {
+			return d, err
+		}
+		return d, a.recordPath(hint, d.SHA256)
+	}
 	// An object nested in itself, or nested too deep, is stored as it is.
 	if active[d.SHA256] || depth >= a.maxDepth {
 		return adopt()
@@ -41,14 +49,27 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	active[d.SHA256] = true
 	defer delete(active, d.SHA256)
 
-	ok, err := a.decompose(ctx, &fileObject{f, d, hint}, depth, active)
+	obj := &fileObject{f, d, hint}
+	ok, err := a.decompose(ctx, obj, depth, active)
 	if err != nil {
 		return Digests{}, err
+	}
+	if !ok && !a.noDeltas && hint.Path != "" {
+		cands, err := a.store.Paths(hintKey(hint))
+		if err != nil {
+			return Digests{}, err
+		}
+		if len(cands) > deltaCandidates {
+			cands = cands[len(cands)-deltaCandidates:]
+		}
+		if ok, err = a.tryDelta(ctx, obj, cands); err != nil {
+			return Digests{}, err
+		}
 	}
 	if !ok || a.keepBlobs {
 		return adopt()
 	}
-	return d, nil
+	return d, a.recordPath(hint, d.SHA256)
 }
 
 // decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.

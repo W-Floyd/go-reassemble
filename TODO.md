@@ -1,8 +1,8 @@
 # TODO
 
-- Pack small blobs and the digest index: one file per object costs a 4 KiB block each on
-  APFS (1.2 MB of index entries took 7.7 MB on disk for two Go module tars and a cpio). See
-  `store/fsstore`.
+- Pack small blobs and the digest and path indexes: one file per entry costs a 4 KiB block
+  on APFS. Three portable-ruby releases: 546 KB of index entries in 6,344 files take 25 MB,
+  more than the 14 MB of blobs. See `store/fsstore`.
 - Ingest leaves children of a rejected proposal stored and unreferenced; GC (phase 5) must
   collect them.
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
@@ -18,3 +18,6 @@
   in `state/analyzed.db`, including "left opaque".
 - `fsstore.BlobSize` opens a compressed blob to read its seek table on every call; the
   planner calls it per node. Cache sizes.
+- `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large
+  path groups. Memoize per blob.
+- Delta search builds each candidate base fully in memory (up to 256 MiB each); stream it.

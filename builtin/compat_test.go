@@ -289,6 +289,8 @@ func storeCorpus() map[string][]byte {
 		"tar-in-zip":  makeZip([]file{{"inner.tar", makeTar(files)}}, zip.Store),
 		"plain":       []byte("not an archive\n"),
 		"tar-gz":      makeGzip(makeTar(files)),
+		"release-1.0": makeTar([]file{{"app/1.0/bin/tool", files[1].data}}),
+		"release-1.1": makeTar([]file{{"app/1.1/bin/tool", slices.Concat(files[1].data[:1000], []byte("edit"), files[1].data[1100:])}}),
 	}
 }
 

@@ -11,7 +11,21 @@ import (
 type Registry struct {
 	ops       map[OpID]Op
 	analyzers []registeredAnalyzer
+	differ    Differ
 }
+
+// Differ makes deltas: Diff returns a delta that, with base, builds target through the
+// differ's op, and that op's params. Diff(nil, target) is target compressed on its own,
+// the cost a delta has to beat.
+type Differ interface {
+	Op() OpID
+	Diff(base, target []byte) (delta []byte, params any, err error)
+}
+
+// SetDiffer chooses how deltas between similar objects are made; nil turns them off.
+func (r *Registry) SetDiffer(d Differ) { r.differ = d }
+
+func (r *Registry) Differ() Differ { return r.differ }
 
 type registeredAnalyzer struct {
 	a        Analyzer

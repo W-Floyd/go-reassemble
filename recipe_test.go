@@ -107,3 +107,19 @@ func TestParseDigest(t *testing.T) {
 		}
 	}
 }
+
+func TestPathKey(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"portable-ruby/4.0.8/bin/ruby", "portable-ruby/#/bin/ruby"},
+		{"portable-ruby/4.0.7_1/bin/ruby", "portable-ruby/#/bin/ruby"},
+		{"lib/ruby/4.0.0/x86_64-linux/etc.so", "lib/ruby/#/#/etc.so"},
+		{"./lib/libssl.so.3", "lib/libssl.so.#"},
+		{"fw_v12_b345.bin", "fw_v#_b#.bin"},
+		{"README", "README"},
+	}
+	for _, tt := range tests {
+		if got := PathKey(tt.in); got != tt.want {
+			t.Errorf("PathKey(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

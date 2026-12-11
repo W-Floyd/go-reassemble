@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os/exec"
+	"slices"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -205,7 +206,7 @@ func TestIngestRebuild(t *testing.T) {
 // Two releases sharing most files store the shared ones once.
 func TestIngestDedup(t *testing.T) {
 	st := memstore.New()
-	a := reassemble.New(st, Registry())
+	a := reassemble.New(st, Registry(), reassemble.WithDeltas(false)) // identical files only
 	ctx := context.Background()
 	v1 := corpus(1)
 	v2 := append([]file{}, v1...)
@@ -264,5 +265,69 @@ func TestRescan(t *testing.T) {
 	var got bytes.Buffer
 	if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
 		t.Fatalf("rebuild after rescan: %v", err)
+	}
+}
+
+// TestDeltas ingests two releases whose bin/tool differs, and checks when the second is
+// stored as a delta of the first.
+func TestDeltas(t *testing.T) {
+	v1 := corpus(1)[1].data // 70 KB of random bytes: compression alone saves nothing
+	edited := slices.Concat(v1[:30_000], []byte("a small edit"), v1[30_100:])
+	unrelated := corpus(2)[1].data
+	release := func(version string, tool []byte) []byte {
+		return makeTar([]file{{"app/" + version + "/bin/tool", tool}, {"app/" + version + "/README", []byte("hello")}})
+	}
+	tests := []struct {
+		name     string
+		v2       []byte
+		atIngest bool // deltas at ingest (the new release becomes a delta), or by Pack (the old)
+		delta    int  // which release's tool must end up a delta, without a blob: 1, 2, or 0
+	}{
+		{"edited, at ingest", edited, true, 2},
+		{"edited, by pack", edited, false, 1},
+		{"unrelated", unrelated, true, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := memstore.New()
+			a := reassemble.New(st, Registry(), reassemble.WithDeltas(tt.atIngest), reassemble.WithLog(t.Logf))
+			ctx := context.Background()
+			var refs []reassemble.Digests
+			for i, r := range [][]byte{release("1.0", v1), release("1.1", tt.v2)} {
+				d, err := a.Ingest(ctx, bytes.NewReader(r), reassemble.Hint{Path: fmt.Sprintf("r%d.tar", i)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				refs = append(refs, d)
+			}
+			if !tt.atIngest {
+				rep, err := a.Pack(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("pack: %+v", rep)
+			}
+			for i, tool := range [][]byte{v1, tt.v2} {
+				h := ref(tool).Ref.SHA256
+				rs, _ := st.Recipes(h)
+				_, blobErr := st.BlobSize(h)
+				want := tt.delta == i+1
+				switch {
+				case want && (len(rs) != 1 || rs[0].Op != "zstd-patch@1" || blobErr == nil):
+					t.Errorf("release %d's tool: want one delta recipe and no blob, got %d recipes, blob %v", i+1, len(rs), blobErr == nil)
+				case !want && (len(rs) != 0 || blobErr != nil):
+					t.Errorf("release %d's tool: want a blob and no recipe, got %d recipes, blob %v", i+1, len(rs), blobErr == nil)
+				}
+			}
+			for i, d := range refs {
+				var got bytes.Buffer
+				if err := a.Build(ctx, d.SHA256, &got); err != nil {
+					t.Fatalf("release %d: %v", i, err)
+				}
+				if _, err := a.Verify(ctx, d.SHA256); err != nil {
+					t.Fatalf("release %d: %v", i, err)
+				}
+			}
+		})
 	}
 }

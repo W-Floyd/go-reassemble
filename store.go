@@ -29,6 +29,14 @@ type Store interface {
 	// Lookup returns every object with digest d, stored as a blob or a recipe.
 	Lookup(d Digest) ([]Hash, error)
 
+	// AddPath records that h was found at a container path whose normalized form is key,
+	// for finding delta bases. Adding the same pair twice is harmless.
+	AddPath(key string, h Hash) error
+	// Paths returns the objects recorded under key, oldest first.
+	Paths(key string) ([]Hash, error)
+	// PathGroups calls fn with each key's objects, oldest first.
+	PathGroups(fn func(hs []Hash) error) error
+
 	SetRef(name string, h Hash) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)

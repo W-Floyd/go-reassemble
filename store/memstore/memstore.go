@@ -18,6 +18,7 @@ type Store struct {
 	recipes map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe
 	index   map[reassemble.Digest][]reassemble.Hash
 	refs    map[string]reassemble.Hash
+	paths   map[string][]reassemble.Hash
 }
 
 // New returns an empty store. Its temporary files are in memory too.
@@ -27,6 +28,7 @@ func New() *Store {
 		recipes: map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe{},
 		index:   map[reassemble.Digest][]reassemble.Hash{},
 		refs:    map[string]reassemble.Hash{},
+		paths:   map[string][]reassemble.Hash{},
 	}
 }
 
@@ -206,6 +208,36 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 		return nil, nil
 	}
 	return slices.Clone(s.index[d]), nil
+}
+
+func (s *Store) AddPath(key string, h reassemble.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(s.paths[key], h) {
+		s.paths[key] = append(s.paths[key], h)
+	}
+	return nil
+}
+
+func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.paths[key]), nil
+}
+
+func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
+	s.mu.Lock()
+	var groups [][]reassemble.Hash
+	for _, hs := range s.paths {
+		groups = append(groups, slices.Clone(hs))
+	}
+	s.mu.Unlock()
+	for _, g := range groups {
+		if err := fn(g); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) SetRef(name string, h reassemble.Hash) error {

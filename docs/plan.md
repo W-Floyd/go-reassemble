@@ -760,8 +760,15 @@ hold their own ops to the same rules.
      arrived yet. The unpack direction is derivable from each `preflate@1` recipe
      (`inflate@1` of the stream), so the planner can flip it later without re-analysis.
    - Rescan retries every blob each run: `state/analyzed.db` is not built yet.
-3. **Deltas**: same-path base search on ingest, sketches, `pack`. Content-agnostic, and it
-   pays off on every leaf the later phases expose.
+3. **Deltas** (same-path search built): same-path base search on ingest, sketches, `pack`.
+   Content-agnostic, and it pays off on every leaf the later phases expose. Built: a path
+   index (`index/path/`, keyed by `PathKey`, which turns any directory with a digit into
+   `#` and runs of digits in file names into `#`), deltas at ingest for files no analyzer
+   decomposes, and `pack` for blobs already stored, which goes oldest first so the newest
+   release stays whole. Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
+   stored to 14.8 MB; releases 2 and 3 add 1.2 MB and 0.7 MB. Not built yet: sketches,
+   deltas of decomposed objects (whole uncompressed containers), and re-deltaing to better
+   bases.
 4. **Filesystems and disk images**: ext4, read in process with
    [go-ext4](https://github.com/W-Floyd/go-ext4) (extent and indirect block maps, sparse
    files, multi-group and hash-tree directories). Its file reader emits each file as a
@@ -834,9 +841,9 @@ Its history shows what the analyzers here will hit:
   releases arrive.
 - **The exchange rate's default.** 1 MB per second per expected read is a guess. Measure
   it against real archives' read patterns, and against how much space the store has.
-- **Small objects on disk.** One file per blob and two index files per object cost a 4 KiB
-  filesystem block each: on two Go module tars and a cpio, the index's 1.2 MB of entries
-  took 7.7 MB on APFS. Small blobs and the index need packing (an append-only pack file, or
+- **Small objects on disk.** One file per blob and per index entry costs a 4 KiB
+  filesystem block each. With the path index, three portable-ruby releases have 546 KB of
+  index entries in 6,344 files, taking 25 MB on APFS: more than the 14 MB of blobs. Small blobs and the index need packing (an append-only pack file, or
   an embedded key-value store).
 - **casync.** Whether casync's `.caibx` (via desync) should be the format for the layout
   layers, or an import/export format.

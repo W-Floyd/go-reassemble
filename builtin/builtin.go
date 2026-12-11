@@ -28,6 +28,7 @@ func Registry() *reassemble.Registry {
 			panic(err)
 		}
 	}
+	r.SetDiffer(zstdpatch.Differ{})
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int

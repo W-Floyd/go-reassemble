@@ -17,6 +17,7 @@ type Archive struct {
 	reg       *Registry
 	maxDepth  int
 	keepBlobs bool
+	noDeltas  bool
 	tool      string
 	now       func() time.Time
 	logf      func(format string, args ...any)
@@ -78,6 +79,9 @@ type planner struct {
 	a    *Archive
 	memo map[Hash]*node
 	path map[Hash]bool
+	// without is a blob to plan as if it were deleted, to check a deletion leaves its
+	// object buildable.
+	without *Hash
 }
 
 func (a *Archive) planner() *planner {
@@ -100,7 +104,9 @@ func (p *planner) plan(h Hash) (*node, error) {
 
 	var best *node
 	var reasons []string
-	if size, err := p.a.store.BlobSize(h); err == nil {
+	if p.without != nil && *p.without == h {
+		// planned as if deleted
+	} else if size, err := p.a.store.BlobSize(h); err == nil {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, err

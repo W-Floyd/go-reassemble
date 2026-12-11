@@ -1,0 +1,27 @@
+{
+  "inputs": [
+    {
+      "sha256": "7c8f8850ce0ea2fe4ba026802faa448ca065dabaeebcb23bc41498f669c597be",
+      "size": 50
+    }
+  ],
+  "op": "blockmap@1",
+  "params": {
+    "block_size": 512,
+    "runs": [
+      [
+        2,
+        0,
+        0,
+        1
+      ]
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "68423d85bd011860580b3a8a2e418a04",
+    "sha1": "fe90855bae4f4efa072f3709ade865c3e01f568c",
+    "sha256": "6982c6522c94ea3ab8fd63588e9e1396027f8465a1ea41001265ba72814c6b1f",
+    "size": 1545
+  }
+}

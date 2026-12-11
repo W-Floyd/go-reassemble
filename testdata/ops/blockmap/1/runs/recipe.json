@@ -1,0 +1,41 @@
+{
+  "inputs": [
+    {
+      "sha256": "710ad5e58575944ae1440f6ea52130dc6331acb826a5804ce60c5cdfe69d586d",
+      "size": 100
+    },
+    {
+      "sha256": "b7cda80ea7fdb3fd6198889d7d4e89e2ef0c03c50fa51a4f43c88a346e32d071",
+      "size": 12288
+    },
+    {
+      "sha256": "bf98c2e0ffaddee14b6a56cafe694885a009b771079194279b54d74e32e6396b",
+      "size": 4196
+    }
+  ],
+  "op": "blockmap@1",
+  "params": {
+    "block_size": 4096,
+    "runs": [
+      [
+        1,
+        1,
+        0,
+        3
+      ],
+      [
+        6,
+        2,
+        0,
+        2
+      ]
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "d6d21837f7239211315c1caf64e61549",
+    "sha1": "c67aa97ac5120ae27062d6d16cd04fabf9ddd11a",
+    "sha256": "43ea810af39ddad67411ea36214471c45becf5c4f58bca36f7e4abf882bf28e8",
+    "size": 40960
+  }
+}

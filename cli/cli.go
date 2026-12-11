@@ -1,0 +1,476 @@
+// Package cli is the reassemble command, as a function of a registry, so a consumer's
+// binary with its own ops and analyzers is:
+//
+//	func main() {
+//		reg := builtin.Registry()
+//		reg.RegisterOp(vendorpkg.OpV1{})
+//		cli.Main(reg)
+//	}
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/blockmap"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+)
+
+const usage = `usage: reassemble [-store DIR] COMMAND [ARGS]
+
+The store is -store, or $REASSEMBLE_STORE. An OBJECT is a ref name, or a digest:
+sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
+
+  init                          create a store
+  ingest [-ref NAME] [-keep-blobs] [-v] FILE...
+                                store and decompose files; prints each one's SHA-256
+  get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
+  verify [-all] [OBJECT...]     rebuild and check every digest recorded; -all: every ref
+  recipe OBJECT                 print the recipes for an object
+  ref [NAME [OBJECT]]           list refs, show one, or set one
+  ops                           list registered ops and analyzers
+  debug blockmap map IMAGE FILESDIR OUT.json
+  debug blockmap build MAP.json FILESDIR OUT
+                                experiment with block maps on files outside a store
+`
+
+// Main runs the command line and exits.
+func Main(reg *reassemble.Registry) {
+	if err := Run(context.Background(), reg, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		var u usageError
+		if errors.As(err, &u) {
+			fmt.Fprint(os.Stderr, usage)
+			if u.msg != "" {
+				fmt.Fprintln(os.Stderr, "\nreassemble:", u.msg)
+			}
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stderr, "reassemble:", err)
+		os.Exit(1)
+	}
+}
+
+type usageError struct{ msg string }
+
+func (u usageError) Error() string { return "usage: " + u.msg }
+
+// Run is Main without exiting, for tests.
+func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer) error {
+	g := flag.NewFlagSet("reassemble", flag.ContinueOnError)
+	g.SetOutput(io.Discard)
+	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
+	if err := g.Parse(args); err != nil {
+		return usageError{err.Error()}
+	}
+	args = g.Args()
+	if len(args) == 0 {
+		return usageError{}
+	}
+	cmd, args := args[0], args[1:]
+	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, stdout: stdout, stderr: stderr}
+	switch cmd {
+	case "init":
+		return c.init(args)
+	case "ingest":
+		return c.ingest(args)
+	case "get":
+		return c.get(args)
+	case "verify":
+		return c.verify(args)
+	case "recipe":
+		return c.recipe(args)
+	case "ref":
+		return c.ref(args)
+	case "ops":
+		return c.ops(args)
+	case "debug":
+		return c.debug(args)
+	case "help", "-h", "-help", "--help":
+		fmt.Fprint(stdout, usage)
+		return nil
+	}
+	return usageError{fmt.Sprintf("unknown command %q", cmd)}
+}
+
+type command struct {
+	ctx            context.Context
+	reg            *reassemble.Registry
+	storeDir       string
+	stdout, stderr io.Writer
+}
+
+func (c *command) flags(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+func (c *command) parse(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return usageError{fs.Name() + ": " + err.Error()}
+	}
+	return nil
+}
+
+func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.Archive, error) {
+	if c.storeDir == "" {
+		return nil, nil, usageError{"no store: pass -store DIR or set REASSEMBLE_STORE"}
+	}
+	st, err := fsstore.Open(c.storeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	opts = append([]reassemble.Option{reassemble.WithTool("reassemble")}, opts...)
+	return st, reassemble.New(st, c.reg, opts...), nil
+}
+
+// resolve turns an OBJECT argument into one hash.
+func (c *command) resolve(st *fsstore.Store, arg string) (reassemble.Hash, error) {
+	if d, err := reassemble.ParseDigest(arg); err == nil {
+		hs, err := st.Lookup(d)
+		if err != nil {
+			return reassemble.Hash{}, err
+		}
+		switch len(hs) {
+		case 0:
+			return reassemble.Hash{}, fmt.Errorf("%w: %s", reassemble.ErrNotFound, d)
+		case 1:
+			return hs[0], nil
+		}
+		names := make([]string, len(hs))
+		for i, h := range hs {
+			names[i] = h.String()
+		}
+		return reassemble.Hash{}, fmt.Errorf("%s matches %d objects, name one by SHA-256: %s", d, len(hs), strings.Join(names, ", "))
+	}
+	return st.Ref(arg)
+}
+
+func (c *command) init(args []string) error {
+	if len(args) != 0 {
+		return usageError{"init takes no arguments"}
+	}
+	if c.storeDir == "" {
+		return usageError{"no store: pass -store DIR or set REASSEMBLE_STORE"}
+	}
+	_, err := fsstore.Init(c.storeDir)
+	return err
+}
+
+func (c *command) ingest(args []string) error {
+	fs := c.flags("ingest")
+	ref := fs.String("ref", "", "")
+	keep := fs.Bool("keep-blobs", false, "")
+	verbose := fs.Bool("v", false, "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 || (*ref != "" && fs.NArg() != 1) {
+		return usageError{"ingest takes files, and -ref only with one"}
+	}
+	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep)}
+	if *verbose {
+		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	}
+	st, a, err := c.open(opts...)
+	if err != nil {
+		return err
+	}
+	for _, p := range fs.Args() {
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		start := time.Now()
+		d, err := a.Ingest(c.ctx, bufio.NewReaderSize(f, 1<<20), reassemble.Hint{Path: filepath.Base(p)})
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if *ref != "" {
+			if err := st.SetRef(*ref, d.SHA256); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(c.stdout, "%s  %s\n", d.SHA256, p)
+		if *verbose {
+			fmt.Fprintf(c.stderr, "%s: %d bytes in %s\n", p, d.Size, time.Since(start).Round(time.Millisecond))
+		}
+	}
+	return nil
+}
+
+func (c *command) get(args []string) error {
+	fs := c.flags("get")
+	out := fs.String("o", "", "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usageError{"get takes one object"}
+	}
+	st, a, err := c.open()
+	if err != nil {
+		return err
+	}
+	h, err := c.resolve(st, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *out == "" {
+		w := bufio.NewWriterSize(c.stdout, 1<<20)
+		if err := a.Build(c.ctx, h, w); err != nil {
+			return err
+		}
+		return w.Flush()
+	}
+	// Build into a temporary file and rename, so OUT never holds unverified bytes.
+	f, err := os.CreateTemp(filepath.Dir(*out), ".reassemble-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	w := bufio.NewWriterSize(f, 1<<20)
+	err = a.Build(c.ctx, h, w)
+	if err == nil {
+		err = w.Flush()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), *out)
+}
+
+func (c *command) verify(args []string) error {
+	fs := c.flags("verify")
+	all := fs.Bool("all", false, "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if *all == (fs.NArg() > 0) {
+		return usageError{"verify takes objects, or -all"}
+	}
+	st, a, err := c.open()
+	if err != nil {
+		return err
+	}
+	targets := map[string]reassemble.Hash{}
+	if *all {
+		if targets, err = st.Refs(); err != nil {
+			return err
+		}
+	} else {
+		for _, arg := range fs.Args() {
+			h, err := c.resolve(st, arg)
+			if err != nil {
+				return err
+			}
+			targets[arg] = h
+		}
+	}
+	failed := 0
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		h := targets[name]
+		if _, err := a.Verify(c.ctx, h); err != nil {
+			failed++
+			fmt.Fprintf(c.stdout, "FAIL  %s  %s: %v\n", h, name, err)
+			continue
+		}
+		fmt.Fprintf(c.stdout, "ok    %s  %s\n", h, name)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d failed", failed, len(targets))
+	}
+	return nil
+}
+
+func (c *command) recipe(args []string) error {
+	if len(args) != 1 {
+		return usageError{"recipe takes one object"}
+	}
+	st, _, err := c.open()
+	if err != nil {
+		return err
+	}
+	h, err := c.resolve(st, args[0])
+	if err != nil {
+		return err
+	}
+	rs, err := st.Recipes(h)
+	if err != nil {
+		return err
+	}
+	if size, err := st.BlobSize(h); err == nil {
+		fmt.Fprintf(c.stdout, "# %s is stored as a %d-byte blob\n", h, size)
+	}
+	if len(rs) == 0 {
+		fmt.Fprintf(c.stdout, "# %s has no recipes\n", h)
+	}
+	for _, r := range rs {
+		b, err := r.Encode()
+		if err != nil {
+			return err
+		}
+		var pretty bytes.Buffer
+		json.Indent(&pretty, b, "", "  ")
+		fmt.Fprintln(c.stdout, pretty.String())
+	}
+	return nil
+}
+
+func (c *command) ref(args []string) error {
+	st, _, err := c.open()
+	if err != nil {
+		return err
+	}
+	switch len(args) {
+	case 0:
+		refs, err := st.Refs()
+		if err != nil {
+			return err
+		}
+		for _, name := range slices.Sorted(maps.Keys(refs)) {
+			fmt.Fprintf(c.stdout, "%s  %s\n", refs[name], name)
+		}
+		return nil
+	case 1:
+		h, err := st.Ref(args[0])
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(c.stdout, h)
+		return nil
+	case 2:
+		h, err := c.resolve(st, args[1])
+		if err != nil {
+			return err
+		}
+		return st.SetRef(args[0], h)
+	}
+	return usageError{"ref takes at most a name and an object"}
+}
+
+func (c *command) ops(args []string) error {
+	if len(args) != 0 {
+		return usageError{"ops takes no arguments"}
+	}
+	for _, op := range c.reg.Ops() {
+		fmt.Fprintf(c.stdout, "op        %s\n", op.ID())
+	}
+	for _, an := range c.reg.Analyzers() {
+		fmt.Fprintf(c.stdout, "analyzer  %s\n", an.ID())
+	}
+	return nil
+}
+
+func (c *command) debug(args []string) error {
+	if len(args) == 5 && args[0] == "blockmap" && args[1] == "map" {
+		return debugMap(args[2], args[3], args[4], c.stderr)
+	}
+	if len(args) == 5 && args[0] == "blockmap" && args[1] == "build" {
+		return debugBuild(c.ctx, args[2], args[3], args[4])
+	}
+	return usageError{"debug blockmap map IMAGE FILESDIR OUT.json | debug blockmap build MAP.json FILESDIR OUT"}
+}
+
+// debugMapFile is the debug commands' map: blockmap@1's params plus its inputs as paths.
+type debugMapFile struct {
+	Size      int64          `json:"size"`
+	BlockSize int64          `json:"block_size"`
+	Sources   []string       `json:"sources"`
+	Runs      []blockmap.Run `json:"runs"`
+}
+
+func debugMap(image, dir, out string, stderr io.Writer) error {
+	start := time.Now()
+	var sources []blockmap.Source
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		sources = append(sources, blockmap.Source{ID: rel, Open: func() (io.ReadCloser, error) { return os.Open(p) }})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	img, err := os.Open(image)
+	if err != nil {
+		return err
+	}
+	defer img.Close()
+	runs, size, err := blockmap.Map(img, sources, blockmap.DefaultBlockSize)
+	if err != nil {
+		return err
+	}
+	m := debugMapFile{Size: size, BlockSize: blockmap.DefaultBlockSize, Runs: runs}
+	for _, s := range sources {
+		m.Sources = append(m.Sources, s.ID)
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	var mapped int64
+	for _, r := range runs {
+		mapped += r.Count
+	}
+	fmt.Fprintf(stderr, "%d files, %d runs, %.1f%% of blocks from files, %d B map, %s\n",
+		len(sources), len(runs), 100*float64(mapped)/float64(max(1, size/blockmap.DefaultBlockSize)), len(b), time.Since(start).Round(time.Millisecond))
+	return os.WriteFile(out, b, 0o644)
+}
+
+func debugBuild(ctx context.Context, mapPath, dir, out string) error {
+	b, err := os.ReadFile(mapPath)
+	if err != nil {
+		return err
+	}
+	var m debugMapFile
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriterSize(f, 4<<20)
+	open := map[int64]*os.File{}
+	defer func() {
+		for _, f := range open {
+			f.Close()
+		}
+	}()
+	err = blockmap.Build(ctx, w, m.Size, m.BlockSize, m.Runs, func(i int64) (io.ReaderAt, error) {
+		if f, ok := open[i]; ok {
+			return f, nil
+		}
+		f, err := os.Open(filepath.Join(dir, m.Sources[i]))
+		open[i] = f
+		return f, err
+	})
+	if err == nil {
+		err = w.Flush()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}

@@ -1,0 +1,294 @@
+// Package optest holds op versions to their past behaviour, for this module's ops and for
+// any a consumer registers.
+//
+// Fixtures live under one directory, a case per directory:
+//
+//	DIR/<op name>/<version>/<case>/recipe.json
+//	DIR/<op name>/<version>/<case>/inputs/<sha256 hex>
+//
+// The recipe's target records the SHA-256, SHA-1, MD5 and size the op must build from those
+// inputs, forever. A lock file pins every fixture file's SHA-256, so fixtures can be added
+// but never changed or removed.
+//
+// Inputs a Source can regenerate (deterministic synthetic data) are not written to inputs/:
+// only bytes that record past behaviour, such as an encoder's output, need committing. The
+// recipe still pins every input by SHA-256, so a generator that drifts fails the test.
+package optest
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+// Source regenerates input bytes by SHA-256; ok is false for bytes it cannot make.
+type Source func(h reassemble.Hash) (b []byte, ok bool)
+
+// Generated is a Source for exactly these byte strings.
+func Generated(bs ...[]byte) Source {
+	m := map[reassemble.Hash][]byte{}
+	for _, b := range bs {
+		m[sha256.Sum256(b)] = b
+	}
+	return func(h reassemble.Hash) ([]byte, bool) {
+		b, ok := m[h]
+		return b, ok
+	}
+}
+
+// Golden builds every fixture under dir with the registry's ops and checks each output
+// against its recipe's target. src supplies the inputs not committed; nil for none.
+func Golden(t *testing.T, reg *reassemble.Registry, dir string, src Source) {
+	t.Helper()
+	cases, err := filepath.Glob(filepath.Join(dir, "*", "*", "*", "recipe.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatalf("no fixtures under %s", dir)
+	}
+	for _, p := range cases {
+		caseDir := filepath.Dir(p)
+		rel, _ := filepath.Rel(dir, caseDir)
+		t.Run(filepath.ToSlash(rel), func(t *testing.T) {
+			r, err := Build(reg, caseDir, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Got != r.Recipe.Target.Digests() {
+				t.Errorf("built %s (%d bytes), fixture records %s (%d bytes)",
+					r.Got.SHA256, r.Got.Size, r.Recipe.Target.SHA256, r.Recipe.Target.Size)
+			}
+		})
+	}
+}
+
+// Result is a fixture and what building it gave.
+type Result struct {
+	Recipe *reassemble.Recipe
+	Got    reassemble.Digests
+}
+
+// Build builds the fixture in caseDir, taking the inputs not in its inputs/ from src.
+func Build(reg *reassemble.Registry, caseDir string, src Source) (*Result, error) {
+	b, err := os.ReadFile(filepath.Join(caseDir, "recipe.json"))
+	if err != nil {
+		return nil, err
+	}
+	r, err := reassemble.DecodeRecipe(b)
+	if err != nil {
+		return nil, err
+	}
+	st := memstore.New()
+	ents, err := os.ReadDir(filepath.Join(caseDir, "inputs"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, e := range ents {
+		data, err := os.ReadFile(filepath.Join(caseDir, "inputs", e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if d := st.PutBlob(data); d.SHA256.String() != e.Name() {
+			return nil, fmt.Errorf("input %s has SHA-256 %s", e.Name(), d.SHA256)
+		}
+	}
+	for _, in := range r.Inputs {
+		if in.Ref == nil {
+			continue
+		}
+		if _, err := st.BlobSize(in.Ref.SHA256); err == nil {
+			continue
+		}
+		var b []byte
+		ok := false
+		if src != nil {
+			b, ok = src(in.Ref.SHA256)
+		}
+		if !ok {
+			return nil, fmt.Errorf("input %s is neither committed nor regenerated", in.Ref.SHA256)
+		}
+		st.PutBlob(b)
+	}
+	got, err := reassemble.New(st, reg).BuildRecipe(context.Background(), r, io.Discard)
+	return &Result{r, got}, err
+}
+
+// WriteFixture records a new case. r.Target.Size must be set; the digests are filled in from
+// what the registry's op builds now. Inputs src can regenerate are not written. It refuses
+// to touch a case that exists. Use it once, when an op version is created; the
+// lock then freezes the case.
+func WriteFixture(reg *reassemble.Registry, dir, name string, r *reassemble.Recipe, inputs [][]byte, src Source) error {
+	id, err := r.OpID()
+	if err != nil {
+		return err
+	}
+	caseDir := filepath.Join(dir, id.Name, fmt.Sprint(id.Version), name)
+	if _, err := os.Stat(caseDir); err == nil {
+		return fmt.Errorf("optest: %s exists; fixtures are never rewritten", caseDir)
+	}
+	st := memstore.New()
+	for _, in := range inputs {
+		st.PutBlob(in)
+	}
+	got, err := reassemble.New(st, reg).BuildRecipe(context.Background(), r, io.Discard)
+	if err != nil {
+		return err
+	}
+	r.Target = reassemble.TargetOf(got)
+	enc, err := r.Encode()
+	if err != nil {
+		return err
+	}
+	var pretty bytes.Buffer
+	json.Indent(&pretty, enc, "", "  ")
+	pretty.WriteByte('\n')
+	if err := os.MkdirAll(caseDir, 0o755); err != nil {
+		return err
+	}
+	for _, in := range inputs {
+		h := sha256.Sum256(in)
+		if src != nil {
+			if _, ok := src(h); ok {
+				continue
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(caseDir, "inputs"), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(caseDir, "inputs", hex.EncodeToString(h[:])), in, 0o644); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(caseDir, "recipe.json"), pretty.Bytes(), 0o644)
+}
+
+// Lock checks the fixtures under dir against lockPath, which lists "sha256  path" for every
+// fixture file. It fails if:
+//   - a locked file is missing or changed (fixtures are append-only);
+//   - a file is not locked, unless update is set, which appends it;
+//   - an op version that has locked fixtures is not registered (released ops are forever);
+//   - a registered op version has no fixtures (no op ships untested).
+func Lock(t *testing.T, reg *reassemble.Registry, dir, lockPath string, update bool) {
+	t.Helper()
+	locked, err := readLock(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := map[string]string{}
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		h := sha256.Sum256(b)
+		actual[filepath.ToSlash(rel)] = hex.EncodeToString(h[:])
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, h := range locked {
+		switch a, ok := actual[p]; {
+		case !ok:
+			t.Errorf("%s: locked fixture is missing", p)
+		case a != h:
+			t.Errorf("%s: locked fixture changed (fixtures are never rewritten; add a case or a version)", p)
+		}
+	}
+	var added []string
+	for p := range actual {
+		if _, ok := locked[p]; !ok {
+			added = append(added, p)
+		}
+	}
+	slices.Sort(added)
+	if len(added) > 0 && !update {
+		t.Errorf("fixtures not in %s (run with -update-lock to add them): %s", lockPath, strings.Join(added, ", "))
+	}
+	if len(added) > 0 && update {
+		f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range added {
+			fmt.Fprintf(f, "%s  %s\n", actual[p], p)
+			locked[p] = actual[p]
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lockedOps := map[reassemble.OpID]bool{}
+	for p := range locked {
+		parts := strings.SplitN(p, "/", 3)
+		if len(parts) < 3 {
+			t.Errorf("%s: not under <op>/<version>/", p)
+			continue
+		}
+		id, err := reassemble.ParseOpID(parts[0] + "@" + parts[1])
+		if err != nil {
+			t.Errorf("%s: %v", p, err)
+			continue
+		}
+		lockedOps[id] = true
+	}
+	for _, id := range slices.SortedFunc(maps.Keys(lockedOps), func(a, b reassemble.OpID) int { return strings.Compare(a.String(), b.String()) }) {
+		if _, ok := reg.Op(id); !ok {
+			t.Errorf("op %s has locked fixtures but is not registered: released op versions are never removed", id)
+		}
+	}
+	for _, op := range reg.Ops() {
+		if !lockedOps[op.ID()] {
+			t.Errorf("op %s has no locked fixtures", op.ID())
+		}
+	}
+}
+
+func readLock(path string) (map[string]string, error) {
+	out := map[string]string{}
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for n := 1; sc.Scan(); n++ {
+		line := sc.Text()
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		h, p, ok := strings.Cut(line, "  ")
+		if !ok || len(h) != 64 {
+			return nil, fmt.Errorf("%s:%d: want \"sha256  path\"", path, n)
+		}
+		if _, dup := out[p]; dup {
+			return nil, fmt.Errorf("%s:%d: %s is locked twice", path, n, p)
+		}
+		out[p] = h
+	}
+	return out, sc.Err()
+}

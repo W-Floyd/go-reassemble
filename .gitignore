@@ -4,3 +4,6 @@
 *.zip
 *.zst
 /reassemble
+
+# Test fixtures are generated from synthetic data, never from archive.
+!/testdata/**

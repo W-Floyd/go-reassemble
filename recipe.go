@@ -1,0 +1,221 @@
+package reassemble
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// SchemaVersion is the recipe envelope version this package writes. Readers support every
+// version ever written.
+const SchemaVersion = 1
+
+// MaxInline is the most bytes an input may carry inline; larger data must be an object.
+const MaxInline = 4096
+
+// OpID names one frozen version of an op, or a version of an analyzer: "splice@1".
+type OpID struct {
+	Name    string
+	Version int
+}
+
+func (id OpID) String() string { return id.Name + "@" + strconv.Itoa(id.Version) }
+
+// ParseOpID reads "name@N", N a positive integer with no sign or leading zeros.
+func ParseOpID(s string) (OpID, error) {
+	i := strings.LastIndexByte(s, '@')
+	if i <= 0 {
+		return OpID{}, fmt.Errorf("reassemble: op %q: want name@version", s)
+	}
+	v := s[i+1:]
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 || strconv.Itoa(n) != v {
+		return OpID{}, fmt.Errorf("reassemble: op %q: version must be a positive integer", s)
+	}
+	return OpID{s[:i], n}, nil
+}
+
+// Target is what a recipe builds: the bytes' digests and length.
+type Target struct {
+	SHA256 Hash  `json:"sha256"`
+	Size   int64 `json:"size"`
+	SHA1   SHA1  `json:"sha1"`
+	MD5    MD5   `json:"md5"`
+}
+
+func TargetOf(d Digests) Target { return Target{d.SHA256, d.Size, d.SHA1, d.MD5} }
+
+func (t Target) Digests() Digests { return Digests{t.SHA256, t.SHA1, t.MD5, t.Size} }
+
+// Ref names another object as a recipe input.
+type Ref struct {
+	SHA256 Hash
+	Size   int64
+}
+
+// InputSpec is one recipe input: a reference to an object, or inline bytes. Exactly one of
+// Ref and Data is set; Data may be empty but not nil.
+type InputSpec struct {
+	Ref  *Ref
+	Data []byte
+}
+
+func RefTo(h Hash, size int64) InputSpec { return InputSpec{Ref: &Ref{h, size}} }
+
+func (s InputSpec) MarshalJSON() ([]byte, error) {
+	if s.Ref != nil {
+		return json.Marshal(struct {
+			SHA256 Hash  `json:"sha256"`
+			Size   int64 `json:"size"`
+		}{s.Ref.SHA256, s.Ref.Size})
+	}
+	if s.Data == nil {
+		return nil, errors.New("reassemble: input has neither a reference nor data")
+	}
+	return json.Marshal(struct {
+		Data string `json:"data"`
+	}{base64.StdEncoding.EncodeToString(s.Data)})
+}
+
+func (s *InputSpec) UnmarshalJSON(b []byte) error {
+	var v struct {
+		SHA256 *Hash   `json:"sha256"`
+		Size   *int64  `json:"size"`
+		Data   *string `json:"data"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("reassemble: input: %w", err)
+	}
+	switch {
+	case v.SHA256 != nil && v.Size != nil && v.Data == nil:
+		if *v.Size < 0 {
+			return errors.New("reassemble: input: negative size")
+		}
+		*s = RefTo(*v.SHA256, *v.Size)
+	case v.SHA256 == nil && v.Size == nil && v.Data != nil:
+		d, err := base64.StdEncoding.Strict().DecodeString(*v.Data)
+		if err != nil {
+			return fmt.Errorf("reassemble: input data: %w", err)
+		}
+		if len(d) > MaxInline {
+			return fmt.Errorf("reassemble: input data is %d bytes, over %d", len(d), MaxInline)
+		}
+		*s = InputSpec{Data: d}
+	default:
+		return errors.New("reassemble: input must be {sha256, size} or {data}")
+	}
+	return nil
+}
+
+// Size is the input's length, inline or referenced.
+func (s InputSpec) Size() int64 {
+	if s.Ref != nil {
+		return s.Ref.Size
+	}
+	return int64(len(s.Data))
+}
+
+// Entry names a recipe input as its container named it. Not used to build.
+type Entry struct {
+	Input int    `json:"input"`
+	Path  string `json:"path"`
+	Mode  string `json:"mode,omitempty"`
+}
+
+// Meta is provenance and browsing aids. It is not part of a recipe's ID.
+type Meta struct {
+	Analyzer string  `json:"analyzer,omitempty"`
+	Tool     string  `json:"tool,omitempty"`
+	Created  string  `json:"created,omitempty"`
+	Entries  []Entry `json:"entries,omitempty"`
+}
+
+// Recipe builds Target by applying one op to its inputs.
+type Recipe struct {
+	Schema int             `json:"reassemble"`
+	Target Target          `json:"target"`
+	Op     string          `json:"op"`
+	Params json.RawMessage `json:"params"`
+	Inputs []InputSpec     `json:"inputs"`
+	Meta   *Meta           `json:"meta,omitempty"`
+}
+
+// OpID parses the recipe's op.
+func (r *Recipe) OpID() (OpID, error) { return ParseOpID(r.Op) }
+
+// Validate checks the envelope; an op's own Check validates params and inputs.
+func (r *Recipe) Validate() error {
+	if r.Schema != SchemaVersion {
+		return fmt.Errorf("reassemble: recipe schema %d is not supported (want %d)", r.Schema, SchemaVersion)
+	}
+	if _, err := r.OpID(); err != nil {
+		return err
+	}
+	if r.Target.Size < 0 {
+		return errors.New("reassemble: recipe target has a negative size")
+	}
+	if len(bytes.TrimSpace(r.Params)) == 0 || bytes.TrimSpace(r.Params)[0] != '{' {
+		return errors.New("reassemble: recipe params must be an object")
+	}
+	if r.Inputs == nil {
+		return errors.New("reassemble: recipe inputs must be a list")
+	}
+	if r.Meta != nil {
+		for _, e := range r.Meta.Entries {
+			if e.Input < 0 || e.Input >= len(r.Inputs) {
+				return fmt.Errorf("reassemble: recipe entry %q names input %d of %d", e.Path, e.Input, len(r.Inputs))
+			}
+		}
+	}
+	return nil
+}
+
+// Encode returns the recipe in canonical form, meta included.
+func (r *Recipe) Encode() ([]byte, error) {
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	return Canonical(b)
+}
+
+// ID is the SHA-256 of the canonical encoding without meta, so the same recipe found twice
+// is stored once.
+func (r *Recipe) ID() (Hash, error) {
+	c := *r
+	c.Meta = nil
+	b, err := c.Encode()
+	if err != nil {
+		return Hash{}, err
+	}
+	return sha256.Sum256(b), nil
+}
+
+// DecodeRecipe parses and validates a recipe, rejecting unknown fields.
+func DecodeRecipe(b []byte) (*Recipe, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var r Recipe
+	if err := dec.Decode(&r); err != nil {
+		return nil, fmt.Errorf("reassemble: recipe: %w", err)
+	}
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	p, err := Canonical(r.Params)
+	if err != nil {
+		return nil, err
+	}
+	r.Params = p
+	return &r, nil
+}

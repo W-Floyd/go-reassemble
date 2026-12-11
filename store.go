@@ -1,0 +1,45 @@
+package reassemble
+
+import "io"
+
+// Store keeps blobs, recipes, refs and the digest index. Writes are idempotent: putting
+// content that is already there changes nothing.
+type Store interface {
+	// BlobSize returns ErrNotFound if h is not stored as bytes.
+	BlobSize(h Hash) (int64, error)
+	OpenBlob(h Hash) (Blob, error)
+	// CreateTemp returns scratch space for bytes on their way in, or built on the way to
+	// something else. Its contents can become a blob without being copied.
+	CreateTemp() (TempFile, error)
+	// AdoptBlob makes f, whose digests are d, a blob. f is gone afterwards, whether or not
+	// the store already had it.
+	AdoptBlob(f TempFile, d Digests) error
+
+	// Recipes returns every recipe for h, ordered by ID; none is not an error.
+	Recipes(h Hash) ([]*Recipe, error)
+	// PutRecipe stores r under its ID and indexes its target's digests.
+	PutRecipe(r *Recipe) (id Hash, err error)
+
+	// Lookup returns every object with digest d, stored as a blob or a recipe.
+	Lookup(d Digest) ([]Hash, error)
+
+	SetRef(name string, h Hash) error
+	Ref(name string) (Hash, error)
+	Refs() (map[string]Hash, error)
+}
+
+// TempFile is a store's scratch space: a file on disk, or a buffer in memory.
+type TempFile interface {
+	io.Writer
+	io.ReaderAt
+	// Discard frees it. It is safe to call after AdoptBlob, and more than once.
+	Discard() error
+}
+
+// Blob is a stored object's bytes.
+type Blob interface {
+	io.Reader
+	io.ReaderAt
+	io.Closer
+	Size() int64
+}

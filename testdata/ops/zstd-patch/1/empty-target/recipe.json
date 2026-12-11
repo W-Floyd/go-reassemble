@@ -1,0 +1,23 @@
+{
+  "inputs": [
+    {
+      "sha256": "cdbee88b8f239b8d6a7556def817bf45e9d16134cee4dd253baea88a9a19824a",
+      "size": 20000
+    },
+    {
+      "sha256": "6fb8543883dafcc2ed0934866b8b3f775231f5b0933add08bf502e9e84944cbd",
+      "size": 9
+    }
+  ],
+  "op": "zstd-patch@1",
+  "params": {
+    "window_log": 15
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "d41d8cd98f00b204e9800998ecf8427e",
+    "sha1": "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "size": 0
+  }
+}

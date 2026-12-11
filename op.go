@@ -1,0 +1,95 @@
+package reassemble
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"time"
+)
+
+// Speed is an op's estimated cost: startup latency plus output bytes over throughput.
+type Speed struct {
+	Throughput float64 // output bytes per second
+	Startup    time.Duration
+}
+
+// Seconds estimates how long building n bytes takes.
+func (s Speed) Seconds(n int64) float64 {
+	return s.Startup.Seconds() + float64(n)/s.Throughput
+}
+
+// Input is one input as an op reads it.
+type Input interface {
+	Size() int64
+	// Open reads the input from the start, once.
+	Open() (io.ReadCloser, error)
+	// ReaderAt reads it at random. For an input that is not stored as bytes, the first call
+	// builds it to a temporary file.
+	ReaderAt() (io.ReaderAt, error)
+	// Stored reports whether ReaderAt is cheap: the bytes are on disk or inline.
+	Stored() bool
+}
+
+// Env is what the archive lends an op while it builds.
+type Env interface {
+	CreateTemp() (TempFile, error)
+}
+
+// Op builds bytes from inputs and params. A released op version is frozen: for the same
+// params and inputs it writes the same bytes forever, so that every recipe naming it builds.
+// Any change that could alter one output byte is a new version.
+type Op interface {
+	ID() OpID
+	// Estimate is the op's speed until real builds are measured.
+	Estimate() Speed
+	// Check rejects params and input sizes this version cannot build, without building.
+	Check(params json.RawMessage, inputs []int64, size int64) error
+	// Build writes exactly size bytes, the target's length, to w.
+	Build(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size int64, w io.Writer) error
+}
+
+// Hint is what a parent knows about a child it emits.
+type Hint struct {
+	Path string // its name in the container
+	Kind string // what the container says its bytes are, such as "deflate"; "" if unknown
+}
+
+// Object is the bytes an analyzer inspects.
+type Object interface {
+	io.ReaderAt
+	Size() int64
+	Digests() Digests
+}
+
+// Emitter is how an analyzer turns parts of its object into recipe inputs.
+type Emitter interface {
+	// Child ingests r as an object, analyzing it in turn, and returns the input that refers
+	// to it. Pass an *io.SectionReader of the object where possible.
+	Child(r io.Reader, hint Hint) (InputSpec, error)
+	// Raw stores r as an object without analyzing it, for bytes such as headers that only
+	// make sense to the container.
+	Raw(r io.Reader) (InputSpec, error)
+	// Data returns an inline input; b must be at most MaxInline bytes.
+	Data(b []byte) (InputSpec, error)
+	// Known returns stored objects with this digest, so an analyzer whose container lists
+	// member digests can reference them without extracting.
+	Known(d Digest) ([]InputSpec, error)
+}
+
+// Proposal is an analyzer's claim of how its object is built. The archive builds and
+// verifies it before storing it.
+type Proposal struct {
+	Op      OpID
+	Params  any // marshaled with encoding/json, then made canonical
+	Inputs  []InputSpec
+	Entries []Entry
+}
+
+// Analyzer proposes how an object is built from parts. Analyzers are not frozen: their
+// proposals are verified before they are stored, and their versions are provenance only.
+type Analyzer interface {
+	ID() OpID
+	// Sniff reports whether Analyze is worth trying, from the first bytes, size and hint.
+	Sniff(head []byte, size int64, hint Hint) bool
+	Analyze(ctx context.Context, obj Object, emit Emitter) (*Proposal, error)
+}

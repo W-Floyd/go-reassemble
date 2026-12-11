@@ -1,0 +1,44 @@
+{
+  "inputs": [
+    {
+      "sha256": "710ad5e58575944ae1440f6ea52130dc6331acb826a5804ce60c5cdfe69d586d",
+      "size": 100
+    },
+    {
+      "sha256": "7c8f8850ce0ea2fe4ba026802faa448ca065dabaeebcb23bc41498f669c597be",
+      "size": 50
+    }
+  ],
+  "op": "splice@1",
+  "params": {
+    "segments": [
+      [
+        0,
+        10,
+        20
+      ],
+      [
+        -1,
+        0,
+        7
+      ],
+      [
+        1,
+        0,
+        50
+      ],
+      [
+        0,
+        0,
+        10
+      ]
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "4e688d66a58d87ee2b31e0f101c1f318",
+    "sha1": "29e2c54cff5b93a09c77ff7a4ffee346349fb0f6",
+    "sha256": "856ac331eb26373bfe1457a66c583b8278bc260ee9534b82e8c487aca0ed33f8",
+    "size": 87
+  }
+}

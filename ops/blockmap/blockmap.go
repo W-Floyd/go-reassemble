@@ -1,0 +1,197 @@
+// Package blockmap is the blockmap@1 op: an image as zeros overlaid with runs of its
+// inputs' blocks. What the runs do not cover (filesystem metadata) comes out as zeros, for a
+// delta to correct.
+//
+// Params: {"block_size": n, "runs": [[block, input, input_block, count], ...]}, or with the
+// runs moved to an input, {"block_size": n, "runs_input": i}, input i then holding
+// little-endian int64 quadruples. Runs are sorted by block and do not overlap. An input's
+// last partial block is zero-padded, as filesystems store it.
+package blockmap
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+)
+
+var ID = reassemble.OpID{Name: "blockmap", Version: 1}
+
+// DefaultBlockSize is ext4's usual block size, and the alignment file data has in most
+// filesystem images.
+const DefaultBlockSize = 4096
+
+// Run says Count blocks of the image from Block on are blocks of input Input from
+// InputBlock on.
+type Run struct{ Block, Input, InputBlock, Count int64 }
+
+func (r Run) MarshalJSON() ([]byte, error) {
+	return json.Marshal([4]int64{r.Block, r.Input, r.InputBlock, r.Count})
+}
+
+func (r *Run) UnmarshalJSON(b []byte) error {
+	var a [4]int64
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = Run{a[0], a[1], a[2], a[3]}
+	return nil
+}
+
+type Params struct {
+	BlockSize int64  `json:"block_size"`
+	Runs      []Run  `json:"runs,omitempty"`
+	RunsInput *int64 `json:"runs_input,omitempty"`
+}
+
+type Op struct{}
+
+func (Op) ID() reassemble.OpID        { return ID }
+func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1e9} }
+
+func parse(params json.RawMessage) (Params, error) {
+	var p Params
+	if err := json.Unmarshal(params, &p); err != nil {
+		return p, err
+	}
+	if p.BlockSize <= 0 {
+		return p, errors.New("block_size must be positive")
+	}
+	if (p.RunsInput != nil) == (p.Runs != nil) {
+		return p, errors.New("want exactly one of runs and runs_input")
+	}
+	return p, nil
+}
+
+func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
+	p, err := parse(params)
+	if err != nil {
+		return err
+	}
+	if p.RunsInput != nil {
+		i := *p.RunsInput
+		if i < 0 || i >= int64(len(inputs)) || inputs[i]%32 != 0 {
+			return fmt.Errorf("runs_input %d is not an input of whole runs", i)
+		}
+		return nil // the runs are checked as they are read
+	}
+	return checkRuns(p.Runs, p.BlockSize, inputs, size)
+}
+
+func checkRuns(runs []Run, bs int64, inputs []int64, size int64) error {
+	var next int64
+	for i, r := range runs {
+		switch {
+		case r.Count <= 0 || r.Block < next || r.InputBlock < 0:
+			return fmt.Errorf("run %d is empty, out of order or overlapping", i)
+		case r.Input < 0 || r.Input >= int64(len(inputs)):
+			return fmt.Errorf("run %d: no input %d", i, r.Input)
+		case r.Block+r.Count > size/bs:
+			return fmt.Errorf("run %d ends past the image", i)
+		case r.InputBlock*bs >= inputs[r.Input] || (r.InputBlock+r.Count-1)*bs >= inputs[r.Input]:
+			return fmt.Errorf("run %d reads past input %d", i, r.Input)
+		}
+		next = r.Block + r.Count
+	}
+	return nil
+}
+
+func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
+	p, err := parse(params)
+	if err != nil {
+		return err
+	}
+	runs := p.Runs
+	if p.RunsInput != nil {
+		if runs, err = readRuns(inputs[*p.RunsInput]); err != nil {
+			return err
+		}
+		sizes := make([]int64, len(inputs))
+		for i, in := range inputs {
+			sizes[i] = in.Size()
+		}
+		if err := checkRuns(runs, p.BlockSize, sizes, size); err != nil {
+			return err
+		}
+	}
+	return Build(ctx, w, size, p.BlockSize, runs, func(i int64) (io.ReaderAt, error) { return inputs[i].ReaderAt() })
+}
+
+// Build writes the image: zeros, overlaid with each run copied from its input.
+func Build(ctx context.Context, w io.Writer, size, bs int64, runs []Run, open func(input int64) (io.ReaderAt, error)) error {
+	var pos int64
+	for _, r := range runs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start, end := r.Block*bs, (r.Block+r.Count)*bs
+		if start < pos || end > size {
+			return fmt.Errorf("run at block %d is out of order or past the image", r.Block)
+		}
+		if err := writeZeros(w, start-pos); err != nil {
+			return err
+		}
+		ra, err := open(r.Input)
+		if err != nil {
+			return err
+		}
+		n, err := io.Copy(w, io.NewSectionReader(ra, r.InputBlock*bs, end-start))
+		if err != nil {
+			return err
+		}
+		if err := writeZeros(w, end-start-n); err != nil { // the input's padded last block
+			return err
+		}
+		pos = end
+	}
+	return writeZeros(w, size-pos)
+}
+
+var zeros = make([]byte, 1<<20)
+
+func writeZeros(w io.Writer, n int64) error {
+	for n > 0 {
+		k := min(n, int64(len(zeros)))
+		if _, err := w.Write(zeros[:k]); err != nil {
+			return err
+		}
+		n -= k
+	}
+	return nil
+}
+
+func readRuns(in reassemble.Input) ([]Run, error) {
+	r, err := in.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	runs := make([]Run, len(b)/32)
+	for i := range runs {
+		q := b[32*i:]
+		runs[i] = Run{
+			int64(binary.LittleEndian.Uint64(q)), int64(binary.LittleEndian.Uint64(q[8:])),
+			int64(binary.LittleEndian.Uint64(q[16:])), int64(binary.LittleEndian.Uint64(q[24:])),
+		}
+	}
+	return runs, nil
+}
+
+// EncodeRuns is the runs_input form of runs.
+func EncodeRuns(runs []Run) []byte {
+	b := make([]byte, 0, 32*len(runs))
+	for _, r := range runs {
+		for _, v := range [4]int64{r.Block, r.Input, r.InputBlock, r.Count} {
+			b = binary.LittleEndian.AppendUint64(b, uint64(v))
+		}
+	}
+	return b
+}

@@ -1,14 +1,13 @@
-package reassemble
+package blockmap
 
 import (
 	"bytes"
 	"context"
 	"io"
 	"math/rand/v2"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"testing"
+
+	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 )
 
 const bs = 4096
@@ -41,7 +40,7 @@ func layout(rng *rand.Rand, size int64, files [][]byte, extents []extent, meta [
 	return img
 }
 
-func TestBlockMap(t *testing.T) {
+func TestMapBuild(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	a, b := randBytes(rng, 5*bs), randBytes(rng, 3*bs+100)
 	withZeroBlock := append(append(randBytes(rng, bs), make([]byte, bs)...), randBytes(rng, bs)...)
@@ -68,12 +67,23 @@ func TestBlockMap(t *testing.T) {
 			for i, f := range tt.files {
 				sources[i] = Source{ID: string(rune('A' + i)), Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(f)), nil }}
 			}
-			m, err := Map(bytes.NewReader(img), sources, bs)
+			runs, size, err := Map(bytes.NewReader(img), sources, bs)
 			if err != nil {
 				t.Fatal(err)
 			}
+			if size != tt.size {
+				t.Fatalf("mapped %d bytes, want %d", size, tt.size)
+			}
+			sizes := make([]int64, len(tt.files))
+			for i, f := range tt.files {
+				sizes[i] = int64(len(f))
+			}
+			if err := checkRuns(runs, bs, sizes, size); err != nil {
+				t.Fatalf("Map made runs Check rejects: %v", err)
+			}
 			var out bytes.Buffer
-			if err := m.Build(&out, func(i int) (io.ReaderAt, error) { return bytes.NewReader(tt.files[i]), nil }); err != nil {
+			err = Build(context.Background(), &out, size, bs, runs, func(i int64) (io.ReaderAt, error) { return bytes.NewReader(tt.files[i]), nil })
+			if err != nil {
 				t.Fatal(err)
 			}
 			got := out.Bytes()
@@ -96,36 +106,28 @@ func TestBlockMap(t *testing.T) {
 					t.Errorf("block %d differs", off/bs)
 				}
 			}
-			roundTripDelta(t, got, img)
+			if _, _, err := zstdpatch.Encode(got, img); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
 
-// roundTripDelta checks that a zstd delta from the rebuilt image restores the original.
-func roundTripDelta(t *testing.T, rebuilt, orig []byte) {
-	t.Helper()
-	if _, err := exec.LookPath("zstd"); err != nil {
-		t.Skip("zstd not on PATH")
-	}
-	dir := t.TempDir()
-	ref, target, delta, out := filepath.Join(dir, "ref"), filepath.Join(dir, "orig"), filepath.Join(dir, "d"), filepath.Join(dir, "out")
-	for p, b := range map[string][]byte{ref: rebuilt, target: orig} {
-		if err := os.WriteFile(p, b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	z, ctx := ZstdPatch{}, context.Background()
-	if err := z.Encode(ctx, ref, target, delta); err != nil {
-		t.Fatal(err)
-	}
-	if err := z.Decode(ctx, ref, delta, out); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(out)
+func TestRunsInputRoundTrip(t *testing.T) {
+	runs := []Run{{0, 1, 2, 3}, {10, 0, 0, 1 << 40}}
+	b := EncodeRuns(runs)
+	got, err := readRuns(bytesInput(b))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, orig) {
-		t.Fatal("delta round trip is not byte-exact")
+	if len(got) != len(runs) || got[0] != runs[0] || got[1] != runs[1] {
+		t.Fatalf("got %v, want %v", got, runs)
 	}
 }
+
+type bytesInput []byte
+
+func (b bytesInput) Size() int64                    { return int64(len(b)) }
+func (b bytesInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(b)), nil }
+func (b bytesInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
+func (b bytesInput) Stored() bool                   { return true }

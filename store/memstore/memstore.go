@@ -1,0 +1,197 @@
+// Package memstore is a reassemble.Store in memory, for tests and fixtures.
+package memstore
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+)
+
+type Store struct {
+	mu      sync.Mutex
+	blobs   map[reassemble.Hash][]byte
+	recipes map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe
+	index   map[reassemble.Digest][]reassemble.Hash
+	refs    map[string]reassemble.Hash
+}
+
+// New returns an empty store. Its temporary files are in memory too.
+func New() *Store {
+	return &Store{
+		blobs:   map[reassemble.Hash][]byte{},
+		recipes: map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe{},
+		index:   map[reassemble.Digest][]reassemble.Hash{},
+		refs:    map[string]reassemble.Hash{},
+	}
+}
+
+// PutBlob stores b, for setting up tests.
+func (s *Store) PutBlob(b []byte) reassemble.Digests {
+	dg := reassemble.NewDigester()
+	dg.Write(b)
+	d := dg.Sum()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blobs[d.SHA256] = bytes.Clone(b)
+	s.indexLocked(d)
+	return d
+}
+
+func (s *Store) indexLocked(d reassemble.Digests) {
+	for _, k := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: d.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: d.SHA1.String()}} {
+		if !slices.Contains(s.index[k], d.SHA256) {
+			s.index[k] = append(s.index[k], d.SHA256)
+		}
+	}
+}
+
+func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.blobs[h]
+	if !ok {
+		return 0, reassemble.ErrNotFound
+	}
+	return int64(len(b)), nil
+}
+
+type blob struct{ *bytes.Reader }
+
+func (blob) Close() error { return nil }
+
+func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.blobs[h]
+	if !ok {
+		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+	}
+	return blob{bytes.NewReader(b)}, nil
+}
+
+// tempFile is scratch space in memory.
+type tempFile struct{ b []byte }
+
+func (f *tempFile) Write(p []byte) (int, error) { f.b = append(f.b, p...); return len(p), nil }
+
+func (f *tempFile) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("memstore: negative offset")
+	}
+	if off >= int64(len(f.b)) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.b[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (f *tempFile) Discard() error { f.b = nil; return nil }
+
+func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{}, nil }
+
+func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
+	f, ok := tf.(*tempFile)
+	if !ok {
+		return fmt.Errorf("memstore: %T is not this store's temporary file", tf)
+	}
+	b := f.b
+	f.b = nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blobs[d.SHA256] = b
+	s.indexLocked(d)
+	return nil
+}
+
+func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]reassemble.Hash, 0, len(s.recipes[h]))
+	for id := range s.recipes[h] {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
+	out := make([]*reassemble.Recipe, len(ids))
+	for i, id := range ids {
+		out[i] = s.recipes[h][id]
+	}
+	return out, nil
+}
+
+func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
+	id, err := r.ID()
+	if err != nil {
+		return id, err
+	}
+	b, err := r.Encode()
+	if err != nil {
+		return id, err
+	}
+	c, err := reassemble.DecodeRecipe(b) // a copy, as a store that serializes would hold
+	if err != nil {
+		return id, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.recipes[r.Target.SHA256]
+	if m == nil {
+		m = map[reassemble.Hash]*reassemble.Recipe{}
+		s.recipes[r.Target.SHA256] = m
+	}
+	if _, ok := m[id]; !ok {
+		m[id] = c
+	}
+	s.indexLocked(r.Target.Digests())
+	return id, nil
+}
+
+func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.Kind == reassemble.KindSHA256 {
+		h, err := reassemble.ParseHash(d.Hex)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := s.blobs[h]; ok || len(s.recipes[h]) > 0 {
+			return []reassemble.Hash{h}, nil
+		}
+		return nil, nil
+	}
+	return slices.Clone(s.index[d]), nil
+}
+
+func (s *Store) SetRef(name string, h reassemble.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refs[name] = h
+	return nil
+}
+
+func (s *Store) Ref(name string) (reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h, ok := s.refs[name]
+	if !ok {
+		return h, fmt.Errorf("%w: ref %s", reassemble.ErrNotFound, name)
+	}
+	return h, nil
+}
+
+func (s *Store) Refs() (map[string]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]reassemble.Hash, len(s.refs))
+	for k, v := range s.refs {
+		out[k] = v
+	}
+	return out, nil
+}

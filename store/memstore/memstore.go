@@ -203,6 +203,18 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	return id, nil
 }
 
+func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.recipes[target]; m != nil {
+		delete(m, id)
+		if len(m) == 0 {
+			delete(s.recipes, target)
+		}
+	}
+	return nil
+}
+
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

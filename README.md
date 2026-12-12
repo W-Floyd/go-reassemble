@@ -71,6 +71,7 @@ reassemble -store DIR get md5:7e1a…          # any object, by SHA-256, SHA-1 o
 reassemble -store DIR verify -all
 reassemble -store DIR rescan                  # decompose what older versions stored whole
 reassemble -store DIR pack                    # delta blobs against other releases' files
+reassemble -store DIR gc --prune-recipes      # drop recipes a cheaper one makes redundant
 reassemble -store DIR recipe releases/v1
 ```
 

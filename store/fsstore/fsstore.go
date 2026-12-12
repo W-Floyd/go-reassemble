@@ -525,6 +525,10 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.SHA256[:], id[:], zenc.EncodeAll(b, nil))
 }
 
+func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
+	return s.exec(`DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+}
+
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 	if d.Kind == reassemble.KindSHA256 {
 		h, err := reassemble.ParseHash(d.Hex)

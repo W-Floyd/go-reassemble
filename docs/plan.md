@@ -843,8 +843,10 @@ hold their own ops to the same rules.
    cipher (built, for a vendor's `locked.zip`). Not yet: WinZip AES members (method 99).
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
-7. **Lifecycle**: `rescan`, `gc`, `stats`, `doctor`, `ls`; measured op costs, the cache
-   with its value-based eviction and disk watermarks, pins, and the exchange rate at ingest.
+7. **Lifecycle** (`gc --prune-recipes` built): `rescan`, `gc`, `stats`, `doctor`, `ls`;
+   measured op costs, the cache with its value-based eviction and disk watermarks, pins, and
+   the exchange rate at ingest. Built: `gc --prune-recipes` drops recipes a cheaper, no-wider
+   one dominates. Not yet: `gc` of blobs and objects no ref reaches.
 8. **Range reads** for ops whose output offsets map to input offsets (`splice`,
    `blockmap`), so a byte range can be served without building from the start.
 

@@ -23,6 +23,9 @@ type Store interface {
 	Recipes(h Hash) ([]*Recipe, error)
 	// PutRecipe stores r under its ID and indexes its target's digests.
 	PutRecipe(r *Recipe) (id Hash, err error)
+	// DeleteRecipe removes the recipe with id (from Recipe.ID) that builds target. The caller
+	// has checked target can still be built. Deleting one that is not there changes nothing.
+	DeleteRecipe(target, id Hash) error
 	// AllRecipes calls fn for every recipe, in no particular order.
 	AllRecipes(fn func(r *Recipe) error) error
 

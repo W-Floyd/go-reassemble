@@ -81,6 +81,11 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
+		{args: []string{"-store", store, "gc"}, wantErr: "needs --prune-recipes"},
+		// Nothing here has two recipes for one object, so pruning drops none; it still exercises
+		// the command and leaves every object buildable.
+		{args: []string{"-store", store, "gc", "--prune-recipes"}, want: "0 recipes dropped"},
+		{args: []string{"-store", store, "verify", "-all"}, want: "ok "},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
 		{args: []string{"-store", store, "frobnicate"}, wantErr: "unknown command"},
 	}

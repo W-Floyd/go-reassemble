@@ -23,8 +23,9 @@
   Reproduce: `gzip -9` of 4 MiB of generated word-and-number text, `plain_text_limit` of
   1 MiB (fails at the third chunk), against preflate-rs's own `decompress` loop. Its
   incremental tests pass only because their samples do not trigger it.
-- `fsstore.BlobSize` opens a large compressed blob to read its seek table on every call;
-  the planner calls it per node. Keep large blobs' sizes in `store.db`.
+- fsstore leaves a large blob's file behind when its adoption never commits, or a busy
+  checkpoint defers removing a deleted one: rowless garbage until the same content returns.
+  Sweep it, ruling out another process's uncommitted adoption first.
 - `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large
   path groups. Memoize per blob.
 - Delta search builds each candidate base fully in memory (up to 256 MiB each); stream it.

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,10 +45,12 @@ func TestBlobs(t *testing.T) {
 		{"large random", stream(4, 20*chunkSize), false},
 		{"large text", text(20 * chunkSize), true},
 	}
-	s, err := Init(t.TempDir())
+	dir := t.TempDir()
+	s, err := Init(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sizes := map[reassemble.Hash]int64{}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tf, err := s.CreateTemp()
@@ -64,6 +68,7 @@ func TestBlobs(t *testing.T) {
 			if err := s.AdoptBlob(tf, d); err != nil {
 				t.Fatal(err)
 			}
+			sizes[d.SHA256] = d.Size
 			if got := compressed(t, s, d.SHA256); got != tt.compressed {
 				t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
 			}
@@ -104,12 +109,44 @@ func TestBlobs(t *testing.T) {
 			}
 		})
 	}
-	var n int
-	if err := s.Blobs(func(reassemble.Hash, int64) error { n++; return nil }); err != nil || n != len(tests) {
-		t.Errorf("Blobs listed %d, want %d (%v)", n, len(tests), err)
-	}
 	if left, _ := filepath.Glob(filepath.Join(s.TempDir(), "*")); len(left) != 0 {
 		t.Errorf("temporary files left behind: %v", left)
+	}
+	checkSizes(t, s, sizes)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	checkSizes(t, s, sizes)
+	for h := range sizes {
+		if err := s.DeleteBlob(h); err != nil {
+			t.Fatal(err)
+		}
+		delete(sizes, h)
+		checkSizes(t, s, sizes)
+		if _, err := s.BlobSize(h); !errors.Is(err, reassemble.ErrNotFound) {
+			t.Errorf("deleted blob's size: %v", err)
+		}
+	}
+}
+
+// checkSizes checks that s holds exactly the blobs in want, of those sizes.
+func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64) {
+	t.Helper()
+	got := map[reassemble.Hash]int64{}
+	if err := s.Blobs(func(h reassemble.Hash, size int64) error { got[h] = size; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("Blobs listed %v, want %v", got, want)
+	}
+	for h, size := range want {
+		if n, err := s.BlobSize(h); n != size || err != nil {
+			t.Errorf("BlobSize(%s) = %d, %v; want %d", h, n, err, size)
+		}
 	}
 }
 
@@ -122,59 +159,88 @@ func compressed(t *testing.T, s *Store, h reassemble.Hash) bool {
 	return err == nil
 }
 
-// TestBatch checks that a large blob's file follows the batch it was deleted in.
+// TestBatch checks that a large blob's row and file follow the batch that wrote them,
+// raw or compressed, also once the store is reopened.
 func TestBatch(t *testing.T) {
-	data := stream(9, LargeBlob+1)
 	errFail := errors.New("fail")
 	tests := []struct {
 		name     string
-		readopt  bool
+		del      bool // stored before the batch, which deletes it
+		adopt    bool // adopted in the batch
 		fail     bool
 		wantBlob bool
 	}{
-		{"deleted, committed", false, false, false},
-		{"deleted, rolled back", false, true, true},
-		{"deleted then adopted again", true, false, true},
+		{"deleted, committed", true, false, false, false},
+		{"deleted, rolled back", true, false, true, true},
+		{"deleted then adopted again", true, true, false, true},
+		{"deleted then adopted again, rolled back", true, true, true, true},
+		{"adopted, committed", false, true, false, true},
+		{"adopted, rolled back", false, true, true, false},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s, err := Init(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			adopt := func() reassemble.Hash {
-				tf, _ := s.CreateTemp()
-				dg := reassemble.NewDigester()
-				io.MultiWriter(tf, dg).Write(data)
-				d := dg.Sum()
-				if err := s.AdoptBlob(tf, d); err != nil {
+	for _, data := range [][]byte{stream(9, LargeBlob+1), bytes.Repeat([]byte("firmware "), LargeBlob)} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/%d", tt.name, len(data)), func(t *testing.T) {
+				dir := t.TempDir()
+				s, err := Init(dir)
+				if err != nil {
 					t.Fatal(err)
 				}
-				return d.SHA256
-			}
-			h := adopt()
-			err = s.Batch(func() error {
-				if err := s.DeleteBlob(h); err != nil {
-					return err
+				dg := reassemble.NewDigester()
+				dg.Write(data)
+				d := dg.Sum()
+				adopt := func() {
+					tf, _ := s.CreateTemp()
+					tf.Write(data)
+					if err := s.AdoptBlob(tf, d); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if _, err := s.BlobSize(h); !errors.Is(err, reassemble.ErrNotFound) {
-					t.Errorf("deleted blob still readable in its batch: %v", err)
-				}
-				if tt.readopt {
+				if tt.del {
 					adopt()
 				}
-				if tt.fail {
-					return errFail
+				err = s.Batch(func() error {
+					if tt.del {
+						if err := s.DeleteBlob(d.SHA256); err != nil {
+							return err
+						}
+						checkSizes(t, s, map[reassemble.Hash]int64{})
+					}
+					if tt.adopt {
+						adopt()
+						checkSizes(t, s, map[reassemble.Hash]int64{d.SHA256: d.Size})
+					}
+					if tt.fail {
+						return errFail
+					}
+					return nil
+				})
+				if tt.fail != errors.Is(err, errFail) {
+					t.Fatal(err)
 				}
-				return nil
+				want := map[reassemble.Hash]int64{}
+				if tt.wantBlob {
+					want[d.SHA256] = d.Size
+				}
+				for range 2 {
+					checkSizes(t, s, want)
+					if b, err := s.OpenBlob(d.SHA256); err == nil {
+						all, err := io.ReadAll(b)
+						b.Close()
+						if err != nil || !bytes.Equal(all, data) {
+							t.Errorf("blob reads back wrong (%v)", err)
+						}
+					} else if tt.wantBlob || !errors.Is(err, reassemble.ErrNotFound) {
+						t.Errorf("OpenBlob: %v", err)
+					}
+					if err := s.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if s, err = Open(dir); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s.Close()
 			})
-			if tt.fail != errors.Is(err, errFail) {
-				t.Fatal(err)
-			}
-			if _, err := s.BlobSize(h); (err == nil) != tt.wantBlob {
-				t.Errorf("blob present: %v, want %v", err == nil, tt.wantBlob)
-			}
-		})
+		}
 	}
 }

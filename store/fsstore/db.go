@@ -31,7 +31,7 @@ const dsnPragmas = "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_prag
 	"&_pragma=wal_autocheckpoint(100000)&_pragma=cache_size(-262144)&_txlock=immediate"
 
 const schema = `
-CREATE TABLE IF NOT EXISTS blobs (sha256 BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS blobs (sha256 BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB); -- data NULL: a file
 CREATE TABLE IF NOT EXISTS recipes (target BLOB NOT NULL, id BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY (target, id));
 CREATE TABLE IF NOT EXISTS md5 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (digest, sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (digest, sha256)) WITHOUT ROWID;
@@ -56,10 +56,11 @@ type db struct {
 	batchMu sync.Mutex
 	tx      atomic.Pointer[sql.Tx]
 
-	// Large blobs are files, outside the transaction. A batch syncs the files it wrote
-	// before committing, so no recipe outlives an input after a power loss, and deletes the
-	// files it removed only once the commit is durable, so a rollback or a power loss
-	// cannot leave an object with neither its blob nor the recipe that replaced it.
+	// Large blobs' bytes are files, outside the transaction; their rows are in it. A batch
+	// syncs the files it wrote before committing, so no row (nor recipe) outlives its file
+	// after a power loss, and deletes the files it removed only once the commit is durable,
+	// so a rollback or a power loss cannot leave a row without its file, or an object with
+	// neither its blob nor the recipe that replaced it.
 	pendingMu sync.Mutex
 	toSync    []string
 	toRemove  map[reassemble.Hash]bool
@@ -92,12 +93,6 @@ func (d *db) cancelRemove(h reassemble.Hash) {
 	d.pendingMu.Lock()
 	defer d.pendingMu.Unlock()
 	delete(d.toRemove, h)
-}
-
-func (d *db) removing(h reassemble.Hash) bool {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	return d.toRemove[h]
 }
 
 func (d *db) takePending() ([]string, map[reassemble.Hash]bool) {
@@ -175,20 +170,25 @@ func (s *Store) Batch(fn func() error) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if len(toRemove) == 0 {
+	return s.removeDurable(toRemove)
+}
+
+// removeDurable removes the files of blobs whose rows a commit deleted, once it is durable.
+func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
+	if len(hs) == 0 {
 		return nil
 	}
 	// A checkpoint syncs the log first: with synchronous=NORMAL, a commit alone is not
 	// yet durable. One another process's reader holds back is not complete, and the files
-	// stay: a blob beside the recipe that replaced it only wastes space.
+	// stay, rowless: they only waste space.
 	var busy, logged, done int
-	if err := d.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logged, &done); err != nil {
+	if err := s.db.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logged, &done); err != nil {
 		return err
 	}
 	if busy != 0 || done < logged {
 		return nil
 	}
-	for h := range toRemove {
+	for h := range hs {
 		if err := s.removeFiles(h); err != nil {
 			return err
 		}

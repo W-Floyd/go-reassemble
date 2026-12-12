@@ -552,7 +552,7 @@ func storeDB(store string) (*sql.DB, error) {
 
 // dropRegenerable deletes the store's raw blobs that synthetic() can make, and lists them in
 // list for restoreBlobs. Compressed blobs stay: their bytes are the store's encoder output,
-// which may change, so they record the past.
+// which may change, so they record the past. A large blob keeps its row; only its file goes.
 func dropRegenerable(store, list string) error {
 	src := synthetic()
 	var dropped []string
@@ -578,7 +578,7 @@ func dropRegenerable(store, list string) error {
 		return err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT sha256 FROM blobs WHERE zstd = 0`)
+	rows, err := db.Query(`SELECT sha256 FROM blobs WHERE zstd = 0 AND data IS NOT NULL`)
 	if err != nil {
 		return err
 	}

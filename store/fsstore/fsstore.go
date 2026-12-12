@@ -1,11 +1,14 @@
 // Package fsstore is a reassemble.Store in a directory:
 //
-//	store.db              SQLite: small blobs, recipes, MD5/SHA-1/path index, refs (see db.go)
-//	blobs/9f/9f2c…[.zst]  blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)
+//	store.db              SQLite: every blob's size, small blobs' bytes, recipes, MD5/SHA-1/path index, refs (see db.go)
+//	blobs/9f/9f2c…[.zst]  bytes of blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)
 //	tmp/                  files on their way in
 //
-// Large blobs are written to tmp/ and renamed into place, so writing the same content twice
-// is harmless.
+// store.db alone says which blobs exist, their sizes and encodings; a large blob's file only
+// holds its bytes. A file without a row is left by an adoption that never committed, or a
+// deletion whose removal a busy checkpoint put off: garbage, replaced if the same content is
+// adopted again. Large blobs are written to tmp/ and renamed into place, so writing the same
+// content twice is harmless.
 package fsstore
 
 import (
@@ -95,15 +98,10 @@ const minSaving = 0.05
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
 	var size int64
 	err := s.db.q().QueryRowContext(ctx, `SELECT size FROM blobs WHERE sha256 = ?`, h[:]).Scan(&size)
-	if err == nil || !errors.Is(err, sql.ErrNoRows) {
-		return size, err
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
 	}
-	b, err := s.openFile(h)
-	if err != nil {
-		return 0, err
-	}
-	defer b.Close()
-	return b.Size(), nil
+	return size, err
 }
 
 type smallBlob struct{ *bytes.Reader }
@@ -119,33 +117,29 @@ func (b blob) Size() int64 { return b.size }
 
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 	var data []byte
-	var z bool
-	err := s.db.q().QueryRowContext(ctx, `SELECT zstd, data FROM blobs WHERE sha256 = ?`, h[:]).Scan(&z, &data)
-	if err == nil && z {
-		data, err = zdec.DecodeAll(data, nil)
-	}
-	if err == nil {
-		return smallBlob{bytes.NewReader(data)}, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	var z, file bool
+	err := s.db.q().QueryRowContext(ctx, `SELECT zstd, data IS NULL, data FROM blobs WHERE sha256 = ?`, h[:]).Scan(&z, &file, &data)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+	case err != nil:
 		return nil, fmt.Errorf("fsstore: blob %s: %w", h, err)
+	case file:
+		return s.openFile(h, z)
+	case z:
+		if data, err = zdec.DecodeAll(data, nil); err != nil {
+			return nil, fmt.Errorf("fsstore: blob %s: %w", h, err)
+		}
 	}
-	return s.openFile(h)
+	return smallBlob{bytes.NewReader(data)}, nil
 }
 
-func (s *Store) openFile(h reassemble.Hash) (reassemble.Blob, error) {
-	if s.db.removing(h) {
-		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
-	}
+func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 	p := s.blobPath(h)
-	f, err := os.Open(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		b, err := openSeekable(p + zstSuffix)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
-		}
-		return b, err
+	if z {
+		return openSeekable(p + zstSuffix)
 	}
+	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +158,7 @@ func (s *Store) DeleteBlob(h reassemble.Hash) error {
 	if s.db.deferRemove(h) {
 		return nil
 	}
-	return s.removeFiles(h)
+	return s.removeDurable(map[reassemble.Hash]bool{h: true})
 }
 
 func (s *Store) removeFiles(h reassemble.Hash) error {
@@ -181,7 +175,7 @@ func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 		h    reassemble.Hash
 		size int64
 	}
-	var small []blob // read first: fn may write
+	var all []blob // read first: fn may write
 	rows, err := s.db.q().QueryContext(ctx, `SELECT sha256, size FROM blobs`)
 	if err != nil {
 		return err
@@ -196,31 +190,14 @@ func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 			rows.Close()
 			return err
 		}
-		small = append(small, bl)
+		all = append(all, bl)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, b := range small {
+	for _, b := range all {
 		if err := fn(b.h, b.size); err != nil {
-			return err
-		}
-	}
-	paths, err := filepath.Glob(filepath.Join(s.dir, "blobs", "*", "*"))
-	if err != nil {
-		return err
-	}
-	for _, p := range paths {
-		h, err := reassemble.ParseHash(strings.TrimSuffix(filepath.Base(p), zstSuffix))
-		if err != nil || s.db.removing(h) {
-			continue // not a blob, or deleted in the open batch
-		}
-		size, err := s.BlobSize(h)
-		if err != nil {
-			return err
-		}
-		if err := fn(h, size); err != nil {
 			return err
 		}
 	}
@@ -357,10 +334,13 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := os.Rename(src, dst); err != nil {
 		return err
 	}
-	if s.db.deferSync(dst) {
-		return nil
+	// The row commits only once the file is durable (Batch syncs before committing).
+	if !s.db.deferSync(dst) {
+		if err := syncPaths([]string{dst}); err != nil {
+			return err
+		}
 	}
-	return syncPaths([]string{dst})
+	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.SHA256[:], d.Size, z)
 }
 
 // syncPaths makes files, and their renames into place, durable.

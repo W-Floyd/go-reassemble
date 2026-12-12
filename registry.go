@@ -83,6 +83,18 @@ func (r *Registry) RegisterAnalyzer(a Analyzer, priority int) error {
 	return nil
 }
 
+// ReplaceAnalyzer puts a in place of the registered analyzer with its ID, at its priority:
+// the same analyzer configured differently, such as with secrets.
+func (r *Registry) ReplaceAnalyzer(a Analyzer) error {
+	for i, e := range r.analyzers {
+		if e.a.ID() == a.ID() {
+			r.analyzers[i].a = a
+			return nil
+		}
+	}
+	return fmt.Errorf("reassemble: analyzer %s is not registered", a.ID())
+}
+
 // Analyzers returns the analyzers in the order ingest tries them.
 func (r *Registry) Analyzers() []Analyzer {
 	out := make([]Analyzer, len(r.analyzers))

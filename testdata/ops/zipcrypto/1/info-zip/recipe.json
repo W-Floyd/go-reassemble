@@ -1,0 +1,20 @@
+{
+  "inputs": [
+    {
+      "sha256": "f32caac98c7a07dd2f9480346f2a11d04f44fc454d07749100ab12d639b85df0",
+      "size": 30000
+    }
+  ],
+  "op": "zipcrypto@1",
+  "params": {
+    "header": "5b560e029463913303e4524a",
+    "password": "pw"
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "c4d77d11f91e5b91dd06501c0429439b",
+    "sha1": "c0f4b20ccd124216a5801629e9f3dc491dc83d1d",
+    "sha256": "5e94b741ac44790717c8255633a05072c4e2886ff6cd6d72c03e3ea9ff2d3b2d",
+    "size": 30012
+  }
+}

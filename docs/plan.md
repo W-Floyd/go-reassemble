@@ -222,6 +222,21 @@ the IV.
 Adding a secret is a reason to rescan: high-entropy blobs no key opened are recorded as
 tried with the keyring's version, and a new key makes them worth trying again.
 
+**Zip's traditional cipher** (built): `zipcrypto@1`, `{ "password", "header" }`, the
+header being the 12 bytes in front of the data decrypted, so the op reproduces the
+member's. The zip analyzer gives such a member the kind
+`zipcrypto-<method>-<crc32>-<size>-<dostime>`, which carries what checking a password
+needs. `analyze/zipcrypto` tries the secrets directory's password lists, then every
+yymmdd date from 2000 to 2099 (vendor locks a package's `locked.zip` with its build
+date, which go-unbrick reads from the package's name, `fwinfo.ini` or entry dates; trying
+them all needs none of that context). The header's check byte (the CRC's high byte, or
+the DOS time's with a data descriptor; vendors use either, so both are accepted) rules
+out all but about 1 in 128 candidates; the rest must inflate to the member's size and
+CRC-32, which a wrong password's garbage fails early. A stored member's date candidate
+must first decrypt to a format another analyzer sniffs, so that 280-odd survivors are not
+each decrypted in full. As with AES, verification cannot check the password; the CRC is
+the proof.
+
 ## Store layout (filesystem)
 
 ```
@@ -799,8 +814,8 @@ hold their own ops to the same rules.
    `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
 5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built, for
-   encrypted members). Not yet: a vendor's traditionally encrypted zip members, whose
-   passwords go-unbrick derives.
+   encrypted members), and `zipcrypto@1` for zip members under the traditional
+   cipher (built, for a vendor's `locked.zip`). Not yet: WinZip AES members (method 99).
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
 7. **Lifecycle**: `rescan`, `gc`, `stats`, `doctor`, `ls`; measured op costs, the cache

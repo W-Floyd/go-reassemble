@@ -24,5 +24,5 @@
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
   ingest. Walking extents would make it proportional to extents.
 - Delta search allocates a zstd encoder per attempt (`bestFastEncoder.Reset`); reuse them.
-- vendor packages also hold zip members under traditional zip encryption, whose passwords
-  go-unbrick derives; `analyze/zip` leaves them whole.
+- `analyze/zipcrypto` is tested on synthetic and Info-ZIP archives only: no real vendor
+  `locked.zip` was at hand. Ingest one with `-secrets` and check it opens.

@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strconv"
@@ -31,15 +32,54 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 // Kind names what a member's data is, for the analyzers that may decompose it.
 func Kind(f *zip.File) string {
 	switch {
-	case f.Flags&1 != 0:
+	case f.Flags&flagEncrypted != 0 && f.Flags&flagStrong == 0 && f.Method != methodAES:
+		return Encrypted{f.Method, f.CRC32, f.UncompressedSize64, f.ModifiedTime}.Kind()
+	case f.Flags&flagEncrypted != 0:
 		return "zip-encrypted"
-	case f.Method == zip.Store:
+	default:
+		return MethodKind(f.Method)
+	}
+}
+
+const (
+	flagEncrypted = 1 << 0
+	flagStrong    = 1 << 6 // PKWARE's strong encryption
+	methodAES     = 99     // WinZip's AES
+)
+
+// MethodKind names data compressed with method.
+func MethodKind(method uint16) string {
+	switch method {
+	case zip.Store:
 		return ""
-	case f.Method == zip.Deflate:
+	case zip.Deflate:
 		return "deflate"
 	default:
-		return "zip-method-" + strconv.Itoa(int(f.Method))
+		return "zip-method-" + strconv.Itoa(int(method))
 	}
+}
+
+// Encrypted is what opening a member under the traditional cipher needs from its headers:
+// the check byte is the high byte of its CRC-32 or, with a data descriptor, of its DOS
+// time (vendors have been seen to use either), and the CRC confirms a password.
+type Encrypted struct {
+	Method uint16
+	CRC32  uint32
+	Size   uint64 // uncompressed
+	Time   uint16 // DOS time
+}
+
+const encryptedKind = "zipcrypto-%d-%08x-%d-%04x"
+
+func (e Encrypted) Kind() string {
+	return fmt.Sprintf(encryptedKind, e.Method, e.CRC32, e.Size, e.Time)
+}
+
+// ParseEncrypted reads a Kind of a traditionally encrypted member.
+func ParseEncrypted(kind string) (Encrypted, bool) {
+	var e Encrypted
+	n, err := fmt.Sscanf(kind, encryptedKind, &e.Method, &e.CRC32, &e.Size, &e.Time)
+	return e, err == nil && n == 4 && e.Kind() == kind
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {

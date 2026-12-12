@@ -2,10 +2,13 @@ package cli_test
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/cli"
+	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 )
 
 func TestCLI(t *testing.T) {
@@ -33,6 +37,27 @@ func TestCLI(t *testing.T) {
 	sum := md5.Sum(tb.Bytes())
 	out := filepath.Join(dir, "out.tar")
 
+	// The tar in a zip under a password from a secrets directory's list.
+	var zb bytes.Buffer
+	zw := zip.NewWriter(&zb)
+	k := zipcrypto.NewKeys([]byte("hunter2"))
+	crc := crc32.ChecksumIEEE(tb.Bytes())
+	enc := append([]byte("random head"), byte(crc>>24))
+	enc = append(enc, tb.Bytes()...)
+	k.Encrypt(enc)
+	fw, _ := zw.CreateRaw(&zip.FileHeader{Name: "x.tar", Method: zip.Store, Flags: 1, CRC32: crc,
+		CompressedSize64: uint64(len(enc)), UncompressedSize64: uint64(tb.Len())})
+	fw.Write(enc)
+	zw.Close()
+	locked := filepath.Join(dir, "locked.zip")
+	secrets, empty := filepath.Join(dir, "secrets"), filepath.Join(dir, "empty")
+	os.MkdirAll(secrets, 0o700)
+	os.MkdirAll(empty, 0o700)
+	if err := errors.Join(os.WriteFile(locked, zb.Bytes(), 0o644),
+		os.WriteFile(filepath.Join(secrets, "zip_passwords.txt"), []byte("# vendor\nletmein\nhunter2\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
 	steps := []struct {
 		args    []string
 		want    string // in stdout
@@ -48,6 +73,11 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "verify", "-all"}, want: "ok "},
 		{args: []string{"-store", store, "recipe", "rel/1"}, want: `"op": "splice@1"`},
 		{args: []string{"-store", store, "ops"}, want: "analyzer  tar@1"},
+		{args: []string{"-store", store, "ingest", "-ref", "locked", locked}},
+		{args: []string{"-store", store, "-secrets", empty, "rescan"}, wantErr: "no keys or password lists"},
+		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "1 decomposed"},
+		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
+		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
 		{args: []string{"-store", store, "frobnicate"}, wantErr: "unknown command"},
 	}

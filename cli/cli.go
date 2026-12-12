@@ -27,6 +27,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/aes"
+	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
@@ -38,7 +39,8 @@ sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
 
 -secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on
 ingest and rescan: hex files, an IV's name having the word "iv" (iv.dat, v2_iv.txt).
-A key that opens an object is kept in its recipe.
+Files named with the word "password", "passwd" or "wordlist" list zip passwords, one a
+line. A key or password that opens an object is kept in its recipe.
 
   init                          create a store
   ingest [-ref NAME] [-keep-blobs] [-no-deltas] [-v] FILE...
@@ -92,12 +94,25 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		if err != nil {
 			return fmt.Errorf("secrets: %w", err)
 		}
-		if len(secrets) == 0 {
-			return fmt.Errorf("secrets: no keys in %s", *secretsDir)
+		passwords, err := zipcrypto.LoadPasswords(*secretsDir)
+		if err != nil {
+			return fmt.Errorf("secrets: %w", err)
+		}
+		if len(secrets) == 0 && len(passwords) == 0 {
+			return fmt.Errorf("secrets: no keys or password lists in %s", *secretsDir)
 		}
 		reg = reg.Clone()
-		if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
-			return err
+		if len(secrets) > 0 {
+			if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
+				return err
+			}
+		}
+		if len(passwords) > 0 {
+			if err := reg.ReplaceAnalyzer(zipcrypto.New(reg, passwords)); err != nil {
+				if err := reg.RegisterAnalyzer(zipcrypto.New(reg, passwords), aesPriority); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	args = g.Args()

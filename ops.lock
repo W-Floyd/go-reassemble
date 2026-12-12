@@ -29,3 +29,7 @@ c64671c89a32080d580dc52c6e2f4c9b5e66ea99b364b5a0cad38b11265db4f4  preflate/1/sys
 6ea2395ffaba48bc481f6d64614942eca23b7e7c22d4558d98d697e70ca7e8ed  aes-cbc/1/cbc-pkcs7/recipe.json
 830ef03d9636d2412133e31b0403920feda7e826327e4e3539d42f665005f1f2  aes-cbc/1/ecb-pkcs7/recipe.json
 6ea2395ffaba48bc481f6d64614942eca23b7e7c22d4558d98d697e70ca7e8ed  aes-cbc/1/openssl-cbc/recipe.json
+16ddf318b51de5310aeec997b1c576fb4cd8a73fcec73f7fdd89a23fca264abc  zipcrypto/1/date/recipe.json
+aebc7890ec5682313173c0cb524e39c8ae79643311664320fbf48f11d8b5046e  zipcrypto/1/empty-password/recipe.json
+5e996ca95052b72f7d322b85a7869b4c9c451c23f4434ee8c83a84b8f0ab5ac8  zipcrypto/1/info-zip/recipe.json
+e5c135ba7af84515aaa476a432bc59df213d1a521cd47bffeb1e24ecea1638fe  zipcrypto/1/empty-input/recipe.json

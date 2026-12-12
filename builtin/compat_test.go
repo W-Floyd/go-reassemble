@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -123,6 +125,42 @@ type fixture struct {
 	genOnly bool
 }
 
+// encryptZip is zipcrypto@1's output, written independently of it from APPNOTE 6.1.
+func encryptZip(password string, header, plain []byte) []byte {
+	crc := func(c uint32, b byte) uint32 { return ^crc32.Update(^c, crc32.IEEETable, []byte{b}) }
+	k0, k1, k2 := uint32(0x12345678), uint32(0x23456789), uint32(0x34567890)
+	update := func(b byte) {
+		k0 = crc(k0, b)
+		k1 = (k1+k0&0xff)*134775813 + 1
+		k2 = crc(k2, byte(k1>>24))
+	}
+	for _, b := range []byte(password) {
+		update(b)
+	}
+	var out []byte
+	for _, b := range slices.Concat(header, plain) {
+		t := uint16(k2 | 2)
+		out = append(out, b^byte(uint32(t)*uint32(t^1)>>8))
+		update(b)
+	}
+	return out
+}
+
+// decryptZipHeader is the plaintext of an encrypted member's 12-byte header.
+func decryptZipHeader(password string, data []byte) []byte {
+	hdr := make([]byte, 12)
+	for i := range hdr {
+		// Each byte's keystream depends only on the plaintext before it.
+		for b := 0; b < 256; b++ {
+			hdr[i] = byte(b)
+			if encryptZip(password, hdr[:i+1], nil)[i] == data[i] {
+				break
+			}
+		}
+	}
+	return hdr
+}
+
 // encryptAES is aes-cbc@1's output, written independently of it.
 func encryptAES(key []byte, p aescbc.Params, plain []byte) []byte {
 	blk, err := aes.NewCipher(key)
@@ -211,6 +249,19 @@ func fixtures(t *testing.T) []fixture {
 		aesCase("ecb-pkcs7", key16, aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, fixText),
 		aesCase("cbc-empty", key16, aescbc.Params{IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "pkcs7"}, empty),
 	)
+	// zipcrypto: want from encryptZip, as an independent check.
+	zhdr := []byte("0123456789a\xc3")
+	zipCase := func(name, pw string, plain []byte) fixture {
+		p := zipcrypto.Params{Password: pw, Header: hex.EncodeToString(zhdr)}
+		return fixture{name, recipe(zipcrypto.ID, p, ref(plain)), [][]byte{plain}, encryptZip(pw, zhdr, plain), false}
+	}
+	fs = append(fs, zipCase("date", "260107", fixText), zipCase("empty-input", "x", empty), zipCase("empty-password", "", fixText))
+	// Info-ZIP, whose header is random: decrypted here to make the params.
+	if _, err := exec.LookPath("zip"); err == nil {
+		data := infoZipMember(t, "pw", fixText)
+		p := zipcrypto.Params{Password: "pw", Header: hex.EncodeToString(decryptZipHeader("pw", data))}
+		fs = append(fs, fixture{"info-zip", recipe(zipcrypto.ID, p, ref(fixText)), [][]byte{fixText}, data, true})
+	}
 	// The openssl CLI, as archive tooling encrypts.
 	if _, err := exec.LookPath("openssl"); err == nil {
 		cmd := exec.Command("openssl", "enc", "-aes-128-cbc", "-K", hex.EncodeToString(key16), "-iv", hex.EncodeToString(iv))
@@ -464,6 +515,7 @@ func FuzzIngest(f *testing.F) {
 	// A key, so that ciphertext and near-ciphertext reach the AES analyzer.
 	fuzzKey := aesana.Secret{Name: "fuzz", Key: rnd(50, 16), IV: rnd(51, 16), Mode: "cbc"}
 	f.Add(encryptAES(fuzzKey.Key, aescbc.Params{IV: hex.EncodeToString(fuzzKey.IV), Mode: "cbc", Padding: "pkcs7"}, makeTar(corpus(1))))
+	f.Add(makeCryptZip([]file{{"inner.zip", makeZip(corpus(1)[:2], zip.Store)}}, "260107", zip.Deflate))
 	reg := Registry()
 	if err := reg.RegisterAnalyzer(aesana.New(reg, []aesana.Secret{fuzzKey, {Name: "fuzz", Key: fuzzKey.Key, Mode: "ecb"}}), 10); err != nil {
 		f.Fatal(err)
@@ -593,4 +645,19 @@ func restoreBlobs(store, list string) error {
 		}
 	}
 	return nil
+}
+
+// infoZipMember is plain's data as a member stored by Info-ZIP's zip -P: encrypted, header
+// first.
+func infoZipMember(tb testing.TB, password string, plain []byte) []byte {
+	b := infoZip(tb, []file{{"f", plain}}, password, true, false)
+	z, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	off, err := z.File[0].DataOffset()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return b[off : off+int64(z.File[0].CompressedSize64)]
 }

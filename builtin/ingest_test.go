@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -81,6 +83,66 @@ func makeZip(files []file, method uint16) []byte {
 	}
 	w.Close()
 	return b.Bytes()
+}
+
+// makeCryptZip writes files encrypted with zip's traditional cipher under password.
+func makeCryptZip(files []file, password string, method uint16) []byte {
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for _, f := range files {
+		data := f.data
+		if method == zip.Deflate {
+			var c bytes.Buffer
+			fw, _ := flate.NewWriter(&c, 6)
+			fw.Write(f.data)
+			fw.Close()
+			data = c.Bytes()
+		}
+		crc := crc32.ChecksumIEEE(f.data)
+		hdr := append([]byte("random head"), byte(crc>>24))
+		enc := encryptZip(password, hdr, data)
+		fw, _ := w.CreateRaw(&zip.FileHeader{Name: f.name, Method: method, Flags: 1, CRC32: crc,
+			CompressedSize64: uint64(len(enc)), UncompressedSize64: uint64(len(f.data))})
+		fw.Write(enc)
+	}
+	w.Close()
+	return b.Bytes()
+}
+
+// infoZip is files zipped by Info-ZIP under password: to stdout when stream, which writes
+// data descriptors, and so the DOS time as the header's check byte.
+func infoZip(tb testing.TB, files []file, password string, stored, stream bool) []byte {
+	dir := tb.TempDir()
+	args := []string{"-q", "-P", password}
+	if stored {
+		args = append(args, "-0")
+	}
+	if stream {
+		args = append(args, "-")
+	} else {
+		args = append(args, "out.zip")
+	}
+	for _, f := range files {
+		os.MkdirAll(filepath.Join(dir, filepath.Dir(f.name)), 0o755)
+		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o644); err != nil {
+			tb.Fatal(err)
+		}
+		args = append(args, f.name)
+	}
+	cmd := exec.Command("zip", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		tb.Fatalf("zip: %v", err)
+	}
+	if stream {
+		return out
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "out.zip"))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return b
 }
 
 // makeCpio writes the newc format, padded to 512 bytes as initramfs tools do.
@@ -186,9 +248,28 @@ func TestIngestRebuild(t *testing.T) {
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
 		{"large tar.gz by gzip -9", sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), "splice@1", 3},
 		{"tar in zip", nested, "splice@1", 3},
+		// a vendor's package: locked.zip's one member locked with the build date.
+		{"zip encrypted with the date", makeZip([]file{
+			{"UpdateFiles/fwinfo.ini", []byte("CPU.timestamp = 202601071722\n")},
+			{"UpdateFiles/locked.zip", makeCryptZip([]file{{"inner.zip", makeZip(files, zip.Store)}}, "260107", zip.Deflate)},
+		}, zip.Store), "splice@1", 3},
+		{"zip encrypted with no known password", makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), "splice@1", 0},
 		{"not an archive", []byte("just some bytes"), "", 0},
 		{"empty", nil, "", 0},
 		{"truncated tar", makeTar(files)[:3000], "", 0},
+	}
+	if _, err := exec.LookPath("zip"); err == nil {
+		tests = append(tests, []struct {
+			name    string
+			data    []byte
+			wantOp  string
+			members int
+		}{
+			{"zip encrypted, stored, by Info-ZIP", infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), "splice@1", 3},
+			{"zip encrypted, streamed by Info-ZIP", infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), "splice@1", 3},
+		}...)
+	} else {
+		t.Log("no zip: Info-ZIP rows skipped")
 	}
 	if mke2fs() != "" {
 		tests = append(tests, []struct {

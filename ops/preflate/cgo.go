@@ -1,7 +1,10 @@
 package preflate
 
 /*
-#cgo LDFLAGS: ${SRCDIR}/ffi/target/libpreflate_ffi.a
+#cgo darwin,arm64 LDFLAGS: ${SRCDIR}/ffi/target/darwin_arm64/libpreflate_ffi.a
+#cgo darwin,amd64 LDFLAGS: ${SRCDIR}/ffi/target/darwin_amd64/libpreflate_ffi.a
+#cgo linux,arm64 LDFLAGS: ${SRCDIR}/ffi/target/linux_arm64/libpreflate_ffi.a
+#cgo linux,amd64 LDFLAGS: ${SRCDIR}/ffi/target/linux_amd64/libpreflate_ffi.a
 #cgo linux LDFLAGS: -ldl -lpthread -lm
 #include "ffi/preflate_ffi.h"
 */

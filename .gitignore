@@ -9,4 +9,5 @@
 !/testdata/**
 
 # Written by ops/preflate/build.sh.
-/ops/preflate/libsum.go
+/ops/preflate/libsum_*.go
+/dist

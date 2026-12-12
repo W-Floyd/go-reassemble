@@ -1,0 +1,4 @@
+.git
+ops/preflate/ffi/target
+ops/preflate/libsum_*.go
+dist

@@ -34,12 +34,29 @@ in zstd's seekable format, so they can still be read at random, and `zstd -d` re
 
 ## Build
 
-preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, Rust
-1.99 or later, and on macOS Homebrew's `llvm` (to strip bitcode Go refuses to link):
+preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup
+(`ops/preflate/ffi/rust-toolchain` pins the version), and on macOS Homebrew's `llvm` (to
+strip bitcode Go refuses to link):
 
 ```
 go generate ./ops/preflate
 go build ./cmd/reassemble
+```
+
+`ops/preflate/build.sh` builds the library for `GOOS`/`GOARCH` (darwin or linux, amd64 or
+arm64). On an arm64 Mac, an Intel Mac binary needs only the target library:
+
+```
+GOARCH=amd64 ./ops/preflate/build.sh
+CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build ./cmd/reassemble
+```
+
+For Linux, the Dockerfile cross-compiles from either architecture, without emulating the
+compilers:
+
+```
+docker buildx build --platform linux/amd64 --target export -o dist .   # dist/reassemble
+docker buildx build --platform linux/amd64 --target test .            # go test ./..., emulated
 ```
 
 ## Use

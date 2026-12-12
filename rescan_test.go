@@ -1,0 +1,149 @@
+package reassemble_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+// catOp concatenates its inputs: enough to build a target an analyzer split into pieces.
+type catOp struct{}
+
+func (catOp) ID() reassemble.OpID        { return reassemble.OpID{Name: "cat", Version: 1} }
+func (catOp) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1 << 20} }
+func (catOp) Check(_ json.RawMessage, inputs []int64, size int64) error {
+	var sum int64
+	for _, n := range inputs {
+		sum += n
+	}
+	if sum != size {
+		return fmt.Errorf("cat: inputs sum to %d, want %d", sum, size)
+	}
+	return nil
+}
+func (catOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, _ int64, w io.Writer) error {
+	for _, in := range inputs {
+		rc, err := in.Open()
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(w, rc)
+		rc.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pkgAna decomposes a "PKG"-headed object into its header plus the body split into parts: at
+// version 2 it splits the body finer than version 1 did, so a rescan with it improves what
+// version 1 stored.
+type pkgAna struct{ version, parts int }
+
+func (p pkgAna) ID() reassemble.OpID { return reassemble.OpID{Name: "pkg", Version: p.version} }
+func (pkgAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("PKG"))
+}
+func (p pkgAna) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	buf := make([]byte, obj.Size())
+	if _, err := obj.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	hdr, body := buf[:3], buf[3:]
+	hin, err := emit.Data(hdr)
+	if err != nil {
+		return nil, err
+	}
+	inputs := []reassemble.InputSpec{hin}
+	n := len(body) / p.parts
+	for i := 0; i < p.parts; i++ {
+		piece := body[i*n:]
+		if i < p.parts-1 {
+			piece = body[i*n : (i+1)*n]
+		}
+		cin, err := emit.Child(bytes.NewReader(piece), reassemble.Hint{Path: fmt.Sprintf("part%d", i)})
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, cin)
+	}
+	return &reassemble.Proposal{Op: catOp{}.ID(), Params: struct{}{}, Inputs: inputs}, nil
+}
+
+func sha256of(b []byte) reassemble.Hash {
+	dg := reassemble.NewDigester()
+	dg.Write(b)
+	return dg.Sum().SHA256
+}
+
+// TestRescanNewerVersion decomposes an object with pkg@1, then registers pkg@2 and rescans:
+// the newer version re-analyzes what it already decomposed and splits the body finer, adding
+// its recipe beside the old. A second rescan finds nothing left to do.
+func TestRescanNewerVersion(t *testing.T) {
+	obj := []byte("PKGxxxxyyyy")
+	ctx := context.Background()
+	st := memstore.New()
+
+	reg := reassemble.NewRegistry()
+	if err := reg.RegisterOp(catOp{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterAnalyzer(pkgAna{version: 1, parts: 1}, 10); err != nil {
+		t.Fatal(err)
+	}
+	a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+	d, err := a.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{Path: "pkg.bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pkg@1 kept the body whole; the finer pieces do not exist yet.
+	if ok, _ := a.Exists(sha256of([]byte("xxxxyyyy"))); !ok {
+		t.Fatal("pkg@1 did not store the whole body")
+	}
+	if ok, _ := a.Exists(sha256of([]byte("xxxx"))); ok {
+		t.Fatal("a finer piece exists before pkg@2 ran")
+	}
+
+	reg2 := reg.Clone()
+	if err := reg2.RegisterAnalyzer(pkgAna{version: 2, parts: 2}, 11); err != nil {
+		t.Fatal(err)
+	}
+	a2 := reassemble.New(st, reg2, reassemble.WithLog(t.Logf))
+
+	rep, err := a2.Rescan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Revised != 1 {
+		t.Errorf("revised %d, want 1", rep.Revised)
+	}
+	for _, piece := range []string{"xxxx", "yyyy"} {
+		if ok, _ := a2.Exists(sha256of([]byte(piece))); !ok {
+			t.Errorf("pkg@2 did not store the %q piece", piece)
+		}
+	}
+	// The object has both recipes now and still builds byte for byte.
+	if rs, err := st.Recipes(d.SHA256); err != nil || len(rs) != 2 {
+		t.Fatalf("recipes %d, want 2 (%v)", len(rs), err)
+	}
+	var got bytes.Buffer
+	if err := a2.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), obj) {
+		t.Fatalf("rebuild differs (%v)", err)
+	}
+
+	// Nothing newer is registered, so a second rescan revises nothing.
+	rep2, err := a2.Rescan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Revised != 0 {
+		t.Errorf("second rescan revised %d, want 0", rep2.Revised)
+	}
+}

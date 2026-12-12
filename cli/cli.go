@@ -417,8 +417,8 @@ func (c *command) rescan(args []string) error {
 	}
 	start := time.Now()
 	rep, err := a.Rescan(c.ctx)
-	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d bytes freed, %s\n",
-		rep.Tried, rep.Decomposed, rep.Skipped, rep.Freed, time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes freed, %s\n",
+		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Freed, time.Since(start).Round(time.Millisecond))
 	return err
 }
 

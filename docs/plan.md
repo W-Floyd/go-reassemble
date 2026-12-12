@@ -813,8 +813,9 @@ hold their own ops to the same rules.
      packed needs the storage planner (phase 7) to know about sharing that has not
      arrived yet. The unpack direction is derivable from each `preflate@1` recipe
      (`inflate@1` of the stream), so the planner can flip it later without re-analysis.
-   - Rescan targets only blobs: objects whose recipes came from an older analyzer version
-     are not retried yet.
+   - Rescan targets blobs and, since, decomposed objects whose recipe came from an older
+     version of an analyzer now registered newer: it builds the object from what it has and
+     offers it to those newer versions.
 3. **Deltas** (same-path search built): same-path base search on ingest, sketches, `pack`.
    Content-agnostic, and it pays off on every leaf the later phases expose. Built: a path
    index (the `paths` table, keyed by `PathKey`, which turns any directory with a digit into

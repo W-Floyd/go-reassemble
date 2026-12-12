@@ -15,7 +15,14 @@
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's
   metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
 - `preflate@1` and the deflate analyzer hold a whole stream and its content in memory (up to
-  `preflate.PlainLimit`, 1 GiB). Stream through preflate-rs's chunked API.
+  `preflate.PlainLimit`, 1 GiB). Streaming it is written and stashed ("preflate streaming"
+  in `git stash list`: a chunked FFI, framed corrections in `preflate@1`, the analyzer piping
+  plain text into its child), but blocked upstream: preflate-rs's chunked analysis
+  (`PreflateStreamProcessor::decompress`, then `shrink_to_dictionary`) fails with
+  `MatchNotFound` at a chunk boundary on most streams, at upstream 4c1c833 as on the fork.
+  Reproduce: `gzip -9` of 4 MiB of generated word-and-number text, `plain_text_limit` of
+  1 MiB (fails at the third chunk), against preflate-rs's own `decompress` loop. Its
+  incremental tests pass only because their samples do not trigger it.
 - `fsstore.BlobSize` opens a large compressed blob to read its seek table on every call;
   the planner calls it per node. Keep large blobs' sizes in `store.db`.
 - `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large

@@ -12,6 +12,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -215,13 +216,27 @@ func (a Analyzer) Fingerprint() string {
 // It accepts by ciphertext shape alone, not by whether a key is loaded: a key may be
 // recalled from the store, including one a sibling object's analysis remembered this run.
 func (a Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	return size >= 2*aes.BlockSize && size%aes.BlockSize == 0 &&
-		len(head) >= 2*aes.BlockSize && highEntropy(distinct(head)) && !a.known(head, size)
+	return size >= 2*aes.BlockSize && size%aes.BlockSize == 0 && len(head) >= 2*aes.BlockSize &&
+		!media(head) && highEntropy(distinct(head)) && !a.known(head, size)
+}
+
+// mediaMagic begins compressed media, which reads as noise but is not ciphertext: archive
+// holds thousands of images, each otherwise tried with every key.
+var mediaMagic = [][]byte{
+	[]byte("\x89PNG\r\n\x1a\n"),
+	{0xff, 0xd8, 0xff}, // JPEG
+	[]byte("RIFF"),     // WebP, WAV, AVI
+	[]byte("OggS"),
+	[]byte("GIF8"),
+}
+
+func media(head []byte) bool {
+	return slices.ContainsFunc(mediaMagic, func(m []byte) bool { return bytes.HasPrefix(head, m) })
 }
 
 // distinct is b's aligned blocks, each once.
 func distinct(b []byte) []byte {
-	seen := map[[aes.BlockSize]byte]bool{}
+	seen := make(map[[aes.BlockSize]byte]bool, len(b)/aes.BlockSize)
 	var out []byte
 	for i := 0; i+aes.BlockSize <= len(b); i += aes.BlockSize {
 		k := [aes.BlockSize]byte(b[i : i+aes.BlockSize])
@@ -254,15 +269,21 @@ func highEntropy(b []byte) bool {
 	return h > 8-255/(2*float64(len(b))*math.Ln2)-0.5
 }
 
-// proven reports whether plain is plaintext rather than what a wrong key leaves. Its
-// distinct blocks are judged, not the whole: a wrong key turns ECB's repeated blocks into
-// repeated noise, which is low in entropy only as a whole.
+// proven reports whether plain is plaintext rather than what a wrong key leaves.
 func (a Analyzer) proven(plain []byte, size int64) bool {
-	if a.known(plain, size) {
-		return true
+	return a.known(plain, size) || structured(plain)
+}
+
+// structured reports whether b is low in entropy as plaintext is. Its distinct blocks are
+// judged, not the whole: a wrong key turns ECB's repeated blocks into repeated noise, which
+// is low in entropy only as a whole. Noise as a whole is noise in its distinct blocks too,
+// and is turned away first: a wrong key's output, nearly always.
+func structured(b []byte) bool {
+	if len(b) < 1024 || highEntropy(b) {
+		return false
 	}
-	d := distinct(plain)
-	return len(plain) >= 1024 && len(d) >= 2*aes.BlockSize && !highEntropy(d)
+	d := distinct(b)
+	return len(d) >= 2*aes.BlockSize && !highEntropy(d)
 }
 
 func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
@@ -270,32 +291,82 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 	// so one found this ingest is tried on the rest.
 	a.Secrets = slices.Concat(a.Secrets, recalled(emit.Recall))
 	size := obj.Size()
-	head := make([]byte, min(size, headSize))
-	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
+	// The head and the block after it: with the IV in front, plaintext starts a block in.
+	ct := make([]byte, min(size, headSize+aes.BlockSize)&^(aes.BlockSize-1))
+	if _, err := obj.ReadAt(ct, 0); err != nil && err != io.EOF {
 		return nil, err
 	}
+	keys := map[string]*keyTrial{}
 	for i, s := range a.Secrets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		blk, err := aes.NewCipher(s.Key)
-		if err != nil {
+		t, ok := keys[string(s.Key)]
+		if !ok {
+			t = newKeyTrial(s.Key, ct)
+			keys[string(s.Key)] = t
+		}
+		if t.blk == nil || !t.opens(a, s, size) {
 			continue
 		}
-		d := &decrypter{ra: obj, blk: blk, s: s, ctSize: size}
-		if d.base() >= size {
-			continue
-		}
-		plainHead := make([]byte, min(size-d.base(), headSize))
-		n, _ := d.ReadAt(plainHead, 0)
-		if !a.proven(plainHead[:n], size-d.base()) {
-			continue
-		}
-		d.s = a.best(i, blk, d)
+		d := &decrypter{ra: obj, blk: t.blk, s: s, ctSize: size}
+		d.s = a.best(i, t.blk, d)
 		return a.propose(obj, d, emit)
 	}
 	return nil, errors.New("no secret opens it")
 }
+
+// keyTrial is one key's decryption of an object's head, shared by its framings: in CBC an
+// IV changes only the first block, and the IV in front shifts the rest by a block, so a key
+// is judged by structure once for CBC and once for ECB, and only a format's magic in the
+// first block (Known) is looked for per IV.
+type keyTrial struct {
+	blk     cipher.Block
+	ecb     []byte // each head block decrypted alone
+	cbc     []byte // CBC plaintext from the second block on, whatever the IV
+	withIV  []byte // a first block, then cbc: CBC plaintext, the first block per IV
+	ecbOK   bool
+	cbcOK   bool
+	decided bool
+}
+
+func newKeyTrial(key, ct []byte) *keyTrial {
+	blk, err := aes.NewCipher(key)
+	if err != nil || len(ct) < 2*aes.BlockSize {
+		return &keyTrial{}
+	}
+	t := &keyTrial{blk: blk, ecb: make([]byte, len(ct)), withIV: make([]byte, len(ct))}
+	for i := 0; i < len(ct); i += aes.BlockSize {
+		blk.Decrypt(t.ecb[i:], ct[i:])
+	}
+	t.cbc = t.withIV[aes.BlockSize:]
+	subtle.XORBytes(t.cbc, t.ecb[aes.BlockSize:], ct[:len(ct)-aes.BlockSize])
+	return t
+}
+
+// opens reports whether framing s of t's key proves right, as proven judges its plaintext
+// head.
+func (t *keyTrial) opens(a Analyzer, s Secret, size int64) bool {
+	if !t.decided {
+		t.ecbOK = structured(t.head(t.ecb, size))
+		t.cbcOK = structured(t.head(t.cbc, size-aes.BlockSize))
+		t.decided = true
+	}
+	switch {
+	case s.Mode == "ecb":
+		return t.ecbOK || a.known(t.head(t.ecb, size), size)
+	case s.IVPrefix:
+		return size > aes.BlockSize && (t.cbcOK || a.known(t.head(t.cbc, size-aes.BlockSize), size-aes.BlockSize))
+	}
+	if t.cbcOK {
+		return true
+	}
+	subtle.XORBytes(t.withIV[:aes.BlockSize], t.ecb[:aes.BlockSize], s.IV)
+	return a.known(t.head(t.withIV, size), size)
+}
+
+// head is up to headSize bytes of plaintext b, of size in all.
+func (t *keyTrial) head(b []byte, size int64) []byte { return b[:min(int64(len(b)), size, headSize)] }
 
 // best picks, among every framing loaded for the key that opened the object (its IVs, a
 // zero IV, ECB, the IV in front), the one that decrypts its head best. Structure proves

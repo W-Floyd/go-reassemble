@@ -34,8 +34,6 @@
 - Navigation map members (200–620 MB, most of a vendor package) are over `maxDeltaInput`
   and stored whole each release. Measure `zstd --patch-from --long` on a pair from
   consecutive releases before raising it.
-- `analyze/aes` sniffs compressed media (PNG, WebP, Ogg) as ciphertext: 2.5k fruitless
-  probes in one package. Pass over known magic numbers.
 - `analyze/ext4` accepts a PNG now and then on the 2-byte superblock magic alone; check
   more superblock fields before trying it.
 - `analyze/zipcrypto`'s password search is confirmed on synthetic and Info-ZIP archives and

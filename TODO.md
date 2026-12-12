@@ -3,8 +3,10 @@
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
   it: what ingest's concurrent children rely on. Concurrent `Ingest` calls on one store
   share it too; give each its own batch.
-- Concurrent ingest of a zip of 200 deflated members runs 1.8x faster on 16 cores, not ~16x:
-  find what serializes (the zip's own verifying build, one SQLite connection, or GC).
+- On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.
+  Measure on real hardware, and sync them concurrently if it pays.
+- Ingest reads a new top-level file twice: SHA-256 to see whether it is stored, then all
+  three digests. Take all three during the first pass at depth 0 (~0.5 s of a 500 MB image).
 - `-j`'s memory bound is per object, not total: each concurrent deflate stream may hold up to
   `preflate.PlainLimit` in memory. Weigh slots by size, or stream preflate (below).
 - `Archive.plan` falls back to the next cheapest option only before building; a build that

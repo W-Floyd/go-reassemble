@@ -345,19 +345,20 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 
 // syncPaths makes files, and their renames into place, durable.
 func syncPaths(files []string) error {
+	var s syncer
 	dirs := map[string]bool{}
 	for _, p := range files {
-		if err := syncPath(p); err != nil {
+		if err := s.sync(p); err != nil {
 			return err
 		}
 		dirs[filepath.Dir(p)] = true
 	}
 	for d := range dirs {
-		if err := syncPath(d); err != nil {
+		if err := s.sync(d); err != nil {
 			return err
 		}
 	}
-	return nil
+	return s.flush()
 }
 
 func syncPath(p string) error {

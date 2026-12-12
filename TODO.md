@@ -30,7 +30,9 @@
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
   ingest. Walking extents would make it proportional to extents.
-- Delta search allocates a zstd encoder per attempt (`bestFastEncoder.Reset`); reuse them.
+- A delta of 1 MiB or more still builds a best-level encoder for its base (klauspost takes a
+  dictionary only at construction): 68 MB of tables an attempt. A dictionary-reset API, or
+  encoding through the zstd CLI for large inputs, would avoid it.
 - Navigation map members (200–620 MB, most of a vendor package) are over `maxDeltaInput`
   and stored whole each release. Measure `zstd --patch-from --long` on a pair from
   consecutive releases before raising it.

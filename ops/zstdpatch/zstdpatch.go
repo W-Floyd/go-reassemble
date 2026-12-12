@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"runtime"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -115,16 +117,57 @@ func Encode(base, target []byte) ([]byte, Params, error) {
 		return nil, Params{}, fmt.Errorf("zstdpatch: %d bytes of base and target exceed the in-process window", need)
 	}
 	wl := bits.Len(uint(need - 1))
-	e, err := zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.SpeedBestCompression),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithWindowSize(1<<wl),
-		zstd.WithEncoderDictRaw(0, base))
+	if base == nil && need < smallInput {
+		e, err := plainEncoder(wl)
+		if err != nil {
+			return nil, Params{}, err
+		}
+		return e.EncodeAll(target, nil), Params{WindowLog: wl}, nil
+	}
+	// A base is an encoder's dictionary, fixed when it is made: one encoder a delta.
+	opts := []zstd.EOption{zstd.WithEncoderLevel(levelFor(need)), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(1 << wl)}
+	if base != nil {
+		opts = append(opts, zstd.WithEncoderDictRaw(0, base))
+	}
+	e, err := zstd.NewWriter(nil, opts...)
 	if err != nil {
 		return nil, Params{}, err
 	}
 	defer e.Close()
 	return e.EncodeAll(target, nil), Params{WindowLog: wl}, nil
+}
+
+// smallInput is the size under which base and target are encoded a level down: the best
+// level's match tables (34 MB, and as much again for a dictionary) are built for every
+// delta, and cost far more than a small file's encode.
+const smallInput = 1 << 20
+
+func levelFor(n int) zstd.EncoderLevel {
+	if n < smallInput {
+		return zstd.SpeedBetterCompression
+	}
+	return zstd.SpeedBestCompression
+}
+
+// plainEncoders are encoders without a dictionary for small inputs, by window: a small
+// target's size alone, measured beside every delta, needs no encoder of its own. Only small
+// ones: an encoder keeps a window-sized history for each call it has run at once.
+var plainEncoders sync.Map // window log -> *zstd.Encoder
+
+func plainEncoder(wl int) (*zstd.Encoder, error) {
+	if e, ok := plainEncoders.Load(wl); ok {
+		return e.(*zstd.Encoder), nil
+	}
+	e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(levelFor(0)), zstd.WithWindowSize(1<<wl),
+		zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
+	if err != nil {
+		return nil, err
+	}
+	if prev, loaded := plainEncoders.LoadOrStore(wl, e); loaded {
+		e.Close()
+		return prev.(*zstd.Encoder), nil
+	}
+	return e, nil
 }
 
 // Differ makes zstd-patch@1 deltas for the archive's delta search.

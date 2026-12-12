@@ -47,7 +47,7 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
 (4). Off by default; a deflated member is held to a short length and 1 MiB.
 
   init                          create a store
-  ingest [-ref NAME] [-keep-blobs] [-no-deltas] [-v] FILE...
+  ingest (-ref NAME | -no-ref) [-keep-blobs] [-no-deltas] [-v] FILE...
                                 store and decompose files; prints each one's SHA-256
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
   verify [-all] [OBJECT...]     rebuild and check every digest recorded; -all: every ref
@@ -246,6 +246,7 @@ func (c *command) init(args []string) error {
 func (c *command) ingest(args []string) error {
 	fs := c.flags("ingest")
 	ref := fs.String("ref", "", "")
+	noRef := fs.Bool("no-ref", false, "")
 	keep := fs.Bool("keep-blobs", false, "")
 	noDeltas := fs.Bool("no-deltas", false, "")
 	verbose := fs.Bool("v", false, "")
@@ -254,6 +255,10 @@ func (c *command) ingest(args []string) error {
 	}
 	if fs.NArg() == 0 || (*ref != "" && fs.NArg() != 1) {
 		return usageError{"ingest takes files, and -ref only with one"}
+	}
+	// A ref is what gc keeps an object by, so ingesting without one must be deliberate.
+	if (*ref != "") == *noRef {
+		return usageError{"ingest needs -ref NAME, or -no-ref to store it unreferenced"}
 	}
 	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(!*noDeltas)}
 	if *verbose {

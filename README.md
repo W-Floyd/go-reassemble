@@ -66,6 +66,7 @@ docker buildx build --platform linux/amd64 --target test .
 ```
 reassemble -store DIR init
 reassemble -store DIR ingest -ref releases/v1 release-v1.tar
+                                              # -ref names a root; -no-ref stores one without
 reassemble -store DIR get -o out.tar releases/v1
 reassemble -store DIR get md5:7e1a…          # any object, by SHA-256, SHA-1 or MD5
 reassemble -store DIR verify -all
@@ -85,7 +86,7 @@ is kept in its recipe, so building never needs the directory; new keys, and pass
 along the way, open what was stored before with `rescan`:
 
 ```
-reassemble -store DIR -secrets KEYS ingest package.tar
+reassemble -store DIR -secrets KEYS ingest -ref package package.tar
 reassemble -store DIR -secrets KEYS rescan
 ```
 

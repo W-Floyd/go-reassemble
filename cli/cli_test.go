@@ -64,8 +64,9 @@ func TestCLI(t *testing.T) {
 		wantErr string
 		file    string // compare this file with the archive afterwards
 	}{
-		{args: []string{"ingest", archive}, wantErr: "no store"},
+		{args: []string{"ingest", "-no-ref", archive}, wantErr: "no store"},
 		{args: []string{"-store", store, "init"}},
+		{args: []string{"-store", store, "ingest", archive}, wantErr: "needs -ref"},
 		{args: []string{"-store", store, "ingest", "-ref", "rel/1", archive}, want: "x.tar"},
 		{args: []string{"-store", store, "ref"}, want: "rel/1"},
 		{args: []string{"-store", store, "get", "-o", out, "rel/1"}, file: out},

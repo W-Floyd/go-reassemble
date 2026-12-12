@@ -2,8 +2,6 @@
 
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
   it. Fine for the CLI; give concurrent library callers their own batch.
-- Ingest leaves children of a rejected proposal stored and unreferenced; GC (phase 5) must
-  collect them.
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `tar` analyzer reads through entry data to skip it (archive/tar cannot seek through the

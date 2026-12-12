@@ -28,7 +28,7 @@
 - `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large
   path groups. Memoize per blob.
 - Delta search builds each candidate base fully in memory (up to 256 MiB each); stream it.
-- go-ext4 refuses images without extents (ext2/3) in `NewSuperblockWithReader`, though it
+- Low priority, no ext2/3 archive seen yet: go-ext4 refuses images without extents (ext2/3) in `NewSuperblockWithReader`, though it
   can read block-mapped files. Relax that gate so `analyze/ext4` covers them; add rows to
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s

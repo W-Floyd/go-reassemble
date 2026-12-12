@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -155,6 +156,11 @@ func TestIngestRebuild(t *testing.T) {
 				d, err := a.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{})
 				if err != nil {
 					t.Fatal(err)
+				}
+				if fs, ok := st.(interface{ TempDir() string }); ok {
+					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
+						t.Errorf("ingest left temporary files: %v", left)
+					}
 				}
 				var got bytes.Buffer
 				if err := a.Build(ctx, d.SHA256, &got); err != nil {

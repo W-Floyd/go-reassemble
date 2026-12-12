@@ -12,3 +12,7 @@ if [ "$(uname)" = Darwin ]; then
 else
 	cp target/release/libpreflate_ffi.a target/libpreflate_ffi.a
 fi
+# Go's build cache does not hash archives named in LDFLAGS: without a source change, a
+# rebuilt library is not relinked.
+sum=$(shasum -a 256 target/libpreflate_ffi.a | cut -d' ' -f1)
+printf 'package preflate\n\nconst libSum = "%s"\n' "$sum" > ../libsum.go

@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +22,37 @@ type Archive struct {
 	tool      string
 	now       func() time.Time
 	logf      func(format string, args ...any)
+
+	// held are ingested children's spooled bytes, kept until their parent's proposal is
+	// verified: building a child again from the recipe just verified for it repeats the
+	// costliest work of ingest (a preflate rebuild, for a deflate stream).
+	heldMu sync.Mutex
+	held   map[Hash]*io.SectionReader
+}
+
+func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {
+	a.heldMu.Lock()
+	defer a.heldMu.Unlock()
+	if _, ok := a.held[h]; ok {
+		return false
+	}
+	if a.held == nil {
+		a.held = map[Hash]*io.SectionReader{}
+	}
+	a.held[h] = io.NewSectionReader(ra, 0, size)
+	return true
+}
+
+func (a *Archive) release(h Hash) {
+	a.heldMu.Lock()
+	defer a.heldMu.Unlock()
+	delete(a.held, h)
+}
+
+func (a *Archive) heldBytes(h Hash) *io.SectionReader {
+	a.heldMu.Lock()
+	defer a.heldMu.Unlock()
+	return a.held[h]
 }
 
 type Option func(*Archive)
@@ -59,6 +91,7 @@ type node struct {
 	hash   Hash
 	size   int64
 	blob   bool
+	held   *io.SectionReader // bytes an ingest in progress already has
 	recipe *Recipe
 	op     Op
 	inputs []*node // nil where the recipe's input is inline
@@ -106,6 +139,8 @@ func (p *planner) plan(h Hash) (*node, error) {
 	var reasons []string
 	if p.without != nil && *p.without == h {
 		// planned as if deleted
+	} else if ra := p.a.heldBytes(h); ra != nil {
+		best = &node{hash: h, size: ra.Size(), held: ra, cost: float64(ra.Size()) / diskSpeed}
 	} else if size, err := p.a.store.BlobSize(h); err == nil {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
 	} else if !errors.Is(err, ErrNotFound) {
@@ -273,13 +308,13 @@ func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error
 func (a *Archive) exec(ctx context.Context, n *node, w io.Writer) (Digests, error) {
 	dg := NewDigester()
 	mw := io.MultiWriter(w, dg)
-	if n.blob {
-		b, err := a.store.OpenBlob(n.hash)
+	if n.blob || n.held != nil {
+		r, err := a.openStored(n)
 		if err != nil {
 			return Digests{}, err
 		}
-		defer b.Close()
-		if _, err := io.Copy(mw, b); err != nil {
+		defer r.Close()
+		if _, err := io.Copy(mw, r); err != nil {
 			return Digests{}, err
 		}
 		return dg.Sum(), nil
@@ -333,12 +368,24 @@ type nodeInput struct {
 	closers []func() error
 }
 
+// openStored reads a node that needs no building.
+func (a *Archive) openStored(n *node) (Blob, error) {
+	if n.held != nil {
+		return heldBlob{io.NewSectionReader(n.held, 0, n.size)}, nil
+	}
+	return a.store.OpenBlob(n.hash)
+}
+
+type heldBlob struct{ *io.SectionReader }
+
+func (heldBlob) Close() error { return nil }
+
 func (in *nodeInput) Size() int64  { return in.n.size }
-func (in *nodeInput) Stored() bool { return in.n.blob }
+func (in *nodeInput) Stored() bool { return in.n.blob || in.n.held != nil }
 
 func (in *nodeInput) Open() (io.ReadCloser, error) {
-	if in.n.blob {
-		return in.a.store.OpenBlob(in.n.hash)
+	if in.Stored() {
+		return in.a.openStored(in.n)
 	}
 	pr, pw := io.Pipe()
 	go func() {
@@ -352,8 +399,8 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 	if in.ra != nil {
 		return in.ra, nil
 	}
-	if in.n.blob {
-		b, err := in.a.store.OpenBlob(in.n.hash)
+	if in.Stored() {
+		b, err := in.a.openStored(in.n)
 		if err != nil {
 			return nil, err
 		}

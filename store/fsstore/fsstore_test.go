@@ -50,7 +50,12 @@ func TestBlobs(t *testing.T) {
 				t.Fatal(err)
 			}
 			dg := reassemble.NewDigester()
-			io.MultiWriter(tf, dg).Write(tt.data)
+			// In pieces, so a blob over LargeBlob moves from memory to a file partway.
+			for p := tt.data; len(p) > 0; p = p[min(len(p), 1000):] {
+				if _, err := io.MultiWriter(tf, dg).Write(p[:min(len(p), 1000)]); err != nil {
+					t.Fatal(err)
+				}
+			}
 			d := dg.Sum()
 			if err := s.AdoptBlob(tf, d); err != nil {
 				t.Fatal(err)

@@ -152,14 +152,14 @@ func hashOf(b []byte) (reassemble.Hash, error) {
 
 // index records d's MD5 and SHA-1, in the same batch as the object it indexes.
 func (s *Store) index(d reassemble.Digests) error {
-	if err := s.exec(`INSERT OR IGNORE INTO md5 VALUES (?, ?)`, d.MD5[:], d.SHA256[:]); err != nil {
+	if err := s.exec(`INSERT INTO md5 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.MD5[:], d.SHA256[:]); err != nil {
 		return err
 	}
-	return s.exec(`INSERT OR IGNORE INTO sha1 VALUES (?, ?)`, d.SHA1[:], d.SHA256[:])
+	return s.exec(`INSERT INTO sha1 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.SHA1[:], d.SHA256[:])
 }
 
 func (s *Store) AddPath(key string, h reassemble.Hash) error {
-	return s.exec(`INSERT OR IGNORE INTO paths (key, sha256) VALUES (?, ?)`, key, h[:])
+	return s.exec(`INSERT INTO paths (key, sha256) VALUES (?, ?) ON CONFLICT DO NOTHING`, key, h[:])
 }
 
 func (s *Store) Paths(key string) ([]reassemble.Hash, error) {

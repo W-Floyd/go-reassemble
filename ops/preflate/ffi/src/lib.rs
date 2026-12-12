@@ -46,7 +46,9 @@ pub unsafe extern "C" fn pf_analyze(
 ) -> i32 {
     guard(err, || {
         let data = unsafe { input(data, len) };
-        let config = PreflateConfig { plain_text_limit: plain_limit, ..PreflateConfig::default() };
+        // Ingest rebuilds every proposal and checks its SHA-256, so preflate's own
+        // recompress-and-compare would only run the same work twice.
+        let config = PreflateConfig { plain_text_limit: plain_limit, verify_compression: false, ..PreflateConfig::default() };
         let (r, text) = preflate_whole_deflate_stream(data, &config).map_err(|e| format!("{e:?}"))?;
         unsafe {
             *consumed = r.compressed_size;

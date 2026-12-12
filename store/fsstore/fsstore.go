@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -229,33 +230,93 @@ func (s *Store) AllRecipes(fn func(*reassemble.Recipe) error) error {
 	return nil
 }
 
-type tempFile struct{ *os.File }
+// tempFile holds its bytes in memory until they reach LargeBlob, the size at which a blob
+// becomes a file: most ingested objects are small, and a file each cost a create, writes,
+// reads and an unlink (a third of ingest's syscall time on three portable-ruby releases).
+type tempFile struct {
+	s    *Store
+	buf  []byte
+	f    *os.File
+	done bool
+}
 
-func (f tempFile) Discard() error {
-	f.Close()
-	if err := os.Remove(f.Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func (t *tempFile) Write(p []byte) (int, error) {
+	if t.done {
+		return 0, os.ErrClosed
+	}
+	if t.f == nil && len(t.buf)+len(p) < LargeBlob {
+		t.buf = append(t.buf, p...)
+		return len(p), nil
+	}
+	if t.f == nil {
+		f, err := os.CreateTemp(t.s.TempDir(), "temp-*")
+		if err != nil {
+			return 0, err
+		}
+		t.f = f
+		if _, err := f.Write(t.buf); err != nil {
+			return 0, err
+		}
+		t.buf = nil
+	}
+	return t.f.Write(p)
+}
+
+func (t *tempFile) ReadAt(p []byte, off int64) (int, error) {
+	if t.f != nil {
+		return t.f.ReadAt(p, off)
+	}
+	if t.done {
+		return 0, os.ErrClosed
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("fsstore: negative offset %d", off)
+	}
+	if off >= int64(len(t.buf)) {
+		return 0, io.EOF
+	}
+	n := copy(p, t.buf[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (t *tempFile) Discard() error {
+	t.done, t.buf = true, nil
+	if t.f == nil {
+		return nil
+	}
+	t.f.Close()
+	err := os.Remove(t.f.Name())
+	t.f = nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-func (s *Store) CreateTemp() (reassemble.TempFile, error) {
-	f, err := os.CreateTemp(s.TempDir(), "temp-*")
-	if err != nil {
-		return nil, err
-	}
-	return tempFile{f}, nil
-}
+func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{s: s}, nil }
 
 func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
-	f, ok := tf.(tempFile)
+	t, ok := tf.(*tempFile)
 	if !ok {
 		return fmt.Errorf("fsstore: %T is not this store's temporary file", tf)
 	}
-	defer f.Discard()
-	path := f.Name()
-	if err := f.Close(); err != nil {
-		return err
+	defer t.Discard()
+	size := int64(len(t.buf))
+	if t.f != nil {
+		if err := t.f.Sync(); err != nil {
+			return err
+		}
+		fi, err := t.f.Stat()
+		if err != nil {
+			return err
+		}
+		size = fi.Size()
+	}
+	if size != d.Size {
+		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.SHA256, size, d.Size)
 	}
 	if _, err := s.BlobSize(d.SHA256); err == nil {
 		return nil
@@ -263,8 +324,12 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := s.index(d); err != nil {
 		return err
 	}
-	if d.Size < LargeBlob {
-		return s.adoptSmall(path, d)
+	if t.f == nil {
+		return s.adoptSmall(t.buf, d)
+	}
+	path := t.f.Name()
+	if err := t.f.Close(); err != nil {
+		return err
 	}
 	dst := s.blobPath(d.SHA256)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -284,19 +349,15 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	return os.Rename(src, dst)
 }
 
-func (s *Store) adoptSmall(path string, d reassemble.Digests) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if int64(len(data)) != d.Size {
-		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.SHA256, len(data), d.Size)
+func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
+	if data == nil {
+		data = []byte{} // nil binds as NULL
 	}
 	z := false
 	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
 		data, z = c, true
 	}
-	return s.exec(`INSERT OR IGNORE INTO blobs VALUES (?, ?, ?, ?)`, d.SHA256[:], d.Size, z, data)
+	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.SHA256[:], d.Size, z, data)
 }
 
 // maybeCompress writes path's contents compressed to a new temporary file, and returns that
@@ -392,7 +453,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		return id, err
 	}
 	// The first one stored keeps its meta.
-	return id, s.exec(`INSERT OR IGNORE INTO recipes VALUES (?, ?, ?)`, r.Target.SHA256[:], id[:], zenc.EncodeAll(b, nil))
+	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.SHA256[:], id[:], zenc.EncodeAll(b, nil))
 }
 
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {

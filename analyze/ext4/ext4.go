@@ -136,7 +136,10 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 				return nil, fmt.Errorf("%s: blocks %d+%d lie outside the image", name, r.Physical, r.Count)
 			}
 		}
-		in, err := emit.Child(&fileReader{obj: obj, runs: frs, bs: bs, size: fsize}, reassemble.Hint{Path: name})
+		// Its own copy of the runs: the slack check below trims frs, and an object read in place
+		// is read again when the image's recipe is verified.
+		fa := &fileAt{obj: obj, runs: slices.Clone(frs), bs: bs, size: fsize}
+		in, err := emit.Child(io.NewSectionReader(fa, 0, fsize), reassemble.Hint{Path: name})
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
@@ -234,44 +237,57 @@ func isZero(b []byte) bool {
 	return true
 }
 
-// fileReader reads a file's bytes from the image through its block runs, holes as zeros.
-type fileReader struct {
+// fileAt reads a file's bytes from the image through its block runs, holes as zeros. Read at
+// offsets, ingest hashes the file in place and copies it only when it is new: across releases
+// of an image, most files already are stored.
+type fileAt struct {
 	obj  io.ReaderAt
-	runs []goext4.BlockRun
+	runs []goext4.BlockRun // ascending by Logical
 	bs   int64
 	size int64
-	pos  int64
 }
 
-func (f *fileReader) Read(p []byte) (int, error) {
-	if f.pos >= f.size {
+func (f *fileAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("ext4: negative offset")
+	}
+	if off >= f.size {
 		return 0, io.EOF
 	}
-	p = p[:min(int64(len(p)), f.size-f.pos)]
-	lb := f.pos / f.bs
-	for len(f.runs) > 0 && int64(f.runs[0].Logical+f.runs[0].Count) <= lb {
-		f.runs = f.runs[1:]
-	}
-	if len(f.runs) == 0 || int64(f.runs[0].Logical) > lb { // a hole, up to the next run
-		end := f.size
-		if len(f.runs) > 0 {
-			end = min(end, int64(f.runs[0].Logical)*f.bs)
+	want := min(int64(len(p)), f.size-off)
+	var n int64
+	for n < want {
+		pos := off + n
+		lb := pos / f.bs
+		i, _ := slices.BinarySearchFunc(f.runs, lb, func(r goext4.BlockRun, b int64) int {
+			return cmp.Compare(int64(r.Logical+r.Count)-1, b)
+		})
+		chunk := p[n:want]
+		if i == len(f.runs) || int64(f.runs[i].Logical) > lb { // a hole, up to the next run
+			end := f.size
+			if i < len(f.runs) {
+				end = min(end, int64(f.runs[i].Logical)*f.bs)
+			}
+			chunk = chunk[:min(int64(len(chunk)), end-pos)]
+			clear(chunk)
+			n += int64(len(chunk))
+			continue
 		}
-		p = p[:min(int64(len(p)), end-f.pos)]
-		clear(p)
-		f.pos += int64(len(p))
-		return len(p), nil
+		r := f.runs[i]
+		chunk = chunk[:min(int64(len(chunk)), min(f.size, int64(r.Logical+r.Count)*f.bs)-pos)]
+		k, err := f.obj.ReadAt(chunk, int64(r.Physical)*f.bs+pos-int64(r.Logical)*f.bs)
+		n += int64(k)
+		if k < len(chunk) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return int(n), err
+		}
 	}
-	r := f.runs[0]
-	end := min(f.size, int64(r.Logical+r.Count)*f.bs)
-	p = p[:min(int64(len(p)), end-f.pos)]
-	off := int64(r.Physical)*f.bs + f.pos - int64(r.Logical)*f.bs
-	n, err := f.obj.ReadAt(p, off)
-	f.pos += int64(n)
-	if err == io.EOF && n == len(p) {
-		err = nil
+	if want < int64(len(p)) {
+		return int(n), io.EOF
 	}
-	return n, err
+	return int(n), nil
 }
 
 // metaReader yields every non-zero block that no file claims, in image order, and records

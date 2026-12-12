@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -254,18 +255,24 @@ func (a *Archive) open(r io.Reader) (*source, Digests, error) {
 }
 
 // adopt stores src as the blob of d. Bytes read in place are copied, and checked: the
-// caller's file may have changed since it was hashed.
+// caller's file may have changed since it was hashed. SHA-256 alone shows that, so the copy
+// skips the slower MD5 and SHA-1 the first pass already took.
 func (a *Archive) adopt(src *source, d Digests) error {
 	if src.tmp != nil {
 		return a.store.AdoptBlob(src.tmp, d)
 	}
-	f, got, err := a.spool(io.NewSectionReader(src, 0, src.size))
+	f, err := a.store.CreateTemp()
 	if err != nil {
 		return err
 	}
-	if got != d {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.NewSectionReader(src, 0, src.size))
+	if err == nil && (n != d.Size || Hash(h.Sum(nil)) != d.SHA256) {
+		err = fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
+	}
+	if err != nil {
 		f.Discard()
-		return fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
+		return err
 	}
 	return a.store.AdoptBlob(f, d)
 }

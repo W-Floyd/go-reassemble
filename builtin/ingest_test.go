@@ -646,23 +646,35 @@ func TestRescan(t *testing.T) {
 // TestDeltas ingests two releases whose bin/tool differs, and checks when the second is
 // stored as a delta of the first.
 func TestDeltas(t *testing.T) {
-	v1 := corpus(1)[1].data // 70 KB of random bytes: compression alone saves nothing
-	edited := slices.Concat(v1[:30_000], []byte("a small edit"), v1[30_100:])
+	small := corpus(1)[1].data // 70 KB of random bytes: compression alone saves nothing
+	edited := slices.Concat(small[:30_000], []byte("a small edit"), small[30_100:])
 	unrelated := corpus(2)[1].data
+	// Large enough to be screened by chunks before any encode.
+	r := rand.New(rand.NewPCG(3, 4))
+	large, largeOther := make([]byte, 3<<20), make([]byte, 3<<20)
+	for i := range large {
+		large[i], largeOther[i] = byte(r.Uint32()), byte(r.Uint32())
+	}
+	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
+	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
 	release := func(version string, tool []byte) []byte {
 		return makeTar([]file{{"app/" + version + "/bin/tool", tool}, {"app/" + version + "/README", []byte("hello")}})
 	}
 	tests := []struct {
 		name     string
-		v2       []byte
+		v1, v2   []byte
 		atIngest bool // deltas at ingest (the new release becomes a delta), or by Pack (the old)
 		delta    int  // which release's tool must end up a delta, without a blob: 1, 2, or 0
 		together bool // both releases in one ingest, whose objects are not bases for each other
 	}{
-		{"edited, at ingest", edited, true, 2, false},
-		{"edited, by pack", edited, false, 1, false},
-		{"unrelated", unrelated, true, 0, false},
-		{"edited, in the same ingest", edited, true, 0, true},
+		{"edited, at ingest", small, edited, true, 2, false},
+		{"edited, by pack", small, edited, false, 1, false},
+		{"unrelated", small, unrelated, true, 0, false},
+		{"edited, in the same ingest", small, edited, true, 0, true},
+		{"large, edited", large, largeEdited, true, 2, false},
+		{"large, edited, by pack", large, largeEdited, false, 1, false},
+		{"large, a third shared", large, largeHalf, true, 0, false},
+		{"large, unrelated", large, largeOther, true, 0, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -670,9 +682,9 @@ func TestDeltas(t *testing.T) {
 			a := reassemble.New(st, Registry(), reassemble.WithDeltas(tt.atIngest), reassemble.WithLog(t.Logf))
 			ctx := context.Background()
 			var refs []reassemble.Digests
-			ingests := [][]byte{release("1.0", v1), release("1.1", tt.v2)}
+			ingests := [][]byte{release("1.0", tt.v1), release("1.1", tt.v2)}
 			if tt.together {
-				ingests = [][]byte{makeTar([]file{{"app/1.0/bin/tool", v1}, {"app/1.1/bin/tool", tt.v2}})}
+				ingests = [][]byte{makeTar([]file{{"app/1.0/bin/tool", tt.v1}, {"app/1.1/bin/tool", tt.v2}})}
 			}
 			for i, r := range ingests {
 				d, err := a.Ingest(ctx, bytes.NewReader(r), reassemble.Hint{Path: fmt.Sprintf("r%d.tar", i)})
@@ -688,7 +700,7 @@ func TestDeltas(t *testing.T) {
 				}
 				t.Logf("pack: %+v", rep)
 			}
-			for i, tool := range [][]byte{v1, tt.v2} {
+			for i, tool := range [][]byte{tt.v1, tt.v2} {
 				h := ref(tool).Ref.SHA256
 				rs, _ := st.Recipes(h)
 				_, blobErr := st.BlobSize(h)

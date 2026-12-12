@@ -9,6 +9,10 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"golang.org/x/sync/semaphore"
+
+	"github.com/W-Floyd/go-reassemble/internal/chunks"
 )
 
 const (
@@ -20,7 +24,23 @@ const (
 	deltaCandidates = 3
 	// deltaWorth is how small a delta must be against the target compressed on its own.
 	deltaWorth = 0.5
+	// screenMin is the size from which a target is screened by chunks before any encode;
+	// a smaller one is cheap to encode, and too few chunks to judge by.
+	screenMin = 1 << 20
+	// screenShared is how much of a target a base must share by chunks to be encoded
+	// against: under deltaWorth, since an edit costs the whole chunk it falls in.
+	screenShared = 0.3
 )
+
+// deltaMemory is about what a delta of a target against a base holds at its peak: both,
+// the next base being built, and the encoder's window over base and target.
+func deltaMemory(target, base int64) int64 { return 2*target + 3*base }
+
+// WithDeltaMemory bounds the memory delta search holds at once, across concurrent ingests
+// (default 4 GiB). A search needing more than the whole budget runs alone.
+func WithDeltaMemory(n int64) Option {
+	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, semaphore.NewWeighted(n) }
+}
 
 // WithDeltas turns delta search at ingest off or on (on by default, when the registry has
 // a Differ).
@@ -65,13 +85,41 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 	if _, ok := a.reg.Op(differ.Op()); !ok {
 		return false, fmt.Errorf("reassemble: differ op %s is not registered", differ.Op())
 	}
+	sizes := map[Hash]int64{}
+	var largest int64
+	for _, c := range candidates {
+		if c == d.SHA256 || a.deltaDepth(c) >= maxDeltaChain {
+			continue
+		}
+		if size, err := a.Size(c); err == nil && size <= maxDeltaInput {
+			sizes[c] = size
+			largest = max(largest, size)
+		}
+	}
+	if len(sizes) == 0 {
+		return false, nil
+	}
+	weight := min(deltaMemory(d.Size, largest), a.deltaBudget)
+	if err := a.deltaMem.Acquire(ctx, weight); err != nil {
+		return false, err
+	}
+	defer a.deltaMem.Release(weight)
+
 	target := make([]byte, d.Size)
 	if _, err := obj.ReadAt(target, 0); err != nil && err != io.EOF {
 		return false, err
 	}
+	// A large target is encoded against its most similar base only, and none if no base
+	// shares enough of it: encoding is what costs, and most same-path objects share little.
+	var chunked chunks.Target
+	if d.Size >= screenMin {
+		chunked = chunks.Split(target)
+	}
 	var best struct {
 		base   Hash
 		size   int64
+		shared int64
+		bytes  []byte
 		delta  []byte
 		params any
 	}
@@ -79,17 +127,21 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if c == d.SHA256 || a.deltaDepth(c) >= maxDeltaChain {
-			continue
-		}
-		size, err := a.Size(c)
-		if err != nil || size > maxDeltaInput {
+		size, ok := sizes[c]
+		if !ok {
 			continue
 		}
 		var base bytes.Buffer
 		base.Grow(int(size))
 		if err := a.Build(ctx, c, &base); err != nil {
 			a.logf("%s: delta base %s: %v", d.SHA256, c, err)
+			continue
+		}
+		if chunked != nil {
+			shared := chunked.Shared(base.Bytes())
+			if float64(shared) >= screenShared*float64(d.Size) && shared > best.shared {
+				best.base, best.size, best.shared, best.bytes = c, size, shared, base.Bytes()
+			}
 			continue
 		}
 		delta, params, err := differ.Diff(base.Bytes(), target)
@@ -99,6 +151,15 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 		}
 		if best.delta == nil || len(delta) < len(best.delta) {
 			best.base, best.size, best.delta, best.params = c, size, delta, params
+		}
+	}
+	if best.bytes != nil {
+		delta, params, err := differ.Diff(best.bytes, target)
+		best.bytes = nil
+		if err != nil {
+			a.logf("%s: delta against %s: %v", d.SHA256, best.base, err)
+		} else {
+			best.delta, best.params = delta, params
 		}
 	}
 	if best.delta == nil {

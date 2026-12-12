@@ -6,6 +6,7 @@ require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365
 	github.com/klauspost/compress v1.20.5
 	go.etcd.io/bbolt v1.5.1
+	golang.org/x/sync v0.24.0
 	modernc.org/sqlite v1.64.0
 )
 

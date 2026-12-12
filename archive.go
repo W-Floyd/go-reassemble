@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
@@ -35,6 +37,9 @@ type Archive struct {
 	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
 	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.
 	slots chan struct{}
+	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
+	deltaMem    *semaphore.Weighted
+	deltaBudget int64
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
 	notes atomic.Int64
 }
@@ -88,6 +93,7 @@ func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
+	WithDeltaMemory(4 << 30)(a)
 	for _, o := range opts {
 		o(a)
 	}

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds ffi/target/<goos>_<goarch>/libpreflate_ffi.a, the archive cgo.go links, for GOOS and
-# GOARCH (default: this machine's). Run by go generate.
+# GOARCH (default: this machine's). On Linux, LIBC=musl builds it for a static binary.
+# Run by go generate.
 set -eu
 cd "$(dirname "$0")/ffi"
 goos=${GOOS:-$(go env GOOS)}
@@ -8,8 +9,8 @@ goarch=${GOARCH:-$(go env GOARCH)}
 case $goos/$goarch in
 darwin/arm64) triple=aarch64-apple-darwin ;;
 darwin/amd64) triple=x86_64-apple-darwin ;;
-linux/arm64) triple=aarch64-unknown-linux-gnu ;;
-linux/amd64) triple=x86_64-unknown-linux-gnu ;;
+linux/arm64) triple=aarch64-unknown-linux-${LIBC:-gnu} ;;
+linux/amd64) triple=x86_64-unknown-linux-${LIBC:-gnu} ;;
 *) echo "build.sh: no Rust target for $goos/$goarch" >&2; exit 1 ;;
 esac
 # A static library is an archive, not a link: building one for another platform needs only
@@ -23,8 +24,11 @@ mkdir -p "$out"
 # it with OBJCOPY: llvm-objcopy reads every format (Homebrew's llvm on macOS, where Xcode's
 # bitcode_strip cannot rewrite archives); GNU objcopy for the target works on Linux.
 if [ -z "${OBJCOPY:-}" ]; then
+	cross=$(echo "$triple" | sed 's/-unknown-linux-.*/-linux-gnu/')-objcopy
 	if command -v brew >/dev/null; then
 		OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy
+	elif command -v "$cross" >/dev/null; then
+		OBJCOPY=$cross # Debian's binutils-<arch>-linux-gnu
 	else
 		OBJCOPY=objcopy
 	fi

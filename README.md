@@ -43,20 +43,21 @@ go generate ./ops/preflate
 go build ./cmd/reassemble
 ```
 
-`ops/preflate/build.sh` builds the library for `GOOS`/`GOARCH` (darwin or linux, amd64 or
-arm64). On an arm64 Mac, an Intel Mac binary needs only the target library:
+`scripts/dist.sh` cross-builds release binaries, `dist/reassemble-<os>-<arch>`, from any
+machine with rustup, Homebrew's `llvm` on macOS, and [zig](https://ziglang.org) for
+Linux targets. Linux binaries are static (musl), so they run on any distribution; macOS
+targets need a Mac:
 
 ```
-GOARCH=amd64 ./ops/preflate/build.sh
-CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build ./cmd/reassemble
+scripts/dist.sh linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 ```
 
-For Linux, the Dockerfile cross-compiles from either architecture, without emulating the
-compilers:
+The Dockerfile runs the same script with everything installed, and runs the Linux tests
+as the target, emulated where it is not the host's:
 
 ```
 docker buildx build --platform linux/amd64 --target export -o dist .   # dist/reassemble
-docker buildx build --platform linux/amd64 --target test .            # go test ./..., emulated
+docker buildx build --platform linux/amd64 --target test .
 ```
 
 ## Use

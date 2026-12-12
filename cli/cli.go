@@ -42,6 +42,10 @@ ingest and rescan: hex files, an IV's name having the word "iv" (iv.dat, v2_iv.t
 Files named with the word "password", "passwd" or "wordlist" list zip passwords, one a
 line. A key or password that opens an object is kept in its recipe.
 
+-search looks through a bounded space of passwords for a zip member once the lists and
+dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-maxlen
+(4). Off by default; a deflated member is held to a short length and 1 MiB.
+
   init                          create a store
   ingest [-ref NAME] [-keep-blobs] [-no-deltas] [-v] FILE...
                                 store and decompose files; prints each one's SHA-256
@@ -86,32 +90,44 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	g.SetOutput(io.Discard)
 	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
 	secretsDir := g.String("secrets", os.Getenv("REASSEMBLE_SECRETS"), "")
+	search := g.Bool("search", false, "")
+	searchMaxLen := g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "")
+	searchNumericMaxLen := g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "")
 	if err := g.Parse(args); err != nil {
 		return usageError{err.Error()}
 	}
+	var passwords []string
 	if *secretsDir != "" {
 		secrets, err := aes.LoadSecrets(*secretsDir)
 		if err != nil {
 			return fmt.Errorf("secrets: %w", err)
 		}
-		passwords, err := zipcrypto.LoadPasswords(*secretsDir)
-		if err != nil {
+		if passwords, err = zipcrypto.LoadPasswords(*secretsDir); err != nil {
 			return fmt.Errorf("secrets: %w", err)
 		}
 		if len(secrets) == 0 && len(passwords) == 0 {
 			return fmt.Errorf("secrets: no keys or password lists in %s", *secretsDir)
 		}
-		reg = reg.Clone()
 		if len(secrets) > 0 {
+			reg = reg.Clone()
 			if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
 				return err
 			}
 		}
-		if len(passwords) > 0 {
-			if err := reg.ReplaceAnalyzer(zipcrypto.New(reg, passwords)); err != nil {
-				if err := reg.RegisterAnalyzer(zipcrypto.New(reg, passwords), aesPriority); err != nil {
-					return err
-				}
+	}
+	if len(passwords) > 0 || *search {
+		var sr *zipcrypto.Search
+		if *search {
+			b := *zipcrypto.DefaultSearch
+			b.MaxLen, b.NumericMaxLen = *searchMaxLen, *searchNumericMaxLen
+			sr = &b
+		}
+		reg = reg.Clone()
+		za := zipcrypto.New(reg, passwords)
+		za.Search = sr
+		if err := reg.ReplaceAnalyzer(za); err != nil {
+			if err := reg.RegisterAnalyzer(za, aesPriority); err != nil {
+				return err
 			}
 		}
 	}

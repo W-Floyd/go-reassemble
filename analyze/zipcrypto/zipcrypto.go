@@ -1,13 +1,17 @@
-// Package zipcrypto opens zip members encrypted with the traditional PKWARE cipher (the
-// zip analyzer's "zipcrypto-…" kinds), as a zipcrypto@1 of their data as stored.
+// Package zipcrypto lets the archive store a password-protected zip member in decomposed
+// form and rebuild it byte-for-byte, when the member's own password is available. These
+// members use zip's traditional PKWARE scheme (the zip analyzer's "zipcrypto-…" kinds);
+// the recipe is a zipcrypto@1 over the member's data as stored.
 //
-// Passwords come from a secrets directory's password lists, then from a vendor's scheme: a
-// package's locked.zip is locked with its build date as yymmdd, so every date from
-// 2000 to 2099 is tried. The header's check byte rules out all but 1 in 256 of those, and
-// the rest must decompress to the member's size and CRC-32.
+// A archive package supplies its own password: a maintainer's secrets directory may list
+// known ones, and vendor packages derive theirs from the build date, so an locked.zip is
+// paired with its yymmdd. The analyzer pairs a member with the right password by trying the
+// listed ones, then the dates; the header's check byte sets aside all but about 1 in 256,
+// and the remainder must decompress to the member's recorded size and CRC-32.
 //
-// Rebuilding cannot tell a right password from a wrong one: decrypting with any password
-// and encrypting again gives back the same bytes. The CRC is the proof.
+// The password is kept in the recipe, so a later rebuild needs no secrets directory. A
+// rebuild on its own cannot confirm a password, since re-encrypting any decryption returns
+// the same bytes; the recorded CRC-32 is what confirms the match.
 package zipcrypto
 
 import (
@@ -39,6 +43,9 @@ var ID = reassemble.OpID{Name: "zipcrypto", Version: 1}
 type Analyzer struct {
 	// Passwords are tried before the dates.
 	Passwords []string
+	// Search, when set, looks through a bounded space of passwords once the lists and dates
+	// fail, for a package whose password is not on hand but is short enough to recover. Off by default.
+	Search *Search
 	// Known reports whether bytes are a format some analyzer reads: for a stored member, a
 	// date must give one before the whole member is decrypted to check its CRC.
 	Known func(head []byte, size int64) bool
@@ -68,13 +75,15 @@ func New(reg *reassemble.Registry, passwords []string) Analyzer {
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
-// Fingerprint changes with the passwords, and with the analyzers that prove a stored
-// member's date.
+// Fingerprint changes with the passwords, the reach of the search, and the analyzers that
+// confirm a stored member's date: any of them can open a member that stayed opaque before,
+// so a change re-tries it on rescan.
 func (a Analyzer) Fingerprint() string {
 	h := sha256.New()
 	for _, p := range a.Passwords {
 		fmt.Fprintf(h, "%q\n", p)
 	}
+	fmt.Fprintf(h, "search %+v\n", a.Search)
 	if a.KnownBy != nil {
 		ids := a.KnownBy()
 		slices.Sort(ids)
@@ -108,7 +117,32 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 	data := func(k zipcrypto.Keys) io.Reader {
 		return &decrypter{bufio.NewReaderSize(io.NewSectionReader(obj, zipcrypto.HeaderLen, obj.Size()-zipcrypto.HeaderLen), 64<<10), k}
 	}
-	for i, pw := range slices.Concat(a.Passwords, dates) {
+	accept := func(pw string) (*reassemble.Proposal, error) {
+		k := zipcrypto.NewKeys([]byte(pw))
+		hdr := slices.Clone(enc)
+		k.Decrypt(hdr)
+		in, err := emit.Child(data(k), reassemble.Hint{Path: hint.Path, Kind: zipana.MethodKind(e.Method)})
+		if err != nil {
+			return nil, err
+		}
+		return &reassemble.Proposal{
+			Op:     zipcrypto.ID,
+			Params: zipcrypto.Params{Password: pw, Header: hex.EncodeToString(hdr)},
+			Inputs: []reassemble.InputSpec{in},
+		}, nil
+	}
+
+	// The listed passwords and the dates, then (with the search on) the cheap digit-sequence
+	// and name candidates, each confirmed by the member's CRC. gated is where the inferred
+	// candidates begin: a stored one must first decrypt to a format an analyzer recognizes
+	// before its whole plaintext is read to check the CRC.
+	candidates := slices.Concat(a.Passwords, dates)
+	gated := len(a.Passwords)
+	if a.Search != nil {
+		candidates = append(candidates, numericSequences(a.Search.NumericMaxLen)...)
+		candidates = append(candidates, nameCandidates(hint.Path)...)
+	}
+	for i, pw := range candidates {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -120,27 +154,56 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		if !slices.Contains(checks, hdr[zipcrypto.HeaderLen-1]) {
 			continue
 		}
-		if e.Method == 0 && i >= len(a.Passwords) && !a.knownHead(data(k), e.Size) {
+		if e.Method == 0 && i >= gated && !a.knownHead(data(k), e.Size) {
 			continue
 		}
 		ok, err := opens(data(k), e)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			continue
+		if ok {
+			return accept(pw)
 		}
-		in, err := emit.Child(data(k), reassemble.Hint{Path: hint.Path, Kind: zipana.MethodKind(e.Method)})
-		if err != nil {
+	}
+
+	if a.Search != nil && (a.Search.MaxSize == 0 || obj.Size() <= a.Search.MaxSize) {
+		body := make([]byte, obj.Size())
+		if _, err := obj.ReadAt(body, 0); err != nil && err != io.EOF {
 			return nil, err
 		}
-		return &reassemble.Proposal{
-			Op:     zipcrypto.ID,
-			Params: zipcrypto.Params{Password: pw, Header: hex.EncodeToString(hdr)},
-			Inputs: []reassemble.InputSpec{in},
-		}, nil
+		verify := func(pw string) bool { return tryBytes(body, e, checks, pw) }
+		general, numeric := a.Search.lens(e.Method)
+		for _, s := range []struct {
+			charset string
+			maxLen  int
+		}{{numericCharset, numeric}, {a.Search.Charset, general}} {
+			if pw, ok := search(ctx, s.charset, s.maxLen, verify); ok {
+				return accept(pw)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return nil, errors.New("no password opens it")
+}
+
+// tryBytes reports whether pw opens the member whose encrypted bytes (header included) are
+// enc: a header-check survivor whose decrypted plaintext has e's size and CRC-32. It copies
+// what it needs, so it is safe to call concurrently.
+func tryBytes(enc []byte, e zipana.Encrypted, checks []byte, pw string) bool {
+	k := zipcrypto.NewKeys([]byte(pw))
+	hdr := make([]byte, zipcrypto.HeaderLen)
+	copy(hdr, enc)
+	k.Decrypt(hdr)
+	if hdr[zipcrypto.HeaderLen-1] != checks[0] && hdr[zipcrypto.HeaderLen-1] != checks[1] {
+		return false
+	}
+	body := make([]byte, len(enc)-zipcrypto.HeaderLen)
+	copy(body, enc[zipcrypto.HeaderLen:])
+	k.Decrypt(body)
+	ok, _ := opens(bytes.NewReader(body), e)
+	return ok
 }
 
 const headSize = 64 << 10
@@ -151,9 +214,9 @@ func (a Analyzer) knownHead(r io.Reader, size uint64) bool {
 	return a.Known != nil && a.Known(head[:n], int64(size))
 }
 
-// opens reports whether r decompresses to e's size and CRC-32. A wrong password's stream
-// is garbage that inflate mostly rejects or ends early; one that runs on past the size is
-// stopped there.
+// opens reports whether r decompresses to e's size and CRC-32. A stream from the wrong
+// password rarely inflates at all, and rarely to the recorded length; one that keeps going
+// past the size is stopped there.
 func opens(r io.Reader, e zipana.Encrypted) (bool, error) {
 	if e.Method == 8 {
 		fr := flate.NewReader(r)

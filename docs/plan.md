@@ -232,10 +232,20 @@ date, which go-unbrick reads from the package's name, `fwinfo.ini` or entry date
 them all needs none of that context). The header's check byte (the CRC's high byte, or
 the DOS time's with a data descriptor; vendors use either, so both are accepted) rules
 out all but about 1 in 128 candidates; the rest must inflate to the member's size and
-CRC-32, which a wrong password's garbage fails early. A stored member's date candidate
+CRC-32, which a stream from the wrong password rarely satisfies and usually fails early. A stored member's date candidate
 must first decrypt to a format another analyzer sniffs, so that 280-odd survivors are not
 each decrypted in full. As with AES, verification cannot check the password; the CRC is
 the proof.
+
+An opt-in `-search` password search (off by default, since a package's password is not
+always short) follows, once the lists and the dates fail. First the cheap candidates the
+CRC confirms in the same serial pass -- runs of digits (`0123456789`) and truncations of
+the member's name, both patterns real packages have used. Then, over an in-memory copy of
+the member (so the search runs across the CPUs without several readers racing on one), a
+digits-only pass to `-search-numeric-maxlen` (10) and an alphanumeric one to `-search-maxlen`
+(4). A deflated member, whose only check is a full inflate, is held to length 2 and to
+1 MiB, following go-unbrick's bounds. The search's reach is part of the analyzer's
+fingerprint, so widening it re-tries members left opaque on rescan.
 
 ## Store layout (filesystem)
 

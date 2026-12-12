@@ -27,7 +27,7 @@ putting the container back together lets that content be shared. The design is i
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `zstd-patch@1`, against the same path in other releases | working; content-similarity search planned |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `-secrets` directory | working (CBC, ECB, IV in front) |
-| zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `-secrets` password list or a vendor's date scheme | working (stored, deflated); WinZip AES not yet |
+| zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `-secrets` password list, a vendor's date scheme, or an opt-in `-search` | working (stored, deflated); WinZip AES not yet |
 
 A deflate stream is decomposed into its content and preflate's corrections when those are
 under a quarter of the stream; otherwise it is kept as it is. Blobs are compressed at rest

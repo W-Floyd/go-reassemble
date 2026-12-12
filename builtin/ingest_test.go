@@ -21,6 +21,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
+	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -629,6 +630,53 @@ func TestDecrypt(t *testing.T) {
 			// files must be gone when Build returns, not when its goroutine gets to it.
 			if left, _ := filepath.Glob(filepath.Join(st.TempDir(), "*")); len(left) != 0 {
 				t.Errorf("building left temporary files: %v", left)
+			}
+		})
+	}
+}
+
+// TestSearchPassword opens a zip member whose password the bounded search recovers, and
+// confirms the bounds (length, deflate cap, member size) that keep it off.
+func TestSearchPassword(t *testing.T) {
+	inner := makeTar([]file{{"secret.bin", rnd(77, 4096)}})
+	want := ref(inner).Ref.SHA256
+	full := &zipcryptoana.Search{NumericMaxLen: 4, Charset: zipcryptoana.DefaultCharset, MaxLen: 3, MaxDeflateLen: 2, MaxSize: 1 << 20}
+	tests := []struct {
+		name     string
+		password string
+		method   uint16
+		search   *zipcryptoana.Search
+		open     bool
+	}{
+		{"digit sequence, deflate", "0123", zip.Deflate, full, true}, // cheap pre-pass
+		{"short alnum, stored", "x7q", zip.Store, full, true},        // charset search, len 3
+		{"numeric past the sequences, deflate within cap", "41", zip.Deflate, full, true},
+		{"too long for the charset search", "x7qd", zip.Store, full, false},
+		{"alnum past the deflate cap", "x7q", zip.Deflate, full, false},
+		{"search hit over the size cap", "x7q", zip.Store, &zipcryptoana.Search{Charset: zipcryptoana.DefaultCharset, MaxLen: 3, MaxSize: 16}, false},
+		{"search off", "0123", zip.Store, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := makeCryptZip([]file{{"payload.tar", inner}}, tt.password, tt.method)
+			reg := Registry().Clone()
+			za := zipcryptoana.New(reg, nil)
+			za.Search = tt.search
+			if err := reg.ReplaceAnalyzer(za); err != nil {
+				t.Fatal(err)
+			}
+			a := reassemble.New(memstore.New(), reg, reassemble.WithLog(t.Logf))
+			ctx := context.Background()
+			d, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := a.Exists(want); ok != tt.open {
+				t.Errorf("member opened = %v, want %v", ok, tt.open)
+			}
+			var got bytes.Buffer
+			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+				t.Fatalf("rebuild differs (%v)", err)
 			}
 		})
 	}

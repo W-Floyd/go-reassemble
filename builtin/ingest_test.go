@@ -657,6 +657,11 @@ func TestDeltas(t *testing.T) {
 	}
 	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
 	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
+	// An edit every few KiB spoils most chunks, yet leaves a delta a fraction of the file.
+	largeScattered := slices.Clone(large)
+	for i := 0; i < len(largeScattered); i += 6 << 10 {
+		largeScattered[i] ^= 0xff
+	}
 	release := func(version string, tool []byte) []byte {
 		return makeTar([]file{{"app/" + version + "/bin/tool", tool}, {"app/" + version + "/README", []byte("hello")}})
 	}
@@ -674,6 +679,7 @@ func TestDeltas(t *testing.T) {
 		{"large, edited", large, largeEdited, true, 2, false},
 		{"large, edited, by pack", large, largeEdited, false, 1, false},
 		{"large, a third shared", large, largeHalf, true, 0, false},
+		{"large, scattered edits", large, largeScattered, true, 2, false},
 		{"large, unrelated", large, largeOther, true, 0, false},
 	}
 	for _, tt := range tests {

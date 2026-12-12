@@ -28,8 +28,10 @@ const (
 	// a smaller one is cheap to encode, and too few chunks to judge by.
 	screenMin = 1 << 20
 	// screenShared is how much of a target a base must share by chunks to be encoded
-	// against: under deltaWorth, since an edit costs the whole chunk it falls in.
-	screenShared = 0.3
+	// against. Near zero: scattered edits spoil most chunks of a file that still deltas
+	// well (a 16 MB map file shared under 30% and made a delta an eighth its size); what
+	// shares nothing (other maps, ciphertext) is skipped.
+	screenShared = 0.02
 )
 
 // deltaMemory is about what a delta of a target against a base holds at its peak: both,
@@ -115,6 +117,7 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 	if d.Size >= screenMin {
 		chunked = chunks.Split(target)
 	}
+	var mostShared int64 // by any base, to log what screening turned away
 	var best struct {
 		base   Hash
 		size   int64
@@ -139,6 +142,7 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 		}
 		if chunked != nil {
 			shared := chunked.Shared(base.Bytes())
+			mostShared = max(mostShared, shared)
 			if float64(shared) >= screenShared*float64(d.Size) && shared > best.shared {
 				best.base, best.size, best.shared, best.bytes = c, size, shared, base.Bytes()
 			}
@@ -152,6 +156,9 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 		if best.delta == nil || len(delta) < len(best.delta) {
 			best.base, best.size, best.delta, best.params = c, size, delta, params
 		}
+	}
+	if chunked != nil && best.bytes == nil {
+		a.logf("%s %s: no delta: bases share at most %.1f%% of it", d.SHA256, obj.Hint().Path, 100*float64(mostShared)/float64(d.Size))
 	}
 	if best.bytes != nil {
 		delta, params, err := differ.Diff(best.bytes, target)

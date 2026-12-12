@@ -162,7 +162,10 @@ func (a *Archive) record(s *session, hint Hint, h Hash) error {
 
 // ingest returns r's bytes, for the caller to discard, unless they became a blob.
 func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
-	src, d, err := a.open(r)
+	// The caller's own object gets every digest in this one pass: Ingest returns them. Below
+	// it, SHA-256 alone says whether an object is stored, as most of what ingest meets is.
+	full := depth == 0
+	src, d, err := a.open(r, full)
 	if err != nil {
 		return Digests{}, nil, err
 	}
@@ -172,10 +175,6 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		}
 	}()
 	ok, err := a.Exists(d.SHA256)
-	if err == nil && (!ok || depth == 0) {
-		// Only now, for a new object (or the caller's own), are SHA-1 and MD5 worth taking.
-		d, err = a.digests(src, d)
-	}
 	if err != nil || ok {
 		if err == nil {
 			err = a.record(s, hint, d.SHA256)
@@ -183,7 +182,8 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		return d, src, err
 	}
 	adopt := func() (Digests, *source, error) {
-		if err := a.adopt(src, d); err != nil {
+		d, err := a.adopt(src, d, full)
+		if err != nil {
 			return d, nil, err
 		}
 		return d, nil, a.record(s, hint, d.SHA256)
@@ -193,7 +193,7 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		return adopt()
 	}
 
-	obj := &fileObject{src, d, hint}
+	obj := &fileObject{a: a, src: src, d: d, full: full, hint: hint}
 	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{d.SHA256, anc})
 	if err != nil {
 		return Digests{}, nil, err
@@ -218,6 +218,8 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		s.opaque = append(s.opaque, opaqueObject{d.SHA256, hint})
 		s.mu.Unlock()
 	}
+	// A recipe took every digest if one verified; a leaf takes them as it is copied.
+	d, full = obj.d, obj.full
 	if !ok || a.keepBlobs {
 		return adopt()
 	}
@@ -229,7 +231,7 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 // decomposes it, the rest are recorded too.
 // anc are obj and the objects above it.
 func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session, anc *ancestors) (bool, error) {
-	d, hint := obj.Digests(), obj.Hint()
+	d, hint := named(obj), obj.Hint()
 	tried, err := a.store.Tried(d.SHA256, hint.Kind)
 	if err != nil {
 		return false, err
@@ -298,9 +300,13 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	if inputs == nil {
 		inputs = []InputSpec{}
 	}
+	full, err := fullDigests(obj)
+	if err != nil {
+		return nil, err
+	}
 	rec := &Recipe{
 		Schema: SchemaVersion,
-		Target: TargetOf(obj.Digests()),
+		Target: TargetOf(full),
 		Op:     p.Op.String(),
 		Params: params,
 		Inputs: inputs,
@@ -310,7 +316,7 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	if err != nil {
 		return nil, err
 	}
-	if want := obj.Digests(); got.SHA256 != want.SHA256 || got.Size != want.Size {
+	if got.SHA256 != full.SHA256 || got.Size != full.Size {
 		return nil, fmt.Errorf("built %s (%d bytes), not the original", got.SHA256, got.Size)
 	}
 	return rec, nil
@@ -332,9 +338,9 @@ func (s *source) Discard() {
 	}
 }
 
-// open makes r a source and names it: its digests hold SHA-256 and size only, since most of
-// what ingest meets is already stored and SHA-256 alone says so; digests adds the rest.
-func (a *Archive) open(r io.Reader) (*source, Digests, error) {
+// open makes r a source and names it: its digests hold SHA-256 and size only unless full,
+// since most of what ingest meets is already stored and SHA-256 alone says so.
+func (a *Archive) open(r io.Reader, full bool) (*source, Digests, error) {
 	if ra, ok := r.(interface {
 		io.ReaderAt
 		io.Seeker
@@ -346,50 +352,70 @@ func (a *Archive) open(r io.Reader) (*source, Digests, error) {
 			end, err = ra.Seek(0, io.SeekEnd)
 		}
 		if err == nil {
-			dg := newSHA256Digester()
+			dg := digester(full)
 			if _, err := io.Copy(dg, io.NewSectionReader(ra, start, end-start)); err != nil {
 				return nil, Digests{}, err
 			}
 			return &source{ReaderAt: io.NewSectionReader(ra, start, end-start), size: end - start}, dg.Sum(), nil
 		}
 	}
-	f, d, err := a.spool(r)
+	f, d, err := a.spool(r, full)
 	if err != nil {
 		return nil, Digests{}, err
 	}
 	return &source{ReaderAt: f, size: d.Size, tmp: f}, d, nil
 }
 
-// adopt stores src as the blob of d. Bytes read in place are copied, and checked: the
-// caller's file may have changed since it was hashed. SHA-256 alone shows that, so the copy
-// skips the slower MD5 and SHA-1 the first pass already took.
-func (a *Archive) adopt(src *source, d Digests) error {
+func digester(full bool) digestWriter {
+	if full {
+		return NewDigester()
+	}
+	return newSHA256Digester()
+}
+
+// adopt stores src as the blob of d, returning every digest: those d lacks, unless full,
+// are taken now. Bytes read in place are copied, and checked: the caller's file may have
+// changed since it was hashed. The copy is the read that takes the missing digests, so a
+// leaf nothing decomposes is read twice in all (named, then copied); a spooled one is read
+// again from scratch space, not from its source.
+func (a *Archive) adopt(src *source, d Digests, full bool) (Digests, error) {
 	if src.tmp != nil {
-		return a.store.AdoptBlob(src.tmp, d)
+		if !full {
+			var err error
+			if d, err = a.digests(src, d); err != nil {
+				return d, err
+			}
+		}
+		return d, a.store.AdoptBlob(src.tmp, d)
 	}
 	f, err := a.store.CreateTemp()
 	if err != nil {
-		return err
+		return d, err
 	}
-	dg := newSHA256Digester()
+	dg := digester(!full)
 	_, err = io.Copy(io.MultiWriter(f, dg), io.NewSectionReader(src, 0, src.size))
-	if got := dg.Sum(); err == nil && (got.Size != d.Size || got.SHA256 != d.SHA256) {
+	got := dg.Sum()
+	if err == nil && (got.Size != d.Size || got.SHA256 != d.SHA256) {
 		err = fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
 	}
 	if err != nil {
 		f.Discard()
-		return err
+		return d, err
 	}
-	return a.store.AdoptBlob(f, d)
+	if !full {
+		d = got
+	}
+	return d, a.store.AdoptBlob(f, d)
 }
 
-// spool copies r to the store's scratch space, taking its SHA-256 on the way.
-func (a *Archive) spool(r io.Reader) (TempFile, Digests, error) {
+// spool copies r to the store's scratch space, taking its SHA-256 (every digest if full) on
+// the way.
+func (a *Archive) spool(r io.Reader, full bool) (TempFile, Digests, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
 		return nil, Digests{}, err
 	}
-	dg := newSHA256Digester()
+	dg := digester(full)
 	if _, err := io.Copy(io.MultiWriter(f, dg), r); err != nil {
 		f.Discard()
 		return nil, Digests{}, err
@@ -410,16 +436,59 @@ func (a *Archive) digests(src *source, d Digests) (Digests, error) {
 	return full, nil
 }
 
+// fileObject is an object being ingested. Its SHA-1 and MD5 are taken the first time a
+// recipe needs them (fullDigests): a leaf that nothing decomposes takes them as it is
+// copied into the store instead, saving a read of it.
 type fileObject struct {
-	f    io.ReaderAt
-	d    Digests
+	a    *Archive
+	src  *source
+	d    Digests // SHA-256 and size only, until full
+	full bool
 	hint Hint
+
+	once sync.Once
+	err  error
 }
 
-func (o *fileObject) ReadAt(p []byte, off int64) (int, error) { return o.f.ReadAt(p, off) }
+func (o *fileObject) ReadAt(p []byte, off int64) (int, error) { return o.src.ReadAt(p, off) }
 func (o *fileObject) Size() int64                             { return o.d.Size }
-func (o *fileObject) Digests() Digests                        { return o.d }
 func (o *fileObject) Hint() Hint                              { return o.hint }
+
+// Digests is every digest, taken if need be; see fullDigests for the error.
+func (o *fileObject) Digests() Digests {
+	o.complete()
+	return o.d
+}
+
+func (o *fileObject) complete() error {
+	o.once.Do(func() {
+		if !o.full {
+			var d Digests
+			if d, o.err = o.a.digests(o.src, o.d); o.err == nil {
+				o.d, o.full = d, true
+			}
+		}
+	})
+	return o.err
+}
+
+// fullDigests is obj's every digest, for a recipe's target.
+func fullDigests(obj Object) (Digests, error) {
+	if o, ok := obj.(*fileObject); ok {
+		err := o.complete()
+		return o.d, err
+	}
+	return obj.Digests(), nil
+}
+
+// named is obj's SHA-256 and size, which is all that finding it needs: taking the rest of a
+// fileObject's digests is a read of it.
+func named(obj Object) Digests {
+	if o, ok := obj.(*fileObject); ok {
+		return o.d
+	}
+	return obj.Digests()
+}
 
 type emitter struct {
 	a     *Archive
@@ -492,7 +561,7 @@ func (e *emitter) release() {
 }
 
 func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
-	src, d, err := e.a.open(r)
+	src, d, err := e.a.open(r, false)
 	if err != nil {
 		return InputSpec{}, err
 	}
@@ -500,10 +569,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if ok, err := e.a.Exists(d.SHA256); err != nil || ok {
 		return RefTo(d.SHA256, d.Size), err
 	}
-	if d, err = e.a.digests(src, d); err != nil {
-		return InputSpec{}, err
-	}
-	if err := e.a.adopt(src, d); err != nil {
+	if d, err = e.a.adopt(src, d, false); err != nil {
 		return InputSpec{}, err
 	}
 	return RefTo(d.SHA256, d.Size), e.a.store.AddTried(d.SHA256, "", []string{rawKey})

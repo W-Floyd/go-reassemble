@@ -5,15 +5,18 @@
   share it too; give each its own batch.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.
   Measure on real hardware, and sync them concurrently if it pays.
-- Ingest reads a new top-level file twice: SHA-256 to see whether it is stored, then all
-  three digests. Take all three during the first pass at depth 0 (~0.5 s of a 500 MB image).
 - `-j`'s memory bound is per object, not total: each concurrent deflate stream may hold up to
   `preflate.PlainLimit` in memory. Weigh slots by size, or stream preflate (below).
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
-- `tar` analyzer reads through entry data to skip it (archive/tar cannot seek through the
-  counting reader). Wrap a seeker that also counts.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.
+- Ingest still reads a container's bytes about three times: once to name it, once per
+  member to name each, and once more to verify its splice by rebuilding it (from the source,
+  for members already stored). A stream format (tar, cpio, zip's local headers) could name
+  the members in the container's own pass, and a splice whose inputs are slices of the
+  container laid out at the offsets they were named from is proven by that bookkeeping,
+  without a rebuild. Measured: an already-stored container 1.0x, a new one 3.15x, a release
+  with one member changed 4.5x its size read (scratch/readamp).
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's
   metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
 - `preflate@1` and the deflate analyzer hold a whole stream and its content in memory (up to

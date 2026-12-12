@@ -58,7 +58,7 @@ func PathKey(path string) string {
 // path key, if one makes a delta small enough to be worth it. It reports whether it did.
 func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (bool, error) {
 	differ := a.reg.Differ()
-	d := obj.Digests()
+	d := named(obj) // every digest only once a delta is worth storing: most objects have none
 	if differ == nil || d.Size == 0 || d.Size > maxDeltaInput || len(candidates) == 0 {
 		return false, nil
 	}
@@ -112,6 +112,9 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 	}
 	if float64(len(best.delta)) > deltaWorth*float64(len(alone)) {
 		return false, nil
+	}
+	if d, err = fullDigests(obj); err != nil {
+		return false, err
 	}
 	em := &emitter{a: a, ctx: ctx}
 	deltaRef, err := em.Raw(bytes.NewReader(best.delta))

@@ -48,15 +48,25 @@ func checksumOK(h []byte) bool {
 }
 
 // counter tracks how far archive/tar has read, which after Next is where the entry's
-// data starts: archive/tar reads whole blocks and never ahead.
+// data starts: archive/tar reads whole blocks and never ahead. It seeks, so archive/tar
+// skips each entry's data instead of reading it through: the members are read in place
+// anyway.
 type counter struct {
-	r io.Reader
+	r io.ReadSeeker
 	n int64
 }
 
 func (c *counter) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
+	return n, err
+}
+
+func (c *counter) Seek(off int64, whence int) (int64, error) {
+	n, err := c.r.Seek(off, whence)
+	if err == nil {
+		c.n = n
+	}
 	return n, err
 }
 

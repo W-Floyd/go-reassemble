@@ -21,9 +21,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -386,10 +388,34 @@ func (c *command) verify(args []string) error {
 			targets[arg] = h
 		}
 	}
+	// Each object once, several at once: refs often share one, and one build seldom keeps
+	// more than a core busy. Each build holds up to a deflate frame or a delta's base.
+	jobs := c.jobs
+	if jobs <= 0 {
+		jobs = min(runtime.GOMAXPROCS(0), 8)
+	}
+	errs := map[reassemble.Hash]error{}
+	for _, h := range targets {
+		errs[h] = nil
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, jobs)
+	for _, h := range slices.Collect(maps.Keys(errs)) {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			_, err := a.Verify(c.ctx, h)
+			mu.Lock()
+			errs[h] = err
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
 	failed := 0
 	for _, name := range slices.Sorted(maps.Keys(targets)) {
 		h := targets[name]
-		if _, err := a.Verify(c.ctx, h); err != nil {
+		if err := errs[h]; err != nil {
 			failed++
 			fmt.Fprintf(c.stdout, "FAIL  %s  %s: %v\n", h, name, err)
 			continue

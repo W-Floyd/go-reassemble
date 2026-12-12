@@ -80,7 +80,10 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "ref"}, want: "rel/1"},
 		{args: []string{"-store", store, "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"-store", store, "get", "-o", out, "md5:" + hex.EncodeToString(sum[:])}, file: out},
-		{args: []string{"-store", store, "verify", "-all"}, want: "ok "},
+		{args: []string{"-store", store, "ingest", "-ref", "rel/2", archive}, want: "x.tar"},
+		// Refs to one object are each reported, though it is built once.
+		{args: []string{"-store", store, "verify", "-all"}, want: "rel/1\nok    "},
+		{args: []string{"-store", store, "verify", "-all"}, want: "rel/2\n"},
 		{args: []string{"-store", store, "recipe", "rel/1"}, want: `"op": "splice@1"`},
 		{args: []string{"-store", store, "ops"}, want: "analyzer  tar@1"},
 		{args: []string{"-store", store, "ingest", "-ref", "locked", locked}},

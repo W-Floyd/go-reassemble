@@ -161,6 +161,7 @@ type pass struct {
 	members []*passMember
 	cur     *passMember
 	mh      hash.Hash // cur's SHA-256
+	mdg     *Digester // cur's every digest instead, if it is copied to scratch: it is new
 	scratch int       // members held in scratch space
 }
 
@@ -174,6 +175,7 @@ type passMember struct {
 	off, len int64
 	entry    Entry
 	h        Hash
+	d        Digests // every digest, if taken as it was copied
 	head     Hash
 	headBuf  []byte   // its first bytes, until its head is known
 	tmp      TempFile // its bytes, copied as they were read; nil if probably stored, or too many
@@ -268,7 +270,6 @@ func (p *pass) deliver(s Span, b []byte) error {
 		p.mh.Reset()
 	}
 	m := p.cur
-	p.mh.Write(b)
 	if m.headBuf != nil {
 		k := min(len(b), cap(m.headBuf)-len(m.headBuf))
 		m.headBuf = append(m.headBuf, b[:k]...)
@@ -279,16 +280,22 @@ func (p *pass) deliver(s Span, b []byte) error {
 			return err
 		}
 	}
-	if m.tmp != nil && len(b) > 0 {
-		if _, err := m.tmp.Write(b); err != nil {
-			return err
-		}
+	if len(b) == 0 {
+		return nil
 	}
-	return nil
+	if m.tmp == nil {
+		p.mh.Write(b)
+		return nil
+	}
+	p.mdg.Write(b)
+	_, err := m.tmp.Write(b)
+	return err
 }
 
 // decide, once m's head has been read, copies m to scratch space if nothing stored has its
-// head and size: it is certainly new. Otherwise m is probably stored, and is only hashed.
+// head and size: it is certainly new, and every digest is taken, which a new object needs
+// and would otherwise read its copy again for. Otherwise m is probably stored, and only its
+// SHA-256 is taken.
 func (p *pass) decide(m *passMember) error {
 	m.head = sha256.Sum256(m.headBuf)
 	hs, err := p.a.store.Heads(m.head, m.len)
@@ -300,9 +307,13 @@ func (p *pass) decide(m *passMember) error {
 			return err
 		}
 		p.scratch++
+		p.mdg = NewDigester()
+		p.mdg.Write(m.headBuf)
 		if _, err := m.tmp.Write(m.headBuf); err != nil {
 			return err
 		}
+	} else {
+		p.mh.Write(m.headBuf)
 	}
 	m.headBuf = nil
 	return nil
@@ -313,7 +324,12 @@ func (p *pass) finish() error {
 	m := p.cur
 	p.cur = nil
 	p.members = append(p.members, m)
-	p.mh.Sum(m.h[:0])
+	if p.mdg != nil {
+		m.d, p.mdg = p.mdg.Sum(), nil
+		m.h = m.d.SHA256
+	} else {
+		p.mh.Sum(m.h[:0])
+	}
 	ok, err := p.a.Exists(m.h)
 	if err != nil {
 		return err
@@ -382,9 +398,9 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 		}
 		msrc := &source{ReaderAt: m.tmp, size: m.len, tmp: m.tmp, head: m.head}
 		m.tmp = nil
-		md := Digests{SHA256: m.h, Size: m.len}
+		md := m.d // every digest, taken as m was copied
 		waits = append(waits, em.async(func() (InputSpec, error) {
-			d, kept, err := a.ingestSource(actx, msrc, md, false, hint, em.depth, s, em.anc)
+			d, kept, err := a.ingestSource(actx, msrc, md, true, hint, em.depth, s, em.anc)
 			return em.settle(d, kept, err)
 		}))
 	}
@@ -461,10 +477,12 @@ func (a *Archive) reread(src *source, m *passMember) (TempFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	dg := newSHA256Digester()
+	dg := NewDigester()
 	_, err = io.CopyBuffer(io.MultiWriter(f, dg), io.NewSectionReader(src, m.off, m.len), make([]byte, min(m.len, passBuffer)+1))
-	if err == nil && dg.Sum().SHA256 != m.h {
-		err = fmt.Errorf("reassemble: %s changed during ingest", m.entry.Path)
+	if err == nil {
+		if m.d = dg.Sum(); m.d.SHA256 != m.h {
+			err = fmt.Errorf("reassemble: %s changed during ingest", m.entry.Path)
+		}
 	}
 	if err != nil {
 		f.Discard()

@@ -68,13 +68,15 @@ func TestCLI(t *testing.T) {
 	steps := []struct {
 		args    []string
 		want    string // in stdout
+		log     string // in stderr
 		wantErr string
 		file    string // compare this file with the archive afterwards
 	}{
 		{args: []string{"ingest", "-no-ref", archive}, wantErr: "no store"},
 		{args: []string{"-store", store, "init"}},
 		{args: []string{"-store", store, "ingest", archive}, wantErr: "needs -ref"},
-		{args: []string{"-store", store, "-j", "1", "ingest", "-ref", "rel/1", archive}, want: "x.tar"},
+		// A file is read in place: a tar in one pass, not spooled first.
+		{args: []string{"-store", store, "-j", "1", "ingest", "-v", "-ref", "rel/1", archive}, want: "x.tar", log: "proven from one pass"},
 		{args: []string{"-store", store, "ref"}, want: "rel/1"},
 		{args: []string{"-store", store, "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"-store", store, "get", "-o", out, "md5:" + hex.EncodeToString(sum[:])}, file: out},
@@ -110,6 +112,8 @@ func TestCLI(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		case !strings.Contains(stdout.String(), s.want):
 			t.Errorf("%s: stdout %q lacks %q", name, stdout.String(), s.want)
+		case !strings.Contains(stderr.String(), s.log):
+			t.Errorf("%s: stderr %q lacks %q", name, stderr.String(), s.log)
 		}
 		if s.file != "" {
 			got, err := os.ReadFile(s.file)

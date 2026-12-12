@@ -283,7 +283,7 @@ func (c *command) ingest(args []string) error {
 			return err
 		}
 		start := time.Now()
-		d, err := a.Ingest(c.ctx, bufio.NewReaderSize(f, 1<<20), reassemble.Hint{Path: filepath.Base(p)})
+		d, err := a.Ingest(c.ctx, f, reassemble.Hint{Path: filepath.Base(p)}) // a file as it is: read at offsets, not spooled
 		f.Close()
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 )
 
@@ -22,48 +23,66 @@ const headSize = 64 << 10
 // them behind, unreferenced, until a GC.
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
 	err = a.batch(func() error {
-		var f TempFile
-		d, f, err = a.ingest(ctx, r, hint, 0, map[Hash]bool{})
-		if f != nil {
-			f.Discard()
+		var src *source
+		d, src, err = a.ingest(ctx, r, hint, 0, newSession())
+		if src != nil {
+			src.Discard()
 		}
 		return err
 	})
 	return d, err
 }
 
-// ingest returns r's spooled bytes, for the caller to discard, unless they became a blob.
-func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, active map[Hash]bool) (_ Digests, kept TempFile, _ error) {
-	f, d, err := a.spool(r)
+// session is one top-level ingest's state.
+type session struct {
+	active map[Hash]bool // objects being decomposed: one nested in itself is stored whole
+	// recorded are the objects this ingest found at a path. They are not delta bases for
+	// each other: numbered siblings (many/f1, many/f2) share a path key, and the search is
+	// for the same file in an earlier release.
+	recorded map[Hash]bool
+}
+
+func newSession() *session { return &session{active: map[Hash]bool{}, recorded: map[Hash]bool{}} }
+
+func (a *Archive) record(s *session, hint Hint, h Hash) error {
+	if hint.Path != "" {
+		s.recorded[h] = true
+	}
+	return a.recordPath(hint, h)
+}
+
+// ingest returns r's bytes, for the caller to discard, unless they became a blob.
+func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session) (_ Digests, kept *source, _ error) {
+	src, d, err := a.open(r)
 	if err != nil {
 		return Digests{}, nil, err
 	}
 	defer func() {
 		if kept == nil {
-			f.Discard()
+			src.Discard()
 		}
 	}()
 	if ok, err := a.Exists(d.SHA256); err != nil || ok {
 		if err == nil {
-			err = a.recordPath(hint, d.SHA256)
+			err = a.record(s, hint, d.SHA256)
 		}
-		return d, f, err
+		return d, src, err
 	}
-	adopt := func() (Digests, TempFile, error) {
-		if err := a.store.AdoptBlob(f, d); err != nil {
+	adopt := func() (Digests, *source, error) {
+		if err := a.adopt(src, d); err != nil {
 			return d, nil, err
 		}
-		return d, nil, a.recordPath(hint, d.SHA256)
+		return d, nil, a.record(s, hint, d.SHA256)
 	}
 	// An object nested in itself, or nested too deep, is stored as it is.
-	if active[d.SHA256] || depth >= a.maxDepth {
+	if s.active[d.SHA256] || depth >= a.maxDepth {
 		return adopt()
 	}
-	active[d.SHA256] = true
-	defer delete(active, d.SHA256)
+	s.active[d.SHA256] = true
+	defer delete(s.active, d.SHA256)
 
-	obj := &fileObject{f, d, hint}
-	ok, err := a.decompose(ctx, obj, depth, active)
+	obj := &fileObject{src, d, hint}
+	ok, err := a.decompose(ctx, obj, depth, s)
 	if err != nil {
 		return Digests{}, nil, err
 	}
@@ -72,6 +91,7 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		if err != nil {
 			return Digests{}, nil, err
 		}
+		cands = slices.DeleteFunc(cands, func(c Hash) bool { return s.recorded[c] })
 		if len(cands) > deltaCandidates {
 			cands = cands[len(cands)-deltaCandidates:]
 		}
@@ -82,17 +102,17 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	if !ok || a.keepBlobs {
 		return adopt()
 	}
-	return d, f, a.recordPath(hint, d.SHA256)
+	return d, src, a.record(s, hint, d.SHA256)
 }
 
 // decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.
-func (a *Archive) decompose(ctx context.Context, obj Object, depth int, active map[Hash]bool) (bool, error) {
+func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session) (bool, error) {
 	d, hint := obj.Digests(), obj.Hint()
 	head := make([]byte, min(d.Size, headSize))
 	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
 		return false, err
 	}
-	em := &emitter{a: a, ctx: ctx, depth: depth + 1, active: active}
+	em := &emitter{a: a, ctx: ctx, depth: depth + 1, s: s}
 	defer em.release()
 	for _, an := range a.reg.Analyzers() {
 		if err := ctx.Err(); err != nil {
@@ -153,6 +173,65 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	return rec, nil
 }
 
+// source is an object's bytes during ingest: read in place when its reader can be read at
+// offsets (a file, or a section of a parent being decomposed), and otherwise spooled to the
+// store's scratch space. Reading in place saves writing and rereading a copy, which for a
+// multi-GB image was a quarter of ingest.
+type source struct {
+	io.ReaderAt
+	size int64
+	tmp  TempFile // nil when in place
+}
+
+func (s *source) Discard() {
+	if s.tmp != nil {
+		s.tmp.Discard()
+	}
+}
+
+func (a *Archive) open(r io.Reader) (*source, Digests, error) {
+	if ra, ok := r.(interface {
+		io.ReaderAt
+		io.Seeker
+	}); ok {
+		// Pipes are files too, but cannot seek: those are spooled.
+		start, err := ra.Seek(0, io.SeekCurrent)
+		var end int64
+		if err == nil {
+			end, err = ra.Seek(0, io.SeekEnd)
+		}
+		if err == nil {
+			dg := NewDigester()
+			if _, err := io.Copy(dg, io.NewSectionReader(ra, start, end-start)); err != nil {
+				return nil, Digests{}, err
+			}
+			return &source{ReaderAt: io.NewSectionReader(ra, start, end-start), size: end - start}, dg.Sum(), nil
+		}
+	}
+	f, d, err := a.spool(r)
+	if err != nil {
+		return nil, Digests{}, err
+	}
+	return &source{ReaderAt: f, size: d.Size, tmp: f}, d, nil
+}
+
+// adopt stores src as the blob of d. Bytes read in place are copied, and checked: the
+// caller's file may have changed since it was hashed.
+func (a *Archive) adopt(src *source, d Digests) error {
+	if src.tmp != nil {
+		return a.store.AdoptBlob(src.tmp, d)
+	}
+	f, got, err := a.spool(io.NewSectionReader(src, 0, src.size))
+	if err != nil {
+		return err
+	}
+	if got != d {
+		f.Discard()
+		return fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
+	}
+	return a.store.AdoptBlob(f, d)
+}
+
 // spool copies r to the store's scratch space, hashing it on the way.
 func (a *Archive) spool(r io.Reader) (TempFile, Digests, error) {
 	f, err := a.store.CreateTemp()
@@ -168,7 +247,7 @@ func (a *Archive) spool(r io.Reader) (TempFile, Digests, error) {
 }
 
 type fileObject struct {
-	f    TempFile
+	f    io.ReaderAt
 	d    Digests
 	hint Hint
 }
@@ -179,25 +258,25 @@ func (o *fileObject) Digests() Digests                        { return o.d }
 func (o *fileObject) Hint() Hint                              { return o.hint }
 
 type emitter struct {
-	a      *Archive
-	ctx    context.Context
-	depth  int
-	active map[Hash]bool
-	held   []heldFile
+	a     *Archive
+	ctx   context.Context
+	depth int
+	s     *session
+	held  []heldFile
 }
 
 type heldFile struct {
 	hash Hash
-	f    TempFile
+	src  *source
 }
 
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
-	d, f, err := e.a.ingest(e.ctx, r, hint, e.depth, e.active)
-	if f != nil {
-		if err == nil && e.a.hold(d.SHA256, f, d.Size) {
-			e.held = append(e.held, heldFile{d.SHA256, f})
+	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s)
+	if src != nil {
+		if err == nil && e.a.hold(d.SHA256, src, d.Size) {
+			e.held = append(e.held, heldFile{d.SHA256, src})
 		} else {
-			f.Discard()
+			src.Discard()
 		}
 	}
 	if err != nil {
@@ -210,21 +289,21 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 func (e *emitter) release() {
 	for _, h := range e.held {
 		e.a.release(h.hash)
-		h.f.Discard()
+		h.src.Discard()
 	}
 	e.held = nil
 }
 
 func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
-	f, d, err := e.a.spool(r)
+	src, d, err := e.a.open(r)
 	if err != nil {
 		return InputSpec{}, err
 	}
-	defer f.Discard()
+	defer src.Discard()
 	if ok, err := e.a.Exists(d.SHA256); err != nil || ok {
 		return RefTo(d.SHA256, d.Size), err
 	}
-	return RefTo(d.SHA256, d.Size), e.a.store.AdoptBlob(f, d)
+	return RefTo(d.SHA256, d.Size), e.a.adopt(src, d)
 }
 
 func (e *emitter) Data(b []byte) (InputSpec, error) {

@@ -353,10 +353,12 @@ func TestDeltas(t *testing.T) {
 		v2       []byte
 		atIngest bool // deltas at ingest (the new release becomes a delta), or by Pack (the old)
 		delta    int  // which release's tool must end up a delta, without a blob: 1, 2, or 0
+		together bool // both releases in one ingest, whose objects are not bases for each other
 	}{
-		{"edited, at ingest", edited, true, 2},
-		{"edited, by pack", edited, false, 1},
-		{"unrelated", unrelated, true, 0},
+		{"edited, at ingest", edited, true, 2, false},
+		{"edited, by pack", edited, false, 1, false},
+		{"unrelated", unrelated, true, 0, false},
+		{"edited, in the same ingest", edited, true, 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -364,7 +366,11 @@ func TestDeltas(t *testing.T) {
 			a := reassemble.New(st, Registry(), reassemble.WithDeltas(tt.atIngest), reassemble.WithLog(t.Logf))
 			ctx := context.Background()
 			var refs []reassemble.Digests
-			for i, r := range [][]byte{release("1.0", v1), release("1.1", tt.v2)} {
+			ingests := [][]byte{release("1.0", v1), release("1.1", tt.v2)}
+			if tt.together {
+				ingests = [][]byte{makeTar([]file{{"app/1.0/bin/tool", v1}, {"app/1.1/bin/tool", tt.v2}})}
+			}
+			for i, r := range ingests {
 				d, err := a.Ingest(ctx, bytes.NewReader(r), reassemble.Hint{Path: fmt.Sprintf("r%d.tar", i)})
 				if err != nil {
 					t.Fatal(err)

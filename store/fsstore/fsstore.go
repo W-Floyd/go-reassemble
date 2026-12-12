@@ -411,6 +411,9 @@ func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
 		return "", false, err
 	}
 	defer in.Close()
+	if ok, err := worthCompressing(in, size); err != nil || !ok {
+		return path, false, err
+	}
 	out, err := os.CreateTemp(s.TempDir(), "zst-*")
 	if err != nil {
 		return "", false, err
@@ -428,6 +431,32 @@ func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
 		return path, false, err
 	}
 	return out.Name(), true, nil
+}
+
+// sampleFrames is how many frames of a large blob are compressed to judge it before the
+// whole is. A 2 GB blob of random bytes took 3.5 s to compress in full only to be stored
+// raw.
+const sampleFrames = 8
+
+// worthCompressing reports whether a blob might save minSaving, from frames spread across
+// it: false only if none of them does. Small blobs are simply compressed.
+func worthCompressing(r io.ReaderAt, size int64) (bool, error) {
+	frames := (size + chunkSize - 1) / chunkSize
+	if frames <= 2*sampleFrames {
+		return true, nil
+	}
+	buf := make([]byte, chunkSize)
+	for i := range int64(sampleFrames) {
+		off := i * (frames / sampleFrames) * chunkSize
+		n, err := r.ReadAt(buf, off)
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		if float64(len(blobEnc.EncodeAll(buf[:n], nil))) <= (1-minSaving)*float64(n) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 var (

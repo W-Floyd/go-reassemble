@@ -94,7 +94,9 @@ func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint) (bool, erro
 		return false, err
 	}
 	obj := &blobObject{bl, dg.Sum(), hint}
-	return a.decompose(ctx, obj, 0, map[Hash]bool{h: true})
+	s := newSession()
+	s.active[h] = true
+	return a.decompose(ctx, obj, 0, s)
 }
 
 type blobObject struct {

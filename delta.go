@@ -69,10 +69,6 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 	if _, err := obj.ReadAt(target, 0); err != nil && err != io.EOF {
 		return false, err
 	}
-	alone, _, err := differ.Diff(nil, target)
-	if err != nil {
-		return false, err
-	}
 	var best struct {
 		base   Hash
 		size   int64
@@ -105,7 +101,16 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 			best.base, best.size, best.delta, best.params = c, size, delta, params
 		}
 	}
-	if best.delta == nil || float64(len(best.delta)) > deltaWorth*float64(len(alone)) {
+	if best.delta == nil {
+		return false, nil
+	}
+	// Measured only now: most objects have no usable base, and this compresses the whole
+	// object.
+	alone, _, err := differ.Diff(nil, target)
+	if err != nil {
+		return false, err
+	}
+	if float64(len(best.delta)) > deltaWorth*float64(len(alone)) {
 		return false, nil
 	}
 	em := &emitter{a: a, ctx: ctx}

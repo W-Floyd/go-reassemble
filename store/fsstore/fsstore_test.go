@@ -39,6 +39,9 @@ func TestBlobs(t *testing.T) {
 		{"text frames and a tail", text(2*chunkSize + chunkSize/2), true},
 		{"random", stream(1, chunkSize+100), false},
 		{"half random", append(stream(2, chunkSize), text(chunkSize)...), true},
+		// Past 2*sampleFrames frames: judged from samples before compressing.
+		{"large random", stream(4, 20*chunkSize), false},
+		{"large text", text(20 * chunkSize), true},
 	}
 	s, err := Init(t.TempDir())
 	if err != nil {

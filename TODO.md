@@ -24,5 +24,6 @@
   them) in `NewSuperblockWithReader`, though it can read block-mapped files. Relax the
   gates so `analyze/ext4` covers them; add rows to `TestIngestRebuild` (`-t ext2`,
   `-O ^extent,^64bit`).
-- `analyze/ext4` holds every file's block runs in memory, and go-ext4's `BlockRuns` looks
-  up each block separately: slow for multi-GB images. Walk extents directly.
+- go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
+  ingest. Walking extents would make it proportional to extents.
+- Delta search allocates a zstd encoder per attempt (`bestFastEncoder.Reset`); reuse them.

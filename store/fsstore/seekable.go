@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sort"
 	"sync"
 
@@ -25,30 +26,51 @@ const (
 )
 
 var (
-	blobEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	// blobEnc encodes as many frames at once as there are CPUs, across every blob being
+	// stored; EncodeAll waits for a free encoder.
+	blobEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
 	blobDec, _ = zstd.NewReader(nil, zstd.WithDecoderMaxWindow(4*chunkSize))
 )
 
+// batchFrames is how many frames of one blob are compressed at once.
+var batchFrames = min(runtime.GOMAXPROCS(0), 16)
+
 // compress writes size bytes of src to dst in the seekable format and returns how many
-// bytes it wrote.
+// bytes it wrote. Frames are independent, so a batch of them is compressed in parallel.
 func compress(dst io.Writer, src io.ReaderAt, size int64) (int64, error) {
 	var table []byte
 	var written int64
-	buf := make([]byte, chunkSize)
 	var frames uint32
-	for off := int64(0); off < size; off += chunkSize {
-		n := min(int64(chunkSize), size-off)
-		if _, err := src.ReadAt(buf[:n], off); err != nil && err != io.EOF {
-			return 0, err
+	bufs := make([][]byte, batchFrames)
+	out := make([][]byte, batchFrames)
+	for off := int64(0); off < size; {
+		k := 0
+		for ; k < batchFrames && off < size; k++ {
+			n := min(int64(chunkSize), size-off)
+			if bufs[k] == nil {
+				bufs[k] = make([]byte, chunkSize)
+			}
+			if _, err := src.ReadAt(bufs[k][:n], off); err != nil && err != io.EOF {
+				return 0, err
+			}
+			bufs[k] = bufs[k][:n]
+			off += n
 		}
-		z := blobEnc.EncodeAll(buf[:n], nil)
-		if _, err := dst.Write(z); err != nil {
-			return 0, err
+		var wg sync.WaitGroup
+		for i := range k {
+			wg.Go(func() { out[i] = blobEnc.EncodeAll(bufs[i], out[i][:0]) })
 		}
-		written += int64(len(z))
-		table = binary.LittleEndian.AppendUint32(table, uint32(len(z)))
-		table = binary.LittleEndian.AppendUint32(table, uint32(n))
-		frames++
+		wg.Wait()
+		for i := range k {
+			if _, err := dst.Write(out[i]); err != nil {
+				return 0, err
+			}
+			written += int64(len(out[i]))
+			table = binary.LittleEndian.AppendUint32(table, uint32(len(out[i])))
+			table = binary.LittleEndian.AppendUint32(table, uint32(len(bufs[i])))
+			frames++
+			bufs[i] = bufs[i][:cap(bufs[i])]
+		}
 	}
 	var hdr []byte
 	hdr = binary.LittleEndian.AppendUint32(hdr, skippableMagic)

@@ -11,3 +11,6 @@
 # Written by ops/preflate/build.sh.
 /ops/preflate/libsum_*.go
 /dist
+
+# Local scripts and their output, never committed.
+/scratch/

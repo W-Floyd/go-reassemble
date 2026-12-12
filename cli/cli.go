@@ -21,6 +21,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"time"
@@ -32,12 +33,13 @@ import (
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
 
-const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] COMMAND [ARGS]
+const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] [-cpuprofile FILE] COMMAND [ARGS]
 
 The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at once
 (default: one per CPU); a deflate stream holds a 64 MiB frame of it in memory at a time
-(all of it, up to 1 GiB, if one block is larger). An OBJECT is a ref name, or a digest:
-sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
+(all of it, up to 1 GiB, if one block is larger). -cpuprofile writes a Go CPU profile of
+the command to FILE; time in preflate shows as its cgo calls. An OBJECT is a ref name, or
+a digest: sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
 
 -secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on
 ingest and rescan: hex files, an IV's name having the word "iv" (iv.dat, v2_iv.txt).
@@ -96,11 +98,23 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
 	secretsDir := g.String("secrets", os.Getenv("REASSEMBLE_SECRETS"), "")
 	jobs := g.Int("j", 0, "")
+	cpuProfile := g.String("cpuprofile", "", "")
 	search := g.Bool("search", false, "")
 	searchMaxLen := g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "")
 	searchNumericMaxLen := g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "")
 	if err := g.Parse(args); err != nil {
 		return usageError{err.Error()}
+	}
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			return err
+		}
+		defer pprof.StopCPUProfile()
 	}
 	var passwords []string
 	if *secretsDir != "" {

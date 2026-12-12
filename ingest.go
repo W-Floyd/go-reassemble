@@ -58,6 +58,10 @@ func (a *Archive) analyzers() analyzers {
 	list := a.reg.Analyzers()
 	keys := make([]string, len(list))
 	for i, an := range list {
+		if r, ok := an.(Refresher); ok {
+			an = r.Refresh(a.store)
+			list[i] = an
+		}
 		keys[i] = analyzerKey(an)
 	}
 	return analyzers{list, keys}
@@ -353,6 +357,14 @@ func (e *emitter) Data(b []byte) (InputSpec, error) {
 		return InputSpec{}, fmt.Errorf("reassemble: %d bytes inline, over %d", len(b), MaxInline)
 	}
 	return InputSpec{Data: append([]byte{}, b...)}, nil
+}
+
+func (e *emitter) Remember(ns string, values ...string) error {
+	return e.a.store.AddNote(ns, values)
+}
+
+func (e *emitter) Recall(ns string) ([]string, error) {
+	return e.a.store.Note(ns)
 }
 
 func (e *emitter) Known(d Digest) ([]InputSpec, error) {

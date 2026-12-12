@@ -75,6 +75,13 @@ type Emitter interface {
 	// Known returns stored objects with this digest, so an analyzer whose container lists
 	// member digests can reference them without extracting.
 	Known(d Digest) ([]InputSpec, error)
+	// Remember records values under an analyzer-chosen namespace, to Recall later: a found
+	// zip password, say, worth trying on other members. Recorded in the store, not in any
+	// secrets file. Recall in the same ingest sees them, so one package's password is reused
+	// across its members.
+	Remember(ns string, values ...string) error
+	// Recall returns what Remember recorded under ns, in no particular order.
+	Recall(ns string) ([]string, error)
 }
 
 // Proposal is an analyzer's claim of how its object is built. The archive builds and
@@ -96,9 +103,23 @@ type Analyzer interface {
 }
 
 // Fingerprinter is an Analyzer whose results depend on more than its version, such as a
-// keyring. An object it left opaque is tried again once its fingerprint changes.
+// keyring. An object it left opaque is tried again once its fingerprint changes; an object
+// it already decomposed keeps its recipe and is not revisited.
 type Fingerprinter interface {
 	Fingerprint() string
+}
+
+// NoteReader reads what analyzers have remembered in the store (Emitter.Remember).
+type NoteReader interface {
+	Note(ns string) ([]string, error)
+}
+
+// Refresher is an Analyzer whose fingerprint reflects store notes, such as passwords it
+// found on earlier objects. The archive refreshes it at the start of each ingest and
+// rescan, so a value remembered in an earlier run busts the cache for objects left opaque
+// before it was known, and only for those.
+type Refresher interface {
+	Refresh(NoteReader) Analyzer
 }
 
 // analyzerKey names what an analyzer is recorded as having tried: its ID, and its

@@ -42,6 +42,12 @@ type Store interface {
 	// AddTried records that the analyzers named by keys left h opaque under kind.
 	AddTried(h Hash, kind string, keys []string) error
 
+	// Note returns the distinct values recorded under namespace ns, for analyzers to recall
+	// what earlier objects taught them, such as a password that opened one member.
+	Note(ns string) ([]string, error)
+	// AddNote records values under ns; recording one already there changes nothing.
+	AddNote(ns string, values []string) error
+
 	SetRef(name string, h Hash) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)

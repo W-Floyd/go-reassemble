@@ -77,9 +77,11 @@ reassemble -store DIR recipe releases/v1
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
 the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). Zip
 passwords are listed one a line in files named with the word `password`, `passwd` or
-`wordlist`; a vendor's, a package's build date, are found without one. A key or password that
-opens something is kept in its recipe, so building never needs the directory; new ones
-open what was stored before with `rescan`:
+`wordlist`; a vendor's, a package's build date, are found without one. A password that opens a
+member is also remembered in the store and reused on every other member and later file, so
+one package's password opens its siblings for free. A key or password that opens something
+is kept in its recipe, so building never needs the directory; new keys, and passwords found
+along the way, open what was stored before with `rescan`:
 
 ```
 reassemble -store DIR -secrets KEYS ingest package.tar

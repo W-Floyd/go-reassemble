@@ -76,6 +76,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "ingest", "-ref", "locked", locked}},
 		{args: []string{"-store", store, "-secrets", empty, "rescan"}, wantErr: "no keys or password lists"},
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "1 decomposed"},
+		// Finding the password bumped the fingerprint, so the next rescan re-examines the
+		// opaque leaves once (opening nothing new); the one after that is idle.
+		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},

@@ -681,3 +681,69 @@ func TestSearchPassword(t *testing.T) {
 		})
 	}
 }
+
+// TestRememberPassword checks that a password found on one member is reused for others, in
+// the same ingest and, once remembered, across later ones: a member whose own search is
+// skipped by the size cap opens only by reusing a password found elsewhere.
+func TestRememberPassword(t *testing.T) {
+	const pw = "x7q" // within the charset search, length 3
+	small := rnd(81, 200)
+	big := rnd(82, 4096) // over the size cap below: its own search is skipped
+	search := &zipcryptoana.Search{Charset: zipcryptoana.DefaultCharset, MaxLen: 3, MaxSize: 512}
+	archive := func(st reassemble.Store) *reassemble.Archive {
+		reg := Registry().Clone()
+		za := zipcryptoana.New(reg, nil)
+		za.Search = search
+		if err := reg.ReplaceAnalyzer(za); err != nil {
+			t.Fatal(err)
+		}
+		return reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+	}
+	ctx := context.Background()
+	has := func(a *reassemble.Archive, b []byte) bool {
+		ok, _ := a.Exists(ref(b).Ref.SHA256)
+		return ok
+	}
+
+	t.Run("reused within an ingest", func(t *testing.T) {
+		st := memstore.New()
+		data := makeCryptZip([]file{{"small.bin", small}, {"big.bin", big}}, pw, zip.Store)
+		if _, err := archive(st).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{}); err != nil {
+			t.Fatal(err)
+		}
+		if a := archive(st); !has(a, small) || !has(a, big) {
+			t.Errorf("members opened: small %v, big %v; want both", has(a, small), has(a, big))
+		}
+	})
+
+	t.Run("not opened with nothing to reuse", func(t *testing.T) {
+		st := memstore.New()
+		data := makeCryptZip([]file{{"big.bin", big}}, pw, zip.Store)
+		if _, err := archive(st).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{}); err != nil {
+			t.Fatal(err)
+		}
+		if has(archive(st), big) {
+			t.Error("the big member opened with no password to reuse")
+		}
+	})
+
+	t.Run("busts the cache on rescan", func(t *testing.T) {
+		st := memstore.New()
+		a := archive(st)
+		if _, err := a.Ingest(ctx, bytes.NewReader(makeCryptZip([]file{{"big.bin", big}}, pw, zip.Store)), reassemble.Hint{}); err != nil {
+			t.Fatal(err)
+		}
+		if has(a, big) {
+			t.Fatal("the big member opened before its password was known")
+		}
+		if _, err := a.Ingest(ctx, bytes.NewReader(makeCryptZip([]file{{"small.bin", small}}, pw, zip.Store)), reassemble.Hint{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Rescan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !has(a, big) {
+			t.Error("rescan did not reopen the big member after its password was found elsewhere")
+		}
+	})
+}

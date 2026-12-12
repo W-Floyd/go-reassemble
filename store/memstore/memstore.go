@@ -20,6 +20,7 @@ type Store struct {
 	refs    map[string]reassemble.Hash
 	paths   map[string][]reassemble.Hash
 	tried   map[triedKey][]string
+	notes   map[string][]string
 }
 
 type triedKey struct {
@@ -36,6 +37,7 @@ func New() *Store {
 		refs:    map[string]reassemble.Hash{},
 		paths:   map[string][]reassemble.Hash{},
 		tried:   map[triedKey][]string{},
+		notes:   map[string][]string{},
 	}
 }
 
@@ -287,5 +289,22 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 	t := append(s.tried[k], keys...)
 	slices.Sort(t)
 	s.tried[k] = slices.Compact(t)
+	return nil
+}
+
+func (s *Store) Note(ns string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.notes[ns]), nil
+}
+
+func (s *Store) AddNote(ns string, values []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range values {
+		if !slices.Contains(s.notes[ns], v) {
+			s.notes[ns] = append(s.notes[ns], v)
+		}
+	}
 	return nil
 }

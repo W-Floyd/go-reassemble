@@ -40,12 +40,18 @@ import (
 
 var ID = reassemble.OpID{Name: "zipcrypto", Version: 1}
 
+// passwordNote is the namespace the analyzer recalls and remembers opened passwords under.
+const passwordNote = "zipcrypto.password"
+
 type Analyzer struct {
 	// Passwords are tried before the dates.
 	Passwords []string
 	// Search, when set, looks through a bounded space of passwords once the lists and dates
 	// fail, for a package whose password is not on hand but is short enough to recover. Off by default.
 	Search *Search
+	// Recalled is the passwords found on earlier objects, as of the run's start: a snapshot
+	// for Fingerprint, set by Refresh. Analyze reads the live set through the emitter.
+	Recalled []string
 	// Known reports whether bytes are a format some analyzer reads: for a stored member, a
 	// date must give one before the whole member is decrypted to check its CRC.
 	Known func(head []byte, size int64) bool
@@ -75,6 +81,13 @@ func New(reg *reassemble.Registry, passwords []string) Analyzer {
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+// Refresh snapshots the passwords found on earlier objects, so adding one busts the cache
+// for members left opaque before it was known.
+func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
+	a.Recalled, _ = nr.Note(passwordNote)
+	return a
+}
+
 // Fingerprint changes with the passwords, the reach of the search, and the analyzers that
 // confirm a stored member's date: any of them can open a member that stayed opaque before,
 // so a change re-tries it on rescan.
@@ -82,6 +95,11 @@ func (a Analyzer) Fingerprint() string {
 	h := sha256.New()
 	for _, p := range a.Passwords {
 		fmt.Fprintf(h, "%q\n", p)
+	}
+	recalled := slices.Clone(a.Recalled)
+	slices.Sort(recalled)
+	for _, p := range recalled {
+		fmt.Fprintf(h, "found %q\n", p)
 	}
 	fmt.Fprintf(h, "search %+v\n", a.Search)
 	if a.KnownBy != nil {
@@ -118,6 +136,11 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		return &decrypter{bufio.NewReaderSize(io.NewSectionReader(obj, zipcrypto.HeaderLen, obj.Size()-zipcrypto.HeaderLen), 64<<10), k}
 	}
 	accept := func(pw string) (*reassemble.Proposal, error) {
+		// Keep the password for other members: a package tends to lock them all alike, so one
+		// opened member saves re-deriving the rest. Stored, not written to any secrets file.
+		if err := emit.Remember(passwordNote, pw); err != nil {
+			return nil, err
+		}
 		k := zipcrypto.NewKeys([]byte(pw))
 		hdr := slices.Clone(enc)
 		k.Decrypt(hdr)
@@ -132,12 +155,17 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		}, nil
 	}
 
-	// The listed passwords and the dates, then (with the search on) the cheap digit-sequence
-	// and name candidates, each confirmed by the member's CRC. gated is where the inferred
-	// candidates begin: a stored one must first decrypt to a format an analyzer recognizes
-	// before its whole plaintext is read to check the CRC.
-	candidates := slices.Concat(a.Passwords, dates)
-	gated := len(a.Passwords)
+	// Passwords opened for earlier members, then the listed ones and the dates, then (with
+	// the search on) the cheap digit-sequence and name candidates, each confirmed by the
+	// member's CRC. gated is where the inferred candidates begin: a stored one must first
+	// decrypt to a format an analyzer recognizes before its whole plaintext is read for the
+	// CRC. The recalled and listed passwords, known to open something, are not gated.
+	recalled, err := emit.Recall(passwordNote)
+	if err != nil {
+		return nil, err
+	}
+	candidates := slices.Concat(recalled, a.Passwords, dates)
+	gated := len(recalled) + len(a.Passwords)
 	if a.Search != nil {
 		candidates = append(candidates, numericSequences(a.Search.NumericMaxLen)...)
 		candidates = append(candidates, nameCandidates(hint.Path)...)

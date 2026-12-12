@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, sh
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, sha256 BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS analyzed (sha256 BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (sha256, kind)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS notes (ns TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (ns, val)) WITHOUT ROWID;
 `
 
 // applicationID marks the file as a store ("rasm").
@@ -307,4 +308,30 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 	slices.Sort(tried)
 	return s.exec(`INSERT INTO analyzed VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET tried = excluded.tried`,
 		h[:], kind, strings.Join(slices.Compact(tried), "\n"))
+}
+
+func (s *Store) Note(ns string) ([]string, error) {
+	rows, err := s.db.q().QueryContext(ctx, `SELECT val FROM notes WHERE ns = ?`, ns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddNote(ns string, values []string) error {
+	for _, v := range values {
+		if err := s.exec(`INSERT INTO notes VALUES (?, ?) ON CONFLICT DO NOTHING`, ns, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }

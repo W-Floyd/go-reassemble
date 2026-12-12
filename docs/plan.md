@@ -247,6 +247,13 @@ digits-only pass to `-search-numeric-maxlen` (10) and an alphanumeric one to `-s
 1 MiB, following go-unbrick's bounds. The search's reach is part of the analyzer's
 fingerprint, so widening it re-tries members left opaque on rescan.
 
+Whatever opens a member -- a listed password, a date, or the search -- is remembered in the
+store (not written to any secrets file) and tried first on every other member and every
+later file ingested into that store, so one package's password opens its siblings without
+re-deriving it, and a search is paid once. A remembered password counts toward the
+analyzer's fingerprint, so finding one re-tries members left opaque before it was known,
+and only those: a member already decomposed keeps its recipe and is not revisited.
+
 ## Store layout (filesystem)
 
 ```

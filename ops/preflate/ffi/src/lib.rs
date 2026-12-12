@@ -1,9 +1,12 @@
-//! C ABI over preflate-rs's whole-stream API, for linking into Go with cgo.
+//! C ABI over preflate-rs's chunked stream API, for linking into Go with cgo. A stream is
+//! analyzed and recreated in chunks of bounded plain text, so neither side holds a whole
+//! stream in memory.
 
+use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-use preflate_rs::{PreflateConfig, RecreateStreamProcessor, preflate_whole_deflate_stream};
+use preflate_rs::{ExitCode, PreflateConfig, PreflateStreamProcessor, RecreateStreamProcessor};
 
 #[repr(C)]
 pub struct PfBuf {
@@ -34,58 +37,129 @@ fn guard(err: *mut PfBuf, f: impl FnOnce() -> Result<(), String>) -> i32 {
     1
 }
 
+pub struct PfAnalyzer {
+    p: PreflateStreamProcessor,
+    // The last chunk's plain text is lent to the caller until the next feed, which first
+    // drops all but the dictionary the next chunk needs.
+    lent: bool,
+}
+
+/// A stream analyzer whose chunks hold at most chunk_plain bytes of plain text each.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_analyze(
+pub extern "C" fn pf_analyzer_new(chunk_plain: usize) -> *mut PfAnalyzer {
+    // Ingest rebuilds every proposal and checks its SHA-256, so preflate's own
+    // recompress-and-compare would only run the same work twice. The effort limit's
+    // default refuses zlib -9 streams over about 4 MB of plain text; the caller bounds the
+    // work instead.
+    let config = PreflateConfig {
+        plain_text_limit: chunk_plain,
+        verify_compression: false,
+        compression_effort_limit: None,
+        ..PreflateConfig::default()
+    };
+    Box::into_raw(Box::new(PfAnalyzer { p: PreflateStreamProcessor::new(&config), lent: false }))
+}
+
+/// Analyzes as many whole deflate blocks of data, the stream from where the last chunk
+/// ended, as fit one chunk. Returns 0 with the chunk's corrections, its plain text (lent:
+/// valid until the next call on a), how many bytes of data it took and whether the stream
+/// is done; 2 if data holds no whole block, so the caller should pass more; 3 if a single
+/// block holds more plain text than a chunk, so the stream cannot be chunked; 1 on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_feed(
+    a: *mut PfAnalyzer,
     data: *const u8,
     len: usize,
-    plain_limit: usize,
-    plain: *mut PfBuf,
     corrections: *mut PfBuf,
+    plain: *mut *const u8,
+    plain_len: *mut usize,
     consumed: *mut usize,
+    done: *mut i32,
     err: *mut PfBuf,
 ) -> i32 {
-    guard(err, || {
-        let data = unsafe { input(data, len) };
-        // Ingest rebuilds every proposal and checks its SHA-256, so preflate's own
-        // recompress-and-compare would only run the same work twice.
-        // The effort limit's default refuses zlib -9 streams over about 4 MB of plain text;
-        // PlainLimit already bounds the work.
-        let config = PreflateConfig {
-            plain_text_limit: plain_limit,
-            verify_compression: false,
-            compression_effort_limit: None,
-            ..PreflateConfig::default()
-        };
-        let (r, text) = preflate_whole_deflate_stream(data, &config).map_err(|e| format!("{e:?}"))?;
-        unsafe {
-            *consumed = r.compressed_size;
-            *corrections = PfBuf::from(r.corrections);
-            *plain = PfBuf::from(text.text().to_vec());
+    let a = unsafe { &mut *a };
+    let (mut short, mut big) = (false, false);
+    let rc = guard(err, || {
+        if a.lent {
+            a.p.shrink_to_dictionary();
+            a.lent = false;
         }
+        let data = unsafe { input(data, len) };
+        match a.p.decompress(data) {
+            Ok(r) => {
+                let text = a.p.plain_text().text();
+                unsafe {
+                    *consumed = r.compressed_size;
+                    *corrections = PfBuf::from(r.corrections);
+                    *plain = text.as_ptr();
+                    *plain_len = text.len();
+                    *done = a.p.is_done() as i32;
+                }
+                a.lent = true;
+                Ok(())
+            }
+            Err(e) if e.exit_code() == ExitCode::ShortRead => {
+                short = true;
+                Ok(())
+            }
+            Err(e) if e.exit_code() == ExitCode::PlainTextLimit => {
+                big = true;
+                Ok(())
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    });
+    match (rc, short, big) {
+        (0, true, _) => 2,
+        (0, _, true) => 3,
+        _ => rc,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_free(a: *mut PfAnalyzer) {
+    if !a.is_null() {
+        drop(unsafe { Box::from_raw(a) });
+    }
+}
+
+pub struct PfRecreator {
+    r: RecreateStreamProcessor,
+}
+
+/// A stream recreator that accepts chunks of up to plain_limit bytes of plain text.
+#[unsafe(no_mangle)]
+pub extern "C" fn pf_recreator_new(plain_limit: usize) -> *mut PfRecreator {
+    let config = PreflateConfig { plain_text_limit: plain_limit, ..PreflateConfig::default() };
+    Box::into_raw(Box::new(PfRecreator { r: RecreateStreamProcessor::with_config(config) }))
+}
+
+/// Recreates the next chunk of the stream from its plain text and corrections, as
+/// pf_analyzer_feed gave them, into *out.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_recreator_feed(
+    r: *mut PfRecreator,
+    plain: *const u8,
+    plain_len: usize,
+    corr: *const u8,
+    corr_len: usize,
+    out: *mut PfBuf,
+    err: *mut PfBuf,
+) -> i32 {
+    let r = unsafe { &mut *r };
+    guard(err, || {
+        let (p, c) = unsafe { (input(plain, plain_len), input(corr, corr_len)) };
+        let (v, _) = r.r.recompress(&mut Cursor::new(p), c).map_err(|e| format!("{e:?}"))?;
+        unsafe { *out = PfBuf::from(v) };
         Ok(())
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_recreate(
-    plain: *const u8,
-    plain_len: usize,
-    corr: *const u8,
-    corr_len: usize,
-    plain_limit: usize,
-    out: *mut PfBuf,
-    err: *mut PfBuf,
-) -> i32 {
-    guard(err, || {
-        let (p, c) = unsafe { (input(plain, plain_len), input(corr, corr_len)) };
-        // recreate_whole_deflate_stream's default 128 MiB limit refused streams analysis took.
-        let config = PreflateConfig { plain_text_limit: plain_limit, ..PreflateConfig::default() };
-        let (v, _) = RecreateStreamProcessor::with_config(config)
-            .recompress(&mut std::io::Cursor::new(p), c)
-            .map_err(|e| format!("{e:?}"))?;
-        unsafe { *out = PfBuf::from(v) };
-        Ok(())
-    })
+pub unsafe extern "C" fn pf_recreator_free(r: *mut PfRecreator) {
+    if !r.is_null() {
+        drop(unsafe { Box::from_raw(r) });
+    }
 }
 
 #[unsafe(no_mangle)]

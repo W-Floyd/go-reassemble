@@ -1,5 +1,6 @@
 // Package preflate is the preflate@1 op: a raw deflate stream rebuilt byte-exact from its
 // plain content and preflate-rs corrections. inputs: [plain, corrections]; params: {}.
+// The corrections are framed (see Rebuild), so a stream is rebuilt a chunk at a time.
 //
 // preflate@1 is preflate-rs at the commit pinned in ffi/Cargo.toml, linked statically
 // through cgo. Corrections from one preflate-rs version are only promised to rebuild with
@@ -8,7 +9,6 @@
 package preflate
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,8 +23,9 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
-// Estimate: about 70 MB/s of stream rebuilt on 16 cores (the parallel fork; 22 MB/s on
-// one), and nothing comes out until the whole stream is done.
+// Estimate: about 70 MB/s of stream rebuilt on 16 cores within a frame (the parallel fork;
+// 22 MB/s on one, which frames after the first get), and nothing of a frame comes out until
+// it is done.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 60e6} }
 
 func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
@@ -41,33 +42,38 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 }
 
 func (Op) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
-	plain, err := readAll(inputs[0])
+	plain, err := inputs[0].Open()
 	if err != nil {
 		return err
 	}
-	corr, err := readAll(inputs[1])
+	defer plain.Close()
+	corr, err := inputs[1].Open()
 	if err != nil {
 		return err
 	}
-	out, err := Recreate(plain, corr)
+	defer corr.Close()
+	// The stream must be exactly size bytes; a longer one is cut off rather than written.
+	lw := &limitWriter{w: w, n: size}
+	n, err := Rebuild(plain, corr, lw)
 	if err != nil {
 		return err
 	}
-	if int64(len(out)) != size {
-		return fmt.Errorf("rebuilt %d bytes, want %d", len(out), size)
+	if n != size {
+		return fmt.Errorf("rebuilt %d bytes, want %d", n, size)
 	}
-	_, err = w.Write(out)
-	return err
+	return nil
 }
 
-func readAll(in reassemble.Input) ([]byte, error) {
-	r, err := in.Open()
-	if err != nil {
-		return nil, err
+type limitWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.n {
+		return 0, fmt.Errorf("rebuilt more than %d bytes", l.n)
 	}
-	defer r.Close()
-	var b bytes.Buffer
-	b.Grow(int(in.Size()))
-	_, err = io.Copy(&b, r)
-	return b.Bytes(), err
+	k, err := l.w.Write(p)
+	l.n -= int64(k)
+	return k, err
 }

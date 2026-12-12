@@ -91,7 +91,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 
 // WithConcurrency sets how many objects an ingest works on at once (default GOMAXPROCS): an
 // analyzer's ChildAsync children run alongside it up to that many. 1 ingests one at a time.
-// Each may hold a stream in memory (a deflate stream, up to preflate.PlainLimit).
+// A deflate stream holds a frame of it in memory at a time (preflate.ChunkPlain).
 func WithConcurrency(n int) Option {
 	return func(a *Archive) { a.slots = make(chan struct{}, max(n-1, 0)) }
 }

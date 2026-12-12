@@ -98,6 +98,23 @@ func synthetic() optest.Source {
 	return optest.Generated(gens...)
 }
 
+// countFrames counts the frames of preflate@1 corrections: uvarint plain length, uvarint
+// corrections length, corrections.
+func countFrames(t *testing.T, c []byte) int {
+	t.Helper()
+	n := 0
+	for len(c) > 0 {
+		_, k := binary.Uvarint(c)
+		l, m := binary.Uvarint(c[k:])
+		if k <= 0 || m <= 0 || uint64(len(c)-k-m) < l {
+			t.Fatalf("corrections are not frames at frame %d", n)
+		}
+		c = c[k+m+int(l):]
+		n++
+	}
+	return n
+}
+
 func ref(b []byte) reassemble.InputSpec {
 	dg := reassemble.NewDigester()
 	dg.Write(b)
@@ -211,13 +228,29 @@ func fixtures(t *testing.T) []fixture {
 	text6, a0, empty6 := flated(6, fixText), flated(0, a), flated(6, nil)
 	ranged := slices.Concat([]byte("header!"), text6, []byte("trail"))
 	preflated := func(stream []byte) []byte {
-		_, corr, _, err := preflate.Analyze(stream)
+		_, corr, _, err := preflate.Analyze(stream, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return corr
 	}
 	corr6, corrEmpty := preflated(text6), preflated(empty6)
+	// Three flushed blocks, analyzed a block per frame: the framing rebuild must follow.
+	var fb bytes.Buffer
+	fw, _ := flate.NewWriter(&fb, 6)
+	for i := range 3 {
+		fw.Write(fixText[i*10_000 : (i+1)*10_000])
+		fw.Flush()
+	}
+	fw.Close()
+	text6Blocks := fb.Bytes()
+	_, corrFrames, _, err := preflate.Analyze(text6Blocks, 16<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frames := countFrames(t, corrFrames); frames < 3 {
+		t.Fatalf("%d frames of corrections, want one per block", frames)
+	}
 	type seg = [3]int64
 	fs := []fixture{
 		{"ranges-zeros-backwards", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 10, 20}, {-1, 0, 7}, {1, 0, 50}, {0, 0, 10}}}, ref(a), ref(b)), [][]byte{a, b}, nil, false},
@@ -234,6 +267,7 @@ func fixtures(t *testing.T) []fixture {
 		{"stored-blocks", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(a0))}, ref(a0)), [][]byte{a0}, a, false},
 		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6)), [][]byte{fixText, corr6}, text6, true},
 		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
+		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
 	}
 	// AES: each want is encrypted here by crypto/cipher directly, as an independent check.
 	key16, key32, iv := rnd(30, 16), rnd(31, 32), rnd(32, 16)

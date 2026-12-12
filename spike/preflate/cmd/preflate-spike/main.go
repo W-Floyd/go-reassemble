@@ -84,7 +84,7 @@ func (r row) print(tw *tabwriter.Writer, name string) {
 func measure(s recompress.Stream) row {
 	r := row{streams: 1, compressed: len(s.Compressed)}
 	start := time.Now()
-	plain, corr, n, err := preflate.Analyze(s.Compressed)
+	plain, corr, n, err := preflate.Analyze(s.Compressed, 0)
 	r.analyze = time.Since(start)
 	if err == nil && n != len(s.Compressed) {
 		err = fmt.Errorf("consumed %d of %d bytes", n, len(s.Compressed))

@@ -11,7 +11,12 @@ package preflate
 import "C"
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"unsafe"
 )
 
@@ -19,6 +24,28 @@ import (
 
 // PlainLimit caps how far a stream may inflate, against deflate bombs.
 const PlainLimit = 1 << 30
+
+// ChunkPlain is the most plain text one frame of corrections covers. A stream up to it is
+// one frame, analyzed and rebuilt across cores as preflate-rs parallelizes a whole stream;
+// past it, memory stays bounded by a frame, but frames after the first run on one core.
+const ChunkPlain = 64 << 20
+
+// ErrBlockTooBig is a stream with a block of more plain text than a chunk: frames end at
+// block boundaries, so it cannot be chunked. Whole, it may still be analyzed.
+var ErrBlockTooBig = errors.New("preflate: a deflate block larger than a chunk")
+
+// ErrCorrections is a stream whose corrections pass the caller's limit.
+var ErrCorrections = errors.New("preflate: corrections over the limit")
+
+// maxFrameCorrections is preflate-rs's own limit on one chunk's corrections.
+const maxFrameCorrections = 128 << 20
+
+// The corrections input is a sequence of frames, one per chunk of the stream:
+//
+//	uvarint plain length, uvarint corrections length, corrections
+//
+// Each chunk of plain text, in order, with its corrections rebuilds the next part of the
+// stream. Frame boundaries are where analysis put them; rebuilding needs only these.
 
 func ptr(b []byte) *C.uint8_t {
 	if len(b) == 0 {
@@ -33,23 +60,143 @@ func take(b C.pf_buf) []byte {
 	return C.GoBytes(unsafe.Pointer(b.ptr), C.int(b.len))
 }
 
-// Analyze inflates the raw deflate stream at the start of data, and returns its plain
-// content, the corrections that turn that content back into the stream, and how many bytes
-// of data the stream was.
-func Analyze(data []byte) (plain, corrections []byte, n int, err error) {
-	var p, c, e C.pf_buf
-	var consumed C.size_t
-	if C.pf_analyze(ptr(data), C.size_t(len(data)), PlainLimit, &p, &c, &consumed, &e) != 0 {
-		return nil, nil, 0, errors.New("preflate: " + string(take(e)))
+// lent is Rust's bytes, valid only until the call that lent them is followed by another.
+func lent(p *C.uint8_t, n C.size_t) []byte {
+	if n == 0 {
+		return nil
 	}
-	return take(p), take(c), int(consumed), nil
+	return unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))
 }
 
-// Recreate rebuilds the deflate stream Analyze was given.
-func Recreate(plain, corrections []byte) ([]byte, error) {
-	var out, e C.pf_buf
-	if C.pf_recreate(ptr(plain), C.size_t(len(plain)), ptr(corrections), C.size_t(len(corrections)), PlainLimit, &out, &e) != 0 {
-		return nil, errors.New("preflate: " + string(take(e)))
+// Stream analyzes the raw deflate stream at the start of r, size bytes at most, writing its
+// plain text to plain as it goes, ChunkPlain bytes of it per frame (chunk, if positive, for
+// tests). It returns the framed corrections and how many bytes of r the stream took, and
+// fails once the corrections pass maxCorrections.
+func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, n int64, err error) {
+	if chunk <= 0 {
+		chunk = ChunkPlain
 	}
-	return take(out), nil
+	a := C.pf_analyzer_new(C.size_t(chunk))
+	defer C.pf_analyzer_free(a)
+	var frames bytes.Buffer
+	var total int64 // plain text so far
+	window := min(size, 16<<20)
+	buf := make([]byte, window)
+	for {
+		if n >= size {
+			return nil, n, errors.New("preflate: the stream has no end")
+		}
+		data := buf[:min(window, size-n)]
+		if _, err := r.ReadAt(data, n); err != nil && err != io.EOF {
+			return nil, n, err
+		}
+		var corr, e C.pf_buf
+		var p *C.uint8_t
+		var plen, consumed C.size_t
+		var done C.int
+		switch C.pf_analyzer_feed(a, ptr(data), C.size_t(len(data)), &corr, &p, &plen, &consumed, &done, &e) {
+		case 0:
+		case 2: // no whole block in the window: widen it
+			if int64(len(data)) == size-n {
+				return nil, n, errors.New("preflate: the stream ends inside a block")
+			}
+			window *= 2
+			buf = make([]byte, window)
+			continue
+		case 3:
+			return nil, n, ErrBlockTooBig
+		default:
+			return nil, n, errors.New("preflate: " + string(take(e)))
+		}
+		c := take(corr)
+		text := lent(p, plen)
+		if consumed == 0 && len(text) == 0 && done == 0 {
+			return nil, n, errors.New("preflate: no progress")
+		}
+		n += int64(consumed)
+		if total += int64(len(text)); total > PlainLimit {
+			return nil, n, fmt.Errorf("preflate: plain text over %d bytes", PlainLimit)
+		}
+		frames.Write(binary.AppendUvarint(nil, uint64(len(text))))
+		frames.Write(binary.AppendUvarint(nil, uint64(len(c))))
+		frames.Write(c)
+		if frames.Len() > maxCorrections {
+			return nil, n, fmt.Errorf("%w: past %d bytes", ErrCorrections, maxCorrections)
+		}
+		if _, err := plain.Write(text); err != nil {
+			return nil, n, err
+		}
+		if done != 0 {
+			return frames.Bytes(), n, nil
+		}
+	}
+}
+
+// Rebuild writes the deflate stream that plain and the framed corrections Stream returned
+// rebuild, one frame at a time, and returns its length.
+func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error) {
+	rc := C.pf_recreator_new(C.size_t(PlainLimit))
+	defer C.pf_recreator_free(rc)
+	cr := bufio.NewReader(corrections)
+	var text, corr []byte
+	var n int64
+	for {
+		plen, err := binary.ReadUvarint(cr)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return n, fmt.Errorf("preflate: corrections: %w", err)
+		}
+		clen, err := binary.ReadUvarint(cr)
+		if err != nil {
+			return n, fmt.Errorf("preflate: corrections: %w", err)
+		}
+		if plen > PlainLimit || clen > maxFrameCorrections {
+			return n, fmt.Errorf("preflate: a frame of %d plain and %d correction bytes", plen, clen)
+		}
+		text, corr = grow(text, int(plen)), grow(corr, int(clen))
+		if _, err := io.ReadFull(plain, text); err != nil {
+			return n, fmt.Errorf("preflate: plain text: %w", err)
+		}
+		if _, err := io.ReadFull(cr, corr); err != nil {
+			return n, fmt.Errorf("preflate: corrections: %w", err)
+		}
+		var out, e C.pf_buf
+		if C.pf_recreator_feed(rc, ptr(text), C.size_t(len(text)), ptr(corr), C.size_t(len(corr)), &out, &e) != 0 {
+			return n, errors.New("preflate: " + string(take(e)))
+		}
+		k, err := w.Write(lent(out.ptr, out.len))
+		C.pf_free(out)
+		n += int64(k)
+		if err != nil {
+			return n, err
+		}
+	}
+	if k, _ := io.ReadFull(plain, make([]byte, 1)); k != 0 {
+		return n, errors.New("preflate: plain text left over after the last frame")
+	}
+	return n, nil
+}
+
+func grow(b []byte, n int) []byte {
+	if cap(b) < n {
+		return make([]byte, n)
+	}
+	return b[:n]
+}
+
+// Analyze is Stream over data in memory: the plain text, the framed corrections, and how
+// many bytes of data the stream was. chunk is as for Stream.
+func Analyze(data []byte, chunk int) (plain, corrections []byte, n int, err error) {
+	var p bytes.Buffer
+	c, k, err := Stream(bytes.NewReader(data), int64(len(data)), chunk, &p, maxFrameCorrections)
+	return p.Bytes(), c, int(k), err
+}
+
+// Recreate is Rebuild in memory.
+func Recreate(plain, corrections []byte) ([]byte, error) {
+	var out bytes.Buffer
+	_, err := Rebuild(bytes.NewReader(plain), bytes.NewReader(corrections), &out)
+	return out.Bytes(), err
 }

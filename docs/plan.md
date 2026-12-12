@@ -875,9 +875,8 @@ Its history shows what the analyzers here will hit:
   at random from checkpoints (a bit offset and a 32 KiB window every 4 MiB), using under
   1 GiB. Copy them (they need only the standard library) for random reads of `inflate@1`
   output, such as an ext4 image's files read through `blockmap@1`, and keep the checkpoints
-  in `cache/`, keyed by the stream's SHA-256. `preflate@1` and the deflate analyzer here
-  hold a whole stream in memory: fine up to `PlainLimit`, and the next thing to stream
-  (preflate-rs has a chunked API).
+  in `cache/`, keyed by the stream's SHA-256. `preflate@1` and the deflate analyzer stream
+  in frames of `ChunkPlain` (64 MiB) of plain text, through preflate-rs's chunked API.
 - **An opaque result is not a final one.** go-unbrick recorded images its old ext4 reader
   could not open as complete leaves, and nothing retried them until a version bump.
   The `analyzed` table records "tried by analyzer@N, left opaque" as its own state, so

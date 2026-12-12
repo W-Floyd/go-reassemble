@@ -5,8 +5,8 @@
       "size": 0
     },
     {
-      "sha256": "8080e96e5cf60916a709c6bffabaed45c79a98fc3e46187cb352a32394afae7d",
-      "size": 22
+      "sha256": "2c251a163ccc34082959899f819f97b90edafcc8ce9b5a2ff593c431c692b0d7",
+      "size": 24
     }
   ],
   "op": "preflate@1",

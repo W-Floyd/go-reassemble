@@ -35,7 +35,8 @@ import (
 const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] COMMAND [ARGS]
 
 The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at once
-(default: one per CPU); each may hold a deflate stream in memory, up to 1 GiB. An OBJECT is a ref name, or a digest:
+(default: one per CPU); a deflate stream holds a 64 MiB frame of it in memory at a time
+(all of it, up to 1 GiB, if one block is larger). An OBJECT is a ref name, or a digest:
 sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
 
 -secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on

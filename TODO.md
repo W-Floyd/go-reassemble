@@ -5,8 +5,11 @@
   share it too; give each its own batch.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.
   Measure on real hardware, and sync them concurrently if it pays.
-- `-j`'s memory bound is per object, not total: each concurrent deflate stream may hold up to
-  `preflate.PlainLimit` in memory. Weigh slots by size, or stream preflate (below).
+- A deflate stream with one block of more than `preflate.ChunkPlain` of plain text cannot be
+  framed, and is analyzed whole in memory (up to `PlainLimit`). Go's own encoder writes such
+  blocks at 256 KiB, not seen at 64 MiB yet.
+- `preflate.PlainLimit` (1 GiB of plain text) bounded memory; now that streams are framed it
+  only guards against deflate bombs. Raise it (multi-GB deflated images in zips are real).
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.
@@ -19,15 +22,8 @@
   with one member changed 4.5x its size read (scratch/readamp).
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's
   metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
-- `preflate@1` and the deflate analyzer hold a whole stream and its content in memory (up to
-  `preflate.PlainLimit`, 1 GiB). Streaming it is written and stashed ("preflate streaming"
-  in `git stash list`: a chunked FFI, framed corrections in `preflate@1`, the analyzer piping
-  plain text into its child), but blocked upstream: preflate-rs's chunked analysis
-  (`PreflateStreamProcessor::decompress`, then `shrink_to_dictionary`) fails with
-  `MatchNotFound` at a chunk boundary on most streams, at upstream 4c1c833 as on the fork.
-  Reproduce: `gzip -9` of 4 MiB of generated word-and-number text, `plain_text_limit` of
-  1 MiB (fails at the third chunk), against preflate-rs's own `decompress` loop. Its
-  incremental tests pass only because their samples do not trigger it.
+- Frames after a stream's first are analyzed and rebuilt on one core: the fork parallelizes
+  only the first chunk. Parallelize continuation chunks in preflate-rs (output is identical).
 - fsstore leaves a large blob's file behind when its adoption never commits, or a busy
   checkpoint defers removing a deleted one: rowless garbage until the same content returns.
   Sweep it, ruling out another process's uncommitted adoption first.

@@ -5,6 +5,7 @@ package deflate
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -31,24 +32,12 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	if obj.Size() > preflate.PlainLimit {
-		return nil, fmt.Errorf("stream is %d bytes, over %d", obj.Size(), preflate.PlainLimit)
+	p, corr, err := stream(obj, emit, 0)
+	if errors.Is(err, preflate.ErrBlockTooBig) {
+		// One block holds more plain text than a frame: the stream goes whole into one frame,
+		// held in memory as before streaming, up to preflate.PlainLimit.
+		p, corr, err = stream(obj, emit, preflate.PlainLimit)
 	}
-	data := make([]byte, obj.Size())
-	if _, err := obj.ReadAt(data, 0); err != nil && err != io.EOF {
-		return nil, err
-	}
-	plain, corr, n, err := preflate.Analyze(data)
-	if err != nil {
-		return nil, err
-	}
-	if n != len(data) {
-		return nil, fmt.Errorf("the stream ends at %d of %d bytes", n, len(data))
-	}
-	if float64(len(corr)) > maxCorrections*float64(len(data)) {
-		return nil, fmt.Errorf("corrections are %d bytes for a %d-byte stream", len(corr), len(data))
-	}
-	p, err := emit.Child(bytes.NewReader(plain), reassemble.Hint{Path: obj.Hint().Path})
 	if err != nil {
 		return nil, err
 	}
@@ -62,4 +51,34 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, err
 	}
 	return &reassemble.Proposal{Op: preflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c}}, nil
+}
+
+// stream analyzes obj in frames of chunk bytes of plain text (0: preflate.ChunkPlain), and
+// stores the plain text as a child as preflate produces it: a stream is never whole in
+// memory. Corrections past the share allowed stop it early. A failure stores nothing: the
+// child's pipe closes with it.
+func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
+	pr, pw := io.Pipe()
+	var corr []byte
+	var n int64
+	var aerr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		corr, n, aerr = preflate.Stream(obj, obj.Size(), chunk, pw, int(maxCorrections*float64(obj.Size())))
+		pw.CloseWithError(aerr)
+	}()
+	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	pr.CloseWithError(errors.New("deflate: plain text no longer read")) // unblocks Stream if Child gave up
+	<-done
+	if aerr != nil {
+		return p, nil, aerr
+	}
+	if err != nil {
+		return p, nil, err
+	}
+	if n != obj.Size() {
+		return p, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, obj.Size())
+	}
+	return p, corr, nil
 }

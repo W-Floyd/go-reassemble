@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"hash"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Hash is an object's SHA-256, its only address.
@@ -58,29 +60,96 @@ type Digests struct {
 	Size   int64
 }
 
-// Digester computes all of an object's digests in one pass.
+// Digester computes all of an object's digests in one pass. Up to digestChunk bytes are hashed
+// as they are written. Past that, writes are gathered into chunks that each digest takes on
+// its own goroutine, so a large object hashes at the slowest digest's rate (MD5's) rather
+// than at the three's combined, and the writer moves on while they work.
 type Digester struct {
-	s256, s1, m5 hash.Hash
-	n            int64
+	h    [3]hash.Hash // SHA-256, SHA-1, MD5
+	n    int64
+	cur  *[]byte          // the chunk being gathered
+	prev [3]chan struct{} // closed once that digest has taken the last chunk dispatched
+	sem  chan struct{}    // chunks in flight; nil until the first is dispatched
 }
 
+const (
+	digestChunk    = 1 << 20
+	digestInflight = 4
+)
+
+var digestBufs = sync.Pool{New: func() any { b := make([]byte, 0, digestChunk); return &b }}
+
 func NewDigester() *Digester {
-	return &Digester{s256: sha256.New(), s1: sha1.New(), m5: md5.New()}
+	return &Digester{h: [3]hash.Hash{sha256.New(), sha1.New(), md5.New()}}
 }
 
 func (d *Digester) Write(p []byte) (int, error) {
-	d.s256.Write(p)
-	d.s1.Write(p)
-	d.m5.Write(p)
-	d.n += int64(len(p))
-	return len(p), nil
+	n := len(p)
+	if d.sem == nil && d.n+int64(n) <= digestChunk {
+		// Small objects, the most numerous, never pay for goroutines or copies.
+		for _, h := range d.h {
+			h.Write(p)
+		}
+		d.n += int64(n)
+		return n, nil
+	}
+	if d.sem == nil {
+		d.sem = make(chan struct{}, digestInflight)
+	}
+	d.n += int64(n)
+	for len(p) > 0 {
+		if d.cur == nil {
+			d.cur = digestBufs.Get().(*[]byte)
+		}
+		b := *d.cur
+		k := copy(b[len(b):cap(b)], p)
+		*d.cur, p = b[:len(b)+k], p[k:]
+		if len(*d.cur) == cap(*d.cur) {
+			d.dispatch()
+		}
+	}
+	return n, nil
+}
+
+// dispatch hands the gathered chunk to every digest. Each takes it after the chunk before,
+// and the last to finish returns the buffer.
+func (d *Digester) dispatch() {
+	buf := d.cur
+	d.cur = nil
+	d.sem <- struct{}{}
+	left := new(atomic.Int32)
+	left.Store(int32(len(d.h)))
+	for i, h := range d.h {
+		prev, done := d.prev[i], make(chan struct{})
+		d.prev[i] = done
+		go func() {
+			if prev != nil {
+				<-prev
+			}
+			h.Write(*buf)
+			close(done)
+			if left.Add(-1) == 0 {
+				*buf = (*buf)[:0]
+				digestBufs.Put(buf)
+				<-d.sem
+			}
+		}()
+	}
 }
 
 func (d *Digester) Sum() Digests {
+	if d.cur != nil {
+		d.dispatch()
+	}
+	for _, c := range d.prev {
+		if c != nil {
+			<-c
+		}
+	}
 	var r Digests
-	d.s256.Sum(r.SHA256[:0])
-	d.s1.Sum(r.SHA1[:0])
-	d.m5.Sum(r.MD5[:0])
+	d.h[0].Sum(r.SHA256[:0])
+	d.h[1].Sum(r.SHA1[:0])
+	d.h[2].Sum(r.MD5[:0])
 	r.Size = d.n
 	return r
 }

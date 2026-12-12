@@ -7,9 +7,6 @@
 - `tar` analyzer reads through entry data to skip it (archive/tar cannot seek through the
   counting reader). Wrap a seeker that also counts.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.
-- `Digester` computes MD5, SHA-1 and SHA-256 one after another; ingest of an already-stored
-  release is now mostly hashing (a 500 MB ext4 image of 400 MB of known files: 3.2 s). Run
-  the three on separate goroutines per chunk.
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's
   metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
 - `preflate@1` and the deflate analyzer hold a whole stream and its content in memory (up to

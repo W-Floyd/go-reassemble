@@ -525,6 +525,29 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.SHA256[:], id[:], zenc.EncodeAll(b, nil))
 }
 
+// Forget stages hs in a temporary table so each metadata table is scanned once, not once per
+// object: none is indexed by SHA-256 alone.
+func (s *Store) Forget(hs []reassemble.Hash) error {
+	if len(hs) == 0 {
+		return nil
+	}
+	if err := s.exec(`CREATE TEMP TABLE IF NOT EXISTS gone (sha256 BLOB PRIMARY KEY) WITHOUT ROWID`); err != nil {
+		return err
+	}
+	defer s.exec(`DELETE FROM gone`)
+	for _, h := range hs {
+		if err := s.exec(`INSERT INTO gone VALUES (?) ON CONFLICT DO NOTHING`, h[:]); err != nil {
+			return err
+		}
+	}
+	for _, t := range []string{"md5", "sha1", "paths", "analyzed"} {
+		if err := s.exec(`DELETE FROM ` + t + ` WHERE sha256 IN (SELECT sha256 FROM gone)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 	return s.exec(`DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
 }

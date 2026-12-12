@@ -36,6 +36,13 @@ func TestCLI(t *testing.T) {
 	}
 	sum := md5.Sum(tb.Bytes())
 	out := filepath.Join(dir, "out.tar")
+	// A file no ref will name, for gc to collect.
+	loose := filepath.Join(dir, "loose.bin")
+	looseData := bytes.Repeat([]byte("loose "), 500)
+	if err := os.WriteFile(loose, looseData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	looseSum := md5.Sum(looseData)
 
 	// The tar in a zip under a password from a secrets directory's list.
 	var zb bytes.Buffer
@@ -82,10 +89,12 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
-		{args: []string{"-store", store, "gc"}, wantErr: "needs --prune-recipes"},
-		// Nothing here has two recipes for one object, so pruning drops none; it still exercises
-		// the command and leaves every object buildable.
-		{args: []string{"-store", store, "gc", "--prune-recipes"}, want: "0 recipes dropped"},
+		{args: []string{"-store", store, "gc"}, want: "0 unreferenced objects"},
+		{args: []string{"-store", store, "ingest", "-no-ref", loose}, want: "loose.bin"},
+		{args: []string{"-store", store, "gc", "-dry-run", "-prune-recipes"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) would be removed"},
+		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, want: "loose "},
+		{args: []string{"-store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) removed"},
+		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"-store", store, "verify", "-all"}, want: "ok "},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
 		{args: []string{"-store", store, "frobnicate"}, wantErr: "unknown command"},

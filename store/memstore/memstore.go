@@ -215,6 +215,34 @@ func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 	return nil
 }
 
+func (s *Store) Forget(hs []reassemble.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gone := map[reassemble.Hash]bool{}
+	for _, h := range hs {
+		gone[h] = true
+	}
+	drop := func(l []reassemble.Hash) []reassemble.Hash {
+		return slices.DeleteFunc(l, func(h reassemble.Hash) bool { return gone[h] })
+	}
+	for k, l := range s.index {
+		if s.index[k] = drop(l); len(s.index[k]) == 0 {
+			delete(s.index, k)
+		}
+	}
+	for k, l := range s.paths {
+		if s.paths[k] = drop(l); len(s.paths[k]) == 0 {
+			delete(s.paths, k)
+		}
+	}
+	for k := range s.tried {
+		if gone[k.h] {
+			delete(s.tried, k)
+		}
+	}
+	return nil
+}
+
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

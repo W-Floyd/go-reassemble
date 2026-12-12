@@ -31,6 +31,9 @@ type Store interface {
 
 	// Lookup returns every object with digest d, stored as a blob or a recipe.
 	Lookup(d Digest) ([]Hash, error)
+	// Forget removes what the store records about objects beyond their bytes and recipes (the
+	// digest index, paths, analyses), once the caller has deleted those.
+	Forget(hs []Hash) error
 
 	// AddPath records that h was found at a container path whose normalized form is key,
 	// for finding delta bases. Adding the same pair twice is harmless.

@@ -53,7 +53,9 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   verify [-all] [OBJECT...]     rebuild and check every digest recorded; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
   pack [-v]                     store blobs as deltas of other releases' files
-  gc --prune-recipes [-v]       drop recipes a cheaper one makes redundant
+  gc [-prune-recipes] [-dry-run] [-v]
+                                remove objects no ref reaches; -prune-recipes
+                                first drops recipes a cheaper one makes redundant
   recipe OBJECT                 print the recipes for an object
   ref [NAME [OBJECT]]           list refs, show one, or set one
   ops                           list registered ops and analyzers
@@ -430,15 +432,13 @@ func (c *command) rescan(args []string) error {
 func (c *command) gc(args []string) error {
 	fs := c.flags("gc")
 	prune := fs.Bool("prune-recipes", false, "")
+	dry := fs.Bool("dry-run", false, "")
 	verbose := fs.Bool("v", false, "")
 	if err := c.parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return usageError{"gc takes no arguments"}
-	}
-	if !*prune {
-		return usageError{"gc needs --prune-recipes"}
 	}
 	var opts []reassemble.Option
 	if *verbose {
@@ -449,9 +449,16 @@ func (c *command) gc(args []string) error {
 		return err
 	}
 	start := time.Now()
-	rep, err := a.PruneRecipes(c.ctx)
-	fmt.Fprintf(c.stdout, "%d recipes dropped from %d objects, %s\n",
-		rep.Pruned, rep.Objects, time.Since(start).Round(time.Millisecond))
+	rep, err := a.GC(c.ctx, reassemble.GCOptions{PruneRecipes: *prune, DryRun: *dry})
+	verb := "removed"
+	if *dry {
+		verb = "would be removed"
+	}
+	if *prune {
+		fmt.Fprintf(c.stdout, "%d dominated recipes of %d objects %s\n", rep.Pruned, rep.Thinned, verb)
+	}
+	fmt.Fprintf(c.stdout, "%d unreferenced objects (%d recipes, %d blob bytes) %s, %s\n",
+		rep.Swept, rep.SweptRecipes, rep.Freed, verb, time.Since(start).Round(time.Millisecond))
 	return err
 }
 

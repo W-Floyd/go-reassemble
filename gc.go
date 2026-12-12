@@ -5,21 +5,49 @@ import (
 	"context"
 )
 
-// GCReport says what garbage collection changed.
+// GCReport says what garbage collection changed, or with DryRun would change.
 type GCReport struct {
-	Objects int // objects whose recipe set was examined and thinned
-	Pruned  int // recipes dropped
+	Thinned      int   // objects that lost a dominated recipe
+	Pruned       int   // dominated recipes dropped
+	Swept        int   // objects no ref reaches, removed
+	SweptRecipes int   // their recipes
+	Freed        int64 // bytes of their blobs
 }
 
-// PruneRecipes drops, for each object with more than one recipe, every recipe another
+// GCOptions chooses what GC does.
+type GCOptions struct {
+	PruneRecipes bool // also drop dominated recipes, before sweeping
+	DryRun       bool // report, change nothing
+}
+
+// GC removes every object no ref reaches: its blob, its recipes, and what the store indexes
+// about it. An object is reached from a ref through every input of every recipe it has, so
+// whatever can build a reached object stays, whichever recipe a read would choose. Removing
+// only what nothing reached cannot leave a reached object unbuildable, so nothing is rebuilt
+// to check. A store with no refs is collected to empty: ingest without one is deliberate.
+//
+// With PruneRecipes, dominated recipes are dropped first, since an input only they used is
+// then unreached too.
+func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
+	var rep GCReport
+	dropped := map[Hash]bool{}
+	if opts.PruneRecipes {
+		if err := a.pruneRecipes(ctx, opts.DryRun, dropped, &rep); err != nil {
+			return rep, err
+		}
+	}
+	return rep, a.sweep(ctx, opts.DryRun, dropped, &rep)
+}
+
+// pruneRecipes drops, for each object with more than one recipe, every recipe another
 // strictly dominates: one whose referenced inputs are a subset of the dropped recipe's and
 // whose estimated build cost is no higher (equal recipes broken by ID, so one survives). The
 // survivor needs no input the dropped recipe did not, so it builds the object whenever the
 // dropped one could and the object stays buildable; it was verified when stored and its op is
 // frozen, so nothing is rebuilt. A recipe whose op is not registered is never dropped and
 // never dominates: a consumer may register it again, and its cost is unknown until then.
-func (a *Archive) PruneRecipes(ctx context.Context) (GCReport, error) {
-	var rep GCReport
+// Dropped IDs go in dropped, so a dry run's sweep can leave them out too.
+func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
 	// AllRecipes' callback must not write while it reads, so gather the targets first.
 	var targets []Hash
 	seen := map[Hash]bool{}
@@ -31,22 +59,22 @@ func (a *Archive) PruneRecipes(ctx context.Context) (GCReport, error) {
 		return nil
 	})
 	if err != nil {
-		return rep, err
+		return err
 	}
 	for _, h := range targets {
 		if err := ctx.Err(); err != nil {
-			return rep, err
+			return err
 		}
 		rs, err := a.store.Recipes(h)
 		if err != nil {
-			return rep, err
+			return err
 		}
 		if len(rs) < 2 {
 			continue
 		}
 		cand, err := a.costRecipes(rs)
 		if err != nil {
-			return rep, err
+			return err
 		}
 		var drop []Hash
 		for _, b := range cand {
@@ -60,21 +88,118 @@ func (a *Archive) PruneRecipes(ctx context.Context) (GCReport, error) {
 		if len(drop) == 0 {
 			continue
 		}
-		rep.Objects++
+		rep.Thinned++
+		rep.Pruned += len(drop)
+		for _, id := range drop {
+			dropped[id] = true
+		}
+		if dry {
+			continue
+		}
 		err = a.batch(func() error {
 			for _, id := range drop {
 				if err := a.store.DeleteRecipe(h, id); err != nil {
 					return err
 				}
-				rep.Pruned++
 			}
 			return nil
 		})
 		if err != nil {
-			return rep, err
+			return err
 		}
 	}
-	return rep, nil
+	return nil
+}
+
+// sweep removes what no ref reaches, recipes in dropped not counting as reaching anything.
+func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
+	refs, err := a.store.Refs()
+	if err != nil {
+		return err
+	}
+	type recipeID struct{ target, id Hash }
+	var recipes []recipeID
+	inputs := map[Hash][]Hash{}
+	err = a.store.AllRecipes(func(r *Recipe) error {
+		id, err := r.ID()
+		if err != nil {
+			return err
+		}
+		if dropped[id] {
+			return nil
+		}
+		h := r.Target.SHA256
+		recipes = append(recipes, recipeID{h, id})
+		for _, in := range r.Inputs {
+			if in.Ref != nil {
+				inputs[h] = append(inputs[h], in.Ref.SHA256)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	live := map[Hash]bool{}
+	var stack []Hash
+	for _, h := range refs {
+		stack = append(stack, h)
+	}
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if live[h] {
+			continue
+		}
+		live[h] = true
+		stack = append(stack, inputs[h]...)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	gone := map[Hash]bool{}
+	var deadRecipes []recipeID
+	for _, r := range recipes {
+		if !live[r.target] {
+			deadRecipes = append(deadRecipes, r)
+			gone[r.target] = true
+		}
+	}
+	var deadBlobs []Hash
+	err = a.store.Blobs(func(h Hash, size int64) error {
+		if !live[h] {
+			deadBlobs = append(deadBlobs, h)
+			gone[h] = true
+			rep.Freed += size
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	rep.Swept, rep.SweptRecipes = len(gone), len(deadRecipes)
+	if dry || len(gone) == 0 {
+		return nil
+	}
+	return a.batch(func() error {
+		for _, r := range deadRecipes {
+			if err := a.store.DeleteRecipe(r.target, r.id); err != nil {
+				return err
+			}
+		}
+		for _, h := range deadBlobs {
+			a.logf("%s: unreferenced, deleted", h)
+			if err := a.store.DeleteBlob(h); err != nil {
+				return err
+			}
+		}
+		hs := make([]Hash, 0, len(gone))
+		for h := range gone {
+			hs = append(hs, h)
+		}
+		return a.store.Forget(hs)
+	})
 }
 
 // costedRecipe is a recipe reduced to what domination compares: its ID, its estimated build

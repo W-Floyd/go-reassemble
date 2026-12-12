@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -112,8 +114,11 @@ func TestPruneRecipes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if err := st.SetRef("obj", target); err != nil {
+				t.Fatal(err)
+			}
 			a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
-			rep, err := a.PruneRecipes(context.Background())
+			rep, err := a.GC(context.Background(), reassemble.GCOptions{PruneRecipes: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -157,4 +162,136 @@ func sameSet(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func catRecipe(t *testing.T, body []byte, inputs ...reassemble.InputSpec) *reassemble.Recipe {
+	t.Helper()
+	dg := reassemble.NewDigester()
+	dg.Write(body)
+	return &reassemble.Recipe{
+		Schema: reassemble.SchemaVersion,
+		Target: reassemble.TargetOf(dg.Sum()),
+		Op:     "cat@1",
+		Params: json.RawMessage("{}"),
+		Inputs: inputs,
+	}
+}
+
+// putBlob stores b through the Store interface, so a test runs against any store.
+func putBlob(t *testing.T, st reassemble.Store, b []byte) reassemble.Digests {
+	t.Helper()
+	f, err := st.CreateTemp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dg := reassemble.NewDigester()
+	if _, err := io.MultiWriter(f, dg).Write(b); err != nil {
+		t.Fatal(err)
+	}
+	d := dg.Sum()
+	if err := st.AdoptBlob(f, d); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// TestGC sweeps a store holding one referenced object and some unreferenced ones: what no
+// ref reaches goes, with its recipes, digest index, paths and analyses, and the referenced
+// object still builds.
+func TestGC(t *testing.T) {
+	type store struct {
+		st    reassemble.Store
+		kept  reassemble.Hash // the referenced object, cat("H", A)
+		a     reassemble.Hash // its blob input
+		hblob reassemble.Hash // "H" as a blob, used only by a dominated recipe for kept
+		loose reassemble.Hash // an unreferenced object, cat("U", C)
+		b, c  reassemble.Hash // unreferenced blobs; c is loose's input
+		bMD5  reassemble.Digest
+	}
+	setup := func(t *testing.T, st reassemble.Store) store {
+		a := putBlob(t, st, []byte("aaaaaaaa"))
+		b := putBlob(t, st, []byte("bbbbbbbbbbbb"))
+		c := putBlob(t, st, []byte("cccc"))
+		h := putBlob(t, st, []byte("H"))
+		kept := catRecipe(t, []byte("Haaaaaaaa"), reassemble.InputSpec{Data: []byte("H")}, reassemble.RefTo(a.SHA256, a.Size))
+		// Needs the "H" blob as well as A, and costs more: the first recipe dominates it.
+		wider := catRecipe(t, []byte("Haaaaaaaa"), reassemble.RefTo(h.SHA256, h.Size), reassemble.RefTo(a.SHA256, a.Size))
+		loose := catRecipe(t, []byte("Ucccc"), reassemble.InputSpec{Data: []byte("U")}, reassemble.RefTo(c.SHA256, c.Size))
+		for _, r := range []*reassemble.Recipe{kept, wider, loose} {
+			if _, err := st.PutRecipe(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(st.SetRef("keep", kept.Target.SHA256),
+			st.AddPath("b.bin", b.SHA256), st.AddPath("b.bin", a.SHA256),
+			st.AddTried(b.SHA256, "", []string{"x@1"})); err != nil {
+			t.Fatal(err)
+		}
+		return store{st, kept.Target.SHA256, a.SHA256, h.SHA256, loose.Target.SHA256, b.SHA256, c.SHA256,
+			reassemble.Digest{Kind: reassemble.KindMD5, Hex: b.MD5.String()}}
+	}
+	stores := []struct {
+		name string
+		open func(t *testing.T) reassemble.Store
+	}{
+		{"memstore", func(*testing.T) reassemble.Store { return memstore.New() }},
+		{"fsstore", func(t *testing.T) reassemble.Store {
+			st, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			return st
+		}},
+	}
+	tests := []struct {
+		name  string
+		opts  reassemble.GCOptions
+		swept int // objects
+		gone  func(s store) []reassemble.Hash
+	}{
+		{"sweep", reassemble.GCOptions{}, 3, func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c} }},
+		// Dropping the wider recipe leaves the "H" blob unreached, so it is swept too.
+		{"prune, then sweep", reassemble.GCOptions{PruneRecipes: true}, 4,
+			func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c, s.hblob} }},
+		{"dry run", reassemble.GCOptions{PruneRecipes: true, DryRun: true}, 4, func(store) []reassemble.Hash { return nil }},
+	}
+	for _, sto := range stores {
+		for _, tt := range tests {
+			t.Run(sto.name+"/"+tt.name, func(t *testing.T) {
+				s := setup(t, sto.open(t))
+				reg := reassemble.NewRegistry()
+				if err := reg.RegisterOp(catOp{}); err != nil {
+					t.Fatal(err)
+				}
+				a := reassemble.New(s.st, reg, reassemble.WithLog(t.Logf))
+				ctx := context.Background()
+				rep, err := a.GC(ctx, tt.opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rep.Swept != tt.swept || rep.SweptRecipes != 1 {
+					t.Errorf("swept %d objects, %d recipes; want %d, 1", rep.Swept, rep.SweptRecipes, tt.swept)
+				}
+				gone := tt.gone(s)
+				for _, h := range []reassemble.Hash{s.kept, s.a, s.loose, s.b, s.c, s.hblob} {
+					if ok, _ := a.Exists(h); ok == slices.Contains(gone, h) {
+						t.Errorf("%s exists: %v", h, ok)
+					}
+				}
+				// What the store recorded about b goes with it; a's path entry stays.
+				bGone := slices.Contains(gone, s.b)
+				hs, _ := s.st.Lookup(s.bMD5)
+				paths, _ := s.st.Paths("b.bin")
+				tried, _ := s.st.Tried(s.b, "")
+				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) || (len(tried) == 0) != bGone {
+					t.Errorf("records of b: md5 %v, paths %v, tried %v", hs, paths, tried)
+				}
+				var got bytes.Buffer
+				if err := a.Build(ctx, s.kept, &got); err != nil || got.String() != "Haaaaaaaa" {
+					t.Fatalf("the referenced object no longer builds: %q (%v)", got.String(), err)
+				}
+			})
+		}
+	}
 }

@@ -117,7 +117,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 // exceeds the one that gave it a recipe, so a later analyzer version decomposes what an
 // earlier one left in the residue. The object is built from what it already has, offered only
 // to those newer versions, and any recipe they propose is added beside the old; the planner
-// and gc --prune-recipes decide what the new recipe frees. Nothing is built until a newer
+// and gc -prune-recipes decide what the new recipe frees. Nothing is built until a newer
 // version exists and has not already been tried, so a settled store does no work.
 func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Hash]map[string]int, tgt map[Hash]Target, hints map[Hash]Hint, rep *RescanReport) error {
 	type cand struct {

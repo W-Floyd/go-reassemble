@@ -525,7 +525,7 @@ before it moves anything. The same figures in `stats` show whether a release of 
 made a store smaller or faster.
 
 **Old recipes are kept.** A recipe nothing chooses costs a few hundred bytes, and it is a
-fallback when an op is unregistered or a key is lost. `gc --prune-recipes` drops recipes
+fallback when an op is unregistered or a key is lost. `gc -prune-recipes` drops recipes
 that a cheaper recipe for the same object dominates: one that needs no input the cheaper
 one does not also need. Recipes whose op is not registered are never pruned: the
 consumer that wrote them may register it again.
@@ -554,9 +554,10 @@ versions that have not seen them. What it targets is under [Re-planning](#re-pla
 This is how old objects benefit from a new format: register an analyzer, run
 `reassemble rescan`.
 
-**GC** keeps what the cheapest resolution of each ref needs, plus any blob that is the only
-resolvable path to something reachable. A blob is deleted only after the recipe replacing
-it has just been built and verified.
+**GC** keeps everything a ref reaches through any of its recipes' inputs, and removes the
+rest: blobs, recipes, and the digest index, paths and analyses recorded for them. Keeping
+only what the cheapest resolution of each ref needs would free more, but deleting a reached
+blob needs the recipe replacing it built and verified first.
 
 ## Deltas between similar objects
 
@@ -844,10 +845,15 @@ hold their own ops to the same rules.
    cipher (built, for a vendor's `locked.zip`). Not yet: WinZip AES members (method 99).
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
-7. **Lifecycle** (`gc --prune-recipes` built): `rescan`, `gc`, `stats`, `doctor`, `ls`;
-   measured op costs, the cache with its value-based eviction and disk watermarks, pins, and
-   the exchange rate at ingest. Built: `gc --prune-recipes` drops recipes a cheaper, no-wider
-   one dominates. Not yet: `gc` of blobs and objects no ref reaches.
+7. **Lifecycle** (`rescan`, `gc` built): `rescan`, `gc`, `stats`, `doctor`, `ls`; measured
+   op costs, the cache with its value-based eviction and disk watermarks, pins, and the
+   exchange rate at ingest. Where the build differs from this plan:
+   - `gc` removes what no ref reaches through any recipe, not what the cheapest resolution
+     of each ref leaves unused: a reached blob that a recipe could replace is kept, since
+     deleting it needs a verified rebuild (as `pack` does) and may be wanted kept.
+   - Refs are the only roots, so `ingest` requires `-ref NAME`, or `-no-ref` to store an
+     object gc may collect.
+   - `gc -prune-recipes` drops recipes a cheaper, no-wider one dominates, before sweeping.
 8. **Range reads** for ops whose output offsets map to input offsets (`splice`,
    `blockmap`), so a byte range can be served without building from the start.
 

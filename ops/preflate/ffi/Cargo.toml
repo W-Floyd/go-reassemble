@@ -9,11 +9,11 @@ crate-type = ["staticlib"]
 
 [dependencies]
 # Pinned: corrections written by one preflate-rs version are only guaranteed to rebuild with it.
-# The fork is upstream 4c1c833 plus commits that parallelize analysis and recreation (byte-
-# identical output) and let chunked analysis encode references its first chunk's parameters
-# cannot reach (record format 0x82; it also changes some whole-stream corrections). The
-# golden fixtures hold preflate@1 to this commit's output.
-preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "f132d05f25931a06098ab262e230c6077639c984" }
+# The fork is upstream 4c1c833 plus commits that parallelize analysis and recreation, every
+# chunk of a stream included (byte-identical output), and let chunked analysis encode
+# references its first chunk's parameters cannot reach (record format 0x82; it also changes
+# some whole-stream corrections). The golden fixtures hold preflate@1 to this output.
+preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "52b8b499d893b4cc7310086c538ca44b254142ff" }
 
 [profile.release]
 panic = "unwind"

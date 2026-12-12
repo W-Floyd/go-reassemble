@@ -19,8 +19,6 @@
   re-read after the pass, and the 64 MiB limit on bytes pending a head decision.
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's
   metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
-- Frames after a stream's first are analyzed and rebuilt on one core: the fork parallelizes
-  only the first chunk. Parallelize continuation chunks in preflate-rs (output is identical).
 - fsstore leaves a large blob's file behind when its adoption never commits, or a busy
   checkpoint defers removing a deleted one: rowless garbage until the same content returns.
   Sweep it, ruling out another process's uncommitted adoption first.

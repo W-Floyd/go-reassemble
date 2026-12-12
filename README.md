@@ -22,7 +22,7 @@ putting the container back together lets that content be shared. The design is i
 | Layer | Rebuilt by | Status |
 | --- | --- | --- |
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
-| ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (flex_bg and extents only) |
+| ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | other block-aligned filesystem images | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `zstd-patch@1`, against the same path in other releases | working; content-similarity search planned |

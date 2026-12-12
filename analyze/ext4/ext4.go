@@ -1,5 +1,5 @@
-// Package ext4 decomposes ext4 images (go-ext4 reads only those with flex_bg and extents,
-// as mke2fs makes ext4 by default; not ext2/3) into their regular files, as a
+// Package ext4 decomposes ext4 images (go-ext4 reads only those with extents, not ext2/3)
+// into their regular files, as a
 // blockmap@1 of the files' blocks and the rest of the image: every non-zero block no file
 // claims (superblocks, inode tables, directories, the journal) goes into one metadata
 // child, so the recipe rebuilds the image exactly with no delta.

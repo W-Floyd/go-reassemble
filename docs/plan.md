@@ -790,7 +790,8 @@ hold their own ops to the same rules.
      kind `ext4-metadata`, path `<image>#ext4-metadata`, so same-path deltas find the
      previous release's), mapped by runs like the files. A file's last block whose slack
      is not zero stays metadata, since `blockmap@1` zero-pads.
-   - go-ext4 refuses images without flex_bg or extents, so ext2/3 are not read yet.
+   - go-ext4 refuses images without extents, so ext2/3 are not read yet. It read only
+     flex_bg images until 3eb0cf4; Android's are built without.
    FAT, ISO 9660, squashfs (per-block compression: `splice` of
    `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
 5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,

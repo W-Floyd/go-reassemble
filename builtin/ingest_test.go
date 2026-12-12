@@ -199,6 +199,8 @@ func TestIngestRebuild(t *testing.T) {
 		}{
 			{"ext4", makeExt4(t, files, "8M", "-t", "ext4"), "blockmap@1", 3},
 			{"ext4, 1 KiB blocks", makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), "blockmap@1", 3},
+			// As Android images are built: each group's inode table in its own group.
+			{"ext4 without flex_bg", makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), "blockmap@1", 3},
 			{"tar in ext4", makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), "blockmap@1", 3},
 		}...)
 	} else {

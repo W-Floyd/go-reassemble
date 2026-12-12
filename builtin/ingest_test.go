@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -114,6 +115,39 @@ func sysGzip(t *testing.T, b []byte) []byte {
 	return out
 }
 
+// mke2fs finds e2fsprogs' mke2fs, which can fill an image from a directory.
+func mke2fs() string {
+	for _, p := range []string{"/opt/homebrew/opt/e2fsprogs/sbin/mke2fs", "/usr/local/opt/e2fsprogs/sbin/mke2fs", "/sbin/mke2fs", "/usr/sbin/mke2fs"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// makeExt4 builds a filesystem image of size holding files, made by mke2fs with args.
+func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
+	dir, img := t.TempDir(), filepath.Join(t.TempDir(), "fs.img")
+	for _, f := range files {
+		p := filepath.Join(dir, f.name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, f.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args = append([]string{"-q", "-F", "-d", dir}, args...)
+	if out, err := exec.Command(mke2fs(), append(args, img, size)...).CombinedOutput(); err != nil {
+		t.Fatalf("mke2fs: %v: %s", err, out)
+	}
+	b, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 func TestIngestRebuild(t *testing.T) {
 	files := corpus(1)
 	nested := makeZip([]file{{"inner.tar", makeTar(files)}, {"readme", []byte("hello")}}, zip.Store)
@@ -135,6 +169,20 @@ func TestIngestRebuild(t *testing.T) {
 		{"not an archive", []byte("just some bytes"), "", 0},
 		{"empty", nil, "", 0},
 		{"truncated tar", makeTar(files)[:3000], "", 0},
+	}
+	if mke2fs() != "" {
+		tests = append(tests, []struct {
+			name    string
+			data    []byte
+			wantOp  string
+			members int
+		}{
+			{"ext4", makeExt4(t, files, "8M", "-t", "ext4"), "blockmap@1", 3},
+			{"ext4, 1 KiB blocks", makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), "blockmap@1", 3},
+			{"tar in ext4", makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), "blockmap@1", 3},
+		}...)
+	} else {
+		t.Log("no mke2fs: ext4 rows skipped")
 	}
 	stores := map[string]func(t *testing.T) reassemble.Store{
 		"mem": func(t *testing.T) reassemble.Store { return memstore.New() },

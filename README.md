@@ -22,7 +22,8 @@ putting the container back together lets that content be shared. The design is i
 | Layer | Rebuilt by | Status |
 | --- | --- | --- |
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
-| filesystem image (ext4, any block-aligned) | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
+| ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (flex_bg and extents only) |
+| other block-aligned filesystem images | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `zstd-patch@1`, against the same path in other releases | working; content-similarity search planned |
 | encryption | the same cipher, with the IV kept in the recipe | planned |
@@ -90,7 +91,12 @@ an op version: write it in `builtin/compat_test.go`, then
 
 ## Block maps
 
-`blockmap.Map` hashes every 4 KiB block of an image and of its files, and records where
+The ext4 analyzer reads each file's block runs from the filesystem, so ingest needs no
+delta: blocks no file claims are mapped from a metadata object, and zero blocks are left
+out. Two ext4 images of consecutive portable-ruby releases (96 MB each, 37 MB of files)
+stored as 14.3 MB, the second adding 0.4 MB.
+
+For other filesystems, `blockmap.Map` hashes every 4 KiB block of an image and of its files, and records where
 each file's blocks sit as runs. It parses nothing, so it works for any filesystem that
 stores file data block-aligned. `blockmap@1` builds the image back: zeros, then each run
 copied from its file. What no file holds (superblocks, inodes, directories) comes out as

@@ -774,13 +774,17 @@ hold their own ops to the same rules.
    stored to 14.8 MB; releases 2 and 3 add 1.2 MB and 0.7 MB. Not built yet: sketches,
    deltas of decomposed objects (whole uncompressed containers), and re-deltaing to better
    bases.
-4. **Filesystems and disk images**: ext4, read in process with
+4. **Filesystems and disk images** (ext4 built): ext4, read in process with
    [go-ext4](https://github.com/W-Floyd/go-ext4) (extent and indirect block maps, sparse
-   files, multi-group and hash-tree directories). Its file reader emits each file as a
-   child, and its logical-to-physical block mapping gives `blockmap@1` runs exactly,
-   replacing `blockmap.Map`'s block hashing. It needs an exported per-file extent call, and
-   a `recover` around every call, since it reports errors by panicking and images are
-   untrusted. FAT, ISO 9660, squashfs (per-block compression: `splice` of
+   files, multi-group and hash-tree directories). Each regular file is a child, read
+   through its block runs; the runs give `blockmap@1` exactly, replacing `blockmap.Map`'s
+   block hashing. Where the build differs from this plan:
+   - No delta: every non-zero block no file claims goes into one metadata child (hint
+     kind `ext4-metadata`, path `<image>#ext4-metadata`, so same-path deltas find the
+     previous release's), mapped by runs like the files. A file's last block whose slack
+     is not zero stays metadata, since `blockmap@1` zero-pads.
+   - go-ext4 refuses images without flex_bg or extents, so ext2/3 are not read yet.
+   FAT, ISO 9660, squashfs (per-block compression: `splice` of
    `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
 5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
    Intel HEX and S-record; `aes@1` with keys from the secrets location.

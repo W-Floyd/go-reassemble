@@ -5,6 +5,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/cpio"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/analyze/ext4"
 	"github.com/W-Floyd/go-reassemble/analyze/gzip"
 	"github.com/W-Floyd/go-reassemble/analyze/tar"
 	"github.com/W-Floyd/go-reassemble/analyze/zip"
@@ -32,7 +33,7 @@ func Registry() *reassemble.Registry {
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int
-	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {cpio.Analyzer{}, 100}, {deflate.Analyzer{}, 50}} {
+	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {cpio.Analyzer{}, 100}, {deflate.Analyzer{}, 50}} {
 		if err := r.RegisterAnalyzer(a.a, a.p); err != nil {
 			panic(err)
 		}

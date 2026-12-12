@@ -398,6 +398,10 @@ func FuzzIngest(f *testing.F) {
 	for _, data := range storeCorpus() {
 		f.Add(data)
 	}
+	if mke2fs() != "" {
+		f.Add(makeExt4(f, []file{{"a", []byte("ext4 seed file\n")}, {"d/b", bytes.Repeat([]byte{7}, 3000)}},
+			"256K", "-t", "ext4", "-b", "1024", "-O", "^has_journal,^resize_inode", "-N", "16"))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		st := memstore.New()
 		a := reassemble.New(st, Registry())

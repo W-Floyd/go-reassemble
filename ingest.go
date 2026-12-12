@@ -20,8 +20,12 @@ const headSize = 64 << 10
 //
 // Children are stored as they are found, so a proposal that then fails verification leaves
 // them behind, unreferenced, until a GC.
-func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, error) {
-	return a.ingest(ctx, r, hint, 0, map[Hash]bool{})
+func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
+	err = a.batch(func() error {
+		d, err = a.ingest(ctx, r, hint, 0, map[Hash]bool{})
+		return err
+	})
+	return d, err
 }
 
 func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, active map[Hash]bool) (Digests, error) {

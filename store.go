@@ -42,6 +42,13 @@ type Store interface {
 	Refs() (map[string]Hash, error)
 }
 
+// Batcher is a Store that can commit a group of writes at once, which is much cheaper than
+// one commit each. Archive batches each ingest, and each object a rescan or pack handles.
+// Reads inside fn see its writes; if fn fails, none of them is kept.
+type Batcher interface {
+	Batch(fn func() error) error
+}
+
 // TempFile is a store's scratch space: a file on disk, or a buffer in memory.
 type TempFile interface {
 	io.Writer

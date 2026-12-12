@@ -1,19 +1,19 @@
 // Package fsstore is a reassemble.Store in a directory:
 //
-//	reassemble.json                        {"format":1,"hash":"sha256"}
-//	blobs/9f/9f2c…[.zst]                   bytes, raw or compressed (see seekable.go)
-//	recipes/9f/9f2c…/<recipe-id>.json.zst  one file per recipe for that target
-//	refs/<name>                            "sha256:9f2c…"
-//	index.db                               MD5, SHA-1 and path index (see index.go)
-//	tmp/                                   files on their way in
-
-// Writes go to tmp/ and are renamed into place, so concurrent writers are safe and writing
-// the same content twice is harmless.
+//	store.db              SQLite: small blobs, recipes, MD5/SHA-1/path index, refs (see db.go)
+//	blobs/9f/9f2c…[.zst]  blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)
+//	tmp/                  files on their way in
+//
+// Large blobs are written to tmp/ and renamed into place, so writing the same content twice
+// is harmless.
 package fsstore
 
 import (
 	"bufio"
-	"encoding/json"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,72 +23,52 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
-	bolt "go.etcd.io/bbolt"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-// Format is the store layout version this package writes. Like an op version it is frozen:
-// readers support every format ever written.
+// Format is the store layout version this package writes, kept in store.db's user_version.
+// Like an op version it is frozen: readers support every format ever written.
 const Format = 1
 
-type manifest struct {
-	Format int    `json:"format"`
-	Hash   string `json:"hash"`
-}
+// LargeBlob is the size from which a blob is a file rather than a row: at 1M objects a 64
+// KiB cut left 10k files and used no more disk than 16 KiB (spike/storebench).
+const LargeBlob = 64 << 10
+
+var ctx = context.Background()
 
 type Store struct {
 	dir string
-	db  *bolt.DB
+	db  *db
 }
 
-// Init creates a store in dir, which may exist but must not hold another store's layout.
-func Init(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+// Init creates a store in dir, or opens the one there.
+func Init(dir string) (*Store, error) { return open(dir, true) }
+
+// Open opens an existing store.
+func Open(dir string) (*Store, error) { return open(dir, false) }
+
+func open(dir string, create bool) (*Store, error) {
+	if !create {
+		if _, err := os.Stat(filepath.Join(dir, "store.db")); err != nil {
+			return nil, fmt.Errorf("fsstore: %s is not a store: %w", dir, err)
+		}
 	}
-	p := filepath.Join(dir, "reassemble.json")
-	if _, err := os.Stat(p); err == nil {
-		return Open(dir)
-	}
-	for _, d := range []string{"blobs", "recipes", "refs", "tmp"} {
+	for _, d := range []string{"blobs", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			return nil, err
 		}
 	}
-	b, _ := json.Marshal(manifest{Format, "sha256"})
-	if err := os.WriteFile(p, append(b, '\n'), 0o644); err != nil {
-		return nil, err
-	}
-	return Open(dir)
-}
-
-// Open opens an existing store.
-func Open(dir string) (*Store, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "reassemble.json"))
-	if err != nil {
-		return nil, fmt.Errorf("fsstore: %s is not a store: %w", dir, err)
-	}
-	var m manifest
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
-	}
-	if m.Format < 1 || m.Format > Format || m.Hash != "sha256" {
-		return nil, fmt.Errorf("fsstore: %s: format %d (%s) is not supported", dir, m.Format, m.Hash)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "tmp"), 0o755); err != nil {
-		return nil, err
-	}
-	db, err := openIndex(dir)
+	db, err := openDB(dir, create)
 	if err != nil {
 		return nil, err
 	}
 	return &Store{dir, db}, nil
 }
 
-// Close releases the index; the store must not be used afterwards.
+// Close folds the write-ahead log back into store.db; the store must not be used afterwards.
 func (s *Store) Close() error {
-	err := s.db.Sync()
+	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	if cerr := s.db.Close(); err == nil {
 		err = cerr
 	}
@@ -112,13 +92,22 @@ const zstSuffix = ".zst"
 const minSaving = 0.05
 
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
-	b, err := s.OpenBlob(h)
+	var size int64
+	err := s.db.q().QueryRowContext(ctx, `SELECT size FROM blobs WHERE sha256 = ?`, h[:]).Scan(&size)
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		return size, err
+	}
+	b, err := s.openFile(h)
 	if err != nil {
 		return 0, err
 	}
 	defer b.Close()
 	return b.Size(), nil
 }
+
+type smallBlob struct{ *bytes.Reader }
+
+func (smallBlob) Close() error { return nil }
 
 type blob struct {
 	*os.File
@@ -128,6 +117,22 @@ type blob struct {
 func (b blob) Size() int64 { return b.size }
 
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
+	var data []byte
+	var z bool
+	err := s.db.q().QueryRowContext(ctx, `SELECT zstd, data FROM blobs WHERE sha256 = ?`, h[:]).Scan(&z, &data)
+	if err == nil && z {
+		data, err = zdec.DecodeAll(data, nil)
+	}
+	if err == nil {
+		return smallBlob{bytes.NewReader(data)}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("fsstore: blob %s: %w", h, err)
+	}
+	return s.openFile(h)
+}
+
+func (s *Store) openFile(h reassemble.Hash) (reassemble.Blob, error) {
 	p := s.blobPath(h)
 	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -149,6 +154,9 @@ func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 }
 
 func (s *Store) DeleteBlob(h reassemble.Hash) error {
+	if err := s.exec(`DELETE FROM blobs WHERE sha256 = ?`, h[:]); err != nil {
+		return err
+	}
 	for _, p := range []string{s.blobPath(h), s.blobPath(h) + zstSuffix} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -158,6 +166,36 @@ func (s *Store) DeleteBlob(h reassemble.Hash) error {
 }
 
 func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
+	type blob struct {
+		h    reassemble.Hash
+		size int64
+	}
+	var small []blob // read first: fn may write
+	rows, err := s.db.q().QueryContext(ctx, `SELECT sha256, size FROM blobs`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var b []byte
+		var bl blob
+		if err = rows.Scan(&b, &bl.size); err == nil {
+			bl.h, err = hashOf(b)
+		}
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		small = append(small, bl)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, b := range small {
+		if err := fn(b.h, b.size); err != nil {
+			return err
+		}
+	}
 	paths, err := filepath.Glob(filepath.Join(s.dir, "blobs", "*", "*"))
 	if err != nil {
 		return err
@@ -179,23 +217,13 @@ func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 }
 
 func (s *Store) AllRecipes(fn func(*reassemble.Recipe) error) error {
-	dirs, err := filepath.Glob(filepath.Join(s.dir, "recipes", "*", "*"))
+	rs, err := s.recipes(`SELECT target, id, body FROM recipes`) // all read first: fn may write
 	if err != nil {
 		return err
 	}
-	for _, d := range dirs {
-		h, err := reassemble.ParseHash(filepath.Base(d))
-		if err != nil {
-			continue
-		}
-		rs, err := s.Recipes(h)
-		if err != nil {
+	for _, r := range rs {
+		if err := fn(r); err != nil {
 			return err
-		}
-		for _, r := range rs {
-			if err := fn(r); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -232,6 +260,12 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if _, err := s.BlobSize(d.SHA256); err == nil {
 		return nil
 	}
+	if err := s.index(d); err != nil {
+		return err
+	}
+	if d.Size < LargeBlob {
+		return s.adoptSmall(path, d)
+	}
 	dst := s.blobPath(d.SHA256)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
@@ -247,10 +281,22 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := os.Chmod(src, 0o444); err != nil {
 		return err
 	}
-	if err := s.index(d); err != nil {
+	return os.Rename(src, dst)
+}
+
+func (s *Store) adoptSmall(path string, d reassemble.Digests) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	if int64(len(data)) != d.Size {
+		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.SHA256, len(data), d.Size)
+	}
+	z := false
+	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
+		data, z = c, true
+	}
+	return s.exec(`INSERT OR IGNORE INTO blobs VALUES (?, ?, ?, ?)`, d.SHA256[:], d.Size, z, data)
 }
 
 // maybeCompress writes path's contents compressed to a new temporary file, and returns that
@@ -283,52 +329,54 @@ func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
 	return out.Name(), true, nil
 }
 
-func (s *Store) recipeDir(h reassemble.Hash) string {
-	return shard(filepath.Join(s.dir, "recipes"), h.String())
-}
-
 var (
 	zenc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithEncoderConcurrency(1))
 	zdec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 )
 
 func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
-	dir := s.recipeDir(h)
-	ents, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	return s.recipes(`SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`, h[:])
+}
+
+func (s *Store) recipes(q string, args ...any) ([]*reassemble.Recipe, error) {
+	rows, err := s.db.q().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var out []*reassemble.Recipe
-	for _, e := range ents { // ReadDir sorts by name, which is the recipe ID
-		if !strings.HasSuffix(e.Name(), ".json.zst") {
-			continue
+	for rows.Next() {
+		var target, id, z []byte
+		if err := rows.Scan(&target, &id, &z); err != nil {
+			return nil, err
 		}
-		z, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		r, err := decodeRecipe(target, id, z)
 		if err != nil {
 			return nil, err
 		}
-		b, err := zdec.DecodeAll(z, nil)
-		if err != nil {
-			return nil, fmt.Errorf("fsstore: recipe %s: %w", e.Name(), err)
-		}
-		r, err := reassemble.DecodeRecipe(b)
-		if err != nil {
-			return nil, fmt.Errorf("fsstore: recipe %s: %w", e.Name(), err)
-		}
-		if r.Target.SHA256 != h {
-			return nil, fmt.Errorf("fsstore: recipe %s builds %s, not %s", e.Name(), r.Target.SHA256, h)
-		}
-		// The name is the ID it was written under; a mismatch means the canonical encoding,
-		// which is as frozen as any op, has changed.
-		if id, err := r.ID(); err != nil || id.String()+".json.zst" != e.Name() {
-			return nil, fmt.Errorf("fsstore: recipe %s now has ID %s (%v)", e.Name(), id, err)
-		}
 		out = append(out, r)
 	}
-	return out, nil
+	return out, rows.Err()
+}
+
+func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
+	b, err := zdec.DecodeAll(z, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
+	}
+	r, err := reassemble.DecodeRecipe(b)
+	if err != nil {
+		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
+	}
+	if !bytes.Equal(r.Target.SHA256[:], target) {
+		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.SHA256, target)
+	}
+	// The ID it was stored under; a mismatch means the canonical encoding, which is as
+	// frozen as any op, has changed.
+	if got, err := r.ID(); err != nil || !bytes.Equal(got[:], id) {
+		return nil, fmt.Errorf("fsstore: recipe %x now has ID %s (%v)", id, got, err)
+	}
+	return r, nil
 }
 
 func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
@@ -340,36 +388,11 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	if err != nil {
 		return id, err
 	}
-	dir := s.recipeDir(r.Target.SHA256)
-	dst := filepath.Join(dir, id.String()+".json.zst")
-	if _, err := os.Stat(dst); err == nil {
-		return id, nil // the first one stored keeps its meta
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return id, err
-	}
 	if err := s.index(r.Target.Digests()); err != nil {
 		return id, err
 	}
-	return id, s.writeAtomic(dst, zenc.EncodeAll(b, nil))
-}
-
-func (s *Store) writeAtomic(dst string, b []byte) error {
-	f, err := os.CreateTemp(s.TempDir(), "write-*")
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), dst)
-	}
-	if err != nil {
-		os.Remove(f.Name())
-	}
-	return err
+	// The first one stored keeps its meta.
+	return id, s.exec(`INSERT OR IGNORE INTO recipes VALUES (?, ?, ?)`, r.Target.SHA256[:], id[:], zenc.EncodeAll(b, nil))
 }
 
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
@@ -381,67 +404,56 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 		if _, err := s.BlobSize(h); err == nil {
 			return []reassemble.Hash{h}, nil
 		}
-		if ents, _ := os.ReadDir(s.recipeDir(h)); len(ents) > 0 {
-			return []reassemble.Hash{h}, nil
-		}
-		return nil, nil
+		return s.hashes(`SELECT target FROM recipes WHERE target = ? LIMIT 1`, h[:])
 	}
-	return s.lookupIndex(d)
+	key, err := hex.DecodeString(d.Hex)
+	if err != nil {
+		return nil, err
+	}
+	table := "md5"
+	if d.Kind == reassemble.KindSHA1 {
+		table = "sha1"
+	}
+	return s.hashes(`SELECT sha256 FROM `+table+` WHERE digest = ?`, key)
 }
 
 var refName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$`)
 
-func (s *Store) refPath(name string) (string, error) {
-	if !refName.MatchString(name) || strings.Contains(name, "..") {
-		return "", fmt.Errorf("fsstore: bad ref name %q", name)
-	}
-	return filepath.Join(s.dir, "refs", filepath.FromSlash(name)), nil
-}
-
 func (s *Store) SetRef(name string, h reassemble.Hash) error {
-	p, err := s.refPath(name)
-	if err != nil {
-		return err
+	if !refName.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("fsstore: bad ref name %q", name)
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	return s.writeAtomic(p, []byte("sha256:"+h.String()+"\n"))
+	return s.exec(`INSERT OR REPLACE INTO refs VALUES (?, ?)`, name, h[:])
 }
 
 func (s *Store) Ref(name string) (reassemble.Hash, error) {
-	p, err := s.refPath(name)
-	if err != nil {
-		return reassemble.Hash{}, err
-	}
-	b, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
+	var b []byte
+	err := s.db.q().QueryRowContext(ctx, `SELECT sha256 FROM refs WHERE name = ?`, name).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
 		return reassemble.Hash{}, fmt.Errorf("%w: ref %s", reassemble.ErrNotFound, name)
 	}
 	if err != nil {
 		return reassemble.Hash{}, err
 	}
-	hex, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "sha256:")
-	if !ok {
-		return reassemble.Hash{}, fmt.Errorf("fsstore: ref %s: bad content", name)
-	}
-	return reassemble.ParseHash(hex)
+	return hashOf(b)
 }
 
 func (s *Store) Refs() (map[string]reassemble.Hash, error) {
-	root := filepath.Join(s.dir, "refs")
+	rows, err := s.db.q().QueryContext(ctx, `SELECT name, sha256 FROM refs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	out := map[string]reassemble.Hash{}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
+	for rows.Next() {
+		var name string
+		var b []byte
+		if err := rows.Scan(&name, &b); err != nil {
+			return nil, err
 		}
-		rel, _ := filepath.Rel(root, p)
-		h, err := s.Ref(filepath.ToSlash(rel))
-		if err != nil {
-			return err
+		if out[name], err = hashOf(b); err != nil {
+			return nil, err
 		}
-		out[filepath.ToSlash(rel)] = h
-		return nil
-	})
-	return out, err
+	}
+	return out, rows.Err()
 }

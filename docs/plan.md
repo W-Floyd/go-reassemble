@@ -219,24 +219,27 @@ tried with the keyring's version, and a new key makes them worth trying again.
 
 ```
 STORE/
-  reassemble.json                        {"format": 1}
-  blobs/9f/9f2c…[.zst]                   raw bytes, optionally zstd at rest
-  recipes/9f/9f2c…/<recipe-id>.json.zst  one file per recipe for that target
-  refs/<name>                            "sha256:9f2c…": named roots, e.g. releases/v1.2.3
-  index.db                               bbolt: MD5 and SHA-1 to SHA-256s, path keys to objects
-  state/analyzed.db                      which analyzer@N has tried which object, with result
-  state/sketches.db                      similarity sketch per blob, for finding delta bases
-  state/placed.db                        planner@N that last placed each object, and its cost estimate
-  state/costs.db                         measured build speed per op@N; access history per object
-  cache/9f/9f2c…                         built copies kept for speed, evictable (see below)
+  store.db               SQLite, format in user_version:
+                           blobs      blobs under 64 KiB, zstd when that saves 5%
+                           recipes    (target, recipe id) -> zstd recipe JSON
+                           md5, sha1  digest -> SHA-256s
+                           paths      path key -> objects, oldest first
+                           refs       named roots, e.g. releases/v1.2.3
+                           analyzed   which analyzer@N has tried which object, with result
+                           sketches   similarity sketch per blob, for finding delta bases
+                           placed     planner@N that last placed each object, and its cost estimate
+                           costs      measured build speed per op@N; access history per object
+  blobs/9f/9f2c…[.zst]   blobs of 64 KiB or more, raw or seekable zstd
+  cache/9f/9f2c…         built copies kept for speed, evictable (see below)
+  tmp/                   files on their way in
 ```
 
-Lookup is two `stat`s: `blobs/9f/9f2c…`, else `recipes/9f/9f2c…/`. Writes are temp file +
-rename, so concurrent ingests are safe and writing the same content twice is harmless.
-`state/` is a cache: losing it only means analyzers retry. The index is one bbolt file
-rather than a file per entry, since each file costs a 4 KiB block: three portable-ruby
-releases' 546 KB of entries took 25 MB as files, 1 MB in `index.db`. From the first
-release, the `format` number is a frozen contract like an op version: readers support every
+One file per small object cost a 4 KiB block and a directory walk to list. At a million
+objects (`spike/storebench`) files took 13.3 GB and 4 minutes to list every recipe; this
+layout takes 7.8 GB and 0.4 s, looks up an MD5 in 20 µs instead of 380 µs, and leaves 10k
+files. Each ingest is one transaction, so a crash leaves none of it half-indexed. The
+state tables are a cache: dropping them only means analyzers retry. From the first
+release, the format number is a frozen contract like an op version: readers support every
 format ever written. Until then the layout changes in place.
 
 Hash agility is not built in beyond the `sha256` key names, which leave room for another
@@ -764,7 +767,7 @@ hold their own ops to the same rules.
    - Rescan retries every blob each run: `state/analyzed.db` is not built yet.
 3. **Deltas** (same-path search built): same-path base search on ingest, sketches, `pack`.
    Content-agnostic, and it pays off on every leaf the later phases expose. Built: a path
-   index (the `path` bucket of `index.db`, keyed by `PathKey`, which turns any directory with a digit into
+   index (the `paths` table, keyed by `PathKey`, which turns any directory with a digit into
    `#` and runs of digits in file names into `#`), deltas at ingest for files no analyzer
    decomposes, and `pack` for blobs already stored, which goes oldest first so the newest
    release stays whole. Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
@@ -843,9 +846,6 @@ Its history shows what the analyzers here will hit:
   releases arrive.
 - **The exchange rate's default.** 1 MB per second per expected read is a guess. Measure
   it against real archives' read patterns, and against how much space the store has.
-- **Small blobs on disk.** The index moved into `index.db`; blobs are still a file each.
-  Three portable-ruby releases' blobs take 18.8 MB on disk for 14 MB of data. Small blobs
-  could go into `index.db`'s bbolt file as values, if that difference grows.
 - **casync.** Whether casync's `.caibx` (via desync) should be the format for the layout
   layers, or an import/export format.
 - **Recipe encoding.** JSON is easy to inspect and diff; CBOR would be smaller for

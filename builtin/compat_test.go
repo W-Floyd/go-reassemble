@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -423,15 +424,20 @@ func blobPath(store string, h reassemble.Hash) string {
 	return filepath.Join(store, "blobs", h.String()[:2], h.String())
 }
 
+func storeDB(store string) (*sql.DB, error) {
+	return sql.Open("sqlite", "file:"+filepath.Join(store, "store.db"))
+}
+
 // dropRegenerable deletes the store's raw blobs that synthetic() can make, and lists them in
-// list for restoreBlobs.
+// list for restoreBlobs. Compressed blobs stay: their bytes are the store's encoder output,
+// which may change, so they record the past.
 func dropRegenerable(store, list string) error {
 	src := synthetic()
 	var dropped []string
 	paths, _ := filepath.Glob(filepath.Join(store, "blobs", "*", "*"))
 	for _, p := range paths {
 		if strings.HasSuffix(p, ".zst") {
-			continue // compressed by the store's encoder, which may change: it records the past
+			continue
 		}
 		h, err := reassemble.ParseHash(filepath.Base(p))
 		if err != nil {
@@ -445,6 +451,38 @@ func dropRegenerable(store, list string) error {
 			dropped = append(dropped, h.String())
 		}
 	}
+	db, err := storeDB(store)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT sha256 FROM blobs WHERE zstd = 0`)
+	if err != nil {
+		return err
+	}
+	var small []reassemble.Hash
+	for rows.Next() {
+		var h reassemble.Hash
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			rows.Close()
+			return err
+		}
+		copy(h[:], b)
+		if _, ok := src(h); ok {
+			small = append(small, h)
+		}
+	}
+	rows.Close()
+	for _, h := range small {
+		if _, err := db.Exec(`DELETE FROM blobs WHERE sha256 = ?`, h[:]); err != nil {
+			return err
+		}
+		dropped = append(dropped, h.String())
+	}
+	if _, err := db.Exec(`VACUUM`); err != nil {
+		return err
+	}
 	slices.Sort(dropped)
 	return os.WriteFile(list, []byte(strings.Join(dropped, "\n")+"\n"), 0o644)
 }
@@ -455,6 +493,11 @@ func restoreBlobs(store, list string) error {
 	if err != nil {
 		return err
 	}
+	db, err := storeDB(store)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
 	src := synthetic()
 	for _, line := range strings.Fields(string(b)) {
 		h, err := reassemble.ParseHash(line)
@@ -464,6 +507,12 @@ func restoreBlobs(store, list string) error {
 		data, ok := src(h)
 		if !ok {
 			return fmt.Errorf("blob %s can no longer be regenerated", h)
+		}
+		if len(data) < fsstore.LargeBlob {
+			if _, err := db.Exec(`INSERT INTO blobs VALUES (?, ?, 0, ?)`, h[:], len(data), data); err != nil {
+				return err
+			}
+			continue
 		}
 		p := blobPath(store, h)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

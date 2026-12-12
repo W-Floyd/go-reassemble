@@ -309,6 +309,13 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer) (Digests, erro
 // CreateTemp gives ops scratch space from the store.
 func (a *Archive) CreateTemp() (TempFile, error) { return a.store.CreateTemp() }
 
+func (a *Archive) batch(fn func() error) error {
+	if b, ok := a.store.(Batcher); ok {
+		return b.Batch(fn)
+	}
+	return fn()
+}
+
 type inlineInput []byte
 
 func (b inlineInput) Size() int64                    { return int64(len(b)) }

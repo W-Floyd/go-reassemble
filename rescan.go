@@ -58,20 +58,26 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		} else if len(rs) > 0 {
 			continue // kept on purpose beside a recipe, or decomposed earlier in this rescan
 		}
-		ok, err := a.rescanBlob(ctx, b.h, hints[b.h])
+		err := a.batch(func() error {
+			ok, err := a.rescanBlob(ctx, b.h, hints[b.h])
+			if err != nil {
+				return err
+			}
+			rep.Tried++
+			if !ok {
+				return nil
+			}
+			rep.Decomposed++
+			if !a.keepBlobs {
+				if err := a.store.DeleteBlob(b.h); err != nil {
+					return err
+				}
+				rep.Freed += b.size
+			}
+			return nil
+		})
 		if err != nil {
 			return rep, err
-		}
-		rep.Tried++
-		if !ok {
-			continue
-		}
-		rep.Decomposed++
-		if !a.keepBlobs {
-			if err := a.store.DeleteBlob(b.h); err != nil {
-				return rep, err
-			}
-			rep.Freed += b.size
 		}
 	}
 	return rep, nil

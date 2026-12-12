@@ -1,9 +1,10 @@
 # TODO
 
-- Small blobs are a file each: three portable-ruby releases' 14 MB of blobs take 18.8 MB on
-  APFS. Candidate: blobs under ~16 KB as values in `index.db`.
-- `index.db` runs with bbolt's NoSync, synced on Close; a power loss mid-ingest can damage
-  it. Add `reindex` (from recipe targets, entries and blob hashes) to rebuild it.
+- Large blob files are renamed into place without fsync, while `store.db` commits survive a
+  power loss once checkpointed: a recipe could outlive an input it needs. Sync each batch's
+  files (and their directories) before it commits.
+- Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
+  it. Fine for the CLI; give concurrent library callers their own batch.
 - Ingest leaves children of a rejected proposal stored and unreferenced; GC (phase 5) must
   collect them.
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
@@ -16,9 +17,9 @@
 - `preflate@1` and the deflate analyzer hold a whole stream and its content in memory (up to
   `preflate.PlainLimit`, 1 GiB). Stream through preflate-rs's chunked API.
 - `Rescan` retries every blob each run; record analyzer@N results per (object, hint kind)
-  in `state/analyzed.db`, including "left opaque".
-- `fsstore.BlobSize` opens a compressed blob to read its seek table on every call; the
-  planner calls it per node. Cache sizes.
+  in an `analyzed` table, including "left opaque".
+- `fsstore.BlobSize` opens a large compressed blob to read its seek table on every call;
+  the planner calls it per node. Keep large blobs' sizes in `store.db`.
 - `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large
   path groups. Memoize per blob.
 - Delta search builds each candidate base fully in memory (up to 256 MiB each); stream it.

@@ -30,6 +30,9 @@ func TestBlobs(t *testing.T) {
 	}{
 		{"empty", nil, false},
 		{"one byte", []byte{7}, false},
+		{"small text", text(LargeBlob - 1), true},
+		{"small random", stream(3, LargeBlob-1), false},
+		{"large text", text(LargeBlob), true},
 		{"text under a frame", text(chunkSize - 1), true},
 		{"text one frame", text(chunkSize), true},
 		{"text frames and a tail", text(2*chunkSize + chunkSize/2), true},
@@ -52,9 +55,11 @@ func TestBlobs(t *testing.T) {
 			if err := s.AdoptBlob(tf, d); err != nil {
 				t.Fatal(err)
 			}
-			_, err = os.Stat(s.blobPath(d.SHA256) + zstSuffix)
-			if got := err == nil; got != tt.compressed {
+			if got := compressed(t, s, d.SHA256); got != tt.compressed {
 				t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
+			}
+			if _, err := os.Stat(s.blobPath(d.SHA256) + map[bool]string{true: zstSuffix}[tt.compressed]); (err == nil) != (len(tt.data) >= LargeBlob) {
+				t.Errorf("stored as a file: %v, want %v", err == nil, len(tt.data) >= LargeBlob)
 			}
 			b, err := s.OpenBlob(d.SHA256)
 			if err != nil {
@@ -80,7 +85,7 @@ func TestBlobs(t *testing.T) {
 					t.Errorf("ReadAt(%d) = %d bytes, %v", off, n, err)
 				}
 			}
-			if tt.compressed {
+			if tt.compressed && len(tt.data) >= LargeBlob {
 				if _, err := exec.LookPath("zstd"); err == nil {
 					out, err := exec.Command("zstd", "-d", "-c", s.blobPath(d.SHA256)+zstSuffix).Output()
 					if err != nil || !bytes.Equal(out, tt.data) {
@@ -97,4 +102,13 @@ func TestBlobs(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(s.TempDir(), "*")); len(left) != 0 {
 		t.Errorf("temporary files left behind: %v", left)
 	}
+}
+
+func compressed(t *testing.T, s *Store, h reassemble.Hash) bool {
+	var z bool
+	if err := s.db.QueryRow(`SELECT zstd FROM blobs WHERE sha256 = ?`, h[:]).Scan(&z); err == nil {
+		return z
+	}
+	_, err := os.Stat(s.blobPath(h) + zstSuffix)
+	return err == nil
 }

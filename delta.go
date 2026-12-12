@@ -217,22 +217,22 @@ func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 				others = others[len(others)-deltaCandidates:]
 			}
 			rep.Tried++
-			ok, err := a.deltaBlob(ctx, h, others)
+			err = a.batch(func() error {
+				ok, err := a.deltaBlob(ctx, h, others)
+				if err != nil || !ok {
+					return err
+				}
+				rep.Deltas++
+				if a.keepBlobs {
+					return nil
+				}
+				freed, err := a.deleteIfBuildable(ctx, h, size)
+				rep.Freed += freed
+				return err
+			})
 			if err != nil {
 				return err
 			}
-			if !ok {
-				continue
-			}
-			rep.Deltas++
-			if a.keepBlobs {
-				continue
-			}
-			freed, err := a.deleteIfBuildable(ctx, h, size)
-			if err != nil {
-				return err
-			}
-			rep.Freed += freed
 		}
 		return nil
 	})

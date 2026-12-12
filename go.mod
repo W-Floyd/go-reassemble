@@ -3,6 +3,7 @@ module github.com/W-Floyd/go-reassemble
 go 1.26.5
 
 require (
+	github.com/W-Floyd/go-ext4 v0.0.0-20261211222202-1a693eedac66
 	github.com/klauspost/compress v1.20.5
 	go.etcd.io/bbolt v1.5.1
 	modernc.org/sqlite v1.64.0
@@ -15,7 +16,6 @@ require (
 )
 
 require (
-	github.com/W-Floyd/go-ext4 v0.0.0-00010101000000-000000000000
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
@@ -26,5 +26,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/W-Floyd/go-ext4 => ../go-ext4

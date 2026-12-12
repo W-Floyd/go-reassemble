@@ -3,8 +3,11 @@ package fsstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -35,6 +38,7 @@ CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRI
 CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, sha256 BLOB NOT NULL, UNIQUE (key, sha256));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, sha256 BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS analyzed (sha256 BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (sha256, kind)) WITHOUT ROWID;
 `
 
 // applicationID marks the file as a store ("rasm").
@@ -279,4 +283,28 @@ func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
 		}
 	}
 	return nil
+}
+
+// tried is a newline-separated, sorted set: one row per opaque object, not per analyzer.
+func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {
+	var tried string
+	err := s.db.q().QueryRowContext(ctx, `SELECT tried FROM analyzed WHERE sha256 = ? AND kind = ?`, h[:], kind).Scan(&tried)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(tried, "\n"), nil
+}
+
+func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
+	tried, err := s.Tried(h, kind)
+	if err != nil {
+		return err
+	}
+	tried = append(tried, keys...)
+	slices.Sort(tried)
+	return s.exec(`INSERT INTO analyzed VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET tried = excluded.tried`,
+		h[:], kind, strings.Join(slices.Compact(tried), "\n"))
 }

@@ -317,6 +317,7 @@ func TestIngestDedup(t *testing.T) {
 
 // TestRescan stores with only phase 1's analyzers, then rescans with all of them: the
 // gzip and its deflate stream decompose, their blobs are freed, and every ref still builds.
+// A rescan with no analyzer new to a blob does not open it.
 func TestRescan(t *testing.T) {
 	old := reassemble.NewRegistry()
 	for _, op := range Ops() {
@@ -333,6 +334,9 @@ func TestRescan(t *testing.T) {
 	if _, err := st.BlobSize(d.SHA256); err != nil {
 		t.Fatal("without a gzip analyzer the file should be stored whole")
 	}
+	if rep, err := reassemble.New(st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
+		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
+	}
 	a := reassemble.New(st, Registry(), reassemble.WithLog(t.Logf))
 	rep, err := a.Rescan(ctx)
 	if err != nil {
@@ -340,6 +344,9 @@ func TestRescan(t *testing.T) {
 	}
 	if rep.Decomposed == 0 || rep.Freed < int64(len(data)) {
 		t.Errorf("rescan: %+v", rep)
+	}
+	if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 || rep.Skipped == 0 {
+		t.Errorf("second rescan: %+v, %v", rep, err)
 	}
 	if _, err := st.BlobSize(d.SHA256); err == nil {
 		t.Error("the gzip's bytes are still stored")
@@ -436,7 +443,7 @@ func TestDecrypt(t *testing.T) {
 		name    string
 		params  aescbc.Params
 		secrets map[string]string // file name -> content
-		rescan  bool              // ingest without secrets, then rescan with them
+		rescan  bool              // ingest with only a wrong key, then rescan with the secrets
 		opened  bool
 	}{
 		{"cbc, named pair", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
@@ -492,18 +499,26 @@ func TestDecrypt(t *testing.T) {
 			ctx := context.Background()
 			ingestReg := withKeys
 			if tt.rescan {
-				ingestReg = reg
+				ingestReg = reg.Clone()
+				wrong := []aesana.Secret{{Name: "old", Key: decoyKey, IV: decoyIV, Mode: "cbc"}}
+				if err := ingestReg.RegisterAnalyzer(aesana.New(ingestReg, wrong), 10); err != nil {
+					t.Fatal(err)
+				}
 			}
 			a := reassemble.New(st, ingestReg, reassemble.WithLog(t.Logf))
 			d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
 			if err != nil {
 				t.Fatal(err)
 			}
+			a = reassemble.New(st, withKeys, reassemble.WithLog(t.Logf))
 			if tt.rescan {
-				a = reassemble.New(st, withKeys, reassemble.WithLog(t.Logf))
 				if _, err := a.Rescan(ctx); err != nil {
 					t.Fatal(err)
 				}
+			}
+			// Nothing left opaque is worth opening again under the same keys.
+			if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 {
+				t.Errorf("rescan with the same keys: %+v, %v", rep, err)
 			}
 			encHash := ref(enc).Ref.SHA256
 			rs, _ := st.Recipes(encHash)

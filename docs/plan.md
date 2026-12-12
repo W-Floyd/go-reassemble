@@ -448,8 +448,10 @@ every read, from the recipes that exist, the ops registered and the costs measur
 faster op version, a newly cached input or better measurements apply at the next read.
 
 **Analyzers: rescan.** A recipe records the analyzer that found it (`meta.analyzer`), and
-`state/analyzed.db` records every analyzer version that tried each object. `rescan`
-targets:
+the `analyzed` table in `store.db` records every analyzer version that left each object
+opaque, under the kind of hint it had: `aes@1#<fingerprint>` for one whose results also
+depend on a keyring, and `raw` for an op's own encoding (`Emitter.Raw`), which is never
+analyzed. `rescan` targets:
 - blobs that the current version of some analyzer accepting them has not tried, which
   includes the opaque leaves earlier analysis left behind (a zip's deflate streams, before
   a deflate analyzer exists);
@@ -771,7 +773,8 @@ hold their own ops to the same rules.
      packed needs the storage planner (phase 7) to know about sharing that has not
      arrived yet. The unpack direction is derivable from each `preflate@1` recipe
      (`inflate@1` of the stream), so the planner can flip it later without re-analysis.
-   - Rescan retries every blob each run: `state/analyzed.db` is not built yet.
+   - Rescan targets only blobs: objects whose recipes came from an older analyzer version
+     are not retried yet.
 3. **Deltas** (same-path search built): same-path base search on ingest, sketches, `pack`.
    Content-agnostic, and it pays off on every leaf the later phases expose. Built: a path
    index (the `paths` table, keyed by `PathKey`, which turns any directory with a digit into
@@ -820,7 +823,7 @@ Its history shows what the analyzers here will hit:
   (preflate-rs has a chunked API).
 - **An opaque result is not a final one.** go-unbrick recorded images its old ext4 reader
   could not open as complete leaves, and nothing retried them until a version bump.
-  `state/analyzed.db` records "tried by analyzer@N, left opaque" as its own state, so
+  The `analyzed` table records "tried by analyzer@N, left opaque" as its own state, so
   `rescan` reaches it, and keys it by the hint too: the same bytes can be a deflate stream
   under one container and nothing under another.
 - **Versions live beside the code.** Versions registered by the CLI read as 0 to embedders,

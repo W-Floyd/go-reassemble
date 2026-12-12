@@ -174,6 +174,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if inputs[0], err = emit.Child(meta, hint); err != nil {
 		return nil, err
 	}
+	entries = append(entries, reassemble.Entry{Input: 0, Path: hint.Path, Kind: hint.Kind})
 	runs = merge(runs, meta.runs)
 
 	params := blockmap.Params{BlockSize: bs}

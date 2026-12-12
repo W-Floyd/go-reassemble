@@ -24,7 +24,7 @@ const headSize = 64 << 10
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
 	err = a.batch(func() error {
 		var src *source
-		d, src, err = a.ingest(ctx, r, hint, 0, newSession())
+		d, src, err = a.ingest(ctx, r, hint, 0, a.newSession(a.analyzers()))
 		if src != nil {
 			src.Discard()
 		}
@@ -40,9 +40,28 @@ type session struct {
 	// each other: numbered siblings (many/f1, many/f2) share a path key, and the search is
 	// for the same file in an earlier release.
 	recorded map[Hash]bool
+	analyzers
 }
 
-func newSession() *session { return &session{active: map[Hash]bool{}, recorded: map[Hash]bool{}} }
+func (a *Archive) newSession(an analyzers) *session {
+	return &session{active: map[Hash]bool{}, recorded: map[Hash]bool{}, analyzers: an}
+}
+
+// analyzers are the registry's, with their keys: a Fingerprinter's can be costly, so they
+// are found once per ingest or rescan.
+type analyzers struct {
+	list []Analyzer
+	keys []string
+}
+
+func (a *Archive) analyzers() analyzers {
+	list := a.reg.Analyzers()
+	keys := make([]string, len(list))
+	for i, an := range list {
+		keys[i] = analyzerKey(an)
+	}
+	return analyzers{list, keys}
+}
 
 func (a *Archive) record(s *session, hint Hint, h Hash) error {
 	if hint.Path != "" {
@@ -106,18 +125,30 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 }
 
 // decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.
+// Analyzers recorded as having left obj opaque under its hint's kind are skipped; if none
+// decomposes it, the rest are recorded too.
 func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session) (bool, error) {
 	d, hint := obj.Digests(), obj.Hint()
+	tried, err := a.store.Tried(d.SHA256, hint.Kind)
+	if err != nil {
+		return false, err
+	}
 	head := make([]byte, min(d.Size, headSize))
 	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
 		return false, err
 	}
 	em := &emitter{a: a, ctx: ctx, depth: depth + 1, s: s}
 	defer em.release()
-	for _, an := range a.reg.Analyzers() {
+	var keys []string
+	for i, an := range s.list {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		key := s.keys[i]
+		if slices.Contains(tried, key) {
+			continue
+		}
+		keys = append(keys, key)
 		if !an.Sniff(head, d.Size, hint) {
 			continue
 		}
@@ -132,7 +163,10 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		a.logf("%s %s: %s", d.SHA256, hint.Path, rec.Op)
 		return true, nil
 	}
-	return false, nil
+	if len(keys) == 0 {
+		return false, nil
+	}
+	return false, a.store.AddTried(d.SHA256, hint.Kind, keys)
 }
 
 // propose runs an analyzer and verifies its proposal by building it.
@@ -303,8 +337,16 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if ok, err := e.a.Exists(d.SHA256); err != nil || ok {
 		return RefTo(d.SHA256, d.Size), err
 	}
-	return RefTo(d.SHA256, d.Size), e.a.adopt(src, d)
+	if err := e.a.adopt(src, d); err != nil {
+		return InputSpec{}, err
+	}
+	return RefTo(d.SHA256, d.Size), e.a.store.AddTried(d.SHA256, "", []string{rawKey})
 }
+
+// rawKey marks an object Raw stored, such as an op's encoding of its own parameters, as
+// not for analysis: rescan leaves it unopened. The same bytes also found as a child with
+// no hint kind are left too.
+const rawKey = "raw"
 
 func (e *emitter) Data(b []byte) (InputSpec, error) {
 	if len(b) > MaxInline {

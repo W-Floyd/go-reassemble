@@ -94,3 +94,19 @@ type Analyzer interface {
 	Sniff(head []byte, size int64, hint Hint) bool
 	Analyze(ctx context.Context, obj Object, emit Emitter) (*Proposal, error)
 }
+
+// Fingerprinter is an Analyzer whose results depend on more than its version, such as a
+// keyring. An object it left opaque is tried again once its fingerprint changes.
+type Fingerprinter interface {
+	Fingerprint() string
+}
+
+// analyzerKey names what an analyzer is recorded as having tried: its ID, and its
+// fingerprint if it has one.
+func analyzerKey(an Analyzer) string {
+	k := an.ID().String()
+	if f, ok := an.(Fingerprinter); ok {
+		k += "#" + f.Fingerprint()
+	}
+	return k
+}

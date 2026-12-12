@@ -11,8 +11,10 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -114,11 +116,21 @@ type Analyzer struct {
 	Secrets []Secret
 	// Known reports whether bytes are a format some analyzer reads: evidence a key is right.
 	Known func(head []byte, size int64) bool
+	// KnownBy names what Known consults, for Fingerprint.
+	KnownBy func() []string
 }
 
 // New is an Analyzer with secrets that asks reg's other analyzers what they recognize.
 func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
-	return Analyzer{Secrets: secrets, Known: func(head []byte, size int64) bool {
+	return Analyzer{Secrets: secrets, KnownBy: func() []string {
+		var ids []string
+		for _, a := range reg.Analyzers() {
+			if a.ID() != ID {
+				ids = append(ids, a.ID().String())
+			}
+		}
+		return ids
+	}, Known: func(head []byte, size int64) bool {
 		for _, a := range reg.Analyzers() {
 			if a.ID() != ID && a.Sniff(head, size, reassemble.Hint{}) {
 				return true
@@ -129,6 +141,22 @@ func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
 }
 
 func (Analyzer) ID() reassemble.OpID { return ID }
+
+// Fingerprint changes with the keyring, and with the analyzers whose formats prove a key:
+// either can open a blob that was left opaque. File names are left out, so renaming a
+// secret retries nothing.
+func (a Analyzer) Fingerprint() string {
+	h := sha256.New()
+	for _, s := range a.Secrets {
+		fmt.Fprintf(h, "%x %x %s %t\n", s.Key, s.IV, s.Mode, s.IVPrefix)
+	}
+	if a.KnownBy != nil {
+		ids := a.KnownBy()
+		sort.Strings(ids)
+		fmt.Fprintln(h, strings.Join(ids, " "))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
 
 // Sniff accepts whole AES blocks whose distinct blocks look like noise: ciphertext. ECB
 // repeats a block wherever the plaintext does (an image's zeros), so the head as a whole

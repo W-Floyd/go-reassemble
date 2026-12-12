@@ -404,6 +404,10 @@ func TestHistoricalStores(t *testing.T) {
 					t.Errorf("ref %s: not found by its MD5 (%v)", name, err)
 				}
 			}
+			// Old stores stay writable, not just readable.
+			if _, err := a.Rescan(context.Background()); err != nil {
+				t.Errorf("rescan: %v", err)
+			}
 		})
 	}
 }

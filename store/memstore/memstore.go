@@ -19,6 +19,12 @@ type Store struct {
 	index   map[reassemble.Digest][]reassemble.Hash
 	refs    map[string]reassemble.Hash
 	paths   map[string][]reassemble.Hash
+	tried   map[triedKey][]string
+}
+
+type triedKey struct {
+	h    reassemble.Hash
+	kind string
 }
 
 // New returns an empty store. Its temporary files are in memory too.
@@ -29,6 +35,7 @@ func New() *Store {
 		index:   map[reassemble.Digest][]reassemble.Hash{},
 		refs:    map[string]reassemble.Hash{},
 		paths:   map[string][]reassemble.Hash{},
+		tried:   map[triedKey][]string{},
 	}
 }
 
@@ -265,4 +272,20 @@ func (s *Store) Refs() (map[string]reassemble.Hash, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.tried[triedKey{h, kind}]), nil
+}
+
+func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := triedKey{h, kind}
+	t := append(s.tried[k], keys...)
+	slices.Sort(t)
+	s.tried[k] = slices.Compact(t)
+	return nil
 }

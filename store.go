@@ -37,6 +37,11 @@ type Store interface {
 	// PathGroups calls fn with each key's objects, oldest first.
 	PathGroups(fn func(hs []Hash) error) error
 
+	// Tried returns the analyzer keys recorded as having left h opaque under a hint of kind.
+	Tried(h Hash, kind string) ([]string, error)
+	// AddTried records that the analyzers named by keys left h opaque under kind.
+	AddTried(h Hash, kind string, keys []string) error
+
 	SetRef(name string, h Hash) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)

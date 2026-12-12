@@ -13,8 +13,6 @@
   Hash the section first and copy only when it is new.
 - `preflate@1` and the deflate analyzer hold a whole stream and its content in memory (up to
   `preflate.PlainLimit`, 1 GiB). Stream through preflate-rs's chunked API.
-- `Rescan` retries every blob each run; record analyzer@N results per (object, hint kind)
-  in an `analyzed` table, including "left opaque".
 - `fsstore.BlobSize` opens a large compressed blob to read its seek table on every call;
   the planner calls it per node. Keep large blobs' sizes in `store.db`.
 - `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large
@@ -28,5 +26,3 @@
 - Delta search allocates a zstd encoder per attempt (`bestFastEncoder.Reset`); reuse them.
 - vendor packages also hold zip members under traditional zip encryption, whose passwords
   go-unbrick derives; `analyze/zip` leaves them whole.
-- The AES analyzer tries every high-entropy blob against every key and framing on each
-  ingest and rescan; record what was tried, with the keyring's version, in `analyzed`.

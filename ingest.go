@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -24,27 +25,110 @@ const headSize = 64 << 10
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
 	err = a.batch(func() error {
 		var src *source
-		d, src, err = a.ingest(ctx, r, hint, 0, a.newSession(a.analyzers()))
+		s := a.newSession(a.analyzers())
+		d, src, err = a.ingest(ctx, r, hint, 0, s, nil)
 		if src != nil {
 			src.Discard()
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return a.retryOpaque(ctx, s)
 	})
 	return d, err
 }
 
-// session is one top-level ingest's state.
+// retryOpaque gives what this ingest left opaque another try once anything was remembered
+// during it (Emitter.Remember): members are ingested concurrently, so the one that holds a
+// key may finish after the one it opens. Analyzers are refreshed, so only a Refresher whose
+// fingerprint moved retries anything; it repeats while each round still remembers more.
+func (a *Archive) retryOpaque(ctx context.Context, s *session) error {
+	for round := 0; round < 8 && a.notes.Load() != s.notes; round++ {
+		s.notes = a.notes.Load()
+		ans := a.analyzers()
+		s.mu.Lock()
+		opaque := s.opaque
+		s.opaque = nil
+		s.mu.Unlock()
+		for _, o := range opaque {
+			if rs, err := a.store.Recipes(o.h); err != nil {
+				return err
+			} else if len(rs) > 0 {
+				continue // opened meanwhile
+			}
+			if _, err := a.store.BlobSize(o.h); errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			tried, err := a.store.Tried(o.h, o.hint.Kind)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(ans.keys, func(k string) bool { return !slices.Contains(tried, k) }) {
+				s.mu.Lock()
+				s.opaque = append(s.opaque, o) // nothing new to try yet; a later round may
+				s.mu.Unlock()
+				continue
+			}
+			sub := a.newSession(ans)
+			ok, err := a.rescanBlob(ctx, o.h, o.hint, sub)
+			if err != nil {
+				return err
+			}
+			s.mu.Lock()
+			s.opaque = append(s.opaque, sub.opaque...)
+			if !ok {
+				s.opaque = append(s.opaque, o)
+			}
+			s.mu.Unlock()
+			if ok && !a.keepBlobs {
+				a.logf("%s %s: opened with what this ingest remembered", o.h, o.hint.Path)
+				if err := a.store.DeleteBlob(o.h); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// session is one top-level ingest's state, shared by the goroutines ingesting its children.
 type session struct {
-	active map[Hash]bool // objects being decomposed: one nested in itself is stored whole
+	analyzers       // read only
+	notes     int64 // Archive.notes when it began, or last retried what it left opaque
+
+	mu sync.Mutex
 	// recorded are the objects this ingest found at a path. They are not delta bases for
 	// each other: numbered siblings (many/f1, many/f2) share a path key, and the search is
 	// for the same file in an earlier release.
 	recorded map[Hash]bool
-	analyzers
+	opaque   []opaqueObject // what analysis left as blobs, for retryOpaque
+}
+
+type opaqueObject struct {
+	h    Hash
+	hint Hint
 }
 
 func (a *Archive) newSession(an analyzers) *session {
-	return &session{active: map[Hash]bool{}, recorded: map[Hash]bool{}, analyzers: an}
+	return &session{recorded: map[Hash]bool{}, analyzers: an, notes: a.notes.Load()}
+}
+
+// ancestors are the objects being decomposed above one: an object nested in itself is
+// stored whole. Siblings are ingested at once, so this is per chain, not per session.
+type ancestors struct {
+	h  Hash
+	up *ancestors
+}
+
+func (c *ancestors) has(h Hash) bool {
+	for ; c != nil; c = c.up {
+		if c.h == h {
+			return true
+		}
+	}
+	return false
 }
 
 // analyzers are the registry's, with their keys: a Fingerprinter's can be costly, so they
@@ -69,13 +153,15 @@ func (a *Archive) analyzers() analyzers {
 
 func (a *Archive) record(s *session, hint Hint, h Hash) error {
 	if hint.Path != "" {
+		s.mu.Lock()
 		s.recorded[h] = true
+		s.mu.Unlock()
 	}
 	return a.recordPath(hint, h)
 }
 
 // ingest returns r's bytes, for the caller to discard, unless they became a blob.
-func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session) (_ Digests, kept *source, _ error) {
+func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
 	src, d, err := a.open(r)
 	if err != nil {
 		return Digests{}, nil, err
@@ -103,14 +189,12 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		return d, nil, a.record(s, hint, d.SHA256)
 	}
 	// An object nested in itself, or nested too deep, is stored as it is.
-	if s.active[d.SHA256] || depth >= a.maxDepth {
+	if anc.has(d.SHA256) || depth >= a.maxDepth {
 		return adopt()
 	}
-	s.active[d.SHA256] = true
-	defer delete(s.active, d.SHA256)
 
 	obj := &fileObject{src, d, hint}
-	ok, err = a.decompose(ctx, obj, depth, s)
+	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{d.SHA256, anc})
 	if err != nil {
 		return Digests{}, nil, err
 	}
@@ -119,13 +203,20 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 		if err != nil {
 			return Digests{}, nil, err
 		}
+		s.mu.Lock()
 		cands = slices.DeleteFunc(cands, func(c Hash) bool { return s.recorded[c] })
+		s.mu.Unlock()
 		if len(cands) > deltaCandidates {
 			cands = cands[len(cands)-deltaCandidates:]
 		}
 		if ok, err = a.tryDelta(ctx, obj, cands); err != nil {
 			return Digests{}, nil, err
 		}
+	}
+	if !ok {
+		s.mu.Lock()
+		s.opaque = append(s.opaque, opaqueObject{d.SHA256, hint})
+		s.mu.Unlock()
 	}
 	if !ok || a.keepBlobs {
 		return adopt()
@@ -136,7 +227,8 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 // decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.
 // Analyzers recorded as having left obj opaque under its hint's kind are skipped; if none
 // decomposes it, the rest are recorded too.
-func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session) (bool, error) {
+// anc are obj and the objects above it.
+func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session, anc *ancestors) (bool, error) {
 	d, hint := obj.Digests(), obj.Hint()
 	tried, err := a.store.Tried(d.SHA256, hint.Kind)
 	if err != nil {
@@ -146,7 +238,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
 		return false, err
 	}
-	em := &emitter{a: a, ctx: ctx, depth: depth + 1, s: s}
+	em := &emitter{a: a, depth: depth + 1, s: s, anc: anc}
 	defer em.release()
 	var keys []string
 	for i, an := range s.list {
@@ -180,7 +272,15 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 
 // propose runs an analyzer and verifies its proposal by building it.
 func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emitter) (*Recipe, error) {
-	p, err := an.Analyze(ctx, obj, em)
+	actx, cancel := context.WithCancel(ctx)
+	em.ctx = actx
+	p, err := an.Analyze(actx, obj, em)
+	if err != nil {
+		cancel() // children it started and no longer needs
+	}
+	em.wait()
+	cancel()
+	em.ctx = nil
 	if err != nil {
 		return nil, err
 	}
@@ -323,10 +423,14 @@ func (o *fileObject) Hint() Hint                              { return o.hint }
 
 type emitter struct {
 	a     *Archive
-	ctx   context.Context
+	ctx   context.Context // the proposal under way's; children see it cancelled with it
 	depth int
 	s     *session
-	held  []heldFile
+	anc   *ancestors // the object being decomposed, and those above it
+
+	mu      sync.Mutex
+	held    []heldFile
+	pending sync.WaitGroup // ChildAsync children not yet done
 }
 
 type heldFile struct {
@@ -335,10 +439,12 @@ type heldFile struct {
 }
 
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
-	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s)
+	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
 	if src != nil {
 		if err == nil && e.a.hold(d.SHA256, src, d.Size) {
+			e.mu.Lock()
 			e.held = append(e.held, heldFile{d.SHA256, src})
+			e.mu.Unlock()
 		} else {
 			src.Discard()
 		}
@@ -349,8 +455,35 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 	return RefTo(d.SHA256, d.Size), nil
 }
 
+func (e *emitter) ChildAsync(r io.Reader, hint Hint) func() (InputSpec, error) {
+	select {
+	case e.a.slots <- struct{}{}:
+	default:
+		in, err := e.Child(r, hint)
+		return func() (InputSpec, error) { return in, err }
+	}
+	var in InputSpec
+	var err error
+	done := make(chan struct{})
+	e.pending.Add(1)
+	go func() {
+		defer e.pending.Done()
+		in, err = e.Child(r, hint)
+		<-e.a.slots
+		close(done)
+	}()
+	return func() (InputSpec, error) {
+		<-done
+		return in, err
+	}
+}
+
+// wait returns once every ChildAsync child has finished.
+func (e *emitter) wait() { e.pending.Wait() }
+
 // release lets go of the children's bytes once the parent's proposals are settled.
 func (e *emitter) release() {
+	e.wait()
 	for _, h := range e.held {
 		e.a.release(h.hash)
 		h.src.Discard()
@@ -389,6 +522,7 @@ func (e *emitter) Data(b []byte) (InputSpec, error) {
 }
 
 func (e *emitter) Remember(ns string, values ...string) error {
+	e.a.notes.Add(1)
 	return e.a.store.AddNote(ns, values)
 }
 

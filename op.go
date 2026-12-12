@@ -67,6 +67,12 @@ type Emitter interface {
 	// Child ingests r as an object, analyzing it in turn, and returns the input that refers
 	// to it. Pass an *io.SectionReader of the object where possible.
 	Child(r io.Reader, hint Hint) (InputSpec, error)
+	// ChildAsync is Child, run alongside the analyzer and its other children when the archive
+	// has a slot free (WithConcurrency), and otherwise at once. It returns a function that
+	// waits for the child and gives its input; r must stay readable until then, as an
+	// *io.SectionReader of the object does. Children an analyzer leaves unwaited are cancelled
+	// when it returns an error, and waited for either way.
+	ChildAsync(r io.Reader, hint Hint) func() (InputSpec, error)
 	// Raw stores r as an object without analyzing it, for bytes such as headers that only
 	// make sense to the container.
 	Raw(r io.Reader) (InputSpec, error)
@@ -95,6 +101,7 @@ type Proposal struct {
 
 // Analyzer proposes how an object is built from parts. Analyzers are not frozen: their
 // proposals are verified before they are stored, and their versions are provenance only.
+// Analyze may run on several objects at once, so an analyzer must be safe for concurrent use.
 type Analyzer interface {
 	ID() OpID
 	// Sniff reports whether Analyze is worth trying, from the first bytes, size and hint.

@@ -1,7 +1,12 @@
 # TODO
 
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
-  it. Fine for the CLI; give concurrent library callers their own batch.
+  it: what ingest's concurrent children rely on. Concurrent `Ingest` calls on one store
+  share it too; give each its own batch.
+- Concurrent ingest of a zip of 200 deflated members runs 1.8x faster on 16 cores, not ~16x:
+  find what serializes (the zip's own verifying build, one SQLite connection, or GC).
+- `-j`'s memory bound is per object, not total: each concurrent deflate stream may hold up to
+  `preflate.PlainLimit` in memory. Weigh slots by size, or stream preflate (below).
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `tar` analyzer reads through entry data to skip it (archive/tar cannot seek through the

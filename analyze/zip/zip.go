@@ -128,11 +128,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			return nil, err
 		}
 		hint := reassemble.Hint{Path: m.f.Name, Kind: Kind(m.f)}
-		in, err := emit.Child(io.NewSectionReader(obj, m.off, m.len), hint)
-		if err != nil {
-			return nil, err
-		}
-		b.Entry(b.Input(in, 0, m.len), reassemble.Entry{Path: hint.Path, Kind: hint.Kind, Mode: strconv.FormatUint(uint64(m.f.Mode()), 8)})
+		in := emit.ChildAsync(io.NewSectionReader(obj, m.off, m.len), hint)
+		b.Entry(b.Pending(in, m.len), reassemble.Entry{Path: hint.Path, Kind: hint.Kind, Mode: strconv.FormatUint(uint64(m.f.Mode()), 8)})
 		done = m.off + m.len
 		members++
 	}

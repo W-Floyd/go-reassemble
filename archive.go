@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +30,12 @@ type Archive struct {
 	// costliest work of ingest (a preflate rebuild, for a deflate stream).
 	heldMu sync.Mutex
 	held   map[Hash]*io.SectionReader
+
+	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
+	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.
+	slots chan struct{}
+	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
+	notes atomic.Int64
 }
 
 func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {
@@ -74,10 +82,18 @@ func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = 
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
+	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	for _, o := range opts {
 		o(a)
 	}
 	return a
+}
+
+// WithConcurrency sets how many objects an ingest works on at once (default GOMAXPROCS): an
+// analyzer's ChildAsync children run alongside it up to that many. 1 ingests one at a time.
+// Each may hold a stream in memory (a deflate stream, up to preflate.PlainLimit).
+func WithConcurrency(n int) Option {
+	return func(a *Archive) { a.slots = make(chan struct{}, max(n-1, 0)) }
 }
 
 func (a *Archive) Store() Store        { return a.store }

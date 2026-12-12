@@ -86,7 +86,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 			continue
 		}
 		err = a.batch(func() error {
-			ok, err := a.rescanBlob(ctx, b.h, hints[b.h], ans)
+			ok, err := a.rescanBlob(ctx, b.h, hints[b.h], a.newSession(ans))
 			if err != nil {
 				return err
 			}
@@ -179,9 +179,7 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 		return false, err
 	}
 	obj := &tempObject{f, target.Digests(), hint}
-	s := a.newSession(sub)
-	s.active[h] = true
-	return a.decompose(ctx, obj, 0, s)
+	return a.decompose(ctx, obj, 0, a.newSession(sub), &ancestors{h: h})
 }
 
 type tempObject struct {
@@ -195,7 +193,8 @@ func (o *tempObject) Size() int64                             { return o.d.Size 
 func (o *tempObject) Digests() Digests                        { return o.d }
 func (o *tempObject) Hint() Hint                              { return o.hint }
 
-func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, ans analyzers) (bool, error) {
+// rescanBlob decomposes blob h in session s.
+func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, s *session) (bool, error) {
 	bl, err := a.store.OpenBlob(h)
 	if err != nil {
 		return false, err
@@ -206,9 +205,7 @@ func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, ans analyze
 		return false, err
 	}
 	obj := &blobObject{bl, dg.Sum(), hint}
-	s := a.newSession(ans)
-	s.active[h] = true
-	return a.decompose(ctx, obj, 0, s)
+	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 }
 
 type blobObject struct {

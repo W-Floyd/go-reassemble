@@ -154,11 +154,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			return nil, err
 		}
 		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind}
-		in, err := emit.Child(io.NewSectionReader(obj, start, sl), hint)
-		if err != nil {
-			return nil, err
-		}
-		b.Entry(b.Input(in, 0, sl), reassemble.Entry{Path: hint.Path, Kind: hint.Kind})
+		in := emit.ChildAsync(io.NewSectionReader(obj, start, sl), hint)
+		b.Entry(b.Pending(in, sl), reassemble.Entry{Path: hint.Path, Kind: hint.Kind})
 		done = start + sl
 		off = done + 8
 		for off < size { // zero padding some tools append

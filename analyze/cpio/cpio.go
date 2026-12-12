@@ -113,11 +113,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			if err := literal(data); err != nil {
 				return nil, err
 			}
-			in, err := emit.Child(io.NewSectionReader(obj, data, h.fileSize), reassemble.Hint{Path: path})
-			if err != nil {
-				return nil, err
-			}
-			b.Entry(b.Input(in, 0, h.fileSize), reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)})
+			in := emit.ChildAsync(io.NewSectionReader(obj, data, h.fileSize), reassemble.Hint{Path: path})
+			b.Entry(b.Pending(in, h.fileSize), reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)})
 			done = data + h.fileSize
 			members++
 		}

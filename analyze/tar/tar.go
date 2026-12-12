@@ -96,11 +96,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err := literal(start); err != nil {
 			return nil, err
 		}
-		in, err := emit.Child(io.NewSectionReader(obj, start, h.Size), reassemble.Hint{Path: h.Name})
-		if err != nil {
-			return nil, err
-		}
-		b.Entry(b.Input(in, 0, h.Size), reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)})
+		in := emit.ChildAsync(io.NewSectionReader(obj, start, h.Size), reassemble.Hint{Path: h.Name})
+		b.Entry(b.Pending(in, h.Size), reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)})
 		done = start + h.Size
 		members++
 	}

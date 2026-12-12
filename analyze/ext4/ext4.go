@@ -98,6 +98,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	inputs := []reassemble.InputSpec{{}}
 	var entries []reassemble.Entry
 	var runs []fileRun
+	var waits []pendingFile       // files being stored, alongside the walk
 	byInode := map[uint32]int64{} // hard links share an input
 	for {
 		if err := ctx.Err(); err != nil {
@@ -139,12 +140,9 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		// Its own copy of the runs: the slack check below trims frs, and an object read in place
 		// is read again when the image's recipe is verified.
 		fa := &fileAt{obj: obj, runs: slices.Clone(frs), bs: bs, size: fsize}
-		in, err := emit.Child(io.NewSectionReader(fa, 0, fsize), reassemble.Hint{Path: name})
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
 		i := int64(len(inputs))
-		inputs = append(inputs, in)
+		inputs = append(inputs, reassemble.InputSpec{})
+		waits = append(waits, pendingFile{i, name, emit.ChildAsync(io.NewSectionReader(fa, 0, fsize), reassemble.Hint{Path: name})})
 		byInode[ino] = i
 		entries = append(entries, reassemble.Entry{Input: int(i), Path: name, Mode: strconv.FormatInt(int64(inode.Data().IMode&sModeMask), 8)})
 
@@ -171,6 +169,13 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, errors.New("ext4: no regular files with blocks")
 	}
 
+	for _, w := range waits {
+		in, err := w.wait()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", w.name, err)
+		}
+		inputs[w.input] = in
+	}
 	runs = claim(runs)
 	meta := &metaReader{obj: obj, bs: bs, nBlocks: nBlocks, files: runs}
 	hint := reassemble.Hint{Path: obj.Hint().Path + "#ext4-metadata", Kind: KindMetadata}
@@ -235,6 +240,13 @@ func isZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// pendingFile is a file ChildAsync is storing, for the input it fills.
+type pendingFile struct {
+	input int64
+	name  string
+	wait  func() (reassemble.InputSpec, error)
 }
 
 // fileAt reads a file's bytes from the image through its block runs, holes as zeros. Read at

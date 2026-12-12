@@ -74,7 +74,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"ingest", "-no-ref", archive}, wantErr: "no store"},
 		{args: []string{"-store", store, "init"}},
 		{args: []string{"-store", store, "ingest", archive}, wantErr: "needs -ref"},
-		{args: []string{"-store", store, "ingest", "-ref", "rel/1", archive}, want: "x.tar"},
+		{args: []string{"-store", store, "-j", "1", "ingest", "-ref", "rel/1", archive}, want: "x.tar"},
 		{args: []string{"-store", store, "ref"}, want: "rel/1"},
 		{args: []string{"-store", store, "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"-store", store, "get", "-o", out, "md5:" + hex.EncodeToString(sum[:])}, file: out},

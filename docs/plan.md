@@ -534,7 +534,8 @@ consumer that wrote them may register it again.
 
 Ingest of a byte stream:
 
-1. Spool to a temp file while hashing. If the store already has the hash, stop.
+1. Hash with SHA-256, in place where the reader allows and otherwise while spooling to a
+   temp file. If the store already has the hash, stop; otherwise take SHA-1 and MD5 too.
 2. Run the registered analyzers whose `Sniff` accepts the first bytes and size (with any
    filename hint from the parent's `entries`), in priority order.
 3. The first analyzer to return a proposal also emits its children (as section readers of
@@ -548,6 +549,13 @@ Ingest of a byte stream:
    Children that are not stored stay virtual, reachable through their unpack recipes.
 6. Limits apply throughout: depth, total expansion ratio, child count and memory. Ingested
    files are untrusted: zip bombs and self-nesting archives are expected.
+
+A container's members are ingested concurrently (`Emitter.ChildAsync`, up to
+`WithConcurrency`, a member with no slot free run by its caller so nesting cannot
+deadlock), and its proposal lists them in order, so the store is the same as one at a time.
+What one member teaches another (`Emitter.Remember`) then arrives in no fixed order, so an
+ingest that remembered anything retries what it left opaque, with refreshed analyzers, until
+nothing new is learned: a key opens its sibling whichever is read first.
 
 **Rescan** runs ingest's steps 2–5 again on stored objects, for analyzers or analyzer
 versions that have not seen them. What it targets is under [Re-planning](#re-planning).

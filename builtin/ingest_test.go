@@ -327,6 +327,14 @@ func TestIngestRebuild(t *testing.T) {
 				if _, err := a.Verify(ctx, d.SHA256); err != nil {
 					t.Fatal(err)
 				}
+				// Children ingested one at a time give the same store as concurrently.
+				seq := memstore.New()
+				if _, err := reassemble.New(seq, Registry(), reassemble.WithConcurrency(1)).Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{}); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := storeShape(t, st), storeShape(t, seq); !slices.Equal(got, want) {
+					t.Errorf("concurrent ingest stored %v, one at a time %v", got, want)
+				}
 				if fs, ok := st.(interface{ TempDir() string }); ok {
 					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
 						t.Errorf("building left temporary files: %v", left)
@@ -738,6 +746,26 @@ func TestRememberPassword(t *testing.T) {
 		}
 	})
 
+	// One at a time and big first: big is analyzed before small's search finds the password,
+	// so only the end-of-ingest retry opens it.
+	t.Run("reused within an ingest, found after", func(t *testing.T) {
+		st := memstore.New()
+		reg := Registry().Clone()
+		za := zipcryptoana.New(reg, nil)
+		za.Search = search
+		if err := reg.ReplaceAnalyzer(za); err != nil {
+			t.Fatal(err)
+		}
+		a := reassemble.New(st, reg, reassemble.WithLog(t.Logf), reassemble.WithConcurrency(1))
+		data := makeCryptZip([]file{{"big.bin", big}, {"small.bin", small}}, pw, zip.Store)
+		if _, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{}); err != nil {
+			t.Fatal(err)
+		}
+		if !has(a, small) || !has(a, big) {
+			t.Errorf("members opened: small %v, big %v; want both", has(a, small), has(a, big))
+		}
+	})
+
 	t.Run("not opened with nothing to reuse", func(t *testing.T) {
 		st := memstore.New()
 		data := makeCryptZip([]file{{"big.bin", big}}, pw, zip.Store)
@@ -770,6 +798,25 @@ func TestRememberPassword(t *testing.T) {
 	})
 }
 
+// storeShape lists a store's recipe IDs and blob hashes, sorted.
+func storeShape(t *testing.T, st reassemble.Store) []string {
+	t.Helper()
+	var out []string
+	err := errors.Join(st.AllRecipes(func(r *reassemble.Recipe) error {
+		id, err := r.ID()
+		out = append(out, "recipe "+id.String())
+		return err
+	}), st.Blobs(func(h reassemble.Hash, _ int64) error {
+		out = append(out, "blob "+h.String())
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // keyCarver is a consumer-side analyzer: it recognizes a key sheet a package ships (here a
 // line of hex) and feeds the key and IV back for analysis with Remember, leaving the sheet
 // itself opaque. It is how a consumer that knows how to carve a key out of decomposed data
@@ -800,7 +847,8 @@ func (keyCarver) Analyze(_ context.Context, obj reassemble.Object, emit reassemb
 
 // TestInjectKey shows a consumer feeding carved keys back for analysis: keyCarver mines a key
 // sheet and Remembers the key and IV, and the AES analyzer, loaded with none of its own,
-// opens an encrypted sibling placed after the sheet in the same package.
+// opens an encrypted sibling. Which member is analyzed first does not matter: one left opaque
+// is retried once the ingest has remembered something.
 func TestInjectKey(t *testing.T) {
 	inner := makeTar([]file{{"payload.bin", rnd(90, 2048)}})
 	want := ref(inner).Ref.SHA256
@@ -808,29 +856,47 @@ func TestInjectKey(t *testing.T) {
 	p := aescbc.Params{Mode: "cbc", Padding: "pkcs7", Key: hex.EncodeToString(key), IV: hex.EncodeToString(iv)}
 	enc := encryptAES(key, p, inner)
 	sheet := []byte(fmt.Sprintf("KEY %s IV %s\n", hex.EncodeToString(key), hex.EncodeToString(iv)))
-	// The sheet precedes the encrypted member, so its key is remembered before the member is
-	// analyzed; within one ingest Recall sees it.
-	pkg := makeTar([]file{{"keys.txt", sheet}, {"enc_system.aes", enc}})
-
-	reg := Registry().Clone()
-	if err := reg.RegisterAnalyzer(keyCarver{}, 500); err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name        string
+		members     []file
+		concurrency int
+	}{
+		{"sheet first", []file{{"keys.txt", sheet}, {"enc_system.aes", enc}}, 0},
+		// One at a time, the member is analyzed before its key exists: only the retry opens it.
+		{"sheet last, one at a time", []file{{"enc_system.aes", enc}, {"keys.txt", sheet}}, 1},
+		{"sheet last, concurrent", []file{{"enc_system.aes", enc}, {"keys.txt", sheet}}, 0},
 	}
-	if err := reg.RegisterAnalyzer(aesana.New(reg, nil), 10); err != nil {
-		t.Fatal(err)
-	}
-	st := memstore.New()
-	ctx := context.Background()
-	a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
-	d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, _ := a.Exists(want); !ok {
-		t.Error("the encrypted member was not opened from the injected key")
-	}
-	var got bytes.Buffer
-	if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
-		t.Fatalf("rebuild differs (%v)", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := makeTar(tt.members)
+			reg := Registry().Clone()
+			if err := reg.RegisterAnalyzer(keyCarver{}, 500); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.RegisterAnalyzer(aesana.New(reg, nil), 10); err != nil {
+				t.Fatal(err)
+			}
+			opts := []reassemble.Option{reassemble.WithLog(t.Logf)}
+			if tt.concurrency > 0 {
+				opts = append(opts, reassemble.WithConcurrency(tt.concurrency))
+			}
+			st := memstore.New()
+			ctx := context.Background()
+			a := reassemble.New(st, reg, opts...)
+			d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := a.Exists(want); !ok {
+				t.Error("the encrypted member was not opened from the injected key")
+			}
+			if _, err := st.BlobSize(ref(enc).Ref.SHA256); err == nil {
+				t.Error("the encrypted member's bytes are still stored beside its recipe")
+			}
+			var got bytes.Buffer
+			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
+				t.Fatalf("rebuild differs (%v)", err)
+			}
+		})
 	}
 }

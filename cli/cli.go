@@ -32,9 +32,10 @@ import (
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
 
-const usage = `usage: reassemble [-store DIR] [-secrets DIR] COMMAND [ARGS]
+const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] COMMAND [ARGS]
 
-The store is -store, or $REASSEMBLE_STORE. An OBJECT is a ref name, or a digest:
+The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at once
+(default: one per CPU); each may hold a deflate stream in memory, up to 1 GiB. An OBJECT is a ref name, or a digest:
 sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
 
 -secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on
@@ -93,6 +94,7 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	g.SetOutput(io.Discard)
 	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
 	secretsDir := g.String("secrets", os.Getenv("REASSEMBLE_SECRETS"), "")
+	jobs := g.Int("j", 0, "")
 	search := g.Bool("search", false, "")
 	searchMaxLen := g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "")
 	searchNumericMaxLen := g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "")
@@ -139,7 +141,7 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return usageError{}
 	}
 	cmd, args := args[0], args[1:]
-	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, stdout: stdout, stderr: stderr}
+	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, jobs: *jobs, stdout: stdout, stderr: stderr}
 	defer func() {
 		if c.st != nil {
 			c.st.Close()
@@ -179,6 +181,7 @@ type command struct {
 	ctx            context.Context
 	reg            *reassemble.Registry
 	storeDir       string
+	jobs           int // -j; 0 is the archive's default
 	stdout, stderr io.Writer
 	st             *fsstore.Store // opened by open, closed when the command ends
 }
@@ -206,6 +209,9 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 	}
 	c.st = st
 	opts = append([]reassemble.Option{reassemble.WithTool("reassemble")}, opts...)
+	if c.jobs > 0 {
+		opts = append(opts, reassemble.WithConcurrency(c.jobs))
+	}
 	return st, reassemble.New(st, c.reg, opts...), nil
 }
 

@@ -9,7 +9,9 @@ crate-type = ["staticlib"]
 
 [dependencies]
 # Pinned: corrections written by one preflate-rs version are only guaranteed to rebuild with it.
-preflate-rs = { git = "https://github.com/microsoft/preflate-rs", rev = "4c1c8332eac4dd2b19fbd083907cab080cb017de" }
+# The fork is upstream 4c1c833 plus three commits that parallelize analysis and recreation
+# with byte-identical output; the golden fixtures hold it to 4c1c833's.
+preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "234198925ffd2068f730684dc375b5dec25ee579" }
 
 [profile.release]
 panic = "unwind"

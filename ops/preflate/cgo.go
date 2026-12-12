@@ -45,7 +45,7 @@ func Analyze(data []byte) (plain, corrections []byte, n int, err error) {
 // Recreate rebuilds the deflate stream Analyze was given.
 func Recreate(plain, corrections []byte) ([]byte, error) {
 	var out, e C.pf_buf
-	if C.pf_recreate(ptr(plain), C.size_t(len(plain)), ptr(corrections), C.size_t(len(corrections)), &out, &e) != 0 {
+	if C.pf_recreate(ptr(plain), C.size_t(len(plain)), ptr(corrections), C.size_t(len(corrections)), PlainLimit, &out, &e) != 0 {
 		return nil, errors.New("preflate: " + string(take(e)))
 	}
 	return take(out), nil

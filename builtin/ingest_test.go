@@ -43,6 +43,20 @@ func corpus(seed uint64) []file {
 	}
 }
 
+// machineCode is up to n bytes of this test's own executable: real code has the many short
+// matches that preflate's effort limit counts, which synthetic text does not.
+func machineCode(t *testing.T, n int) []byte {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b[:min(n, len(b))]
+}
+
 func makeTar(files []file) []byte {
 	var b bytes.Buffer
 	w := tar.NewWriter(&b)
@@ -165,6 +179,8 @@ func TestIngestRebuild(t *testing.T) {
 		{"zip deflated", makeZip(files, zip.Deflate), "splice@1", 2},
 		{"tar.gz", makeGzip(makeTar(files)), "splice@1", 3},
 		{"tar.gz by system gzip", sysGzip(t, makeTar(files)), "splice@1", 3},
+		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
+		{"large tar.gz by gzip -9", sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), "splice@1", 3},
 		{"tar in zip", nested, "splice@1", 3},
 		{"not an archive", []byte("just some bytes"), "", 0},
 		{"empty", nil, "", 0},

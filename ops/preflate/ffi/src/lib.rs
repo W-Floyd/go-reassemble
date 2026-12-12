@@ -3,7 +3,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-use preflate_rs::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_deflate_stream};
+use preflate_rs::{PreflateConfig, RecreateStreamProcessor, preflate_whole_deflate_stream};
 
 #[repr(C)]
 pub struct PfBuf {
@@ -48,7 +48,14 @@ pub unsafe extern "C" fn pf_analyze(
         let data = unsafe { input(data, len) };
         // Ingest rebuilds every proposal and checks its SHA-256, so preflate's own
         // recompress-and-compare would only run the same work twice.
-        let config = PreflateConfig { plain_text_limit: plain_limit, verify_compression: false, ..PreflateConfig::default() };
+        // The effort limit's default refuses zlib -9 streams over about 4 MB of plain text;
+        // PlainLimit already bounds the work.
+        let config = PreflateConfig {
+            plain_text_limit: plain_limit,
+            verify_compression: false,
+            compression_effort_limit: None,
+            ..PreflateConfig::default()
+        };
         let (r, text) = preflate_whole_deflate_stream(data, &config).map_err(|e| format!("{e:?}"))?;
         unsafe {
             *consumed = r.compressed_size;
@@ -65,12 +72,17 @@ pub unsafe extern "C" fn pf_recreate(
     plain_len: usize,
     corr: *const u8,
     corr_len: usize,
+    plain_limit: usize,
     out: *mut PfBuf,
     err: *mut PfBuf,
 ) -> i32 {
     guard(err, || {
         let (p, c) = unsafe { (input(plain, plain_len), input(corr, corr_len)) };
-        let v = recreate_whole_deflate_stream(p, c).map_err(|e| format!("{e:?}"))?;
+        // recreate_whole_deflate_stream's default 128 MiB limit refused streams analysis took.
+        let config = PreflateConfig { plain_text_limit: plain_limit, ..PreflateConfig::default() };
+        let (v, _) = RecreateStreamProcessor::with_config(config)
+            .recompress(&mut std::io::Cursor::new(p), c)
+            .map_err(|e| format!("{e:?}"))?;
         unsafe { *out = PfBuf::from(v) };
         Ok(())
     })

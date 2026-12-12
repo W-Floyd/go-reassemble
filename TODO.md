@@ -13,13 +13,10 @@
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.
-- Ingest still reads a container's bytes about three times: once to name it, once per
-  member to name each, and once more to verify its splice by rebuilding it (from the source,
-  for members already stored). A stream format (tar, cpio, zip's local headers) could name
-  the members in the container's own pass, and a splice whose inputs are slices of the
-  container laid out at the offsets they were named from is proven by that bookkeeping,
-  without a rebuild. Measured: an already-stored container 1.0x, a new one 3.15x, a release
-  with one member changed 4.5x its size read (scratch/readamp).
+- Streaming ingest covers tar and cpio at depth 0. Zip needs a way to amend entries after
+  its spans: a member's mode and the entry list are in the central directory, at the end.
+- Streaming ingest's overflow paths are untested: past 1,024 held scratch copies, members are
+  re-read after the pass, and the 64 MiB limit on bytes pending a head decision.
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's
   metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
 - Frames after a stream's first are analyzed and rebuilt on one core: the fork parallelizes

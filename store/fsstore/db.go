@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS md5 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIM
 CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (digest, sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, sha256 BLOB NOT NULL, UNIQUE (key, sha256));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
+CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (head, size, sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, sha256 BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS analyzed (sha256 BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (sha256, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS notes (ns TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (ns, val)) WITHOUT ROWID;
@@ -284,6 +285,14 @@ func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {
+	return s.exec(`INSERT INTO heads VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, head[:], size, h[:])
+}
+
+func (s *Store) Heads(head reassemble.Hash, size int64) ([]reassemble.Hash, error) {
+	return s.hashes(`SELECT sha256 FROM heads WHERE head = ? AND size = ?`, head[:], size)
 }
 
 // tried is a newline-separated, sorted set: one row per opaque object, not per analyzer.

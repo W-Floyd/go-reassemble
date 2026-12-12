@@ -7,6 +7,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -232,62 +234,87 @@ func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
 	return b
 }
 
+// ingestCase is an object to ingest, and what ingest must make of it.
+type ingestCase struct {
+	name    string
+	before  []byte // an earlier release, ingested first under the same path key; nil for none
+	data    []byte
+	wantOp  string // the recipe ingest must find for the top-level object; "" for none
+	members int    // how many of files must be stored, decomposed out of it
+	// streamed: data is read once, start to end, but for reread bytes of members whose head
+	// and size were stored but whose bodies were not.
+	streamed   bool
+	reread     int
+	scratch    int  // with before: bytes written to scratch space ingesting data
+	failStream bool // tar's Stream fails partway, and ingest falls back
+}
+
 func TestIngestRebuild(t *testing.T) {
 	files := corpus(1)
 	nested := makeZip([]file{{"inner.tar", makeTar(files)}, {"readme", []byte("hello")}}, zip.Store)
-	tests := []struct {
-		name    string
-		data    []byte
-		wantOp  string // the recipe ingest must find for the top-level object; "" for none
-		members int    // how many of files must be stored, decomposed out of it
-	}{
-		{"tar", makeTar(files), "splice@1", 3},
-		{"cpio", makeCpio(files), "splice@1", 3},
-		{"concatenated cpio", append(makeCpio(files[:2]), makeCpio(files[2:])...), "splice@1", 3},
-		{"zip stored", makeZip(files, zip.Store), "splice@1", 3},
+	// release2 is files with tool (70 KB) and lib/libfoo.so (5 KB) replaced by others.
+	release2 := func(tool, lib file) []byte {
+		fs := slices.Clone(files)
+		fs[1], fs[3] = tool, lib
+		return makeTar(fs)
+	}
+	flip := func(f file, path string, at int) file {
+		b := slices.Clone(f.data)
+		b[at] ^= 0xff
+		return file{path, b}
+	}
+	tool, lib := files[1], files[3]
+	tests := []ingestCase{
+		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "concatenated cpio", data: append(makeCpio(files[:2]), makeCpio(files[2:])...), wantOp: "splice@1", members: 3, streamed: true},
+		// Found stored by its head: hashed, not copied.
+		{name: "tar, a stored member renamed", before: makeTar(files), data: release2(file{"opt/tool", tool.data}, lib), wantOp: "splice@1", members: 3, streamed: true},
+		// Not copied, then read again once its SHA-256 is not stored.
+		{name: "tar, a stored head and size with another body", before: makeTar(files), data: release2(flip(tool, "opt/tool", 69_000), lib),
+			wantOp: "splice@1", members: 3, streamed: true, reread: len(tool.data), scratch: len(tool.data)},
+		{name: "tar, a new head", before: makeTar(files), data: release2(flip(tool, "opt/tool", 100), lib), wantOp: "splice@1", members: 3, streamed: true, scratch: len(tool.data)},
+		// Its head is all of it: a match is the same bytes.
+		{name: "tar, members under 64 KiB, one new", before: makeTar(files), data: release2(file{"opt/tool", tool.data}, flip(lib, "lib/libbar.so", 0)),
+			wantOp: "splice@1", members: 3, streamed: true, scratch: len(lib.data)},
+		// Analyzed from its copy in scratch space.
+		{name: "tar.gz in tar", data: makeTar([]file{{"payload.tar.gz", makeGzip(makeTar(files))}, {"readme", []byte("hello")}}), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "tar, stream fails", data: makeTar(files), wantOp: "splice@1", members: 3, failStream: true},
+		{name: "zip stored", data: makeZip(files, zip.Store), wantOp: "splice@1", members: 3},
 		// Deflated members decompose through preflate, except streams too small to be worth it.
-		{"zip deflated", makeZip(files, zip.Deflate), "splice@1", 2},
-		{"tar.gz", makeGzip(makeTar(files)), "splice@1", 3},
-		{"tar.gz by system gzip", sysGzip(t, makeTar(files)), "splice@1", 3},
+		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 2},
+		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
+		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3},
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
-		{"large tar.gz by gzip -9", sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), "splice@1", 3},
-		{"tar in zip", nested, "splice@1", 3},
+		{name: "large tar.gz by gzip -9", data: sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), wantOp: "splice@1", members: 3},
+		{name: "tar in zip", data: nested, wantOp: "splice@1", members: 3},
 		// a vendor's package: locked.zip's one member locked with the build date.
-		{"zip encrypted with the date", makeZip([]file{
+		{name: "zip encrypted with the date", data: makeZip([]file{
 			{"UpdateFiles/fwinfo.ini", []byte("CPU.timestamp = 202601071722\n")},
 			{"UpdateFiles/locked.zip", makeCryptZip([]file{{"inner.zip", makeZip(files, zip.Store)}}, "260107", zip.Deflate)},
-		}, zip.Store), "splice@1", 3},
-		{"zip encrypted with no known password", makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), "splice@1", 0},
-		{"not an archive", []byte("just some bytes"), "", 0},
-		{"empty", nil, "", 0},
-		{"truncated tar", makeTar(files)[:3000], "", 0},
+		}, zip.Store), wantOp: "splice@1", members: 3},
+		{name: "zip encrypted with no known password", data: makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), wantOp: "splice@1"},
+		{name: "not an archive", data: []byte("just some bytes")},
+		{name: "empty"},
+		// Its stream fails as Analyze does.
+		{name: "truncated tar", data: makeTar(files)[:3000]},
 	}
 	if _, err := exec.LookPath("zip"); err == nil {
-		tests = append(tests, []struct {
-			name    string
-			data    []byte
-			wantOp  string
-			members int
-		}{
-			{"zip encrypted, stored, by Info-ZIP", infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), "splice@1", 3},
-			{"zip encrypted, streamed by Info-ZIP", infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), "splice@1", 3},
-		}...)
+		tests = append(tests,
+			ingestCase{name: "zip encrypted, stored, by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), wantOp: "splice@1", members: 3},
+			ingestCase{name: "zip encrypted, streamed by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), wantOp: "splice@1", members: 3},
+		)
 	} else {
 		t.Log("no zip: Info-ZIP rows skipped")
 	}
 	if mke2fs() != "" {
-		tests = append(tests, []struct {
-			name    string
-			data    []byte
-			wantOp  string
-			members int
-		}{
-			{"ext4", makeExt4(t, files, "8M", "-t", "ext4"), "blockmap@1", 3},
-			{"ext4, 1 KiB blocks", makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), "blockmap@1", 3},
+		tests = append(tests,
+			ingestCase{name: "ext4", data: makeExt4(t, files, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},
+			ingestCase{name: "ext4, 1 KiB blocks", data: makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			// As Android images are built: each group's inode table in its own group.
-			{"ext4 without flex_bg", makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), "blockmap@1", 3},
-			{"tar in ext4", makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), "blockmap@1", 3},
-		}...)
+			ingestCase{name: "ext4 without flex_bg", data: makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), wantOp: "blockmap@1", members: 3},
+			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},
+		)
 	} else {
 		t.Log("no mke2fs: ext4 rows skipped")
 	}
@@ -305,13 +332,42 @@ func TestIngestRebuild(t *testing.T) {
 	for sname, newStore := range stores {
 		for _, tt := range tests {
 			t.Run(sname+"/"+tt.name, func(t *testing.T) {
-				st := newStore(t)
-				a := reassemble.New(st, Registry(), reassemble.WithLog(t.Logf))
-				ctx := context.Background()
-				d, err := a.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{})
-				if err != nil {
-					t.Fatal(err)
+				reg := Registry()
+				if tt.failStream {
+					if err := reg.ReplaceAnalyzer(failingStreamer{}); err != nil {
+						t.Fatal(err)
+					}
 				}
+				ctx := context.Background()
+				// ingest ingests the row into a's store, returning the bytes read of data, and
+				// written to scratch space meanwhile.
+				ingest := func(st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) (*reassemble.Archive, reassemble.Digests, int64, int64) {
+					cs := &scratchCounter{Store: st}
+					a := reassemble.New(cs, reg, opts...)
+					hint := reassemble.Hint{}
+					if tt.before != nil {
+						if _, err := a.Ingest(ctx, bytes.NewReader(tt.before), reassemble.Hint{Path: "release1.tar"}); err != nil {
+							t.Fatal(err)
+						}
+						hint.Path = "release2.tar"
+					}
+					r := &countingReader{Reader: bytes.NewReader(tt.data)}
+					cs.n.Store(0)
+					d, err := a.Ingest(ctx, r, hint)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return a, d, r.n.Load(), cs.n.Load()
+				}
+				st := newStore(t)
+				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(t.Logf))
+				if want := int64(len(tt.data) + tt.reread); tt.streamed && read != want {
+					t.Errorf("read %d bytes of the original, want %d", read, want)
+				}
+				if tt.before != nil && scratch != int64(tt.scratch) {
+					t.Errorf("wrote %d bytes to scratch space, want %d", scratch, tt.scratch)
+				}
+				checkHeads(t, a, st)
 				if fs, ok := st.(interface{ TempDir() string }); ok {
 					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
 						t.Errorf("ingest left temporary files: %v", left)
@@ -327,13 +383,22 @@ func TestIngestRebuild(t *testing.T) {
 				if _, err := a.Verify(ctx, d.SHA256); err != nil {
 					t.Fatal(err)
 				}
-				// Children ingested one at a time give the same store as concurrently.
-				seq := memstore.New()
-				if _, err := reassemble.New(seq, Registry(), reassemble.WithConcurrency(1)).Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{}); err != nil {
-					t.Fatal(err)
-				}
-				if got, want := storeShape(t, st), storeShape(t, seq); !slices.Equal(got, want) {
-					t.Errorf("concurrent ingest stored %v, one at a time %v", got, want)
+				// Ingested any other way, the store is the same: children one at a time, not
+				// streamed, or streamed and built as well as proven.
+				for _, other := range []struct {
+					name string
+					reg  *reassemble.Registry
+					opt  reassemble.Option
+				}{
+					{"one at a time", reg, reassemble.WithConcurrency(1)},
+					{"in place", inPlace(t), reassemble.WithLog(t.Logf)},
+					{"rebuilt", reg, reassemble.WithRebuildAll(true)},
+				} {
+					o := memstore.New()
+					ingest(o, other.reg, other.opt)
+					if got, want := storeShape(t, st), storeShape(t, o); !slices.Equal(got, want) {
+						t.Errorf("stored %v, %s %v", got, other.name, want)
+					}
 				}
 				if fs, ok := st.(interface{ TempDir() string }); ok {
 					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
@@ -387,6 +452,114 @@ func TestIngestRebuild(t *testing.T) {
 			})
 		}
 	}
+}
+
+// scratchCounter counts the bytes written to its store's scratch space.
+type scratchCounter struct {
+	reassemble.Store
+	n atomic.Int64
+}
+
+type countedTemp struct {
+	reassemble.TempFile
+	n *atomic.Int64
+}
+
+func (t countedTemp) Write(p []byte) (int, error) {
+	k, err := t.TempFile.Write(p)
+	t.n.Add(int64(k))
+	return k, err
+}
+
+func (s *scratchCounter) CreateTemp() (reassemble.TempFile, error) {
+	f, err := s.Store.CreateTemp()
+	return countedTemp{f, &s.n}, err
+}
+
+func (s *scratchCounter) AdoptBlob(f reassemble.TempFile, d reassemble.Digests) error {
+	if c, ok := f.(countedTemp); ok {
+		f = c.TempFile
+	}
+	return s.Store.AdoptBlob(f, d)
+}
+
+func (s *scratchCounter) Batch(fn func() error) error {
+	if b, ok := s.Store.(reassemble.Batcher); ok {
+		return b.Batch(fn)
+	}
+	return fn()
+}
+
+// checkHeads checks that every object stored, as a blob or a recipe, is found by its head
+// and size: an object missing would be copied whenever a container holding it is read.
+func checkHeads(t *testing.T, a *reassemble.Archive, st reassemble.Store) {
+	t.Helper()
+	objs := map[reassemble.Hash]bool{}
+	err := errors.Join(st.Blobs(func(h reassemble.Hash, _ int64) error {
+		objs[h] = true
+		return nil
+	}), st.AllRecipes(func(r *reassemble.Recipe) error {
+		objs[r.Target.SHA256] = true
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for h := range objs {
+		var b bytes.Buffer
+		if err := a.Build(context.Background(), h, &b); err != nil {
+			t.Fatal(err)
+		}
+		hs, err := st.Heads(sha256.Sum256(b.Bytes()[:min(b.Len(), 64<<10)]), int64(b.Len()))
+		if err != nil || !slices.Contains(hs, h) {
+			t.Errorf("%s (%d bytes) is not found by its head: %v, %v", h, b.Len(), hs, err)
+		}
+	}
+}
+
+// countingReader counts the bytes read of it, at offsets or not.
+type countingReader struct {
+	*bytes.Reader
+	n atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	k, err := r.Reader.Read(p)
+	r.n.Add(int64(k))
+	return k, err
+}
+
+func (r *countingReader) ReadAt(p []byte, off int64) (int, error) {
+	k, err := r.Reader.ReadAt(p, off)
+	r.n.Add(int64(k))
+	return k, err
+}
+
+// inPlace is Registry with no Streamer: every object analyzed in place, as before streaming.
+func inPlace(t *testing.T) *reassemble.Registry {
+	reg := Registry()
+	for _, an := range reg.Analyzers() {
+		if _, ok := an.(reassemble.Streamer); ok {
+			if err := reg.ReplaceAnalyzer(struct{ reassemble.Analyzer }{an}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return reg
+}
+
+// failingStreamer is tar's analyzer, but its Stream fails at its third span: after the first
+// member has been read and copied.
+type failingStreamer struct{ tarana.Analyzer }
+
+func (f failingStreamer) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
+	n := 0
+	return f.Analyzer.Stream(ctx, r, size, func(s reassemble.Span) error {
+		if n++; n == 3 {
+			return errors.New("failing as asked")
+		}
+		return span(s)
+	})
 }
 
 // Two releases sharing most files store the shared ones once.
@@ -463,6 +636,7 @@ func TestRescan(t *testing.T) {
 	if _, err := st.BlobSize(d.SHA256); err == nil {
 		t.Error("the gzip's bytes are still stored")
 	}
+	checkHeads(t, a, st)
 	var got bytes.Buffer
 	if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
 		t.Fatalf("rebuild after rescan: %v", err)
@@ -526,6 +700,7 @@ func TestDeltas(t *testing.T) {
 					t.Errorf("release %d's tool: want a blob and no recipe, got %d recipes, blob %v", i+1, len(rs), blobErr == nil)
 				}
 			}
+			checkHeads(t, a, st)
 			for i, d := range refs {
 				var got bytes.Buffer
 				if err := a.Build(ctx, d.SHA256, &got); err != nil {
@@ -798,20 +973,58 @@ func TestRememberPassword(t *testing.T) {
 	})
 }
 
-// storeShape lists a store's recipe IDs and blob hashes, sorted.
+// storeShape lists a store's recipes (ID, and meta but for when it was made), blobs, path
+// groups and what analyzers left each object opaque, sorted.
 func storeShape(t *testing.T, st reassemble.Store) []string {
 	t.Helper()
 	var out []string
+	objs, kinds := map[reassemble.Hash]bool{}, map[string]bool{"": true}
 	err := errors.Join(st.AllRecipes(func(r *reassemble.Recipe) error {
 		id, err := r.ID()
-		out = append(out, "recipe "+id.String())
+		meta := []byte("{}")
+		if r.Meta != nil {
+			m := *r.Meta
+			m.Created = ""
+			meta, _ = json.Marshal(m)
+			for _, e := range m.Entries {
+				kinds[e.Kind] = true
+			}
+		}
+		out = append(out, "recipe "+id.String()+" "+string(meta))
+		objs[r.Target.SHA256] = true
+		for _, in := range r.Inputs {
+			if in.Ref != nil {
+				objs[in.Ref.SHA256] = true
+			}
+		}
 		return err
 	}), st.Blobs(func(h reassemble.Hash, _ int64) error {
 		out = append(out, "blob "+h.String())
+		objs[h] = true
+		return nil
+	}), st.PathGroups(func(hs []reassemble.Hash) error {
+		g := make([]string, len(hs))
+		for i, h := range hs {
+			g[i] = h.String()
+		}
+		slices.Sort(g)
+		out = append(out, "paths "+strings.Join(g, " "))
 		return nil
 	}))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for h := range objs {
+		for k := range kinds {
+			tried, err := st.Tried(h, k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tried) > 0 {
+				slices.Sort(tried)
+				out = append(out, fmt.Sprintf("tried %s %q %v", h, k, tried))
+			}
+		}
 	}
 	slices.Sort(out)
 	return out

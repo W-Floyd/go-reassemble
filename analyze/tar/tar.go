@@ -120,6 +120,67 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	return b.Finish(emit)
 }
 
+// Stream reports the members Analyze would emit, reading the archive once.
+func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
+	c := &readCounter{r: r}
+	tr := tar.NewReader(c)
+	buf := make([]byte, 256<<10)
+	var done int64
+	members := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if !contiguous(h) || h.Size == 0 {
+			continue
+		}
+		start := c.n
+		if start+h.Size > size {
+			return fmt.Errorf("%s runs past the end of the archive", h.Name)
+		}
+		if start > done {
+			if err := span(reassemble.Span{Off: done, Len: start - done}); err != nil {
+				return err
+			}
+		}
+		if err := span(reassemble.Span{Off: start, Len: h.Size, Member: &reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)}}); err != nil {
+			return err
+		}
+		// Read through, in large pieces: archive/tar would skip it 8 KiB at a time.
+		if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, tr, buf); err != nil {
+			return err
+		}
+		done = start + h.Size
+		members++
+	}
+	if members == 0 {
+		return fmt.Errorf("no regular files")
+	}
+	if size > done {
+		return span(reassemble.Span{Off: done, Len: size - done})
+	}
+	return nil
+}
+
+// readCounter tracks how far archive/tar has read: after Next, where the entry's data starts.
+type readCounter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *readCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 // contiguous reports whether the entry's data is stored as is, in one piece.
 func contiguous(h *tar.Header) bool {
 	if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {

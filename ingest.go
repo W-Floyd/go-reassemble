@@ -2,9 +2,11 @@ package reassemble
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"slices"
 	"sync"
@@ -16,7 +18,8 @@ import (
 const headSize = 64 << 10
 
 // Ingest stores r and decomposes it with the registry's analyzers, recursively. A recipe is
-// stored only after it has been built and its output matched the original's SHA-256. The
+// stored only after it has been built and its output matched the original's SHA-256, or,
+// for a container read once through a Streamer, proven from the bytes it was made from. The
 // original's bytes are then dropped, unless WithKeepBlobs; with no verified recipe they are
 // stored as a blob.
 //
@@ -161,7 +164,12 @@ func (a *Archive) record(s *session, hint Hint, h Hash) error {
 }
 
 // ingest returns r's bytes, for the caller to discard, unless they became a blob.
-func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
+func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
+	if depth == 0 {
+		if sec, ok := inPlace(r); ok {
+			return a.ingestTop(ctx, sec, hint, s)
+		}
+	}
 	// The caller's own object gets every digest in this one pass: Ingest returns them. Below
 	// it, SHA-256 alone says whether an object is stored, as most of what ingest meets is.
 	full := depth == 0
@@ -169,6 +177,12 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	if err != nil {
 		return Digests{}, nil, err
 	}
+	return a.ingestSource(ctx, src, d, full, hint, depth, s, anc)
+}
+
+// ingestSource is ingest of src once it is named: d holds every digest if full. It owns
+// src, and returns it as ingest does.
+func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full bool, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
 	defer func() {
 		if kept == nil {
 			src.Discard()
@@ -183,6 +197,9 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	}
 	adopt := func() (Digests, *source, error) {
 		d, err := a.adopt(src, d, full)
+		if err == nil {
+			err = a.recordHead(src, d)
+		}
 		if err != nil {
 			return d, nil, err
 		}
@@ -222,6 +239,9 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	d, full = obj.d, obj.full
 	if !ok || a.keepBlobs {
 		return adopt()
+	}
+	if err := a.recordHead(src, d); err != nil {
+		return d, nil, err
 	}
 	return d, src, a.record(s, hint, d.SHA256)
 }
@@ -330,6 +350,7 @@ type source struct {
 	io.ReaderAt
 	size int64
 	tmp  TempFile // nil when in place
+	head Hash     // SHA-256 of its first headSize bytes, for the store's head index
 }
 
 func (s *source) Discard() {
@@ -341,29 +362,39 @@ func (s *source) Discard() {
 // open makes r a source and names it: its digests hold SHA-256 and size only unless full,
 // since most of what ingest meets is already stored and SHA-256 alone says so.
 func (a *Archive) open(r io.Reader, full bool) (*source, Digests, error) {
-	if ra, ok := r.(interface {
-		io.ReaderAt
-		io.Seeker
-	}); ok {
-		// Pipes are files too, but cannot seek: those are spooled.
-		start, err := ra.Seek(0, io.SeekCurrent)
-		var end int64
-		if err == nil {
-			end, err = ra.Seek(0, io.SeekEnd)
+	if sec, ok := inPlace(r); ok {
+		dg, hd := digester(full), newHeadDigester()
+		if _, err := io.Copy(io.MultiWriter(dg, hd), sec); err != nil {
+			return nil, Digests{}, err
 		}
-		if err == nil {
-			dg := digester(full)
-			if _, err := io.Copy(dg, io.NewSectionReader(ra, start, end-start)); err != nil {
-				return nil, Digests{}, err
-			}
-			return &source{ReaderAt: io.NewSectionReader(ra, start, end-start), size: end - start}, dg.Sum(), nil
-		}
+		return &source{ReaderAt: sec, size: sec.Size(), head: hd.Sum()}, dg.Sum(), nil
 	}
-	f, d, err := a.spool(r, full)
+	f, d, head, err := a.spool(r, full)
 	if err != nil {
 		return nil, Digests{}, err
 	}
-	return &source{ReaderAt: f, size: d.Size, tmp: f}, d, nil
+	return &source{ReaderAt: f, size: d.Size, tmp: f, head: head}, d, nil
+}
+
+// inPlace is r from where it is to its end, if it can be read at offsets.
+func inPlace(r io.Reader) (*io.SectionReader, bool) {
+	ra, ok := r.(interface {
+		io.ReaderAt
+		io.Seeker
+	})
+	if !ok {
+		return nil, false
+	}
+	// Pipes are files too, but cannot seek: those are spooled.
+	start, err := ra.Seek(0, io.SeekCurrent)
+	var end int64
+	if err == nil {
+		end, err = ra.Seek(0, io.SeekEnd)
+	}
+	if err != nil {
+		return nil, false
+	}
+	return io.NewSectionReader(ra, start, end-start), true
 }
 
 func digester(full bool) digestWriter {
@@ -410,17 +441,45 @@ func (a *Archive) adopt(src *source, d Digests, full bool) (Digests, error) {
 
 // spool copies r to the store's scratch space, taking its SHA-256 (every digest if full) on
 // the way.
-func (a *Archive) spool(r io.Reader, full bool) (TempFile, Digests, error) {
+func (a *Archive) spool(r io.Reader, full bool) (TempFile, Digests, Hash, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
-		return nil, Digests{}, err
+		return nil, Digests{}, Hash{}, err
 	}
-	dg := digester(full)
-	if _, err := io.Copy(io.MultiWriter(f, dg), r); err != nil {
+	dg, hd := digester(full), newHeadDigester()
+	if _, err := io.Copy(io.MultiWriter(f, dg, hd), r); err != nil {
 		f.Discard()
-		return nil, Digests{}, err
+		return nil, Digests{}, Hash{}, err
 	}
-	return f, dg.Sum(), nil
+	return f, dg.Sum(), hd.Sum(), nil
+}
+
+// headDigester takes the SHA-256 of the first headSize bytes written to it: the head the
+// store indexes an object under, with its size, so that a pass can tell a member is new
+// once it has read that much of it.
+type headDigester struct {
+	h hash.Hash
+	n int64
+}
+
+func newHeadDigester() *headDigester { return &headDigester{h: sha256.New()} }
+
+func (w *headDigester) Write(p []byte) (int, error) {
+	if k := min(int64(len(p)), headSize-w.n); k > 0 {
+		w.h.Write(p[:k])
+		w.n += k
+	}
+	return len(p), nil
+}
+
+func (w *headDigester) Sum() (h Hash) {
+	w.h.Sum(h[:0])
+	return h
+}
+
+// recordHead files src, stored as d, under its head.
+func (a *Archive) recordHead(src *source, d Digests) error {
+	return a.store.AddHead(src.head, d.Size, d.SHA256)
 }
 
 // digests reads src again for every digest, and checks it still has the SHA-256 open took.
@@ -496,6 +555,8 @@ type emitter struct {
 	depth int
 	s     *session
 	anc   *ancestors // the object being decomposed, and those above it
+	// noHold drops children's bytes at once: their parent's recipe is proven, not built.
+	noHold bool
 
 	mu      sync.Mutex
 	held    []heldFile
@@ -509,8 +570,14 @@ type heldFile struct {
 
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
+	return e.settle(d, src, err)
+}
+
+// settle holds a child's bytes, as ingest returned them, until the parent's proposal is
+// verified, and gives its input.
+func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 	if src != nil {
-		if err == nil && e.a.hold(d.SHA256, src, d.Size) {
+		if err == nil && !e.noHold && e.a.hold(d.SHA256, src, d.Size) {
 			e.mu.Lock()
 			e.held = append(e.held, heldFile{d.SHA256, src})
 			e.mu.Unlock()
@@ -525,10 +592,15 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 }
 
 func (e *emitter) ChildAsync(r io.Reader, hint Hint) func() (InputSpec, error) {
+	return e.async(func() (InputSpec, error) { return e.Child(r, hint) })
+}
+
+// async runs child as ChildAsync runs Child.
+func (e *emitter) async(child func() (InputSpec, error)) func() (InputSpec, error) {
 	select {
 	case e.a.slots <- struct{}{}:
 	default:
-		in, err := e.Child(r, hint)
+		in, err := child()
 		return func() (InputSpec, error) { return in, err }
 	}
 	var in InputSpec
@@ -537,7 +609,7 @@ func (e *emitter) ChildAsync(r io.Reader, hint Hint) func() (InputSpec, error) {
 	e.pending.Add(1)
 	go func() {
 		defer e.pending.Done()
-		in, err = e.Child(r, hint)
+		in, err = child()
 		<-e.a.slots
 		close(done)
 	}()
@@ -570,6 +642,9 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 		return RefTo(d.SHA256, d.Size), err
 	}
 	if d, err = e.a.adopt(src, d, false); err != nil {
+		return InputSpec{}, err
+	}
+	if err := e.a.recordHead(src, d); err != nil {
 		return InputSpec{}, err
 	}
 	return RefTo(d.SHA256, d.Size), e.a.store.AddTried(d.SHA256, "", []string{rawKey})

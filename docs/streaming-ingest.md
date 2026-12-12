@@ -1,6 +1,10 @@
-# Single-pass ingest of stream containers (proposal)
+# Single-pass ingest of stream containers
 
-Status: approved 2026-12-12, being built: depth 0, tar and cpio first, zip second.
+Status: built (59439ac's design, with prediction by head hash, section 3): at depth 0, for tar
+and cpio. Not yet zip: an entry's mode, and the entry list itself, are in the central
+directory, after the members, so a zip streamer needs a way to amend entries after its spans.
+Measured with `scratch/readamp`: a new tar, the same tar again, and a tar with one member
+changed are each read once; a change past a member's first 64 KiB costs one re-read of it.
 
 ## Problem
 
@@ -85,19 +89,19 @@ Whether a member is stored is known only after its last byte is hashed. Copying 
 to scratch space during the pass makes the source a single read, at the cost of writing (and
 then dropping) the members already stored: most of a new release.
 
-So the pass first predicts. Before it starts, it gathers the members of recent containers
-under the same path key (`navi_backup.tar1` to `tar9` share `navi_backup.tar#`) from their
-splice recipes' entries: exact member path to (SHA-256, size). A member whose path and size
-match one is predicted stored, and is hashed but not copied. After the pass:
+So the store keeps a head index: every object that enters it records (SHA-256 of its first
+64 KiB, or of all of it if shorter; size) → its SHA-256, whichever way it enters (ingest,
+decomposition, a delta, adoption from scratch). Once a member's head has passed:
 
-- **predicted, and its hash matches:** referenced by hash; no write, no further read.
-- **predicted, but it changed:** re-read from the source, once (the only second read).
-- **not predicted:** already copied to scratch. It is dropped if its hash turns out stored.
-  Otherwise it is adopted, or analyzed further from the scratch copy (a gzip, an ext4 image)
-  by the current path, concurrently as now.
+- **no match:** certainly new. It is copied to scratch from its start (the head is buffered
+  until then), and after the pass adopted, or analyzed further from the copy (a gzip, an ext4
+  image) by the current path, concurrently as now.
+- **a match:** probably stored. It is hashed, not copied, and referenced by hash if its
+  SHA-256 is stored. If not (same head and size, another body), it is re-read once.
 
-A release whose members mostly keep their paths and sizes costs one read and writes only
-what is new. The first release of a model costs one read and a write of everything, as now.
+Unlike prediction by path, this needs no predecessor: a renamed or moved file, or one another
+model shares, is recognized too. A wrong guess costs one re-read, never a wrong result. A
+release costs one read and writes only what is new.
 
 ### 4. Proving the splice without rebuilding it
 

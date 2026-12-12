@@ -19,8 +19,14 @@ type Store struct {
 	index   map[reassemble.Digest][]reassemble.Hash
 	refs    map[string]reassemble.Hash
 	paths   map[string][]reassemble.Hash
+	heads   map[headKey][]reassemble.Hash
 	tried   map[triedKey][]string
 	notes   map[string][]string
+}
+
+type headKey struct {
+	head reassemble.Hash
+	size int64
 }
 
 type triedKey struct {
@@ -36,6 +42,7 @@ func New() *Store {
 		index:   map[reassemble.Digest][]reassemble.Hash{},
 		refs:    map[string]reassemble.Hash{},
 		paths:   map[string][]reassemble.Hash{},
+		heads:   map[headKey][]reassemble.Hash{},
 		tried:   map[triedKey][]string{},
 		notes:   map[string][]string{},
 	}
@@ -235,6 +242,11 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			delete(s.paths, k)
 		}
 	}
+	for k, l := range s.heads {
+		if s.heads[k] = drop(l); len(s.heads[k]) == 0 {
+			delete(s.heads, k)
+		}
+	}
 	for k := range s.tried {
 		if gone[k.h] {
 			delete(s.tried, k)
@@ -314,6 +326,22 @@ func (s *Store) Refs() (map[string]reassemble.Hash, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := headKey{head, size}
+	if !slices.Contains(s.heads[k], h) {
+		s.heads[k] = append(s.heads[k], h)
+	}
+	return nil
+}
+
+func (s *Store) Heads(head reassemble.Hash, size int64) ([]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.heads[headKey{head, size}]), nil
 }
 
 func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {

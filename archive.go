@@ -16,14 +16,15 @@ import (
 
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
 type Archive struct {
-	store     Store
-	reg       *Registry
-	maxDepth  int
-	keepBlobs bool
-	noDeltas  bool
-	tool      string
-	now       func() time.Time
-	logf      func(format string, args ...any)
+	store      Store
+	reg        *Registry
+	maxDepth   int
+	keepBlobs  bool
+	noDeltas   bool
+	rebuildAll bool
+	tool       string
+	now        func() time.Time
+	logf       func(format string, args ...any)
 
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
@@ -70,6 +71,10 @@ func WithMaxDepth(n int) Option { return func(a *Archive) { a.maxDepth = n } }
 
 // WithKeepBlobs keeps an ingested object's bytes even when a recipe for it verifies.
 func WithKeepBlobs(keep bool) Option { return func(a *Archive) { a.keepBlobs = keep } }
+
+// WithRebuildAll verifies every recipe by building it, as before streaming: a container
+// ingested in one pass is otherwise proven from the bytes its recipe was made from.
+func WithRebuildAll(on bool) Option { return func(a *Archive) { a.rebuildAll = on } }
 
 // WithTool names the program writing recipes, for their provenance.
 func WithTool(tool string) Option { return func(a *Archive) { a.tool = tool } }

@@ -91,8 +91,8 @@ reassemble -store DIR -secrets KEYS ingest -ref package package.tar
 reassemble -store DIR -secrets KEYS rescan
 ```
 
-Every recipe is built and checked against the original's SHA-256 before it is stored, and
-every rebuild is checked again as it streams.
+Every recipe is built, or proven from the bytes it was made from, and checked against the
+original's SHA-256 before it is stored, and every rebuild is checked again as it streams.
 
 ## Extending
 

@@ -129,8 +129,123 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	return b.Finish(emit)
 }
 
+// Stream reports the members Analyze would emit, reading the archive once.
+func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
+	sr := &forward{r: r}
+	var done int64
+	hdr := make([]byte, headerLen)
+	members := 0
+	for off := int64(0); off+headerLen <= size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := sr.readAt(hdr, off); err != nil {
+			return err
+		}
+		if !isMagic(hdr) {
+			if members == 0 {
+				return errors.New("bad magic")
+			}
+			next, ok := skipZeros(sr, off, size)
+			if !ok {
+				break
+			}
+			off = next
+			continue
+		}
+		h, err := parseHeader(hdr)
+		if err != nil {
+			return fmt.Errorf("header at %d: %w", off, err)
+		}
+		if h.nameSize <= 0 || h.fileSize < 0 {
+			return fmt.Errorf("header at %d: bad sizes", off)
+		}
+		name := make([]byte, h.nameSize)
+		if err := sr.readAt(name, off+headerLen); err != nil {
+			return err
+		}
+		path := string(bytes.TrimRight(name, "\x00"))
+		data := off + align4(headerLen+h.nameSize)
+		next := data + align4(h.fileSize)
+		if data+h.fileSize > size {
+			return fmt.Errorf("%s runs past the end of the archive", path)
+		}
+		if h.mode&0o170000 == 0o100000 && h.fileSize > 0 {
+			if err := span(reassemble.Span{Off: done, Len: data - done}); err != nil {
+				return err
+			}
+			if err := span(reassemble.Span{Off: data, Len: h.fileSize, Member: &reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)}}); err != nil {
+				return err
+			}
+			done = data + h.fileSize
+			members++
+		}
+		off = min(next, size)
+	}
+	if members == 0 {
+		return errors.New("no regular files")
+	}
+	if size > done {
+		return span(reassemble.Span{Off: done, Len: size - done})
+	}
+	return nil
+}
+
+// forward reads a stream at offsets that only go forwards, but for the bytes of the last
+// read that reached past what was read before: skipZeros looks again at a header that was
+// not one.
+type forward struct {
+	r    io.Reader
+	pos  int64  // read from r
+	last []byte // the last bytes read, ending at pos
+	buf  []byte
+}
+
+func (f *forward) ReadAt(p []byte, off int64) (int, error) {
+	if err := f.readAt(p, off); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (f *forward) readAt(p []byte, off int64) error {
+	whole := p
+	if start := f.pos - int64(len(f.last)); off < start {
+		return fmt.Errorf("cpio: read at %d, before %d", off, start)
+	} else if off < f.pos {
+		k := copy(p, f.last[off-start:])
+		p, off = p[k:], off+int64(k)
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	if f.buf == nil {
+		f.buf = make([]byte, 256<<10)
+	}
+	for off > f.pos {
+		k, err := f.r.Read(f.buf[:min(int64(len(f.buf)), off-f.pos)])
+		f.pos += int64(k)
+		if err != nil {
+			return eof(err)
+		}
+	}
+	if _, err := io.ReadFull(f.r, p); err != nil {
+		return eof(err)
+	}
+	f.pos += int64(len(p))
+	f.last = append(f.last[:0], whole...)
+	return nil
+}
+
+func eof(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 // skipZeros finds the next 4-aligned header after zero padding at off.
-func skipZeros(obj reassemble.Object, off, size int64) (int64, bool) {
+func skipZeros(obj io.ReaderAt, off, size int64) (int64, bool) {
 	buf := make([]byte, 4)
 	for ; off+headerLen <= size; off += 4 {
 		if _, err := obj.ReadAt(buf, off); err != nil {

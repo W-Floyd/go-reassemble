@@ -43,6 +43,13 @@ type Store interface {
 	// PathGroups calls fn with each key's objects, oldest first.
 	PathGroups(fn func(hs []Hash) error) error
 
+	// AddHead records that h, of size bytes, begins with bytes whose SHA-256 is head: its
+	// first 64 KiB, or all of it if shorter. Adding the same row twice is harmless.
+	AddHead(head Hash, size int64, h Hash) error
+	// Heads returns the objects recorded under head and size by AddHead. Ingest takes no
+	// match to mean that a member it is reading is new.
+	Heads(head Hash, size int64) ([]Hash, error)
+
 	// Tried returns the analyzer keys recorded as having left h opaque under a hint of kind.
 	Tried(h Hash, kind string) ([]string, error)
 	// AddTried records that the analyzers named by keys left h opaque under kind.

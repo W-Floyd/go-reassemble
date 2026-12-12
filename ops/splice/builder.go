@@ -5,20 +5,16 @@ import (
 	"slices"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/splicelayout"
 )
-
-// minZeroRun is the shortest run of zeros in a literal that becomes a zero segment rather
-// than residue bytes. Tar and cpio pad with zeros, and end archives with whole blocks of them.
-const minZeroRun = 32
 
 // Builder assembles a splice@1 proposal for a container, in output order. Bytes only the
 // container holds (headers, directories) are collected into one residue input, placed
 // first; it is inline when small and an object otherwise.
 type Builder struct {
-	segs    []Segment
+	l       splicelayout.Layout
 	inputs  []slot // inputs other than the residue
 	entries []reassemble.Entry
-	residue bytes.Buffer
 }
 
 // slot is an input, or one still being stored (Pending) that Finish waits for.
@@ -27,54 +23,10 @@ type slot struct {
 	wait func() (reassemble.InputSpec, error)
 }
 
-const residueInput = -2 // placeholder until Finish knows whether there is a residue
-
 // Literal appends bytes taken from the container itself.
-func (b *Builder) Literal(p []byte) {
-	for len(p) > 0 {
-		i := zeroRun(p)
-		if i < 0 {
-			b.addResidue(p)
-			return
-		}
-		b.addResidue(p[:i])
-		j := i
-		for j < len(p) && p[j] == 0 {
-			j++
-		}
-		b.Zeros(int64(j - i))
-		p = p[j:]
-	}
-}
+func (b *Builder) Literal(p []byte) { b.l.Literal(p) }
 
-// zeroRun returns where the first run of at least minZeroRun zeros starts, or -1.
-func zeroRun(p []byte) int {
-	run := 0
-	for i, c := range p {
-		if c != 0 {
-			run = 0
-			continue
-		}
-		if run++; run == minZeroRun {
-			return i - minZeroRun + 1
-		}
-	}
-	return -1
-}
-
-func (b *Builder) addResidue(p []byte) {
-	if len(p) == 0 {
-		return
-	}
-	b.add(Segment{residueInput, int64(b.residue.Len()), int64(len(p))})
-	b.residue.Write(p)
-}
-
-func (b *Builder) Zeros(n int64) {
-	if n > 0 {
-		b.add(Segment{Zeros, 0, n})
-	}
-}
+func (b *Builder) Zeros(n int64) { b.l.Zeros(n) }
 
 // Input appends n bytes of in from off, and returns in's index for Entry. The same input
 // added twice gets one index.
@@ -87,7 +39,7 @@ func (b *Builder) Input(in reassemble.InputSpec, off, n int64) int {
 		b.inputs = append(b.inputs, slot{in: in})
 	}
 	if n > 0 {
-		b.add(Segment{int64(i), off, n})
+		b.l.Add([3]int64{int64(i), off, n})
 	}
 	return i
 }
@@ -99,7 +51,7 @@ func (b *Builder) Pending(wait func() (reassemble.InputSpec, error), n int64) in
 	i := len(b.inputs)
 	b.inputs = append(b.inputs, slot{wait: wait})
 	if n > 0 {
-		b.add(Segment{int64(i), 0, n})
+		b.l.Add([3]int64{int64(i), 0, n})
 	}
 	return i
 }
@@ -126,13 +78,13 @@ func (b *Builder) resolve() error {
 		}
 		index[i] = int64(j)
 	}
-	segs := b.segs
-	b.segs = nil
+	segs := b.l.Segs
+	b.l.Segs = nil
 	for _, s := range segs {
 		if s[0] >= 0 {
 			s[0] = index[s[0]]
 		}
-		b.add(s)
+		b.l.Add(s)
 	}
 	for k := range b.entries {
 		b.entries[k].Input = int(index[b.entries[k].Input])
@@ -150,18 +102,6 @@ func (b *Builder) Entry(i int, e reassemble.Entry) {
 	b.entries = append(b.entries, e)
 }
 
-// add appends s, merging it into the last segment when they are contiguous.
-func (b *Builder) add(s Segment) {
-	if k := len(b.segs) - 1; k >= 0 {
-		last := &b.segs[k]
-		if last[0] == s[0] && (s[0] == Zeros || last[1]+last[2] == s[1]) {
-			last[2] += s[2]
-			return
-		}
-	}
-	b.segs = append(b.segs, s)
-}
-
 // Finish stores the residue through emit and returns the proposal.
 func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	if err := b.resolve(); err != nil {
@@ -172,29 +112,23 @@ func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) 
 	for _, sl := range b.inputs {
 		inputs = append(inputs, sl.in)
 	}
-	if b.residue.Len() > 0 {
-		var res reassemble.InputSpec
+	if res := b.l.Residue.Bytes(); len(res) > 0 {
+		var in reassemble.InputSpec
 		var err error
-		if b.residue.Len() <= reassemble.MaxInline {
-			res, err = emit.Data(b.residue.Bytes())
+		if len(res) <= reassemble.MaxInline {
+			in, err = emit.Data(res)
 		} else {
-			res, err = emit.Raw(bytes.NewReader(b.residue.Bytes()))
+			in, err = emit.Raw(bytes.NewReader(res))
 		}
 		if err != nil {
 			return nil, err
 		}
 		shift = 1
-		inputs = append([]reassemble.InputSpec{res}, inputs...)
+		inputs = append([]reassemble.InputSpec{in}, inputs...)
 	}
-	segs := make([]Segment, len(b.segs))
-	for i, s := range b.segs {
-		switch {
-		case s[0] == residueInput:
-			s[0] = 0
-		case s[0] >= 0:
-			s[0] += int64(shift)
-		}
-		segs[i] = s
+	segs := []Segment{}
+	for _, s := range b.l.Final() {
+		segs = append(segs, Segment(s))
 	}
 	entries := make([]reassemble.Entry, len(b.entries))
 	for i, e := range b.entries {
@@ -203,9 +137,6 @@ func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) 
 	}
 	if inputs == nil {
 		inputs = []reassemble.InputSpec{}
-	}
-	if segs == nil {
-		segs = []Segment{}
 	}
 	return &reassemble.Proposal{Op: ID, Params: Params{segs}, Inputs: inputs, Entries: entries}, nil
 }

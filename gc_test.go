@@ -196,7 +196,7 @@ func putBlob(t *testing.T, st reassemble.Store, b []byte) reassemble.Digests {
 }
 
 // TestGC sweeps a store holding one referenced object and some unreferenced ones: what no
-// ref reaches goes, with its recipes, digest index, paths and analyses, and the referenced
+// ref reaches goes, with its recipes, digest index, paths, heads and analyses, and the referenced
 // object still builds.
 func TestGC(t *testing.T) {
 	type store struct {
@@ -208,6 +208,7 @@ func TestGC(t *testing.T) {
 		b, c  reassemble.Hash // unreferenced blobs; c is loose's input
 		bMD5  reassemble.Digest
 	}
+	var headB reassemble.Hash // filed under it with b's size: b, and a beside it
 	setup := func(t *testing.T, st reassemble.Store) store {
 		a := putBlob(t, st, []byte("aaaaaaaa"))
 		b := putBlob(t, st, []byte("bbbbbbbbbbbb"))
@@ -224,6 +225,7 @@ func TestGC(t *testing.T) {
 		}
 		if err := errors.Join(st.SetRef("keep", kept.Target.SHA256),
 			st.AddPath("b.bin", b.SHA256), st.AddPath("b.bin", a.SHA256),
+			st.AddHead(headB, b.Size, b.SHA256), st.AddHead(headB, b.Size, a.SHA256),
 			st.AddTried(b.SHA256, "", []string{"x@1"})); err != nil {
 			t.Fatal(err)
 		}
@@ -279,13 +281,15 @@ func TestGC(t *testing.T) {
 						t.Errorf("%s exists: %v", h, ok)
 					}
 				}
-				// What the store recorded about b goes with it; a's path entry stays.
+				// What the store recorded about b goes with it; a's path and head entries stay.
 				bGone := slices.Contains(gone, s.b)
 				hs, _ := s.st.Lookup(s.bMD5)
 				paths, _ := s.st.Paths("b.bin")
+				heads, _ := s.st.Heads(headB, 12)
 				tried, _ := s.st.Tried(s.b, "")
-				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) || (len(tried) == 0) != bGone {
-					t.Errorf("records of b: md5 %v, paths %v, tried %v", hs, paths, tried)
+				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) ||
+					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone {
+					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v", hs, paths, heads, tried)
 				}
 				var got bytes.Buffer
 				if err := a.Build(ctx, s.kept, &got); err != nil || got.String() != "Haaaaaaaa" {

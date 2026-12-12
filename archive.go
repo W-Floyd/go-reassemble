@@ -235,12 +235,7 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 	if err != nil {
 		return nil, 0, err
 	}
-	pr, pw := io.Pipe()
-	go func() {
-		_, err := a.run(ctx, n, pw)
-		pw.CloseWithError(err)
-	}()
-	return pr, n.size, nil
+	return a.pipe(ctx, n), n.size, nil
 }
 
 // Size returns object h's length without building it.
@@ -387,12 +382,34 @@ func (in *nodeInput) Open() (io.ReadCloser, error) {
 	if in.Stored() {
 		return in.a.openStored(in.n)
 	}
+	return in.a.pipe(in.ctx, in.n), nil
+}
+
+// pipe builds n in a goroutine, for reading as it is written.
+func (a *Archive) pipe(ctx context.Context, n *node) *pipeReader {
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
-		_, err := in.a.run(in.ctx, in.n, pw)
+		defer close(done)
+		_, err := a.run(ctx, n, pw)
 		pw.CloseWithError(err)
 	}()
-	return pr, nil
+	return &pipeReader{pr, done}
+}
+
+// pipeReader's Close waits for the build feeding it to finish, so the temporary files its
+// inputs made are gone when Close returns. A reader that has read everything would
+// otherwise return before them, and a process exiting then left them behind: 532 MB from
+// verifying one encrypted ext4 image.
+type pipeReader struct {
+	*io.PipeReader
+	done chan struct{}
+}
+
+func (r *pipeReader) Close() error {
+	r.PipeReader.Close() // stops a build the reader left before its end
+	<-r.done
+	return nil
 }
 
 func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {

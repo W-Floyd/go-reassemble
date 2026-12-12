@@ -242,6 +242,11 @@ func TestIngestRebuild(t *testing.T) {
 				if _, err := a.Verify(ctx, d.SHA256); err != nil {
 					t.Fatal(err)
 				}
+				if fs, ok := st.(interface{ TempDir() string }); ok {
+					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
+						t.Errorf("building left temporary files: %v", left)
+					}
+				}
 
 				rs, err := st.Recipes(d.SHA256)
 				if err != nil {
@@ -473,7 +478,12 @@ func TestDecrypt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			st := memstore.New()
+			// On disk: the image's files are large enough to spill to temporary files.
+			st, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
 			reg := Registry()
 			withKeys := reg.Clone()
 			if err := withKeys.RegisterAnalyzer(aesana.New(withKeys, secrets), 10); err != nil {
@@ -518,6 +528,11 @@ func TestDecrypt(t *testing.T) {
 			var got bytes.Buffer
 			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
 				t.Fatalf("rebuild differs (%v)", err)
+			}
+			// The image is built through a pipe into aes-cbc@1: its inputs' temporary
+			// files must be gone when Build returns, not when its goroutine gets to it.
+			if left, _ := filepath.Glob(filepath.Join(st.TempDir(), "*")); len(left) != 0 {
+				t.Errorf("building left temporary files: %v", left)
 			}
 		})
 	}

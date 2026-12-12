@@ -2,7 +2,6 @@ package reassemble
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,7 +85,12 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 			src.Discard()
 		}
 	}()
-	if ok, err := a.Exists(d.SHA256); err != nil || ok {
+	ok, err := a.Exists(d.SHA256)
+	if err == nil && (!ok || depth == 0) {
+		// Only now, for a new object (or the caller's own), are SHA-1 and MD5 worth taking.
+		d, err = a.digests(src, d)
+	}
+	if err != nil || ok {
 		if err == nil {
 			err = a.record(s, hint, d.SHA256)
 		}
@@ -106,7 +110,7 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	defer delete(s.active, d.SHA256)
 
 	obj := &fileObject{src, d, hint}
-	ok, err := a.decompose(ctx, obj, depth, s)
+	ok, err = a.decompose(ctx, obj, depth, s)
 	if err != nil {
 		return Digests{}, nil, err
 	}
@@ -202,11 +206,11 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 		Inputs: inputs,
 		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: p.Entries},
 	}
-	got, err := a.BuildRecipe(ctx, rec, io.Discard)
+	got, err := a.buildRecipe(ctx, rec, io.Discard, false)
 	if err != nil {
 		return nil, err
 	}
-	if got != obj.Digests() {
+	if want := obj.Digests(); got.SHA256 != want.SHA256 || got.Size != want.Size {
 		return nil, fmt.Errorf("built %s (%d bytes), not the original", got.SHA256, got.Size)
 	}
 	return rec, nil
@@ -228,6 +232,8 @@ func (s *source) Discard() {
 	}
 }
 
+// open makes r a source and names it: its digests hold SHA-256 and size only, since most of
+// what ingest meets is already stored and SHA-256 alone says so; digests adds the rest.
 func (a *Archive) open(r io.Reader) (*source, Digests, error) {
 	if ra, ok := r.(interface {
 		io.ReaderAt
@@ -240,7 +246,7 @@ func (a *Archive) open(r io.Reader) (*source, Digests, error) {
 			end, err = ra.Seek(0, io.SeekEnd)
 		}
 		if err == nil {
-			dg := NewDigester()
+			dg := newSHA256Digester()
 			if _, err := io.Copy(dg, io.NewSectionReader(ra, start, end-start)); err != nil {
 				return nil, Digests{}, err
 			}
@@ -265,9 +271,9 @@ func (a *Archive) adopt(src *source, d Digests) error {
 	if err != nil {
 		return err
 	}
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.NewSectionReader(src, 0, src.size))
-	if err == nil && (n != d.Size || Hash(h.Sum(nil)) != d.SHA256) {
+	dg := newSHA256Digester()
+	_, err = io.Copy(io.MultiWriter(f, dg), io.NewSectionReader(src, 0, src.size))
+	if got := dg.Sum(); err == nil && (got.Size != d.Size || got.SHA256 != d.SHA256) {
 		err = fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
 	}
 	if err != nil {
@@ -277,18 +283,31 @@ func (a *Archive) adopt(src *source, d Digests) error {
 	return a.store.AdoptBlob(f, d)
 }
 
-// spool copies r to the store's scratch space, hashing it on the way.
+// spool copies r to the store's scratch space, taking its SHA-256 on the way.
 func (a *Archive) spool(r io.Reader) (TempFile, Digests, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
 		return nil, Digests{}, err
 	}
-	dg := NewDigester()
+	dg := newSHA256Digester()
 	if _, err := io.Copy(io.MultiWriter(f, dg), r); err != nil {
 		f.Discard()
 		return nil, Digests{}, err
 	}
 	return f, dg.Sum(), nil
+}
+
+// digests reads src again for every digest, and checks it still has the SHA-256 open took.
+func (a *Archive) digests(src *source, d Digests) (Digests, error) {
+	dg := NewDigester()
+	if _, err := io.Copy(dg, io.NewSectionReader(src, 0, src.size)); err != nil {
+		return Digests{}, err
+	}
+	full := dg.Sum()
+	if full.SHA256 != d.SHA256 || full.Size != d.Size {
+		return Digests{}, fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
+	}
+	return full, nil
 }
 
 type fileObject struct {
@@ -347,6 +366,9 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	defer src.Discard()
 	if ok, err := e.a.Exists(d.SHA256); err != nil || ok {
 		return RefTo(d.SHA256, d.Size), err
+	}
+	if d, err = e.a.digests(src, d); err != nil {
+		return InputSpec{}, err
 	}
 	if err := e.a.adopt(src, d); err != nil {
 		return InputSpec{}, err

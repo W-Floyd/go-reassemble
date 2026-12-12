@@ -359,10 +359,21 @@ func TestIngestRebuild(t *testing.T) {
 					t.Errorf("%d of the files are stored, want %d", stored, tt.members)
 				}
 
-				for _, dg := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: d.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: d.SHA1.String()}} {
-					hs, err := a.Lookup(dg)
-					if err != nil || len(hs) != 1 || hs[0] != d.SHA256 {
-						t.Errorf("lookup %s: %v, %v", dg, hs, err)
+				// Every object stored, the original and each member, is found by MD5 and SHA-1.
+				all := []reassemble.Digests{d}
+				for _, f := range files {
+					dg := reassemble.NewDigester()
+					dg.Write(f.data)
+					if ok, _ := a.Exists(dg.Sum().SHA256); ok {
+						all = append(all, dg.Sum())
+					}
+				}
+				for _, od := range all {
+					for _, dg := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: od.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: od.SHA1.String()}} {
+						hs, err := a.Lookup(dg)
+						if err != nil || !slices.Contains(hs, od.SHA256) {
+							t.Errorf("lookup %s: %v, %v", dg, hs, err)
+						}
 					}
 				}
 			})
@@ -378,9 +389,17 @@ func TestIngestDedup(t *testing.T) {
 	v1 := corpus(1)
 	v2 := append([]file{}, v1...)
 	v2[1] = file{"bin/tool", append(bytes.Clone(v1[1].data), "patched"...)}
-	for _, fs := range [][]file{v1, v2} {
-		if _, err := a.Ingest(ctx, bytes.NewReader(makeTar(fs)), reassemble.Hint{}); err != nil {
+	// v1 twice: an object already stored still reports every digest.
+	for _, fs := range [][]file{v1, v2, v1} {
+		tb := makeTar(fs)
+		d, err := a.Ingest(ctx, bytes.NewReader(tb), reassemble.Hint{})
+		if err != nil {
 			t.Fatal(err)
+		}
+		dg := reassemble.NewDigester()
+		dg.Write(tb)
+		if d != dg.Sum() {
+			t.Errorf("ingest returned %+v, want %+v", d, dg.Sum())
 		}
 	}
 	var stored int64

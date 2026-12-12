@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,6 +152,33 @@ func (d *Digester) Sum() Digests {
 	d.h[1].Sum(r.SHA1[:0])
 	d.h[2].Sum(r.MD5[:0])
 	r.Size = d.n
+	return r
+}
+
+// digestWriter is a Digester or a sha256Digester.
+type digestWriter interface {
+	io.Writer
+	Sum() Digests
+}
+
+// sha256Digester takes SHA-256 alone, at about four times the speed of all three digests:
+// enough to name bytes, or to check them against a name. Its Sum leaves SHA-1 and MD5 zero.
+type sha256Digester struct {
+	h hash.Hash
+	n int64
+}
+
+func newSHA256Digester() *sha256Digester { return &sha256Digester{h: sha256.New()} }
+
+func (d *sha256Digester) Write(p []byte) (int, error) {
+	d.h.Write(p)
+	d.n += int64(len(p))
+	return len(p), nil
+}
+
+func (d *sha256Digester) Sum() Digests {
+	r := Digests{Size: d.n}
+	d.h.Sum(r.SHA256[:0])
 	return r
 }
 

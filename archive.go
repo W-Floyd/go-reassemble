@@ -219,6 +219,12 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 // BuildRecipe builds r, which need not be stored, to w and returns the digests of what it
 // wrote. It does not compare them with r's target; the caller decides what a match means.
 func (a *Archive) BuildRecipe(ctx context.Context, r *Recipe, w io.Writer) (Digests, error) {
+	return a.buildRecipe(ctx, r, w, true)
+}
+
+// buildRecipe is BuildRecipe, with SHA-1 and MD5 left zero unless full: checking a recipe
+// against its target needs only SHA-256, which names the bytes the others were taken from.
+func (a *Archive) buildRecipe(ctx context.Context, r *Recipe, w io.Writer, full bool) (Digests, error) {
 	if err := r.Validate(); err != nil {
 		return Digests{}, err
 	}
@@ -226,7 +232,7 @@ func (a *Archive) BuildRecipe(ctx context.Context, r *Recipe, w io.Writer) (Dige
 	if err != nil {
 		return Digests{}, err
 	}
-	return a.exec(ctx, n, w)
+	return a.exec(ctx, n, w, full)
 }
 
 // Open streams object h, verified as Build verifies it: a mismatch is a read error.
@@ -268,7 +274,10 @@ func (a *Archive) Verify(ctx context.Context, h Hash) (Digests, error) {
 	if err != nil {
 		return Digests{}, err
 	}
-	d, err := a.run(ctx, n, io.Discard)
+	d, err := a.exec(ctx, n, io.Discard, true)
+	if err == nil {
+		err = built(n, d)
+	}
 	if err != nil {
 		return d, err
 	}
@@ -288,20 +297,30 @@ func (a *Archive) Verify(ctx context.Context, h Hash) (Digests, error) {
 // Lookup returns every object with digest d.
 func (a *Archive) Lookup(d Digest) ([]Hash, error) { return a.store.Lookup(d) }
 
-// run builds n to w and checks the result is n's hash and size.
+// run builds n to w and checks the result is n's hash and size. It returns SHA-256 and size
+// only: SHA-1 and MD5 were taken from the same bytes when n was stored.
 func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error) {
-	d, err := a.exec(ctx, n, w)
+	d, err := a.exec(ctx, n, w, false)
 	if err != nil {
 		return d, err
 	}
-	if d.SHA256 != n.hash || d.Size != n.size {
-		return d, fmt.Errorf("reassemble: built %s (%d bytes), want %s (%d bytes)", d.SHA256, d.Size, n.hash, n.size)
-	}
-	return d, nil
+	return d, built(n, d)
 }
 
-func (a *Archive) exec(ctx context.Context, n *node, w io.Writer) (Digests, error) {
-	dg := NewDigester()
+// built checks that what was built for n is n.
+func built(n *node, d Digests) error {
+	if d.SHA256 != n.hash || d.Size != n.size {
+		return fmt.Errorf("reassemble: built %s (%d bytes), want %s (%d bytes)", d.SHA256, d.Size, n.hash, n.size)
+	}
+	return nil
+}
+
+// exec builds n to w and digests it: SHA-256 alone unless full.
+func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, full bool) (Digests, error) {
+	var dg digestWriter = newSHA256Digester()
+	if full {
+		dg = NewDigester()
+	}
 	mw := io.MultiWriter(w, dg)
 	if n.blob || n.held != nil {
 		r, err := a.openStored(n)

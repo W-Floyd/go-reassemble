@@ -133,8 +133,8 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (
 		Inputs: []InputSpec{RefTo(best.base, best.size), deltaRef},
 		Meta:   &Meta{Analyzer: "delta", Tool: a.tool},
 	}
-	got, err := a.BuildRecipe(ctx, rec, io.Discard)
-	if err != nil || got != d {
+	got, err := a.buildRecipe(ctx, rec, io.Discard, false)
+	if err != nil || got.SHA256 != d.SHA256 || got.Size != d.Size {
 		a.logf("%s: delta against %s does not rebuild it: %v", d.SHA256, best.base, err)
 		return false, nil
 	}

@@ -1,0 +1,363 @@
+// Package aes decrypts AES-encrypted objects (some packages' encrypted members among them) with
+// keys from a secrets directory, as an aes-cbc@1 of the plaintext.
+//
+// Rebuilding cannot tell a right key from a wrong one: decrypting with any key and
+// encrypting again gives back the same ciphertext. So a key is taken only when its
+// plaintext's head is structured: a format another analyzer reads, or low in entropy.
+package aes
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+)
+
+var ID = reassemble.OpID{Name: "aes", Version: 1}
+
+// Secret is a key, with the IV that goes with it and how the data is framed. Names are the
+// files they came from, for logs; key material is never logged.
+type Secret struct {
+	Name, IVName string
+	Key, IV      []byte
+	Mode         string // "cbc" or "ecb"
+	IVPrefix     bool   // cbc, the first ciphertext block being the IV
+}
+
+var nameWords = regexp.MustCompile(`[_.\-]+`)
+
+// LoadSecrets reads the keys and IVs in dir and its subdirectories: files of hex, an IV
+// (16 bytes) where a word of the file name is "iv" (iv.dat, 2024-v2_iv), else a key
+// (16, 24 or 32 bytes). Other files are skipped. Every key is paired with every IV, those
+// named most like it first, then tried with a zero IV, as ECB, and with the IV in front.
+func LoadSecrets(dir string) ([]Secret, error) {
+	var keys, ivs []Secret
+	err := filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		b, err := hex.DecodeString(strings.TrimSpace(string(raw)))
+		if err != nil || len(b) != 16 && len(b) != 24 && len(b) != 32 {
+			return nil
+		}
+		stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		isIV := false
+		for _, w := range nameWords.Split(strings.ToLower(stem), -1) {
+			isIV = isIV || w == "iv"
+		}
+		switch {
+		case isIV && len(b) == aes.BlockSize:
+			ivs = append(ivs, Secret{Name: stem, IV: b})
+		case !isIV:
+			keys = append(keys, Secret{Name: stem, Key: b})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []Secret
+	for _, k := range keys {
+		byName := append([]Secret(nil), ivs...)
+		sort.SliceStable(byName, func(i, j int) bool {
+			return nameAffinity(k.Name, byName[i].Name) > nameAffinity(k.Name, byName[j].Name)
+		})
+		for _, iv := range byName {
+			out = append(out, Secret{Name: k.Name, IVName: iv.Name, Key: k.Key, IV: iv.IV, Mode: "cbc"})
+		}
+	}
+	for _, k := range keys {
+		out = append(out,
+			Secret{Name: k.Name, IVName: "zero", Key: k.Key, IV: make([]byte, aes.BlockSize), Mode: "cbc"},
+			Secret{Name: k.Name, Key: k.Key, Mode: "ecb"},
+			Secret{Name: k.Name, IVName: "prefix", Key: k.Key, Mode: "cbc", IVPrefix: true})
+	}
+	return out, nil
+}
+
+// nameAffinity is how much of two file names agree, to a word boundary: a build's key and
+// IV share the start of their names ("v2_image_dat_key", "v2_iv").
+func nameAffinity(a, b string) int {
+	a, b = strings.ToLower(a), strings.ToLower(b)
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	for n > 0 && !strings.ContainsRune("_-.", rune(a[n-1])) {
+		n--
+	}
+	return n
+}
+
+// headSize is how much of an object is decrypted to judge a key.
+const headSize = 8192
+
+type Analyzer struct {
+	Secrets []Secret
+	// Known reports whether bytes are a format some analyzer reads: evidence a key is right.
+	Known func(head []byte, size int64) bool
+}
+
+// New is an Analyzer with secrets that asks reg's other analyzers what they recognize.
+func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
+	return Analyzer{Secrets: secrets, Known: func(head []byte, size int64) bool {
+		for _, a := range reg.Analyzers() {
+			if a.ID() != ID && a.Sniff(head, size, reassemble.Hint{}) {
+				return true
+			}
+		}
+		return false
+	}}
+}
+
+func (Analyzer) ID() reassemble.OpID { return ID }
+
+// Sniff accepts whole AES blocks whose distinct blocks look like noise: ciphertext. ECB
+// repeats a block wherever the plaintext does (an image's zeros), so the head as a whole
+// may not look random; its distinct blocks do.
+func (a Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
+	return len(a.Secrets) > 0 && size >= 2*aes.BlockSize && size%aes.BlockSize == 0 &&
+		len(head) >= 2*aes.BlockSize && highEntropy(distinct(head)) && !a.known(head, size)
+}
+
+// distinct is b's aligned blocks, each once.
+func distinct(b []byte) []byte {
+	seen := map[[aes.BlockSize]byte]bool{}
+	var out []byte
+	for i := 0; i+aes.BlockSize <= len(b); i += aes.BlockSize {
+		k := [aes.BlockSize]byte(b[i : i+aes.BlockSize])
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k[:]...)
+		}
+	}
+	return out
+}
+
+func (a Analyzer) known(b []byte, size int64) bool { return a.Known != nil && a.Known(b, size) }
+
+// highEntropy reports whether b is about as random as bytes get (8 bits a byte; text is
+// under 5, machine code about 6).
+func highEntropy(b []byte) bool {
+	var counts [256]int
+	for _, c := range b {
+		counts[c]++
+	}
+	var h float64
+	for _, c := range counts {
+		if c > 0 {
+			p := float64(c) / float64(len(b))
+			h -= p * math.Log2(p)
+		}
+	}
+	// A sample of n random bytes reads lower than 8 by about 255/(2n ln 2): 7.4 for 320
+	// bytes. Structured data (text, code, filesystem metadata) is well under the margin.
+	return h > 8-255/(2*float64(len(b))*math.Ln2)-0.5
+}
+
+// proven reports whether plain is plaintext rather than what a wrong key leaves. Its
+// distinct blocks are judged, not the whole: a wrong key turns ECB's repeated blocks into
+// repeated noise, which is low in entropy only as a whole.
+func (a Analyzer) proven(plain []byte, size int64) bool {
+	if a.known(plain, size) {
+		return true
+	}
+	d := distinct(plain)
+	return len(plain) >= 1024 && len(d) >= 2*aes.BlockSize && !highEntropy(d)
+}
+
+func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	size := obj.Size()
+	head := make([]byte, min(size, headSize))
+	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	for i, s := range a.Secrets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		blk, err := aes.NewCipher(s.Key)
+		if err != nil {
+			continue
+		}
+		d := &decrypter{ra: obj, blk: blk, s: s, ctSize: size}
+		if d.base() >= size {
+			continue
+		}
+		plainHead := make([]byte, min(size-d.base(), headSize))
+		n, _ := d.ReadAt(plainHead, 0)
+		if !a.proven(plainHead[:n], size-d.base()) {
+			continue
+		}
+		d.s = a.best(i, blk, d)
+		return a.propose(obj, d, emit)
+	}
+	return nil, errors.New("no secret opens it")
+}
+
+// best picks, among every framing loaded for the key that opened the object (its IVs, a
+// zero IV, ECB, the IV in front), the one that decrypts its head best. Structure proves
+// the key, but framings of it differ mostly in the first block: in CBC only that block
+// depends on the IV, and a zero IV over ECB or IV-prefixed ciphertext garbles or shifts
+// little. A known format, then a first block of the zeros an image begins with, wins; of
+// equals the earlier (the better named) stays.
+func (a Analyzer) best(i int, blk cipher.Block, d *decrypter) Secret {
+	s := a.Secrets[i]
+	best, bestScore := s, -1
+	for _, c := range a.Secrets {
+		if !bytes.Equal(c.Key, s.Key) {
+			continue
+		}
+		cd := &decrypter{ra: d.ra, blk: blk, s: c, ctSize: d.ctSize}
+		if cd.base() >= cd.ctSize {
+			continue
+		}
+		head := make([]byte, min(cd.ctSize-cd.base(), headSize))
+		k, _ := cd.ReadAt(head, 0)
+		head = head[:k]
+		if !a.proven(head, cd.ctSize-cd.base()) {
+			continue
+		}
+		score := 0
+		if a.known(head, cd.ctSize-cd.base()) {
+			score += 2
+		}
+		if len(head) >= aes.BlockSize && bytes.Equal(head[:aes.BlockSize], make([]byte, aes.BlockSize)) {
+			score++
+		}
+		if score > bestScore {
+			best, bestScore = c, score
+		}
+	}
+	return best
+}
+
+func (a Analyzer) propose(obj reassemble.Object, d *decrypter, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	plainSize := d.ctSize - d.base()
+	padding := "none"
+	if pad := d.pkcs7(plainSize); pad > 0 {
+		padding, plainSize = "pkcs7", plainSize-pad
+	}
+	hint := reassemble.Hint{}
+	if p := obj.Hint().Path; p != "" {
+		dir, base := path.Split(p)
+		hint.Path = dir + strings.TrimSuffix(strings.TrimPrefix(base, "enc_"), ".enc")
+	}
+	in, err := emit.Child(io.NewSectionReader(d, 0, plainSize), hint)
+	if err != nil {
+		return nil, err
+	}
+	params := aescbc.Params{Key: hex.EncodeToString(d.s.Key), Mode: d.s.Mode, IVPrefix: d.s.IVPrefix, Padding: padding}
+	if d.s.Mode == "cbc" {
+		iv := d.s.IV
+		if d.s.IVPrefix {
+			iv = make([]byte, aes.BlockSize)
+			if _, err := obj.ReadAt(iv, 0); err != nil {
+				return nil, err
+			}
+		}
+		params.IV = hex.EncodeToString(iv)
+	}
+	return &reassemble.Proposal{
+		Op:      aescbc.ID,
+		Params:  params,
+		Inputs:  []reassemble.InputSpec{in},
+		Entries: []reassemble.Entry{{Input: 0, Path: hint.Path}},
+	}, nil
+}
+
+// decrypter reads the plaintext of a ciphertext by range, padding included: in CBC a block
+// decrypts from itself and the block before it alone.
+type decrypter struct {
+	ra     io.ReaderAt
+	blk    cipher.Block
+	s      Secret
+	ctSize int64
+}
+
+// base is the ciphertext offset of plaintext offset 0.
+func (d *decrypter) base() int64 {
+	if d.s.IVPrefix {
+		return aes.BlockSize
+	}
+	return 0
+}
+
+func (d *decrypter) ReadAt(p []byte, off int64) (int, error) {
+	size := d.ctSize - d.base()
+	if off < 0 {
+		return 0, errors.New("aes: negative offset")
+	}
+	if off >= size {
+		return 0, io.EOF
+	}
+	want := min(int64(len(p)), size-off)
+	start := off &^ (aes.BlockSize - 1)
+	end := (off + want + aes.BlockSize - 1) &^ (aes.BlockSize - 1)
+	// The ciphertext block before start chains into it; the first has the IV instead,
+	// unless the IV is that block.
+	lead := int64(aes.BlockSize)
+	if d.s.Mode == "ecb" || start == 0 && !d.s.IVPrefix {
+		lead = 0
+	}
+	buf := make([]byte, end-start+lead)
+	if _, err := d.ra.ReadAt(buf, d.base()+start-lead); err != nil && err != io.EOF {
+		return 0, err
+	}
+	plain := make([]byte, end-start)
+	if d.s.Mode == "ecb" {
+		for i := 0; i < len(plain); i += aes.BlockSize {
+			d.blk.Decrypt(plain[i:], buf[i:])
+		}
+	} else {
+		iv := d.s.IV
+		if lead > 0 {
+			iv = buf[:aes.BlockSize]
+		}
+		cipher.NewCBCDecrypter(d.blk, iv).CryptBlocks(plain, buf[lead:])
+	}
+	n := copy(p, plain[off-start:])
+	if int64(n) < int64(len(p)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// pkcs7 is the length of a valid PKCS#7 pad ending size bytes of plaintext, or 0.
+func (d *decrypter) pkcs7(size int64) int64 {
+	if size < aes.BlockSize {
+		return 0
+	}
+	last := make([]byte, aes.BlockSize)
+	if _, err := d.ReadAt(last, size-aes.BlockSize); err != nil && err != io.EOF {
+		return 0
+	}
+	n := int(last[aes.BlockSize-1])
+	if n < 1 || n > aes.BlockSize {
+		return 0
+	}
+	for _, b := range last[aes.BlockSize-n:] {
+		if int(b) != n {
+			return 0
+		}
+	}
+	return int64(n)
+}

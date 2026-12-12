@@ -23,3 +23,9 @@ fdc551dd244ee2cb5f2a90eb1026d71b9f6bcbd4198b3a4435e10f9e9b094d35  zstd-patch/1/z
 4f08116f2c8dba8533fa0a936b14253acdc802e565f3ce25a1797cc4daea067f  preflate/1/go-flate-empty/recipe.json
 79169c652475850db8be896187ef7eaf0abe033b2d78c0f549c4a07ad7d61cf3  preflate/1/system-gzip-9/inputs/79169c652475850db8be896187ef7eaf0abe033b2d78c0f549c4a07ad7d61cf3
 c64671c89a32080d580dc52c6e2f4c9b5e66ea99b364b5a0cad38b11265db4f4  preflate/1/system-gzip-9/recipe.json
+6bbfcd8543998aaf2e0bf59bd9dcc1debf8dffe9e17f518c546c4eab3a0b40aa  aes-cbc/1/cbc-256-none/recipe.json
+5e9f15cddde29f1907310164c727dc7757befc6153bf8f0a8444b8b5f18ee25c  aes-cbc/1/cbc-empty/recipe.json
+7e268ac097476cad21baf8fee7d9602f25bf29eb876d25e5135c41e45a88d6f3  aes-cbc/1/cbc-iv-prefix/recipe.json
+6ea2395ffaba48bc481f6d64614942eca23b7e7c22d4558d98d697e70ca7e8ed  aes-cbc/1/cbc-pkcs7/recipe.json
+830ef03d9636d2412133e31b0403920feda7e826327e4e3539d42f665005f1f2  aes-cbc/1/ecb-pkcs7/recipe.json
+6ea2395ffaba48bc481f6d64614942eca23b7e7c22d4558d98d697e70ca7e8ed  aes-cbc/1/openssl-cbc/recipe.json

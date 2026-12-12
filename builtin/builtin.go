@@ -9,6 +9,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/analyze/gzip"
 	"github.com/W-Floyd/go-reassemble/analyze/tar"
 	"github.com/W-Floyd/go-reassemble/analyze/zip"
+	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -18,7 +19,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, aescbc.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer.

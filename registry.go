@@ -3,6 +3,7 @@ package reassemble
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -62,6 +63,12 @@ func (r *Registry) Ops() []Op {
 		return cmp.Or(cmp.Compare(a.ID().Name, b.ID().Name), cmp.Compare(a.ID().Version, b.ID().Version))
 	})
 	return ops
+}
+
+// Clone returns a registry with the same ops, analyzers and differ, to extend without
+// changing r.
+func (r *Registry) Clone() *Registry {
+	return &Registry{ops: maps.Clone(r.ops), analyzers: slices.Clone(r.analyzers), differ: r.differ}
 }
 
 // RegisterAnalyzer adds a; higher priority is tried first, ties in registration order.

@@ -1,0 +1,22 @@
+{
+  "inputs": [
+    {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    }
+  ],
+  "op": "aes-cbc@1",
+  "params": {
+    "iv": "1349a3998807d01fb1bb740088944fed",
+    "key": "fe4ac6954eadcfef2598a6a5532fa3ce",
+    "mode": "cbc",
+    "padding": "pkcs7"
+  },
+  "reassemble": 1,
+  "target": {
+    "md5": "1bc20e6a581889b61488d07152447b6e",
+    "sha1": "7cba04923b9bedd7237d4fcb10d80183a6b984fd",
+    "sha256": "a1a07d206e4d3f194909a7b3894db9fd6b696eac29cf8a75a1e1198154a49b28",
+    "size": 16
+  }
+}

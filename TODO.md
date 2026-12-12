@@ -27,3 +27,7 @@
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
   ingest. Walking extents would make it proportional to extents.
 - Delta search allocates a zstd encoder per attempt (`bestFastEncoder.Reset`); reuse them.
+- vendor packages also hold zip members under traditional zip encryption, whose passwords
+  go-unbrick derives; `analyze/zip` leaves them whole.
+- The AES analyzer tries every high-entropy blob against every key and framing on each
+  ingest and rescan; record what was tried, with the keyring's version, in `analyzed`.

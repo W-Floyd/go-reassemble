@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -15,7 +17,9 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
+	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -404,6 +408,114 @@ func TestDeltas(t *testing.T) {
 				if _, err := a.Verify(ctx, d.SHA256); err != nil {
 					t.Fatalf("release %d: %v", i, err)
 				}
+			}
+		})
+	}
+}
+
+// TestDecrypt ingests a vendor-style package, a tar holding an AES-encrypted ext4 image,
+// with secrets: the image must decompose to its files whatever the framing, with the key
+// and IV that are right, and none of the decoys loaded beside them.
+func TestDecrypt(t *testing.T) {
+	if mke2fs() == "" {
+		t.Skip("no mke2fs")
+	}
+	files := corpus(1)
+	image := makeExt4(t, files, "8M", "-t", "ext4")
+	key, iv := rnd(40, 16), rnd(41, 16)
+	decoyKey, decoyIV := rnd(42, 32), rnd(43, 16)
+	hexf := func(b []byte) string { return hex.EncodeToString(b) + "\n" }
+	tests := []struct {
+		name    string
+		params  aescbc.Params
+		secrets map[string]string // file name -> content
+		rescan  bool              // ingest without secrets, then rescan with them
+		opened  bool
+	}{
+		{"cbc, named pair", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
+			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true},
+		// The right IV is named least like the key, so it is tried last: the zeros an image
+		// begins with must pick it.
+		{"cbc, iv by first block", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
+			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true},
+		{"cbc, unpadded", aescbc.Params{Mode: "cbc", Padding: "none"},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true},
+		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true},
+		// A wrong key turns ECB's repeated blocks into repeated noise, low in entropy as a
+		// whole: it must not pass for plaintext. "a_key" is loaded, so tried, first.
+		{"ecb, wrong key first", aescbc.Params{Mode: "ecb", Padding: "pkcs7"},
+			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true},
+		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true},
+		{"wrong keys only", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
+			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false},
+		{"opened by rescan", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.params
+			p.Key = hex.EncodeToString(key)
+			if p.Mode == "cbc" {
+				p.IV = hex.EncodeToString(iv)
+			}
+			enc := encryptAES(key, p, image)
+			pkg := makeTar([]file{{"update.info", []byte("build 1\n")}, {"enc_system/enc_system.ext4", enc}})
+			dir := t.TempDir()
+			for name, content := range tt.secrets {
+				os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			secrets, err := aesana.LoadSecrets(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := memstore.New()
+			reg := Registry()
+			withKeys := reg.Clone()
+			if err := withKeys.RegisterAnalyzer(aesana.New(withKeys, secrets), 10); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			ingestReg := withKeys
+			if tt.rescan {
+				ingestReg = reg
+			}
+			a := reassemble.New(st, ingestReg, reassemble.WithLog(t.Logf))
+			d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.rescan {
+				a = reassemble.New(st, withKeys, reassemble.WithLog(t.Logf))
+				if _, err := a.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			encHash := ref(enc).Ref.SHA256
+			rs, _ := st.Recipes(encHash)
+			opened := len(rs) == 1 && rs[0].Op == "aes-cbc@1"
+			if opened != tt.opened {
+				t.Fatalf("image opened: %v, want %v (%d recipes)", opened, tt.opened, len(rs))
+			}
+			if opened {
+				var got aescbc.Params
+				if err := json.Unmarshal(rs[0].Params, &got); err != nil || got != p {
+					t.Errorf("params %+v, want %+v (%v)", got, p, err)
+				}
+				for _, f := range files {
+					if len(f.data) == 0 {
+						continue
+					}
+					if ok, _ := a.Exists(ref(f.data).Ref.SHA256); !ok {
+						t.Errorf("%s not decomposed out of the image", f.name)
+					}
+				}
+			}
+			var got bytes.Buffer
+			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
+				t.Fatalf("rebuild differs (%v)", err)
 			}
 		})
 	}

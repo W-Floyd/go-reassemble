@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,6 +24,8 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
+	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -118,6 +123,31 @@ type fixture struct {
 	genOnly bool
 }
 
+// encryptAES is aes-cbc@1's output, written independently of it.
+func encryptAES(key []byte, p aescbc.Params, plain []byte) []byte {
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		panic(err)
+	}
+	b := bytes.Clone(plain)
+	if p.Padding == "pkcs7" {
+		pad := 16 - len(b)%16
+		b = append(b, bytes.Repeat([]byte{byte(pad)}, pad)...)
+	}
+	if p.Mode == "ecb" {
+		for i := 0; i < len(b); i += 16 {
+			blk.Encrypt(b[i:], b[i:])
+		}
+		return b
+	}
+	iv, _ := hex.DecodeString(p.IV)
+	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(b, b)
+	if p.IVPrefix {
+		b = append(bytes.Clone(iv), b...)
+	}
+	return b
+}
+
 // fixtures are created once, when an op version is: -gen-fixtures writes the ones missing,
 // then -update-lock freezes them. Never edit a case; add one.
 func fixtures(t *testing.T) []fixture {
@@ -166,6 +196,31 @@ func fixtures(t *testing.T) []fixture {
 		{"stored-blocks", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(a0))}, ref(a0)), [][]byte{a0}, a, false},
 		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6)), [][]byte{fixText, corr6}, text6, true},
 		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
+	}
+	// AES: each want is encrypted here by crypto/cipher directly, as an independent check.
+	key16, key32, iv := rnd(30, 16), rnd(31, 32), rnd(32, 16)
+	whole := fixText[:len(fixText)&^15]
+	aesCase := func(name string, key []byte, p aescbc.Params, plain []byte) fixture {
+		p.Key = hex.EncodeToString(key)
+		return fixture{name, recipe(aescbc.ID, p, ref(plain)), [][]byte{plain}, encryptAES(key, p, plain), false}
+	}
+	fs = append(fs,
+		aesCase("cbc-pkcs7", key16, aescbc.Params{IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "pkcs7"}, fixText),
+		aesCase("cbc-256-none", key32, aescbc.Params{IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "none"}, whole),
+		aesCase("cbc-iv-prefix", key16, aescbc.Params{IV: hex.EncodeToString(iv), Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, fixText),
+		aesCase("ecb-pkcs7", key16, aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, fixText),
+		aesCase("cbc-empty", key16, aescbc.Params{IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "pkcs7"}, empty),
+	)
+	// The openssl CLI, as archive tooling encrypts.
+	if _, err := exec.LookPath("openssl"); err == nil {
+		cmd := exec.Command("openssl", "enc", "-aes-128-cbc", "-K", hex.EncodeToString(key16), "-iv", hex.EncodeToString(iv))
+		cmd.Stdin = bytes.NewReader(fixText)
+		ct, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := aescbc.Params{Key: hex.EncodeToString(key16), IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "pkcs7"}
+		fs = append(fs, fixture{"openssl-cbc", recipe(aescbc.ID, p, ref(fixText)), [][]byte{fixText}, ct, false})
 	}
 	// A stream from zlib by way of the system gzip, the commonest compressor in the wild.
 	if _, err := exec.LookPath("gzip"); err == nil {
@@ -402,9 +457,16 @@ func FuzzIngest(f *testing.F) {
 		f.Add(makeExt4(f, []file{{"a", []byte("ext4 seed file\n")}, {"d/b", bytes.Repeat([]byte{7}, 3000)}},
 			"256K", "-t", "ext4", "-b", "1024", "-O", "^has_journal,^resize_inode", "-N", "16"))
 	}
+	// A key, so that ciphertext and near-ciphertext reach the AES analyzer.
+	fuzzKey := aesana.Secret{Name: "fuzz", Key: rnd(50, 16), IV: rnd(51, 16), Mode: "cbc"}
+	f.Add(encryptAES(fuzzKey.Key, aescbc.Params{IV: hex.EncodeToString(fuzzKey.IV), Mode: "cbc", Padding: "pkcs7"}, makeTar(corpus(1))))
+	reg := Registry()
+	if err := reg.RegisterAnalyzer(aesana.New(reg, []aesana.Secret{fuzzKey, {Name: "fuzz", Key: fuzzKey.Key, Mode: "ecb"}}), 10); err != nil {
+		f.Fatal(err)
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		st := memstore.New()
-		a := reassemble.New(st, Registry())
+		a := reassemble.New(st, reg)
 		ctx := context.Background()
 		d, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{})
 		if err != nil {

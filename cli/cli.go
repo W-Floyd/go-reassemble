@@ -26,14 +26,19 @@ import (
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
 
-const usage = `usage: reassemble [-store DIR] COMMAND [ARGS]
+const usage = `usage: reassemble [-store DIR] [-secrets DIR] COMMAND [ARGS]
 
 The store is -store, or $REASSEMBLE_STORE. An OBJECT is a ref name, or a digest:
 sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
+
+-secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on
+ingest and rescan: hex files, an IV's name having the word "iv" (iv.dat, v2_iv.txt).
+A key that opens an object is kept in its recipe.
 
   init                          create a store
   ingest [-ref NAME] [-keep-blobs] [-no-deltas] [-v] FILE...
@@ -49,6 +54,9 @@ sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
   debug blockmap build MAP.json FILESDIR OUT
                                 experiment with block maps on files outside a store
 `
+
+// aesPriority puts decryption last: it only takes what looks like noise to the rest.
+const aesPriority = 10
 
 // Main runs the command line and exits.
 func Main(reg *reassemble.Registry) {
@@ -75,8 +83,22 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	g := flag.NewFlagSet("reassemble", flag.ContinueOnError)
 	g.SetOutput(io.Discard)
 	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
+	secretsDir := g.String("secrets", os.Getenv("REASSEMBLE_SECRETS"), "")
 	if err := g.Parse(args); err != nil {
 		return usageError{err.Error()}
+	}
+	if *secretsDir != "" {
+		secrets, err := aes.LoadSecrets(*secretsDir)
+		if err != nil {
+			return fmt.Errorf("secrets: %w", err)
+		}
+		if len(secrets) == 0 {
+			return fmt.Errorf("secrets: no keys in %s", *secretsDir)
+		}
+		reg = reg.Clone()
+		if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
+			return err
+		}
 	}
 	args = g.Args()
 	if len(args) == 0 {

@@ -201,17 +201,24 @@ object. Decode ops like this (and `zstd-decode`, `xz-decode`, `aes-decrypt` late
 easy to freeze: the format fixes their output, so any correct decoder gives the same
 bytes.
 
-**`aes@1`**: `inputs: [plaintext]`, `params: { "mode": "cbc"|"ctr"|"gcm"|"ecb", "key":
-"hex", "iv": "hex", "padding": "pkcs7"|"none" }`. The store is trusted storage, so the key
-is in the recipe: building an encrypted object needs nothing outside the store, and a key
-lost elsewhere does not strand what was stored with it.
+**`aes-cbc@1`** (built): `inputs: [plaintext]`, `params: { "key": "hex", "iv": "hex",
+"mode": "cbc"|"ecb", "iv_prefix": bool, "padding": "pkcs7"|"none" }`. The store is trusted
+storage, so the key is in the recipe: building an encrypted object needs nothing outside
+the store, and a key lost elsewhere does not strand what was stored with it. CTR and GCM
+would be ops of their own when something needs them.
 
-**Secrets for analysis.** Building needs no keys, but finding them does. The encryption
-analyzers read a secrets location given to the archive (`WithSecrets(dir)`, the CLI's
-`-secrets DIR` or `$REASSEMBLE_SECRETS`), in the layout go-unbrick uses: one hex file per
-key or IV, the file name its name, names pairing keys with IVs. An analyzer tries each
-plausible key on the object's head and accepts one that yields a known format or
-low-entropy bytes. The archive's verify step then proves the whole recipe byte-exact.
+**Secrets for analysis** (built). Building needs no keys, but finding them does. The CLI's
+`-secrets DIR` or `$REASSEMBLE_SECRETS` loads a directory in the layout go-unbrick uses:
+one hex file per key or IV, an IV's name having the word "iv", names pairing keys with
+IVs; a library caller registers `aes.New(reg, aes.LoadSecrets(dir))`. The analyzer tries
+each key and framing (paired IVs, zero IV, ECB, IV in front) on the object's head and
+accepts one whose plaintext is a known format or structured. Verification cannot check
+the key: decrypting with any key and encrypting again gives the same ciphertext, so the
+choice rests on that test alone. Entropy is judged over distinct 16-byte blocks, since
+ECB repeats a block wherever the plaintext does, and a wrong key turns those repeats into
+repeated noise that looks structured as a whole. Of the framings that work for the key,
+the one whose first block is a known format or zeros wins, as only that block depends on
+the IV.
 Adding a secret is a reason to rescan: high-entropy blobs no key opened are recorded as
 tried with the keyring's version, and a new key makes them worth trying again.
 
@@ -787,7 +794,9 @@ hold their own ops to the same rules.
    FAT, ISO 9660, squashfs (per-block compression: `splice` of
    `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
 5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
-   Intel HEX and S-record; `aes@1` with keys from the secrets location.
+   Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built, for
+   encrypted members). Not yet: a vendor's traditionally encrypted zip members, whose
+   passwords go-unbrick derives.
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
 7. **Lifecycle**: `rescan`, `gc`, `stats`, `doctor`, `ls`; measured op costs, the cache

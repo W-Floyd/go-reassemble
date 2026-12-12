@@ -1,8 +1,5 @@
 # TODO
 
-- Large blob files are renamed into place without fsync, while `store.db` commits survive a
-  power loss once checkpointed: a recipe could outlive an input it needs. Sync each batch's
-  files (and their directories) before it commits.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
   it. Fine for the CLI; give concurrent library callers their own batch.
 - Ingest leaves children of a rejected proposal stored and unreferenced; GC (phase 5) must

@@ -134,6 +134,9 @@ func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 }
 
 func (s *Store) openFile(h reassemble.Hash) (reassemble.Blob, error) {
+	if s.db.removing(h) {
+		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+	}
 	p := s.blobPath(h)
 	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -158,6 +161,13 @@ func (s *Store) DeleteBlob(h reassemble.Hash) error {
 	if err := s.exec(`DELETE FROM blobs WHERE sha256 = ?`, h[:]); err != nil {
 		return err
 	}
+	if s.db.deferRemove(h) {
+		return nil
+	}
+	return s.removeFiles(h)
+}
+
+func (s *Store) removeFiles(h reassemble.Hash) error {
 	for _, p := range []string{s.blobPath(h), s.blobPath(h) + zstSuffix} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -203,8 +213,8 @@ func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 	}
 	for _, p := range paths {
 		h, err := reassemble.ParseHash(strings.TrimSuffix(filepath.Base(p), zstSuffix))
-		if err != nil {
-			continue // not a blob
+		if err != nil || s.db.removing(h) {
+			continue // not a blob, or deleted in the open batch
 		}
 		size, err := s.BlobSize(h)
 		if err != nil {
@@ -306,9 +316,6 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	defer t.Discard()
 	size := int64(len(t.buf))
 	if t.f != nil {
-		if err := t.f.Sync(); err != nil {
-			return err
-		}
 		fi, err := t.f.Stat()
 		if err != nil {
 			return err
@@ -324,6 +331,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := s.index(d); err != nil {
 		return err
 	}
+	s.db.cancelRemove(d.SHA256)
 	if t.f == nil {
 		return s.adoptSmall(t.buf, d)
 	}
@@ -346,7 +354,39 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := os.Chmod(src, 0o444); err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	if s.db.deferSync(dst) {
+		return nil
+	}
+	return syncPaths([]string{dst})
+}
+
+// syncPaths makes files, and their renames into place, durable.
+func syncPaths(files []string) error {
+	dirs := map[string]bool{}
+	for _, p := range files {
+		if err := syncPath(p); err != nil {
+			return err
+		}
+		dirs[filepath.Dir(p)] = true
+	}
+	for d := range dirs {
+		if err := syncPath(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncPath(p string) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {

@@ -3,6 +3,7 @@ package fsstore
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -116,4 +117,61 @@ func compressed(t *testing.T, s *Store, h reassemble.Hash) bool {
 	}
 	_, err := os.Stat(s.blobPath(h) + zstSuffix)
 	return err == nil
+}
+
+// TestBatch checks that a large blob's file follows the batch it was deleted in.
+func TestBatch(t *testing.T) {
+	data := stream(9, LargeBlob+1)
+	errFail := errors.New("fail")
+	tests := []struct {
+		name     string
+		readopt  bool
+		fail     bool
+		wantBlob bool
+	}{
+		{"deleted, committed", false, false, false},
+		{"deleted, rolled back", false, true, true},
+		{"deleted then adopted again", true, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			adopt := func() reassemble.Hash {
+				tf, _ := s.CreateTemp()
+				dg := reassemble.NewDigester()
+				io.MultiWriter(tf, dg).Write(data)
+				d := dg.Sum()
+				if err := s.AdoptBlob(tf, d); err != nil {
+					t.Fatal(err)
+				}
+				return d.SHA256
+			}
+			h := adopt()
+			err = s.Batch(func() error {
+				if err := s.DeleteBlob(h); err != nil {
+					return err
+				}
+				if _, err := s.BlobSize(h); !errors.Is(err, reassemble.ErrNotFound) {
+					t.Errorf("deleted blob still readable in its batch: %v", err)
+				}
+				if tt.readopt {
+					adopt()
+				}
+				if tt.fail {
+					return errFail
+				}
+				return nil
+			})
+			if tt.fail != errors.Is(err, errFail) {
+				t.Fatal(err)
+			}
+			if _, err := s.BlobSize(h); (err == nil) != tt.wantBlob {
+				t.Errorf("blob present: %v, want %v", err == nil, tt.wantBlob)
+			}
+		})
+	}
 }

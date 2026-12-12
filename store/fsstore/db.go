@@ -50,6 +50,57 @@ type db struct {
 	*sql.DB
 	batchMu sync.Mutex
 	tx      atomic.Pointer[sql.Tx]
+
+	// Large blobs are files, outside the transaction. A batch syncs the files it wrote
+	// before committing, so no recipe outlives an input after a power loss, and deletes the
+	// files it removed only once the commit is durable, so a rollback or a power loss
+	// cannot leave an object with neither its blob nor the recipe that replaced it.
+	pendingMu sync.Mutex
+	toSync    []string
+	toRemove  map[reassemble.Hash]bool
+}
+
+func (d *db) deferSync(p string) bool {
+	if d.tx.Load() == nil {
+		return false
+	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	d.toSync = append(d.toSync, p)
+	return true
+}
+
+func (d *db) deferRemove(h reassemble.Hash) bool {
+	if d.tx.Load() == nil {
+		return false
+	}
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	if d.toRemove == nil {
+		d.toRemove = map[reassemble.Hash]bool{}
+	}
+	d.toRemove[h] = true
+	return true
+}
+
+func (d *db) cancelRemove(h reassemble.Hash) {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	delete(d.toRemove, h)
+}
+
+func (d *db) removing(h reassemble.Hash) bool {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	return d.toRemove[h]
+}
+
+func (d *db) takePending() ([]string, map[reassemble.Hash]bool) {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	sync, remove := d.toSync, d.toRemove
+	d.toSync, d.toRemove = nil, nil
+	return sync, remove
 }
 
 func openDB(dir string, create bool) (*db, error) {
@@ -108,11 +159,36 @@ func (s *Store) Batch(fn func() error) error {
 	d.tx.Store(tx)
 	err = fn()
 	d.tx.Store(nil)
+	toSync, toRemove := d.takePending()
+	if err == nil {
+		err = syncPaths(toSync)
+	}
 	if err != nil {
 		tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if len(toRemove) == 0 {
+		return nil
+	}
+	// A checkpoint syncs the log first: with synchronous=NORMAL, a commit alone is not
+	// yet durable. One another process's reader holds back is not complete, and the files
+	// stay: a blob beside the recipe that replaced it only wastes space.
+	var busy, logged, done int
+	if err := d.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logged, &done); err != nil {
+		return err
+	}
+	if busy != 0 || done < logged {
+		return nil
+	}
+	for h := range toRemove {
+		if err := s.removeFiles(h); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) exec(q string, args ...any) error {

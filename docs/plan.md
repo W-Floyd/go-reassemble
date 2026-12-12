@@ -254,6 +254,14 @@ re-deriving it, and a search is paid once. A remembered password counts toward t
 analyzer's fingerprint, so finding one re-tries members left opaque before it was known,
 and only those: a member already decomposed keeps its recipe and is not revisited.
 
+The same store-note channel (`emit.Remember(ns, values...)` / `emit.Recall(ns)`, read across
+every file, `store.AddNote` for a caller holding a value up front) is the general way to pass
+data back for analysis. A consumer that knows how to carve a key out of one decomposed member
+remembers it under a well-known namespace -- `aes.KeyNote`, `aes.IVNote`, `zipcrypto.PasswordNote`
+-- and the matching analyzer, carrying none of its own, opens the encrypted sibling. A recalled
+key counts toward that analyzer's fingerprint the same way, so injecting one reopens what was
+left opaque before it was known.
+
 ## Store layout (filesystem)
 
 ```

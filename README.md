@@ -105,6 +105,16 @@ func main() {
 }
 ```
 
+An analyzer passes values back for later analysis with `emit.Remember(ns, values...)`, which
+the store keeps and `emit.Recall(ns)` returns across every file. It is how a consumer that
+knows how to carve a key out of one member feeds it to another analyzer: carve the key, call
+`emit.Remember(aes.KeyNote, hex.EncodeToString(key))` (or `zipcrypto.PasswordNote`), and the
+AES analyzer, holding no key of its own, opens the encrypted sibling. A remembered key counts
+toward the analyzer's fingerprint, so adding one reopens what was left opaque before it was
+known, in the same ingest or by a later `rescan`. A caller with a key in hand can
+`store.AddNote(aes.KeyNote, []string{hex})` before ingesting, the same channel without a
+secrets directory.
+
 ## Compatibility
 
 A recipe written today must build forever, so a released op version never changes. `go

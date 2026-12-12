@@ -40,8 +40,11 @@ import (
 
 var ID = reassemble.OpID{Name: "zipcrypto", Version: 1}
 
-// passwordNote is the namespace the analyzer recalls and remembers opened passwords under.
-const passwordNote = "zipcrypto.password"
+// PasswordNote is the store-note namespace the analyzer remembers opened passwords under
+// and recalls them from. A consumer whose analyzer derives a password from decomposed data
+// feeds it back for analysis with emit.Remember(zipcrypto.PasswordNote, pw); a recalled
+// password is tried like a listed one and counts toward the fingerprint.
+const PasswordNote = "zipcrypto.password"
 
 type Analyzer struct {
 	// Passwords are tried before the dates.
@@ -84,7 +87,7 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 // Refresh snapshots the passwords found on earlier objects, so adding one busts the cache
 // for members left opaque before it was known.
 func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
-	a.Recalled, _ = nr.Note(passwordNote)
+	a.Recalled, _ = nr.Note(PasswordNote)
 	return a
 }
 
@@ -138,7 +141,7 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 	accept := func(pw string) (*reassemble.Proposal, error) {
 		// Keep the password for other members: a package tends to lock them all alike, so one
 		// opened member saves re-deriving the rest. Stored, not written to any secrets file.
-		if err := emit.Remember(passwordNote, pw); err != nil {
+		if err := emit.Remember(PasswordNote, pw); err != nil {
 			return nil, err
 		}
 		k := zipcrypto.NewKeys([]byte(pw))
@@ -160,7 +163,7 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 	// member's CRC. gated is where the inferred candidates begin: a stored one must first
 	// decrypt to a format an analyzer recognizes before its whole plaintext is read for the
 	// CRC. The recalled and listed passwords, known to open something, are not gated.
-	recalled, err := emit.Recall(passwordNote)
+	recalled, err := emit.Recall(PasswordNote)
 	if err != nil {
 		return nil, err
 	}

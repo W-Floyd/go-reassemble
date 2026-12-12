@@ -9,13 +9,16 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -746,4 +749,69 @@ func TestRememberPassword(t *testing.T) {
 			t.Error("rescan did not reopen the big member after its password was found elsewhere")
 		}
 	})
+}
+
+// keyCarver is a consumer-side analyzer: it recognizes a key sheet a package ships (here a
+// line of hex) and feeds the key and IV back for analysis with Remember, leaving the sheet
+// itself opaque. It is how a consumer that knows how to carve a key out of decomposed data
+// hands it to the AES analyzer, which carries no keys of its own here.
+type keyCarver struct{}
+
+func (keyCarver) ID() reassemble.OpID { return reassemble.OpID{Name: "keycarve", Version: 1} }
+func (keyCarver) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("KEY "))
+}
+func (keyCarver) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	buf := make([]byte, obj.Size())
+	if _, err := obj.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	f := strings.Fields(string(buf)) // "KEY <hexkey> IV <hexiv>"
+	if len(f) != 4 {
+		return nil, errors.New("keycarve: malformed sheet")
+	}
+	if err := emit.Remember(aesana.KeyNote, f[1]); err != nil {
+		return nil, err
+	}
+	if err := emit.Remember(aesana.IVNote, f[3]); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("keycarve: sheet mined, kept opaque")
+}
+
+// TestInjectKey shows a consumer feeding carved keys back for analysis: keyCarver mines a key
+// sheet and Remembers the key and IV, and the AES analyzer, loaded with none of its own,
+// opens an encrypted sibling placed after the sheet in the same package.
+func TestInjectKey(t *testing.T) {
+	inner := makeTar([]file{{"payload.bin", rnd(90, 2048)}})
+	want := ref(inner).Ref.SHA256
+	key, iv := rnd(91, 16), rnd(92, 16)
+	p := aescbc.Params{Mode: "cbc", Padding: "pkcs7", Key: hex.EncodeToString(key), IV: hex.EncodeToString(iv)}
+	enc := encryptAES(key, p, inner)
+	sheet := []byte(fmt.Sprintf("KEY %s IV %s\n", hex.EncodeToString(key), hex.EncodeToString(iv)))
+	// The sheet precedes the encrypted member, so its key is remembered before the member is
+	// analyzed; within one ingest Recall sees it.
+	pkg := makeTar([]file{{"keys.txt", sheet}, {"enc_system.aes", enc}})
+
+	reg := Registry().Clone()
+	if err := reg.RegisterAnalyzer(keyCarver{}, 500); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterAnalyzer(aesana.New(reg, nil), 10); err != nil {
+		t.Fatal(err)
+	}
+	st := memstore.New()
+	ctx := context.Background()
+	a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+	d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := a.Exists(want); !ok {
+		t.Error("the encrypted member was not opened from the injected key")
+	}
+	var got bytes.Buffer
+	if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
+		t.Fatalf("rebuild differs (%v)", err)
+	}
 }

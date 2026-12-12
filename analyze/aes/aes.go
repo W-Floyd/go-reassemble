@@ -22,6 +22,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,6 +31,17 @@ import (
 )
 
 var ID = reassemble.OpID{Name: "aes", Version: 1}
+
+// KeyNote and IVNote are the store-note namespaces the analyzer recalls keys and IVs from,
+// each a hex string. A consumer whose analyzer carves a key out of decomposed data feeds it
+// back for analysis with emit.Remember(aes.KeyNote, hex.EncodeToString(key)); a caller with
+// a key in hand can store.AddNote(aes.KeyNote, []string{hex}) before opening the archive. A
+// recalled key is tried like a loaded one and counts toward the fingerprint, so adding one
+// re-tries objects left opaque before it was known.
+const (
+	KeyNote = "aes.key"
+	IVNote  = "aes.iv"
+)
 
 // Secret is a key, with the IV that goes with it and how the data is framed. Names are the
 // files they came from, for logs; key material is never logged.
@@ -76,6 +88,12 @@ func LoadSecrets(dir string) ([]Secret, error) {
 	if err != nil {
 		return nil, err
 	}
+	return framings(keys, ivs), nil
+}
+
+// framings pairs each key with every IV (those named most like it first), then with a zero
+// IV, as ECB, and with the IV in front: the candidate secrets to try.
+func framings(keys, ivs []Secret) []Secret {
 	var out []Secret
 	for _, k := range keys {
 		byName := append([]Secret(nil), ivs...)
@@ -92,7 +110,30 @@ func LoadSecrets(dir string) ([]Secret, error) {
 			Secret{Name: k.Name, Key: k.Key, Mode: "ecb"},
 			Secret{Name: k.Name, IVName: "prefix", Key: k.Key, Mode: "cbc", IVPrefix: true})
 	}
-	return out, nil
+	return out
+}
+
+// recalled builds framings from the keys and IVs remembered in the store: hex strings of a
+// key (16, 24 or 32 bytes) or an IV (16 bytes). A recalled key pairs with the recalled IVs
+// and with the usual fallbacks; a caller who needs a particular IV remembers it too.
+func recalled(note func(string) ([]string, error)) []Secret {
+	read := func(ns string, want ...int) []Secret {
+		vals, _ := note(ns)
+		var out []Secret
+		for _, h := range vals {
+			if b, err := hex.DecodeString(h); err == nil && slices.Contains(want, len(b)) {
+				s := Secret{Name: "found"}
+				if ns == IVNote {
+					s.IVName, s.IV = "found", b
+				} else {
+					s.Key = b
+				}
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return framings(read(KeyNote, 16, 24, 32), read(IVNote, aes.BlockSize))
 }
 
 // nameAffinity is how much of two file names agree, to a word boundary: a build's key and
@@ -114,10 +155,20 @@ const headSize = 8192
 
 type Analyzer struct {
 	Secrets []Secret
+	// Recalled is framings from keys and IVs remembered in the store, as of the run's start:
+	// a snapshot for Fingerprint, set by Refresh. Analyze reads the live set.
+	Recalled []Secret
 	// Known reports whether bytes are a format some analyzer reads: evidence a key is right.
 	Known func(head []byte, size int64) bool
 	// KnownBy names what Known consults, for Fingerprint.
 	KnownBy func() []string
+}
+
+// Refresh snapshots the keys and IVs remembered in the store, so adding one busts the cache
+// for objects left opaque before it was known.
+func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
+	a.Recalled = recalled(nr.Note)
+	return a
 }
 
 // New is an Analyzer with secrets that asks reg's other analyzers what they recognize.
@@ -142,12 +193,12 @@ func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
-// Fingerprint changes with the keyring, and with the analyzers whose formats prove a key:
-// either can open a blob that was left opaque. File names are left out, so renaming a
-// secret retries nothing.
+// Fingerprint changes with the keyring (loaded and recalled), and with the analyzers whose
+// formats prove a key: any can open a blob that was left opaque. Names are left out, so
+// renaming a secret retries nothing.
 func (a Analyzer) Fingerprint() string {
 	h := sha256.New()
-	for _, s := range a.Secrets {
+	for _, s := range slices.Concat(a.Secrets, a.Recalled) {
 		fmt.Fprintf(h, "%x %x %s %t\n", s.Key, s.IV, s.Mode, s.IVPrefix)
 	}
 	if a.KnownBy != nil {
@@ -161,8 +212,10 @@ func (a Analyzer) Fingerprint() string {
 // Sniff accepts whole AES blocks whose distinct blocks look like noise: ciphertext. ECB
 // repeats a block wherever the plaintext does (an image's zeros), so the head as a whole
 // may not look random; its distinct blocks do.
+// It accepts by ciphertext shape alone, not by whether a key is loaded: a key may be
+// recalled from the store, including one a sibling object's analysis remembered this run.
 func (a Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	return len(a.Secrets) > 0 && size >= 2*aes.BlockSize && size%aes.BlockSize == 0 &&
+	return size >= 2*aes.BlockSize && size%aes.BlockSize == 0 &&
 		len(head) >= 2*aes.BlockSize && highEntropy(distinct(head)) && !a.known(head, size)
 }
 
@@ -213,6 +266,9 @@ func (a Analyzer) proven(plain []byte, size int64) bool {
 }
 
 func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	// Fold in keys remembered since the run began (a sibling object's carved key, say), live
+	// so one found this ingest is tried on the rest.
+	a.Secrets = slices.Concat(a.Secrets, recalled(emit.Recall))
 	size := obj.Size()
 	head := make([]byte, min(size, headSize))
 	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {

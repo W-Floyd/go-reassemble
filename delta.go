@@ -385,6 +385,12 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	defer a.deltaHeld.Add(-r.weight)
 	for peak := a.deltaPeak.Load(); now > peak && !a.deltaPeak.CompareAndSwap(peak, now); peak = a.deltaPeak.Load() {
 	}
+	// Timed from the memory grant, so a wait for the budget does not count.
+	start := time.Now()
+	var diffTime time.Duration
+	took := func() string {
+		return fmt.Sprintf("in %.1fs (diff %.1fs, budget %d MiB)", time.Since(start).Seconds(), diffTime.Seconds(), r.weight>>20)
+	}
 
 	target, free := a.alloc(d.Size)
 	freeTarget := sync.OnceFunc(free)
@@ -432,7 +438,9 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			r.conclusive = false
 			continue
 		}
+		t := time.Now()
 		delta, params, err := differ.Diff(base, target)
+		diffTime += time.Since(t)
 		freeBase()
 		if err != nil {
 			a.logf("%s: delta against %s: %v", d.ID, n.hash, err)
@@ -461,7 +469,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		return searchResult{}, err
 	}
 	if float64(len(bestDelta.delta)) > deltaWorth*float64(alone) {
-		a.logf("%s %s: no delta: %d bytes against %s, alone %d", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, alone)
+		a.logf("%s %s: no delta: %d bytes against %s, alone %d %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, alone, took())
 		return r, nil
 	}
 	params, err := json.Marshal(bestDelta.params)
@@ -497,7 +505,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		a.logf("%s: delta against %s does not rebuild it: %v", d.ID, bestDelta.base.hash, err)
 		return r, nil
 	}
-	a.logf("%s %s: delta of %d bytes against %s (alone %d)", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, alone)
+	a.logf("%s %s: delta of %d bytes against %s (alone %d) %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, alone, took())
 	r.found = &deltaFound{rec, bestDelta.delta}
 	return r, nil
 }

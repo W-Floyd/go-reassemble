@@ -810,6 +810,11 @@ func TestDeltas(t *testing.T) {
 	for i := range large {
 		large[i], largeOther[i] = byte(r.Uint32()), byte(r.Uint32())
 	}
+	// Compressible, as text and tables are, and sharing no window with each other.
+	var text, textOther []byte
+	for range 100_000 {
+		text, textOther = append(text, "acgt"[r.IntN(4)]), append(textOther, "acgt"[r.IntN(4)])
+	}
 	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
 	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
 	// An edit every few KiB spoils most chunks, yet leaves a delta a fraction of the file.
@@ -849,9 +854,11 @@ func TestDeltas(t *testing.T) {
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
 		{name: "edited, by default none", v1: small, v2: edited},
-		// At one path, bases are encoded against whatever their signatures say.
+		// At one path, bases are encoded against whatever their signatures say, unless the
+		// target is incompressible: random bytes here.
 		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
-		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", encoded: 2},
+		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", screened: 2, dropped: 2},
+		{name: "unrelated, compressible, by pack", v1: text, v2: textOther, how: "pack", encoded: 2},
 		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
 		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
 		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1, encoded: 1},
@@ -859,7 +866,7 @@ func TestDeltas(t *testing.T) {
 		{name: "large, scattered edits", v1: large, v2: largeScattered, how: "ingest", delta: 2},
 		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1, encoded: 1},
 		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest"},
-		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack", encoded: 2},
+		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack", screened: 2, dropped: 2},
 		{name: "edited, renamed, by pack", v1: small, v2: edited, how: "pack", delta: 1, renamed: true, encoded: 1},
 		{name: "large, edited, renamed, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, renamed: true, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Found by content only through the 32-byte signature.
@@ -871,7 +878,7 @@ func TestDeltas(t *testing.T) {
 		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Every group holds the same two objects: packed once, whichever group is first.
 		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true, encoded: 1},
-		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true, encoded: 16},
+		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true, screened: 16, dropped: 16},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

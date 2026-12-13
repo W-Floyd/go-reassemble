@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
@@ -48,6 +49,10 @@ const (
 	// replaces at most the base's bytes, so a far smaller base cannot halve the target; a
 	// far larger one costs memory and time by its own size.
 	sizeRatio = 8
+	// incompressible is how much of itself a target's samples keep at zstd's fastest level,
+	// above which it reads as compressed or encrypted (incompressibleTarget). The twelve
+	// pairs' targets kept at most 0.78; a 2 GB one at its path with no delta, 1.00.
+	incompressible = 0.95
 )
 
 // WithDeltaMemory bounds the memory delta searches hold at once, across concurrent ingests
@@ -275,7 +280,8 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 //
 // Candidates pass a cascade, cheapest first. Tier 0: size, ratio, chain depth and memory.
 // Tier 1: a base found by content must score contentSimilar by signature; a peer need not,
-// since files at one path proved related even with nothing in common by signature. A
+// since files at one path proved related even with nothing in common by signature, unless
+// the target is incompressible. A
 // target from screenMin is then encoded against its most similar base only (a peer on a
 // tie), a smaller one against all. Tier 3: the full diff, stored if under deltaWorth of the
 // target alone. (Tier 2, a cheap stream diff, turned related pairs away: see docs/plan.md.)
@@ -341,9 +347,18 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			}
 		}
 	}
+	// A base at the target's path is encoded against whatever it scores, unless the target
+	// is incompressible too: compressed or encrypted bytes alike enough to share anything
+	// share whole windows. A 2 GB such pair took 141s to make no delta.
+	noise := false
+	if tsig != nil && slices.ContainsFunc(cands, func(c cand) bool { return c.peer && c.sim >= 0 && c.sim < contentSimilar }) {
+		if noise, err = incompressibleTarget(obj, d.Size); err != nil {
+			return searchResult{}, err
+		}
+	}
 	best := -1.0
 	cands = slices.DeleteFunc(cands, func(c cand) bool {
-		if !c.peer && c.sim < contentSimilar {
+		if (!c.peer || noise && c.sim >= 0) && c.sim < contentSimilar {
 			r.dropped++
 			best = max(best, c.sim)
 			return true
@@ -570,7 +585,7 @@ type PackReport struct {
 	Tried    int   // blobs searched for a delta
 	Skipped  int   // blobs searched before, against the same bases
 	Sized    int   // blobs with no candidate within the size, ratio, chain and memory limits
-	Dropped  int   // candidates found by content and turned away by similarity
+	Dropped  int   // candidates turned away by similarity: found by content, or peers of an incompressible blob
 	Screened int   // blobs with no candidate left after that: none at their path
 	Encoded  int   // blobs diffed in full against a base
 	Deltas   int   // blobs stored as deltas
@@ -1125,3 +1140,28 @@ func (p *packProgress) log() {
 }
 
 func mb(n int64) string { return fmt.Sprintf("%.1f MB", float64(n)/1e6) }
+
+var sampleEncoder = sync.OnceValue(func() *zstd.Encoder {
+	e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		panic(err)
+	}
+	return e
+})
+
+// incompressibleTarget reports whether 16 samples of 64 KiB spread over obj keep more than
+// incompressible of their size at zstd's fastest level.
+func incompressibleTarget(obj io.ReaderAt, size int64) (bool, error) {
+	const samples, sample = 16, 64 << 10
+	buf := make([]byte, sample)
+	var raw, packed int
+	for i := range int64(samples) {
+		n, err := obj.ReadAt(buf, max(size-sample, 0)*i/(samples-1))
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		raw += n
+		packed += len(sampleEncoder().EncodeAll(buf[:n], nil))
+	}
+	return float64(packed) > incompressible*float64(raw), nil
+}

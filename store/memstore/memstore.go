@@ -29,6 +29,7 @@ type Store struct {
 	heads   map[headKey][]reassemble.Hash
 	tried   map[triedKey][]string
 	notes   map[string][]string
+	views   []reassemble.View
 }
 
 type pathRow struct {
@@ -262,6 +263,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 		delete(s.aliases, h)
 	}
 	s.paths = slices.DeleteFunc(s.paths, func(r pathRow) bool { return gone[r.h] })
+	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool { return gone[v.Of] || gone[v.ID] })
 	for h := range gone {
 		delete(s.sigs, h)
 	}
@@ -502,4 +504,42 @@ func (s *Store) AddNote(ns string, values []string) error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) AddView(v reassemble.View) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(s.views, v) {
+		s.views = append(s.views, v)
+	}
+	return nil
+}
+
+func (s *Store) Views(h reassemble.Hash) ([]reassemble.View, error) {
+	return s.viewsWhere(func(v reassemble.View) bool { return v.Of == h }), nil
+}
+
+func (s *Store) ViewsOf(h reassemble.Hash) ([]reassemble.View, error) {
+	return s.viewsWhere(func(v reassemble.View) bool { return v.ID == h }), nil
+}
+
+func (s *Store) ViewRows(fn func(reassemble.View) error) error {
+	for _, v := range s.viewsWhere(func(reassemble.View) bool { return true }) {
+		if err := fn(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) viewsWhere(keep func(reassemble.View) bool) []reassemble.View {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []reassemble.View
+	for _, v := range s.views {
+		if keep(v) {
+			out = append(out, v)
+		}
+	}
+	return out
 }

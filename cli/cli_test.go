@@ -99,6 +99,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "verify", "-all"}, want: "rel/1\nok    "},
 		{args: []string{"-store", store, "verify", "-all"}, want: "rel/2\n"},
 		{args: []string{"-store", store, "recipe", "rel/1"}, want: `"op": "splice@1"`},
+		// The built-in analyzers decode nothing one way.
+		{args: []string{"-store", store, "views", "rel/1"}},
+		{args: []string{"-store", store, "views"}, wantErr: "views takes one object"},
 		{args: []string{"-store", store, "ops"}, want: "analyzer  tar@1"},
 		{args: []string{"-store", store, "ingest", "-ref", "locked", locked}},
 		{args: []string{"-store", store, "-secrets", empty, "rescan"}, wantErr: "no keys or password lists"},

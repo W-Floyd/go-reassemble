@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, id 
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, id BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS analyzed (id BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (id, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS notes (ns TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (ns, val)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS views (of BLOB NOT NULL, id BLOB NOT NULL, name TEXT NOT NULL, by TEXT NOT NULL, PRIMARY KEY (of, id, name, by)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS views_id ON views (id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS aliases (kind TEXT NOT NULL, digest BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (kind, digest, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS aliases_id ON aliases (id);
@@ -459,6 +461,50 @@ func (s *Store) Aliases(h reassemble.Hash) ([]reassemble.Alias, error) {
 		err := rows.Scan(&kind, &a.Digest)
 		a.Kind = reassemble.DigestKind(kind)
 		out = append(out, a)
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) AddView(v reassemble.View) error {
+	return s.exec(`INSERT INTO views VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, v.Of[:], v.ID[:], v.Name, v.By)
+}
+
+func (s *Store) Views(h reassemble.Hash) ([]reassemble.View, error) {
+	return s.views(`SELECT of, id, name, by FROM views WHERE of = ?`, h[:])
+}
+
+func (s *Store) ViewsOf(h reassemble.Hash) ([]reassemble.View, error) {
+	return s.views(`SELECT of, id, name, by FROM views WHERE id = ?`, h[:])
+}
+
+func (s *Store) ViewRows(fn func(reassemble.View) error) error {
+	vs, err := s.views(`SELECT of, id, name, by FROM views`)
+	if err != nil {
+		return err
+	}
+	for _, v := range vs {
+		if err := fn(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) views(q string, args ...any) ([]reassemble.View, error) {
+	var out []reassemble.View
+	err := s.db.rows(q, args, func(rows *sql.Rows) error {
+		var of, id []byte
+		var v reassemble.View
+		if err := rows.Scan(&of, &id, &v.Name, &v.By); err != nil {
+			return err
+		}
+		var err error
+		if v.Of, err = hashOf(of); err != nil {
+			return err
+		}
+		v.ID, err = hashOf(id)
+		out = append(out, v)
 		return err
 	})
 	return out, err

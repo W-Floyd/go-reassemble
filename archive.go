@@ -298,6 +298,12 @@ func (a *Archive) Size(h Hash) (int64, error) {
 }
 
 // Exists reports whether the store has h as a blob or a recipe.
+// Views returns the views analyzers derived from h (Emitter.View).
+func (a *Archive) Views(h Hash) ([]View, error) { return a.store.Views(h) }
+
+// ViewsOf returns what h is a view of.
+func (a *Archive) ViewsOf(h Hash) ([]View, error) { return a.store.ViewsOf(h) }
+
 func (a *Archive) Exists(h Hash) (bool, error) {
 	_, err := a.Size(h)
 	if errors.Is(err, ErrNotFound) {

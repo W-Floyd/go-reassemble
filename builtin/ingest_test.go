@@ -1380,6 +1380,172 @@ func (keyCarver) Analyze(_ context.Context, obj reassemble.Object, emit reassemb
 	return nil, errors.New("keycarve: sheet mined, kept opaque")
 }
 
+// lossyDecoder stands for a decoder of a format we cannot encode: "LOSSY\n" then bytes whose
+// high bits are noise. It gives the bytes without them as a view, by lossyOp unless bare,
+// and leaves the object opaque.
+type lossyDecoder struct{ bare bool }
+
+func (lossyDecoder) ID() reassemble.OpID { return reassemble.OpID{Name: "lossy", Version: 1} }
+func (lossyDecoder) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("LOSSY\n"))
+}
+func (d lossyDecoder) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	buf := make([]byte, obj.Size())
+	if _, err := obj.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	buf = buf[len("LOSSY\n"):]
+	for i := range buf {
+		buf[i] &= 0x7f
+	}
+	op := lossyOp{}.ID()
+	if d.bare {
+		op = reassemble.OpID{}
+	}
+	if _, err := emit.View(bytes.NewReader(buf), reassemble.Hint{Path: "decoded"}, op, struct{}{}); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("lossy: no encoder, kept opaque")
+}
+
+// lossyOp decodes what lossyDecoder does, from the object alone.
+type lossyOp struct{}
+
+func (lossyOp) ID() reassemble.OpID                         { return reassemble.OpID{Name: "lossy-decode", Version: 1} }
+func (lossyOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1e9} }
+func (lossyOp) Check(json.RawMessage, []int64, int64) error { return nil }
+func (lossyOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, in []reassemble.Input, size int64, w io.Writer) error {
+	r, err := in[0].Open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	b = b[len("LOSSY\n"):]
+	for i := range b {
+		b[i] &= 0x7f
+	}
+	_, err = w.Write(b[:size])
+	return err
+}
+
+// TestViews checks that a view is found from either end, reads back, is kept while its
+// object is and swept with it, and leaves the object it came from whole. A view with a
+// decode op keeps no bytes of its own.
+func TestViews(t *testing.T) {
+	member := []byte("text inside a format we can only decode\n")
+	// Opaque, so that a decoded view's bytes would otherwise be a blob.
+	view := slices.Concat([]byte("OPAQUE "), member)
+	noise := rnd(93, len(view))
+	orig := []byte("LOSSY\n")
+	for i, c := range view {
+		orig = append(orig, c|noise[i]&0x80)
+	}
+	origID, viewID := ref(orig).Ref.ID, ref(view).Ref.ID
+	tests := []struct {
+		name   string
+		onDisk bool
+		rescan bool // ingested before the decoder was registered; rescan gives the view
+		bare   bool // no decode op: the view's bytes are kept
+	}{
+		{name: "ingest"},
+		{name: "ingest, on disk", onDisk: true},
+		{name: "rescan", rescan: true},
+		{name: "bare", bare: true},
+		{name: "bare, on disk", onDisk: true, bare: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var st reassemble.Store = memstore.New()
+			if tt.onDisk {
+				fst, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer fst.Close()
+				st = fst
+			}
+			with := Registry().Clone()
+			if err := with.RegisterAnalyzer(lossyDecoder{tt.bare}, 500); err != nil {
+				t.Fatal(err)
+			}
+			if err := with.RegisterOp(lossyOp{}); err != nil {
+				t.Fatal(err)
+			}
+			reg := with
+			if tt.rescan {
+				reg = Registry()
+			}
+			ctx := context.Background()
+			a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+			if _, err := a.Ingest(ctx, bytes.NewReader(orig), reassemble.Hint{Path: "data.lossy"}); err != nil {
+				t.Fatal(err)
+			}
+			if tt.rescan {
+				if vs, _ := a.Views(origID); len(vs) != 0 {
+					t.Fatalf("views before the decoder: %v", vs)
+				}
+				a = reassemble.New(st, with, reassemble.WithLog(t.Logf))
+				if _, err := a.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := []reassemble.View{{Of: origID, ID: viewID, Name: "decoded", By: "lossy@1"}}
+			for name, vs := range map[string]func() ([]reassemble.View, error){
+				"views of the object": func() ([]reassemble.View, error) { return a.Views(origID) },
+				"the view's":          func() ([]reassemble.View, error) { return a.ViewsOf(viewID) },
+			} {
+				if got, err := vs(); err != nil || !slices.Equal(got, want) {
+					t.Errorf("%s: %v, %v; want %v", name, got, err, want)
+				}
+			}
+			if _, err := st.BlobSize(viewID); (err == nil) != tt.bare {
+				t.Errorf("the view's bytes stored: %v; want %v", err == nil, tt.bare)
+			}
+			var vb bytes.Buffer
+			if err := a.Build(ctx, viewID, &vb); err != nil || !bytes.Equal(vb.Bytes(), view) {
+				t.Fatalf("the view does not read back (%v)", err)
+			}
+			if rs, _ := st.Recipes(origID); len(rs) != 0 {
+				t.Errorf("the object has %d recipes; a view must not make one", len(rs))
+			}
+			var got bytes.Buffer
+			if err := a.Build(ctx, origID, &got); err != nil || !bytes.Equal(got.Bytes(), orig) {
+				t.Fatalf("the object does not rebuild (%v)", err)
+			}
+
+			if err := st.SetRef("data", origID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := a.Exists(viewID); !ok {
+				t.Error("GC swept the view of a reached object")
+			}
+			other, err := a.Ingest(ctx, bytes.NewReader([]byte("something else")), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetRef("data", other.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := a.Exists(viewID); ok {
+				t.Error("GC kept the view of an unreached object")
+			}
+			if vs, _ := a.Views(origID); len(vs) != 0 {
+				t.Errorf("views of a swept object: %v", vs)
+			}
+		})
+	}
+}
+
 // TestInjectKey shows a consumer feeding carved keys back for analysis: keyCarver mines a key
 // sheet and Remembers the key and IV, and the AES analyzer, loaded with none of its own,
 // opens an encrypted sibling. Which member is analyzed first does not matter: one left opaque

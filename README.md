@@ -135,6 +135,14 @@ known, in the same ingest or by a later `rescan`. A caller with a key in hand ca
 `store.AddNote(aes.KeyNote, []string{hex})` before ingesting, the same channel without a
 secrets directory.
 
+A format that can be decoded but not encoded again (lossy, or encrypted for a key that cannot
+re-encrypt it) stays stored whole, but an analyzer can still give what it decodes as a view:
+`emit.View(r, hint, op, params)`. The view is ingested and analyzed like a child, found by
+`lookup`, listed by `views OBJECT`, and kept while its object is, but no recipe builds the
+object from it. With a registered decode op, the view is given the recipe `op(object)`, checked
+by building it, and its bytes are not kept: a read decodes it again. With none, its bytes are
+stored.
+
 ## Compatibility
 
 A recipe written today must build forever, so a released op version never changes. `go

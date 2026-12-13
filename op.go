@@ -76,6 +76,16 @@ type Emitter interface {
 	// Raw stores r as an object without analyzing it, for bytes such as headers that only
 	// make sense to the container.
 	Raw(r io.Reader) (InputSpec, error)
+	// View ingests r as an object, analyzing it in turn, and records it as a view of the
+	// object being analyzed: content derived from it, as a decoder for a format we cannot
+	// encode gives. hint.Path names it. The object is never built from a view.
+	//
+	// With op, the view is also given the recipe op(params) of the object alone, checked
+	// here by building it, and its bytes are not kept: it is decoded again when read. Without
+	// (a zero OpID), its bytes are stored and it is the analyzer's word, recorded with its ID.
+	// Views are found by Lookup like any object and kept while their object is. An analyzer
+	// may give views and a proposal, or views and leave the object opaque.
+	View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, error)
 	// Data returns an inline input; b must be at most MaxInline bytes.
 	Data(b []byte) (InputSpec, error)
 	// Known returns stored objects with this digest, so an analyzer whose container lists

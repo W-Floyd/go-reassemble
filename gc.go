@@ -21,7 +21,8 @@ type GCOptions struct {
 }
 
 // GC removes every object no ref reaches: its blob, its recipes, and what the store indexes
-// about it. An object is reached from a ref through every input of every recipe it has, so
+// about it. An object is reached from a ref through every input of every recipe it has, and
+// through its views, so
 // whatever can build a reached object stays, whichever recipe a read would choose. Removing
 // only what nothing reached cannot leave a reached object unbuildable, so nothing is rebuilt
 // to check. A store with no refs is collected to empty: ingest without one is deliberate.
@@ -138,6 +139,12 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := a.store.ViewRows(func(v View) error {
+		inputs[v.Of] = append(inputs[v.Of], v.ID)
+		return nil
+	}); err != nil {
 		return err
 	}
 	live := map[Hash]bool{}

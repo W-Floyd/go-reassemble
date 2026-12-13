@@ -354,7 +354,10 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			return false, err
 		}
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
-		return true, nil
+		return true, em.dropDecoded(rec)
+	}
+	if err := em.dropDecoded(nil); err != nil {
+		return false, err
 	}
 	if len(keys) == 0 {
 		return false, nil
@@ -365,7 +368,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 // propose runs an analyzer and verifies its proposal by building it.
 func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emitter) (*Recipe, error) {
 	actx, cancel := context.WithCancel(ctx)
-	em.ctx = actx
+	em.ctx, em.by, em.obj = actx, an.ID().String(), obj
 	p, err := an.Analyze(actx, obj, em)
 	if err != nil {
 		cancel() // children it started and no longer needs
@@ -625,6 +628,10 @@ type emitter struct {
 	anc   *ancestors // the object being decomposed, and those above it
 	// noHold drops children's bytes at once: their parent's recipe is proven, not built.
 	noHold bool
+	by     string // the analyzer running, recorded on its views
+	obj    Object // the object it is analyzing, which views are of
+	// decoded are views given a recipe from obj, whose blobs go once obj's analysis ends.
+	decoded []Hash
 
 	mu      sync.Mutex
 	held    []heldFile
@@ -729,6 +736,104 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 // not for analysis: rescan leaves it unopened. The same bytes also found as a child with
 // no hint kind are left too.
 const rawKey = "raw"
+
+func (e *emitter) View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, error) {
+	if e.obj == nil {
+		return InputSpec{}, errors.New("reassemble: a view needs an object being analyzed")
+	}
+	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
+	if src != nil {
+		src.Discard() // nothing is proven or built from a view
+	}
+	if err != nil {
+		return InputSpec{}, err
+	}
+	in := RefTo(d.ID, d.Size)
+	if op != (OpID{}) {
+		if err := e.decodable(d, op, params); err != nil {
+			return InputSpec{}, fmt.Errorf("reassemble: view %s: %w", hint.Path, err)
+		}
+		e.mu.Lock()
+		e.decoded = append(e.decoded, d.ID)
+		e.mu.Unlock()
+	}
+	return in, e.a.store.AddView(View{Of: e.obj.Digests().ID, ID: d.ID, Name: hint.Path, By: e.by})
+}
+
+// decodable stores the recipe op(params) of the object being analyzed for view d, once a
+// build of it from the object's bytes gives d.
+func (e *emitter) decodable(d Digests, op OpID, params any) error {
+	o, ok := e.a.reg.Op(op)
+	if !ok {
+		return fmt.Errorf("op %s is not registered", op)
+	}
+	p, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	if p, err = Canonical(p); err != nil {
+		return err
+	}
+	od := e.obj.Digests()
+	if err := o.Check(p, []int64{od.Size}, d.Size); err != nil {
+		return err
+	}
+	h := e.a.id.New()
+	cw := &countWriter{w: h}
+	if err := o.Build(e.ctx, e.a, p, []Input{objectInput{e.obj}}, d.Size, cw); err != nil {
+		return err
+	}
+	var got Hash
+	copy(got[:], h.Sum(nil))
+	if got != d.ID || cw.n != d.Size {
+		return fmt.Errorf("%s built %d bytes, not the view", op, cw.n)
+	}
+	_, err = e.a.store.PutRecipe(&Recipe{
+		Schema: SchemaVersion,
+		Target: TargetOf(d),
+		Op:     op.String(),
+		Params: p,
+		Inputs: []InputSpec{RefTo(od.ID, od.Size)},
+		Meta:   &Meta{Analyzer: e.by, Tool: e.a.tool, Created: e.a.now().UTC().Format(time.RFC3339)},
+	})
+	return err
+}
+
+// dropDecoded deletes the blobs of views given a recipe from their object, but not of one
+// rec, the object's own recipe if it has one, takes as an input: each would need the other.
+func (e *emitter) dropDecoded(rec *Recipe) error {
+	for _, h := range e.decoded {
+		if rec != nil && slices.ContainsFunc(rec.Inputs, func(in InputSpec) bool { return in.Ref != nil && in.Ref.ID == h }) {
+			continue
+		}
+		if err := e.a.store.DeleteBlob(h); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	e.decoded = nil
+	return nil
+}
+
+// objectInput is the object being analyzed as an op's input.
+type objectInput struct{ o Object }
+
+func (i objectInput) Size() int64 { return i.o.Size() }
+func (i objectInput) Open() (io.ReadCloser, error) {
+	return io.NopCloser(io.NewSectionReader(i.o, 0, i.o.Size())), nil
+}
+func (i objectInput) ReaderAt() (io.ReaderAt, error) { return i.o, nil }
+func (i objectInput) Stored() bool                   { return true }
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
 
 func (e *emitter) Data(b []byte) (InputSpec, error) {
 	if len(b) > MaxInline {

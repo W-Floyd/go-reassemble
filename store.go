@@ -90,6 +90,15 @@ type Store interface {
 	// AddNote records values under ns; recording one already there changes nothing.
 	AddNote(ns string, values []string) error
 
+	// AddView records v; recording one already there changes nothing.
+	AddView(v View) error
+	// Views returns the views of h.
+	Views(h Hash) ([]View, error)
+	// ViewsOf returns the records of h as a view, of whatever objects.
+	ViewsOf(h Hash) ([]View, error)
+	// ViewRows calls fn for every view recorded; fn must not write to the store.
+	ViewRows(fn func(View) error) error
+
 	SetRef(name string, h Hash) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)
@@ -116,4 +125,11 @@ type Blob interface {
 	io.ReaderAt
 	io.Closer
 	Size() int64
+}
+
+// View records that object ID is a view of object Of: content an analyzer (By) derived from
+// it, named Name, that no recipe takes as an input (Emitter.View).
+type View struct {
+	Of, ID   Hash
+	Name, By string
 }

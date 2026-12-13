@@ -86,6 +86,8 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
                                 remove objects no ref reaches; -prune-recipes
                                 first drops recipes a cheaper one makes redundant
   recipe OBJECT                 print the recipes for an object
+  views OBJECT                  list what analyzers decoded from an object without a way
+                                back: identity hash, size, name and analyzer of each view
   ref [NAME [OBJECT]]           list refs, show one, or set one
   ops                           list registered ops and analyzers
   debug blockmap map IMAGE FILESDIR OUT.json
@@ -208,6 +210,8 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return c.gc(args)
 	case "recipe":
 		return c.recipe(args)
+	case "views":
+		return c.views(args)
 	case "ref":
 		return c.ref(args)
 	case "ops":
@@ -463,6 +467,13 @@ func (c *command) lookup(args []string) error {
 				return err
 			}
 			fmt.Fprintf(c.stdout, "%s  %d  %s\n", h, size, d)
+			vs, err := a.ViewsOf(h)
+			if err != nil {
+				return err
+			}
+			for _, v := range vs {
+				fmt.Fprintf(c.stdout, "  view %q of %s, by %s\n", v.Name, v.Of, v.By)
+			}
 		}
 	}
 	if missing > 0 {
@@ -680,6 +691,32 @@ func (c *command) gc(args []string) error {
 	fmt.Fprintf(c.stdout, "%d unreferenced objects (%d recipes, %d blob bytes) %s, %s\n",
 		rep.Swept, rep.SweptRecipes, rep.Freed, verb, time.Since(start).Round(time.Millisecond))
 	return err
+}
+
+func (c *command) views(args []string) error {
+	if len(args) != 1 {
+		return usageError{"views takes one object"}
+	}
+	st, a, err := c.open()
+	if err != nil {
+		return err
+	}
+	h, err := c.resolve(st, args[0])
+	if err != nil {
+		return err
+	}
+	vs, err := a.Views(h)
+	if err != nil {
+		return err
+	}
+	for _, v := range vs {
+		size, err := a.Size(v.ID)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(c.stdout, "%s  %d  %s  %s\n", v.ID, size, v.Name, v.By)
+	}
+	return nil
 }
 
 func (c *command) recipe(args []string) error {

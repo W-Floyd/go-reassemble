@@ -605,12 +605,12 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
-	for _, t := range []string{"aliases", "paths", "signatures", "bands", "heads", "analyzed"} {
+	for _, t := range []string{"aliases", "paths", "signatures", "bands", "heads", "analyzed", "views"} {
 		if err := s.exec(`DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM gone)`); err != nil {
 			return err
 		}
 	}
-	return nil
+	return s.exec(`DELETE FROM views WHERE of IN (SELECT id FROM gone)`)
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {

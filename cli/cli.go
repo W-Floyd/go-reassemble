@@ -331,32 +331,65 @@ func (c *command) ingest(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Each file's alias work finishes after the files that follow it are ingested, so a
+	// large file's SHA-256 (one core's work) overlaps the next file's read; all are waited for
+	// before the command returns.
+	type pending struct {
+		path string
+		f    *os.File
+		d    reassemble.Digests
+		wait func() error
+	}
+	var waits []pending
+	finish := func(p pending) error {
+		err := p.wait()
+		// The ingest took its new objects' aliases; this takes what it reached already stored
+		// without them.
+		if err == nil && !*noAliases {
+			var rep reassemble.AliasReport
+			rep, err = a.AliasesFrom(c.ctx, []reassemble.Hash{p.d.ID}, map[reassemble.Hash]io.ReaderAt{p.d.ID: p.f})
+			if *verbose {
+				fmt.Fprintf(c.stderr, "%s: aliases of %d objects (%d bytes) in %s\n", p.path, rep.Objects, rep.Bytes, rep.Elapsed.Round(time.Millisecond))
+			}
+		}
+		p.f.Close()
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.path, err)
+		}
+		return nil
+	}
+	defer func() {
+		for _, p := range waits { // after an error: let the rest finish, quietly
+			p.wait()
+			p.f.Close()
+		}
+	}()
 	for _, p := range fs.Args() {
 		f, err := os.Open(p)
 		if err != nil {
 			return err
 		}
 		start := time.Now()
-		d, err := a.Ingest(c.ctx, f, reassemble.Hint{Path: filepath.Base(p)}) // a file as it is: read at offsets, not spooled
+		d, wait, err := a.IngestDeferred(c.ctx, f, reassemble.Hint{Path: filepath.Base(p)}) // a file as it is: read at offsets, not spooled
 		if err == nil && *ref != "" {
 			err = st.SetRef(*ref, d.ID)
 		}
-		// The ingest took its new objects' aliases; this takes what it reached already stored
-		// without them.
-		if err == nil && !*noAliases {
-			var rep reassemble.AliasReport
-			rep, err = a.AliasesFrom(c.ctx, []reassemble.Hash{d.ID}, map[reassemble.Hash]io.ReaderAt{d.ID: f})
-			if *verbose {
-				fmt.Fprintf(c.stderr, "%s: aliases of %d objects (%d bytes) in %s\n", p, rep.Objects, rep.Bytes, rep.Elapsed.Round(time.Millisecond))
-			}
-		}
-		f.Close()
 		if err != nil {
+			wait()
+			f.Close()
 			return fmt.Errorf("%s: %w", p, err)
 		}
 		fmt.Fprintf(c.stdout, "%s  %s\n", d.ID, p)
 		if *verbose {
 			fmt.Fprintf(c.stderr, "%s: %d bytes in %s\n", p, d.Size, time.Since(start).Round(time.Millisecond))
+		}
+		waits = append(waits, pending{p, f, d, wait})
+	}
+	for len(waits) > 0 {
+		p := waits[0]
+		waits = waits[1:]
+		if err := finish(p); err != nil {
+			return err
 		}
 	}
 	return nil

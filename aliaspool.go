@@ -17,7 +17,7 @@ import (
 func WithIngestAliases(on bool) Option { return func(a *Archive) { a.ingestAliases = on } }
 
 // aliasPinBudget bounds the scratch copies of decomposed objects kept for the alias workers
-// to read instead of building the objects again. Past it they are built (a deflate stream
+// to read instead of building the objects again, across every pool alive. Past it they are built (a deflate stream
 // by preflate, at about deflate's speed).
 const aliasPinBudget = 2 << 30
 
@@ -34,7 +34,6 @@ type aliasPool struct {
 	queue   []aliasItem
 	seen    map[Hash]bool
 	closed  bool
-	pinned  int64
 	pending []aliasResult
 	rep     AliasReport
 	left    int // queued when ingest's own work ended
@@ -101,7 +100,7 @@ func (a *Archive) startAliases(ctx context.Context) (*aliasPool, error) {
 	if kinds = aliasKindsFor(a.id, kinds); len(kinds) == 0 {
 		return nil, nil
 	}
-	p := &aliasPool{a: a, ctx: ctx, kinds: kinds, gate: newIdleGate(), seen: map[Hash]bool{}}
+	p := &aliasPool{a: a, ctx: ctx, kinds: kinds, gate: a.gateStart(), seen: map[Hash]bool{}}
 	p.cond = sync.NewCond(&p.mu)
 	for range a.jobs {
 		p.wg.Go(p.work)
@@ -127,9 +126,10 @@ func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
 	case known == nil:
 	case pin == nil:
 		it.known = known
-	case p.pinned+d.Size <= aliasPinBudget && pin.pin():
+	case p.a.aliasPinned.Add(d.Size) <= aliasPinBudget && pin.pin():
 		it.known, it.pin = known, pin
-		p.pinned += d.Size
+	default:
+		p.a.aliasPinned.Add(-d.Size)
 	}
 	p.queue = append(p.queue, it)
 	p.cond.Signal()
@@ -158,9 +158,7 @@ func (p *aliasPool) take(it aliasItem) aliasResult {
 	}
 	defer func() {
 		it.pin.unpin()
-		p.mu.Lock()
-		p.pinned -= it.size
-		p.mu.Unlock()
+		p.a.aliasPinned.Add(-it.size)
 	}()
 	if !it.pin.begin() {
 		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, nil, p.gate)
@@ -212,7 +210,6 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 	p.mu.Lock()
 	p.left = len(p.queue)
 	p.mu.Unlock()
-	p.gate.open()
 	if top != nil {
 		if e := p.top; e != nil {
 			<-e.done
@@ -230,7 +227,7 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 	p.cond.Broadcast()
 	p.mu.Unlock()
 	p.wg.Wait()
-	p.gate.close()
+	p.a.gateRelease()
 	p.mu.Lock()
 	p.flush()
 	p.mu.Unlock()
@@ -268,6 +265,7 @@ type idleGate struct {
 	held   time.Duration // core-time alias work held since the last tick
 	since  time.Time     // when inUse last changed
 	opened bool
+	always bool // no CPU time to watch: alias work is never held back
 	stop   chan struct{}
 }
 
@@ -296,6 +294,9 @@ func (g *idleGate) watch() {
 	reserve := max(1, g.cores/8)
 	cpu0, ok := processCPU()
 	if !ok {
+		g.mu.Lock()
+		g.always = true
+		g.mu.Unlock()
 		g.open()
 		return
 	}
@@ -379,11 +380,48 @@ func (g *idleGate) release(cost int) {
 }
 
 // open admits everything from now on.
-func (g *idleGate) open() {
+func (g *idleGate) open() { g.setOpen(true) }
+
+// setOpen admits everything, or again only what ingest leaves idle.
+func (g *idleGate) setOpen(v bool) {
 	g.mu.Lock()
-	g.opened = true
+	g.opened = v || g.always
 	g.cond.Broadcast()
 	g.mu.Unlock()
+}
+
+// gateStart is the archive's gate for a starting ingest's alias work: one for every pool
+// alive, so that pools outlasting their ingests (IngestDeferred) share the idle cores rather
+// than each taking them. It admits only idle cores while any ingest's own work runs.
+func (a *Archive) gateStart() *idleGate {
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	if a.gate == nil {
+		a.gate = newIdleGate()
+	}
+	a.gateUsers++
+	a.ingesting++
+	a.gate.setOpen(false)
+	return a.gate
+}
+
+// gateIngestEnded opens the gate to every core once no ingest's own work is running.
+func (a *Archive) gateIngestEnded() {
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	if a.ingesting--; a.ingesting == 0 && a.gate != nil {
+		a.gate.setOpen(true)
+	}
+}
+
+// gateRelease stops the gate once no pool uses it.
+func (a *Archive) gateRelease() {
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	if a.gateUsers--; a.gateUsers == 0 {
+		a.gate.close()
+		a.gate = nil
+	}
 }
 
 func (g *idleGate) close() { close(g.stop) }

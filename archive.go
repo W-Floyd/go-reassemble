@@ -45,6 +45,11 @@ type Archive struct {
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *semaphore.Weighted
 	deltaBudget int64
+	// gate admits alias work onto idle cores, shared by every ingest's alias pool alive.
+	gateMu               sync.Mutex
+	gate                 *idleGate
+	gateUsers, ingesting int
+	aliasPinned          atomic.Int64 // bytes of scratch copies pinned for alias workers
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
 	notes atomic.Int64
 }

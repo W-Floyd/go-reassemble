@@ -28,13 +28,25 @@ const headSize = 64 << 10
 //
 // Ingest reads r once for its identity hash: aliases are computed by Aliases or AliasesFrom,
 // or WithIngestAliases on cores ingest leaves idle as it stores each object.
-func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
+func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, error) {
+	d, wait, err := a.IngestDeferred(ctx, r, hint)
+	if werr := wait(); err == nil {
+		err = werr
+	}
+	return d, err
+}
+
+// IngestDeferred is Ingest whose alias work (WithIngestAliases) may outlast it: it returns
+// once r is stored, and wait finishes the aliases. r must stay readable until wait returns.
+// Between them the next ingest runs, so one object's slowest alias hash (a large file's
+// SHA-256, one core's work) overlaps the next one's read rather than holding it up.
+func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d Digests, wait func() error, err error) {
+	actx, cancel := context.WithCancel(ctx)
+	var pool *aliasPool
+	var src *source
 	err = a.batch(func() error {
-		var src *source
-		actx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		pool, err := a.startAliases(actx)
-		if err != nil {
+		var err error
+		if pool, err = a.startAliases(actx); err != nil {
 			return err
 		}
 		if sec, ok := inPlace(r); ok {
@@ -49,8 +61,16 @@ func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests
 		if err == nil {
 			err = a.retryOpaque(ctx, s)
 		}
+		return err
+	})
+	if pool != nil {
+		a.gateIngestEnded()
+	}
+	failed := err != nil
+	return d, func() error {
+		defer cancel()
 		switch {
-		case err != nil:
+		case failed:
 			cancel()
 			pool.finish(nil, nil)
 		case src != nil: // in place, or spooled: either lasts until finish
@@ -61,9 +81,8 @@ func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests
 		if src != nil {
 			src.Discard()
 		}
-		return err
-	})
-	return d, err
+		return nil
+	}, err
 }
 
 // retryOpaque gives what this ingest left opaque another try once anything was remembered

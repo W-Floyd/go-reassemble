@@ -1,41 +1,28 @@
 package reassemble
 
 import (
-	"crypto/md5"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/zeebo/blake3"
 )
 
-// Hash is an object's SHA-256, its only address.
+// Hash is an object's identity hash, its only address: the store's HashAlgo of its bytes.
 type Hash [32]byte
 
-// SHA1 and MD5 are lookup keys only: both have practical collisions.
-type (
-	SHA1 [20]byte
-	MD5  [16]byte
-)
-
-func (h Hash) String() string { return hex.EncodeToString(h[:]) }
-func (h SHA1) String() string { return hex.EncodeToString(h[:]) }
-func (h MD5) String() string  { return hex.EncodeToString(h[:]) }
-
-func (h Hash) MarshalText() ([]byte, error) { return []byte(h.String()), nil }
-func (h SHA1) MarshalText() ([]byte, error) { return []byte(h.String()), nil }
-func (h MD5) MarshalText() ([]byte, error)  { return []byte(h.String()), nil }
-
+func (h Hash) String() string                { return hex.EncodeToString(h[:]) }
+func (h Hash) MarshalText() ([]byte, error)  { return []byte(h.String()), nil }
 func (h *Hash) UnmarshalText(b []byte) error { return decodeHex(h[:], string(b)) }
-func (h *SHA1) UnmarshalText(b []byte) error { return decodeHex(h[:], string(b)) }
-func (h *MD5) UnmarshalText(b []byte) error  { return decodeHex(h[:], string(b)) }
 
-// ParseHash parses a SHA-256 in lowercase hex.
+// ParseHash parses an identity hash in lowercase hex.
 func ParseHash(s string) (Hash, error) {
 	var h Hash
 	return h, decodeHex(h[:], s)
@@ -53,24 +40,97 @@ func decodeHex(dst []byte, s string) error {
 	return err
 }
 
-// Digests are what is known about an object's bytes without reading them again.
+// HashAlgo is the function a store names objects by, chosen when it is created and never
+// changed: two names for the same bytes would split deduplication. Both are 32 bytes.
+type HashAlgo string
+
+const (
+	// HashBLAKE3 is the default: on CPUs without SHA instructions it is about 8x SHA-256
+	// on one core (spike/hashalgo).
+	HashBLAKE3 HashAlgo = "blake3"
+	HashSHA256 HashAlgo = "sha256"
+)
+
+// DefaultHash names new stores.
+const DefaultHash = HashBLAKE3
+
+// ParseHashAlgo reads "blake3" or "sha256".
+func ParseHashAlgo(s string) (HashAlgo, error) {
+	switch a := HashAlgo(s); a {
+	case HashBLAKE3, HashSHA256:
+		return a, nil
+	}
+	return "", fmt.Errorf("reassemble: unknown hash %q (want blake3 or sha256)", s)
+}
+
+// New returns a hash.Hash computing a. zeebo/blake3 hashes a stream on one core: ingest
+// hashes many streams at once, and lukechampine.com/blake3's spreading each across every core
+// lost to it with cores scarce (an ingest of nested tars on 4 of 16 cores: 0.5 against 0.73
+// GB/s), while one core a stream already reaches the trial server's disk (1.9 GB/s).
+func (a HashAlgo) New() hash.Hash {
+	if a == HashSHA256 {
+		return sha256.New()
+	}
+	return blake3.New()
+}
+
+// Sum is a of b.
+func (a HashAlgo) Sum(b []byte) Hash {
+	if a == HashSHA256 {
+		return sha256.Sum256(b)
+	}
+	return blake3.Sum256(b)
+}
+
+// Digests is a of b, with its size.
+func (a HashAlgo) Digests(b []byte) Digests { return Digests{a.Sum(b), int64(len(b))} }
+
+// Digests name an object: its identity hash and size. Other digests are aliases, computed
+// apart from ingest by the alias step (Archive.Aliases).
 type Digests struct {
 	ID   Hash
-	SHA1 SHA1
-	MD5  MD5
 	Size int64
 }
 
-// Digester computes all of an object's digests in one pass. Up to digestChunk bytes are hashed
-// as they are written. Past that, writes are gathered into chunks that each digest takes on
-// its own goroutine, so a large object hashes at the slowest digest's rate (MD5's) rather
-// than at the three's combined, and the writer moves on while they work.
+// Digester takes an object's identity hash and size as it is written: past digestChunk
+// bytes, on a goroutine of its own, so the writer can hash something else meanwhile (a pass
+// hashes a container and its member at once).
 type Digester struct {
-	h    [3]hash.Hash // SHA-256, SHA-1, MD5
+	id hash.Hash
+	m  *multiHash
+}
+
+func NewDigester(a HashAlgo) *Digester {
+	h := a.New()
+	return &Digester{h, newMultiHash([]hash.Hash{h})}
+}
+
+func (d *Digester) Write(p []byte) (int, error) { return d.m.Write(p) }
+
+// Sum may be called more than once; writing after it is not allowed.
+func (d *Digester) Sum() Digests {
+	d.m.wait()
+	r := Digests{Size: d.m.n}
+	d.id.Sum(r.ID[:0])
+	return r
+}
+
+// digestWriter is a Digester or a sizeWriter.
+type digestWriter interface {
+	io.Writer
+	Sum() Digests
+}
+
+// multiHash feeds every hash the same bytes in one pass. Up to digestChunk bytes are hashed
+// as they are written. Past that, writes are gathered into chunks that each hash takes on
+// its own goroutine, so a large object hashes at the slowest hash's rate rather than at all
+// of theirs combined, and the writer moves on while they work.
+type multiHash struct {
+	h    []hash.Hash
 	n    int64
-	cur  *[]byte          // the chunk being gathered
-	prev [3]chan struct{} // closed once that digest has taken the last chunk dispatched
-	sem  chan struct{}    // chunks in flight; nil until the first is dispatched
+	cur  *[]byte         // the chunk being gathered
+	prev []chan struct{} // closed once that hash has taken the last chunk dispatched
+	sem  chan struct{}   // chunks in flight; nil until the first is dispatched
 }
 
 const (
@@ -80,11 +140,11 @@ const (
 
 var digestBufs = sync.Pool{New: func() any { b := make([]byte, 0, digestChunk); return &b }}
 
-func NewDigester() *Digester {
-	return &Digester{h: [3]hash.Hash{sha256.New(), sha1.New(), md5.New()}}
+func newMultiHash(hs []hash.Hash) *multiHash {
+	return &multiHash{h: hs, prev: make([]chan struct{}, len(hs))}
 }
 
-func (d *Digester) Write(p []byte) (int, error) {
+func (d *multiHash) Write(p []byte) (int, error) {
 	n := len(p)
 	if d.sem == nil && d.n+int64(n) <= digestChunk {
 		// Small objects, the most numerous, never pay for goroutines or copies.
@@ -112,9 +172,9 @@ func (d *Digester) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// dispatch hands the gathered chunk to every digest. Each takes it after the chunk before,
+// dispatch hands the gathered chunk to every hash. Each takes it after the chunk before,
 // and the last to finish returns the buffer.
-func (d *Digester) dispatch() {
+func (d *multiHash) dispatch() {
 	buf := d.cur
 	d.cur = nil
 	d.sem <- struct{}{}
@@ -138,7 +198,8 @@ func (d *Digester) dispatch() {
 	}
 }
 
-func (d *Digester) Sum() Digests {
+// wait returns once every hash has taken every byte written; it is safe to call more than once.
+func (d *multiHash) wait() {
 	if d.cur != nil {
 		d.dispatch()
 	}
@@ -147,89 +208,95 @@ func (d *Digester) Sum() Digests {
 			<-c
 		}
 	}
-	var r Digests
-	d.h[0].Sum(r.ID[:0])
-	d.h[1].Sum(r.SHA1[:0])
-	d.h[2].Sum(r.MD5[:0])
-	r.Size = d.n
-	return r
 }
 
-// digestWriter is a Digester or a sha256Digester.
-type digestWriter interface {
-	io.Writer
-	Sum() Digests
-}
-
-// sha256Digester takes SHA-256 alone, at about four times the speed of all three digests:
-// enough to name bytes, or to check them against a name. Its Sum leaves SHA-1 and MD5 zero.
-type sha256Digester struct {
-	h hash.Hash
-	n int64
-}
-
-func newSHA256Digester() *sha256Digester { return &sha256Digester{h: sha256.New()} }
-
-func (d *sha256Digester) Write(p []byte) (int, error) {
-	d.h.Write(p)
-	d.n += int64(len(p))
-	return len(p), nil
-}
-
-func (d *sha256Digester) Sum() Digests {
-	r := Digests{Size: d.n}
-	d.h.Sum(r.ID[:0])
-	return r
-}
-
-// DigestKind names a digest algorithm the store indexes.
+// DigestKind names a digest that finds objects: the identity hash, or an alias.
 type DigestKind string
 
 const (
-	KindSHA256 DigestKind = "sha256"
-	KindSHA1   DigestKind = "sha1"
-	KindMD5    DigestKind = "md5"
+	// KindID is the store's identity hash, whichever it is; "blake3" and "sha256" name it
+	// too in a store of that hash.
+	KindID     DigestKind = "id"
+	KindBLAKE3 DigestKind = "blake3"
 )
 
-// Digest is a digest of any indexed kind, for lookup.
+// Digest is a digest of some kind, for lookup. Size, if not negative, is the object's size:
+// short checksums collide, and their lookups take it to narrow the matches.
 type Digest struct {
 	Kind DigestKind
 	Hex  string
+	Size int64
 }
 
-func (d Digest) String() string { return string(d.Kind) + ":" + d.Hex }
+// NoSize is a Digest's Size when the size is not part of the lookup.
+const NoSize = -1
 
-// ParseDigest reads "sha256:…", "sha1:…" or "md5:…", or bare hex whose length says its kind.
+func (d Digest) String() string {
+	s := string(d.Kind) + ":" + d.Hex
+	if d.Size >= 0 {
+		s += "@" + strconv.FormatInt(d.Size, 10)
+	}
+	return s
+}
+
+// IsIdentity reports whether d names objects in a store of hash a by their identity hash.
+func (d Digest) IsIdentity(a HashAlgo) bool {
+	return d.Kind == KindID || d.Kind == DigestKind(a)
+}
+
+// ParseDigest reads "KIND:HEX", or bare hex whose length says its kind (64 digits: the
+// identity hash; 40: SHA-1; 32: MD5; 128: SHA-512), either followed by "@SIZE" to match
+// only objects of that size. An S3 ETag's "-N" part count may follow its hex; it is implied
+// by the size, and ignored.
 func ParseDigest(s string) (Digest, error) {
+	d := Digest{Size: NoSize}
+	if body, size, ok := strings.Cut(s, "@"); ok {
+		n, err := strconv.ParseInt(size, 10, 64)
+		if err != nil || n < 0 || strconv.FormatInt(n, 10) != size {
+			return Digest{}, fmt.Errorf("reassemble: digest %q: bad size", s)
+		}
+		s, d.Size = body, n
+	}
 	kind, h, ok := strings.Cut(s, ":")
 	if !ok {
 		h = s
 		switch len(s) {
 		case 64:
-			kind = string(KindSHA256)
+			kind = string(KindID)
 		case 40:
 			kind = string(KindSHA1)
 		case 32:
 			kind = string(KindMD5)
+		case 128:
+			kind = string(KindSHA512)
 		default:
-			return Digest{}, fmt.Errorf("reassemble: %q is not a digest", s)
+			return Digest{}, fmt.Errorf("reassemble: %q is not a digest (name its kind, as crc32:HEX)", s)
 		}
 	}
-	var n int
-	switch DigestKind(kind) {
-	case KindSHA256:
-		n = 32
-	case KindSHA1:
-		n = 20
-	case KindMD5:
-		n = 16
+	d.Kind = DigestKind(kind)
+	n := 32
+	switch d.Kind {
+	case KindID, KindBLAKE3:
 	default:
-		return Digest{}, fmt.Errorf("reassemble: unknown digest kind %q", kind)
+		spec, ok := aliasSpecs[d.Kind]
+		if !ok {
+			return Digest{}, fmt.Errorf("reassemble: unknown digest kind %q", kind)
+		}
+		n = spec.size
+		if spec.parts > 0 {
+			if hx, count, ok := strings.Cut(h, "-"); ok {
+				if c, err := strconv.Atoi(count); err != nil || c <= 0 || strconv.Itoa(c) != count {
+					return Digest{}, fmt.Errorf("reassemble: digest %q: bad part count", s)
+				}
+				h = hx
+			}
+		}
 	}
 	if err := decodeHex(make([]byte, n), h); err != nil {
 		return Digest{}, err
 	}
-	return Digest{DigestKind(kind), h}, nil
+	d.Hex = h
+	return d, nil
 }
 
 // ErrNotFound is returned for an object, recipe or ref the store does not have.

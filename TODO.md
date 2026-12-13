@@ -30,8 +30,8 @@
 - Window MinHash misses edits denser than its 64-byte window: 1 byte edited every 64 scores
   0.01 yet deltas to 0.03 of the target alone, and is screened out. Only such regular
   strides do it (every 128 scores 0.34).
-- Signatures are computed by `pack`. Once the alias step digests new objects off the read
-  pass, sign them there (`minhash.Hasher` takes the bytes as they stream).
+- Signatures are computed by `pack`. The alias step (aliases.go) reads every new object
+  once, off the read pass: sign them there (`minhash.Hasher` takes the bytes as they stream).
 - Ingest's deltas (`-deltas`) still look only at the same path; the band index could
   supply candidates there too.
 - klauspost's best level with a raw dictionary misses most matches in large pairs: a 128 MiB

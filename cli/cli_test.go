@@ -8,12 +8,14 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/cli"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
@@ -65,6 +67,18 @@ func TestCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// "plumless" and "buckeroo" share a CRC-32.
+	plum, buck := filepath.Join(dir, "plum"), filepath.Join(dir, "buck")
+	if err := errors.Join(os.WriteFile(plum, []byte("plumless"), 0o644), os.WriteFile(buck, []byte("buckeroo"), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	crc8 := fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte("plumless")))
+	plumID, buckID := reassemble.HashBLAKE3.Sum([]byte("plumless")).String(), reassemble.HashBLAKE3.Sum([]byte("buckeroo")).String()
+	plumSHA256 := reassemble.HashSHA256.Sum([]byte("plumless")).String()
+	plumMD5 := hex.EncodeToString(func() []byte { s := md5.Sum([]byte("plumless")); return s[:] }())
+	const xxhPlum = "e6f08bec" // XXH32 of "plumless"
+	store2 := filepath.Join(dir, "store2")
+
 	steps := []struct {
 		args    []string
 		want    string // in stdout
@@ -95,13 +109,31 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"-store", store, "gc"}, want: "0 unreferenced objects"},
-		{args: []string{"-store", store, "ingest", "-no-ref", loose}, want: "loose.bin"},
+		{args: []string{"-store", store, "ingest", "-no-ref", "-no-aliases", loose}, want: "loose.bin"},
+		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
+		{args: []string{"-store", store, "aliases"}, want: "1 objects read (3000 bytes), 15 aliases added, 0 failed"},
+		{args: []string{"-store", store, "aliases"}, want: "0 objects read"},
 		{args: []string{"-store", store, "gc", "-dry-run", "-prune-recipes"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) would be removed"},
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, want: "loose "},
 		{args: []string{"-store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) removed"},
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
-		{args: []string{"-store", store, "verify", "-all"}, want: "ok "},
+		{args: []string{"-store", store, "verify", "-all", "-aliases"}, want: "ok "},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
+		// Short checksums collide: a lookup lists every match, and naming an object by one
+		// that matches several is an error.
+		{args: []string{"-store", store, "ingest", "-no-ref", plum, buck}},
+		{args: []string{"-store", store, "lookup", "crc32:" + crc8}, want: plumID, log: "2 objects"},
+		{args: []string{"-store", store, "lookup", "crc32:" + crc8 + "@8"}, want: buckID},
+		{args: []string{"-store", store, "lookup", "crc32:" + crc8 + "@9"}, wantErr: "1 of 1 not found"},
+		{args: []string{"-store", store, "get", "crc32:" + crc8 + "@8"}, wantErr: "matches 2 objects"},
+		{args: []string{"-store", store, "get", "xxh32:" + xxhPlum}, want: "plumless"},
+		{args: []string{"-store", store2, "init", "-hash", "sha512"}, wantErr: "unknown hash"},
+		{args: []string{"-store", store2, "init", "-hash", "sha256", "-aliases", "md5,crc32"}},
+		{args: []string{"-store", store2, "ingest", "-ref", "p", plum}, want: plumSHA256},
+		{args: []string{"-store", store2, "lookup", "sha256:" + plumSHA256, "md5:" + plumMD5}, want: plumSHA256 + "  8  md5:"},
+		{args: []string{"-store", store2, "lookup", "xxh32:" + xxhPlum}, wantErr: "not found"},
+		{args: []string{"-store", store2, "aliases", "-kinds", "all"}, want: "1 objects read (8 bytes), 12 aliases added"},
+		{args: []string{"-store", store2, "lookup", "xxh32:" + xxhPlum}, want: plumSHA256},
 		{args: []string{"-store", store, "frobnicate"}, wantErr: "unknown command"},
 	}
 	for _, s := range steps {

@@ -19,6 +19,7 @@ import (
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
 type Archive struct {
 	store      Store
+	id         HashAlgo // the store's
 	reg        *Registry
 	maxDepth   int
 	keepBlobs  bool
@@ -37,6 +38,8 @@ type Archive struct {
 	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
 	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.
 	slots chan struct{}
+	jobs  int // WithConcurrency's
+
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *semaphore.Weighted
 	deltaBudget int64
@@ -91,7 +94,7 @@ func WithLog(logf func(format string, args ...any)) Option { return func(a *Arch
 func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = now } }
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
-	a := &Archive{store: store, reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
+	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	WithDeltaMemory(4 << 30)(a)
 	for _, o := range opts {
@@ -104,7 +107,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 // analyzer's ChildAsync children run alongside it up to that many. 1 ingests one at a time.
 // A deflate stream holds a frame of it in memory at a time (preflate.ChunkPlain).
 func WithConcurrency(n int) Option {
-	return func(a *Archive) { a.slots = make(chan struct{}, max(n-1, 0)) }
+	return func(a *Archive) { a.slots, a.jobs = make(chan struct{}, max(n-1, 0)), max(n, 1) }
 }
 
 func (a *Archive) Store() Store        { return a.store }
@@ -232,7 +235,7 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	return n, nil
 }
 
-// Build writes object h to w, verifying every object built on the way against its SHA-256.
+// Build writes object h to w, verifying what it built against h, the identity hash.
 // On a mismatch w has already received bytes, and Build returns an error.
 func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 	n, err := a.planner().plan(h)
@@ -246,12 +249,6 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 // BuildRecipe builds r, which need not be stored, to w and returns the digests of what it
 // wrote. It does not compare them with r's target; the caller decides what a match means.
 func (a *Archive) BuildRecipe(ctx context.Context, r *Recipe, w io.Writer) (Digests, error) {
-	return a.buildRecipe(ctx, r, w, true)
-}
-
-// buildRecipe is BuildRecipe, with SHA-1 and MD5 left zero unless full: checking a recipe
-// against its target needs only SHA-256, which names the bytes the others were taken from.
-func (a *Archive) buildRecipe(ctx context.Context, r *Recipe, w io.Writer, full bool) (Digests, error) {
 	if err := r.Validate(); err != nil {
 		return Digests{}, err
 	}
@@ -259,11 +256,7 @@ func (a *Archive) buildRecipe(ctx context.Context, r *Recipe, w io.Writer, full 
 	if err != nil {
 		return Digests{}, err
 	}
-	mode := digestSHA256
-	if full {
-		mode = digestAll
-	}
-	return a.exec(ctx, n, w, mode)
+	return a.exec(ctx, n, w, digestID)
 }
 
 // Open streams object h, verified as Build verifies it: a mismatch is a read error.
@@ -299,59 +292,59 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 	return err == nil, err
 }
 
-// Verify builds h and checks its SHA-256 and size; with aliases, also the SHA-1 and MD5
-// recorded for it, which only an alias recorded wrong could fail once SHA-256 matches. On a
-// mismatch it builds h again checking every object built on the way, to name the first
+// Verify builds h and checks its identity hash and size; with aliases, also the aliases
+// recorded for it, which only an alias recorded wrong could fail once the identity matches.
+// On a mismatch it builds h again checking every object built on the way, to name the first
 // that is wrong.
 func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
 	n, err := a.planner().plan(h)
 	if err != nil {
 		return Digests{}, err
 	}
-	mode := digestSHA256
+	var rows []Alias
 	if aliases {
-		mode = digestAll
+		if rows, err = a.store.Aliases(h); err != nil {
+			return Digests{}, err
+		}
 	}
-	d, err := a.exec(ctx, n, io.Discard, mode)
+	kinds := make([]DigestKind, len(rows))
+	for i, r := range rows {
+		kinds[i] = r.Kind
+	}
+	ah := newAliasHasher(a.id, kinds, n.size)
+	_, err = a.exec(ctx, n, ah, digestNone)
+	d, got := ah.Sum()
 	if err == nil {
 		err = built(n, d)
 	}
 	if err != nil {
-		if _, ierr := a.exec(withInnerChecks(ctx), n, io.Discard, digestSHA256); ierr != nil {
+		if _, ierr := a.exec(withInnerChecks(ctx), n, io.Discard, digestID); ierr != nil {
 			err = ierr
 		}
 		return d, err
 	}
-	if !aliases {
-		return d, nil
-	}
-	rs, err := a.store.Recipes(h)
-	if err != nil {
-		return d, err
-	}
-	for _, r := range rs {
-		if r.Target.Digests() != d {
-			return d, fmt.Errorf("reassemble: %s: built SHA-1 %s MD5 %s size %d, a recipe records SHA-1 %s MD5 %s size %d",
-				h, d.SHA1, d.MD5, d.Size, r.Target.SHA1, r.Target.MD5, r.Target.Size)
+	for i, r := range rows {
+		if !bytes.Equal(r.Digest, got[i].Digest) {
+			return d, fmt.Errorf("reassemble: %s: built %s %s, the store records %s", h, r.Kind, got[i].Format(d.Size), r.Format(d.Size))
 		}
 	}
 	return d, nil
 }
 
-// Lookup returns every object with digest d.
+// Lookup returns every object with digest d. A match by a short checksum (IsShort) is a
+// candidate, one of maybe several; see Emitter.Known.
 func (a *Archive) Lookup(d Digest) ([]Hash, error) { return a.store.Lookup(d) }
 
-// run builds n to w and checks the result is n's hash and size. It returns SHA-256 and size
-// only: SHA-1 and MD5 were taken from the same bytes when n was stored.
+// run builds n to w and checks the result is n's hash and size.
 func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error) {
-	d, err := a.exec(ctx, n, w, digestSHA256)
+	d, err := a.exec(ctx, n, w, digestID)
 	if err != nil {
 		return d, err
 	}
 	return d, built(n, d)
 }
 
-// runInner builds n as an input of what is being built, checking its size: its SHA-256 is
+// runInner builds n as an input of what is being built, checking its size: its hash is
 // checked only withInnerChecks, since a wrong input makes a wrong output, which is checked.
 func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
 	if innerChecks(ctx) {
@@ -367,7 +360,7 @@ func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
 
 type innerChecksKey struct{}
 
-// withInnerChecks has builds under ctx check every object's SHA-256, not just the output's.
+// withInnerChecks has builds under ctx check every object's hash, not just the output's.
 func withInnerChecks(ctx context.Context) context.Context {
 	return context.WithValue(ctx, innerChecksKey{}, true)
 }
@@ -378,9 +371,8 @@ func innerChecks(ctx context.Context) bool { return ctx.Value(innerChecksKey{}) 
 type digestMode int
 
 const (
-	digestNone   digestMode = iota // the size alone
-	digestSHA256                   // and SHA-256
-	digestAll                      // and SHA-1 and MD5
+	digestNone digestMode = iota // the size alone
+	digestID                     // and the identity hash
 )
 
 // sizeWriter counts what it is given.
@@ -399,14 +391,9 @@ func built(n *node, d Digests) error {
 
 // exec builds n to w and digests it as mode says.
 func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
-	var dg digestWriter
-	switch mode {
-	case digestNone:
-		dg = &sizeWriter{}
-	case digestSHA256:
-		dg = newSHA256Digester()
-	default:
-		dg = NewDigester()
+	var dg digestWriter = &sizeWriter{}
+	if mode == digestID {
+		dg = NewDigester(a.id)
 	}
 	mw := io.MultiWriter(w, dg)
 	if n.blob || n.held != nil {

@@ -4,6 +4,7 @@ go 1.26.5
 
 require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365
+	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/glaslos/ssdeep v1.2.0
 	github.com/glaslos/tlsh v0.4.0
 	github.com/klauspost/compress v1.20.5

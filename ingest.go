@@ -2,7 +2,6 @@ package reassemble
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,7 @@ import (
 const headSize = 64 << 10
 
 // Ingest stores r and decomposes it with the registry's analyzers, recursively. A recipe is
-// stored only after it has been built and its output matched the original's SHA-256, or
+// stored only after it has been built and its output matched the original's identity hash, or
 // proven from the bytes it was made from: a container read once through a Streamer, a
 // Layout op's recipe of children read from the original, an Invertible op's of its own
 // inverse (prove.go). WithRebuildAll builds them all instead. The original's bytes are then
@@ -26,6 +25,9 @@ const headSize = 64 << 10
 //
 // Children are stored as they are found, so a proposal that then fails verification leaves
 // them behind, unreferenced, until a GC.
+//
+// Ingest reads r once for its identity hash: aliases are computed after, by Aliases or
+// AliasesFrom.
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
 	err = a.batch(func() error {
 		var src *source
@@ -171,19 +173,16 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 			return a.ingestTop(ctx, sec, hint, s)
 		}
 	}
-	// The caller's own object gets every digest in this one pass: Ingest returns them. Below
-	// it, SHA-256 alone says whether an object is stored, as most of what ingest meets is.
-	full := depth == 0
-	src, d, err := a.open(r, full)
+	src, d, err := a.open(r)
 	if err != nil {
 		return Digests{}, nil, err
 	}
-	return a.ingestSource(ctx, src, d, full, hint, depth, s, anc)
+	return a.ingestSource(ctx, src, d, hint, depth, s, anc)
 }
 
-// ingestSource is ingest of src once it is named: d holds every digest if full. It owns
-// src, and returns it as ingest does.
-func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full bool, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
+// ingestSource is ingest of src once it is named d. It owns src, and returns it as ingest
+// does.
+func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
 	defer func() {
 		if kept == nil {
 			src.Discard()
@@ -197,7 +196,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 		return d, src, err
 	}
 	adopt := func() (Digests, *source, error) {
-		d, err := a.adopt(src, d, full)
+		err := a.adopt(src, d)
 		if err == nil {
 			err = a.recordHead(src, d)
 		}
@@ -211,7 +210,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 		return adopt()
 	}
 
-	obj := &fileObject{a: a, src: src, d: d, full: full, hint: hint}
+	obj := &fileObject{src: src, d: d, hint: hint}
 	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{d.ID, anc})
 	if err != nil {
 		return Digests{}, nil, err
@@ -236,8 +235,6 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 		s.opaque = append(s.opaque, opaqueObject{d.ID, hint})
 		s.mu.Unlock()
 	}
-	// A recipe took every digest if one verified; a leaf takes them as it is copied.
-	d, full = obj.d, obj.full
 	if !ok || a.keepBlobs {
 		return adopt()
 	}
@@ -252,7 +249,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 // decomposes it, the rest are recorded too.
 // anc are obj and the objects above it.
 func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session, anc *ancestors) (bool, error) {
-	d, hint := named(obj), obj.Hint()
+	d, hint := obj.Digests(), obj.Hint()
 	tried, err := a.store.Tried(d.ID, hint.Kind)
 	if err != nil {
 		return false, err
@@ -321,13 +318,10 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	if inputs == nil {
 		inputs = []InputSpec{}
 	}
-	full, err := fullDigests(obj)
-	if err != nil {
-		return nil, err
-	}
+	d := obj.Digests()
 	rec := &Recipe{
 		Schema: SchemaVersion,
-		Target: TargetOf(full),
+		Target: TargetOf(d),
 		Op:     p.Op.String(),
 		Params: params,
 		Inputs: inputs,
@@ -342,11 +336,11 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 			}
 		}
 	}
-	got, err := a.buildRecipe(ctx, rec, io.Discard, false)
+	got, err := a.BuildRecipe(ctx, rec, io.Discard)
 	if err != nil {
 		return nil, err
 	}
-	if got.ID != full.ID || got.Size != full.Size {
+	if got != d {
 		return nil, fmt.Errorf("built %s (%d bytes), not the original", got.ID, got.Size)
 	}
 	return rec, nil
@@ -360,7 +354,7 @@ type source struct {
 	io.ReaderAt
 	size int64
 	tmp  TempFile // nil when in place
-	head Hash     // SHA-256 of its first headSize bytes, for the store's head index
+	head Hash     // identity hash of its first headSize bytes, for the store's head index
 }
 
 func (s *source) Discard() {
@@ -369,17 +363,16 @@ func (s *source) Discard() {
 	}
 }
 
-// open makes r a source and names it: its digests hold SHA-256 and size only unless full,
-// since most of what ingest meets is already stored and SHA-256 alone says so.
-func (a *Archive) open(r io.Reader, full bool) (*source, Digests, error) {
+// open makes r a source and names it.
+func (a *Archive) open(r io.Reader) (*source, Digests, error) {
 	if sec, ok := inPlace(r); ok {
-		dg, hd := digester(full), newHeadDigester()
+		dg, hd := NewDigester(a.id), a.newHeadDigester()
 		if _, err := io.Copy(io.MultiWriter(dg, hd), sec); err != nil {
 			return nil, Digests{}, err
 		}
 		return &source{ReaderAt: sec, size: sec.Size(), head: hd.Sum()}, dg.Sum(), nil
 	}
-	f, d, head, err := a.spool(r, full)
+	f, d, head, err := a.spool(r)
 	if err != nil {
 		return nil, Digests{}, err
 	}
@@ -407,56 +400,35 @@ func inPlace(r io.Reader) (*io.SectionReader, bool) {
 	return io.NewSectionReader(ra, start, end-start), true
 }
 
-func digester(full bool) digestWriter {
-	if full {
-		return NewDigester()
-	}
-	return newSHA256Digester()
-}
-
-// adopt stores src as the blob of d, returning every digest: those d lacks, unless full,
-// are taken now. Bytes read in place are copied, and checked: the caller's file may have
-// changed since it was hashed. The copy is the read that takes the missing digests, so a
-// leaf nothing decomposes is read twice in all (named, then copied); a spooled one is read
-// again from scratch space, not from its source.
-func (a *Archive) adopt(src *source, d Digests, full bool) (Digests, error) {
+// adopt stores src as the blob of d. Bytes read in place are copied, and checked: the
+// caller's file may have changed since it was hashed.
+func (a *Archive) adopt(src *source, d Digests) error {
 	if src.tmp != nil {
-		if !full {
-			var err error
-			if d, err = a.digests(src, d); err != nil {
-				return d, err
-			}
-		}
-		return d, a.store.AdoptBlob(src.tmp, d)
+		return a.store.AdoptBlob(src.tmp, d)
 	}
 	f, err := a.store.CreateTemp()
 	if err != nil {
-		return d, err
+		return err
 	}
-	dg := digester(!full)
+	dg := NewDigester(a.id)
 	_, err = io.Copy(io.MultiWriter(f, dg), io.NewSectionReader(src, 0, src.size))
-	got := dg.Sum()
-	if err == nil && (got.Size != d.Size || got.ID != d.ID) {
+	if err == nil && dg.Sum() != d {
 		err = fmt.Errorf("reassemble: %s changed during ingest", d.ID)
 	}
 	if err != nil {
 		f.Discard()
-		return d, err
+		return err
 	}
-	if !full {
-		d = got
-	}
-	return d, a.store.AdoptBlob(f, d)
+	return a.store.AdoptBlob(f, d)
 }
 
-// spool copies r to the store's scratch space, taking its SHA-256 (every digest if full) on
-// the way.
-func (a *Archive) spool(r io.Reader, full bool) (TempFile, Digests, Hash, error) {
+// spool copies r to the store's scratch space, naming it on the way.
+func (a *Archive) spool(r io.Reader) (TempFile, Digests, Hash, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
 		return nil, Digests{}, Hash{}, err
 	}
-	dg, hd := digester(full), newHeadDigester()
+	dg, hd := NewDigester(a.id), a.newHeadDigester()
 	if _, err := io.Copy(io.MultiWriter(f, dg, hd), r); err != nil {
 		f.Discard()
 		return nil, Digests{}, Hash{}, err
@@ -464,15 +436,15 @@ func (a *Archive) spool(r io.Reader, full bool) (TempFile, Digests, Hash, error)
 	return f, dg.Sum(), hd.Sum(), nil
 }
 
-// headDigester takes the SHA-256 of the first headSize bytes written to it: the head the
-// store indexes an object under, with its size, so that a pass can tell a member is new
+// headDigester takes the identity hash of the first headSize bytes written to it: the head
+// the store indexes an object under, with its size, so that a pass can tell a member is new
 // once it has read that much of it.
 type headDigester struct {
 	h hash.Hash
 	n int64
 }
 
-func newHeadDigester() *headDigester { return &headDigester{h: sha256.New()} }
+func (a *Archive) newHeadDigester() *headDigester { return &headDigester{h: a.id.New()} }
 
 func (w *headDigester) Write(p []byte) (int, error) {
 	if k := min(int64(len(p)), headSize-w.n); k > 0 {
@@ -492,72 +464,17 @@ func (a *Archive) recordHead(src *source, d Digests) error {
 	return a.store.AddHead(src.head, d.Size, d.ID)
 }
 
-// digests reads src again for every digest, and checks it still has the SHA-256 open took.
-func (a *Archive) digests(src *source, d Digests) (Digests, error) {
-	dg := NewDigester()
-	if _, err := io.Copy(dg, io.NewSectionReader(src, 0, src.size)); err != nil {
-		return Digests{}, err
-	}
-	full := dg.Sum()
-	if full.ID != d.ID || full.Size != d.Size {
-		return Digests{}, fmt.Errorf("reassemble: %s changed during ingest", d.ID)
-	}
-	return full, nil
-}
-
-// fileObject is an object being ingested. Its SHA-1 and MD5 are taken the first time a
-// recipe needs them (fullDigests): a leaf that nothing decomposes takes them as it is
-// copied into the store instead, saving a read of it.
+// fileObject is an object being ingested.
 type fileObject struct {
-	a    *Archive
 	src  *source
-	d    Digests // SHA-256 and size only, until full
-	full bool
+	d    Digests
 	hint Hint
-
-	once sync.Once
-	err  error
 }
 
 func (o *fileObject) ReadAt(p []byte, off int64) (int, error) { return o.src.ReadAt(p, off) }
 func (o *fileObject) Size() int64                             { return o.d.Size }
 func (o *fileObject) Hint() Hint                              { return o.hint }
-
-// Digests is every digest, taken if need be; see fullDigests for the error.
-func (o *fileObject) Digests() Digests {
-	o.complete()
-	return o.d
-}
-
-func (o *fileObject) complete() error {
-	o.once.Do(func() {
-		if !o.full {
-			var d Digests
-			if d, o.err = o.a.digests(o.src, o.d); o.err == nil {
-				o.d, o.full = d, true
-			}
-		}
-	})
-	return o.err
-}
-
-// fullDigests is obj's every digest, for a recipe's target.
-func fullDigests(obj Object) (Digests, error) {
-	if o, ok := obj.(*fileObject); ok {
-		err := o.complete()
-		return o.d, err
-	}
-	return obj.Digests(), nil
-}
-
-// named is obj's SHA-256 and size, which is all that finding it needs: taking the rest of a
-// fileObject's digests is a read of it.
-func named(obj Object) Digests {
-	if o, ok := obj.(*fileObject); ok {
-		return o.d
-	}
-	return obj.Digests()
-}
+func (o *fileObject) Digests() Digests                        { return o.d }
 
 type emitter struct {
 	a     *Archive
@@ -647,7 +564,7 @@ func (e *emitter) release() {
 }
 
 func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
-	src, d, err := e.a.open(r, false)
+	src, d, err := e.a.open(r)
 	if err != nil {
 		return InputSpec{}, err
 	}
@@ -655,7 +572,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if ok, err := e.a.Exists(d.ID); err != nil || ok {
 		return RefTo(d.ID, d.Size), err
 	}
-	if d, err = e.a.adopt(src, d, false); err != nil {
+	if err = e.a.adopt(src, d); err != nil {
 		return InputSpec{}, err
 	}
 	if err := e.a.recordHead(src, d); err != nil {
@@ -685,6 +602,8 @@ func (e *emitter) Recall(ns string) ([]string, error) {
 	return e.a.store.Note(ns)
 }
 
+// Known is a lookup and nothing more: see Emitter.Known for what a match by a declared value
+// may be relied on for.
 func (e *emitter) Known(d Digest) ([]InputSpec, error) {
 	hs, err := e.a.store.Lookup(d)
 	if err != nil {

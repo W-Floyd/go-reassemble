@@ -80,6 +80,12 @@ type Emitter interface {
 	Data(b []byte) (InputSpec, error)
 	// Known returns stored objects with this digest, so an analyzer whose container lists
 	// member digests can reference them without extracting.
+	//
+	// What a container declares is never trusted: a zip's CRC and sizes may be zero, differ
+	// between its headers, or be false. A declared value is only a lookup key, never
+	// recorded as an alias (aliases are computed from bytes). A match by a short checksum
+	// (IsShort) is a candidate, which may be one of several: it must be confirmed by the
+	// identity hash of the bytes actually read before anything relies on it.
 	Known(d Digest) ([]InputSpec, error)
 	// Remember records values under an analyzer-chosen namespace, to Recall later: a found
 	// zip password, say, worth trying on other members. Recorded in the store, not in any

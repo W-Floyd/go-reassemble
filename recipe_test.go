@@ -38,8 +38,7 @@ func TestCanonical(t *testing.T) {
 func TestRecipeID(t *testing.T) {
 	r, err := DecodeRecipe([]byte(`{
 		"reassemble": 1,
-		"target": {"id": "` + strings.Repeat("ab", 32) + `", "size": 12,
-		           "sha1": "` + strings.Repeat("cd", 20) + `", "md5": "` + strings.Repeat("ef", 16) + `"},
+		"target": {"id": "` + strings.Repeat("ab", 32) + `", "size": 12},
 		"op": "splice@1",
 		"params": {"segments": [[0, 0, 5], [-1, 0, 7]]},
 		"inputs": [{"data": "aGVsbG8="}],
@@ -52,7 +51,7 @@ func TestRecipeID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantEnc = `{"inputs":[{"data":"aGVsbG8="}],"meta":{"analyzer":"x@1","entries":[{"input":0,"path":"p"}]},"op":"splice@1","params":{"segments":[[0,0,5],[-1,0,7]]},"reassemble":1,"target":{"id":"abababababababababababababababababababababababababababababababab","md5":"efefefefefefefefefefefefefefefef","sha1":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","size":12}}`
+	const wantEnc = `{"inputs":[{"data":"aGVsbG8="}],"meta":{"analyzer":"x@1","entries":[{"input":0,"path":"p"}]},"op":"splice@1","params":{"segments":[[0,0,5],[-1,0,7]]},"reassemble":1,"target":{"id":"abababababababababababababababababababababababababababababababab","size":12}}`
 	if string(enc) != wantEnc {
 		t.Errorf("encoding changed:\n got %s\nwant %s", enc, wantEnc)
 	}
@@ -65,10 +64,10 @@ func TestRecipeID(t *testing.T) {
 	}
 }
 
-const recipeIDPin = "468b4242b0cec87976ee9cad5d48412c6448a5cbef3e9ff8fa15754e8b6712bb"
+const recipeIDPin = "29c57dfc2763fcc19bd9d0e6a41a2d070c563e7f95601c6f4cb267066edeb361"
 
 func TestDecodeRejects(t *testing.T) {
-	target := `"target":{"id":"` + strings.Repeat("ab", 32) + `","size":1,"sha1":"` + strings.Repeat("cd", 20) + `","md5":"` + strings.Repeat("ef", 16) + `"}`
+	target := `"target":{"id":"` + strings.Repeat("ab", 32) + `","size":1}`
 	tests := []struct{ name, doc, wantErr string }{
 		{"future schema", `{"reassemble":2,` + target + `,"op":"a@1","params":{},"inputs":[]}`, "schema 2"},
 		{"unknown field", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[],"x":1}`, "unknown field"},
@@ -88,15 +87,31 @@ func TestDecodeRejects(t *testing.T) {
 }
 
 func TestParseDigest(t *testing.T) {
+	a, b, c := strings.Repeat("a", 32), strings.Repeat("b", 40), strings.Repeat("c", 64)
 	tests := []struct {
 		in   string
 		want Digest
 		ok   bool
 	}{
-		{"md5:" + strings.Repeat("a", 32), Digest{KindMD5, strings.Repeat("a", 32)}, true},
-		{strings.Repeat("b", 40), Digest{KindSHA1, strings.Repeat("b", 40)}, true},
-		{strings.Repeat("c", 64), Digest{KindSHA256, strings.Repeat("c", 64)}, true},
-		{"sha1:" + strings.Repeat("a", 32), Digest{}, false},
+		{"md5:" + a, Digest{KindMD5, a, NoSize}, true},
+		{b, Digest{KindSHA1, b, NoSize}, true},
+		{c, Digest{KindID, c, NoSize}, true},
+		{"sha256:" + c, Digest{KindSHA256, c, NoSize}, true},
+		{"blake3:" + c, Digest{KindBLAKE3, c, NoSize}, true},
+		{"id:" + c + "@12", Digest{KindID, c, 12}, true},
+		{strings.Repeat("d", 128), Digest{KindSHA512, strings.Repeat("d", 128), NoSize}, true},
+		{"crc32:cbf43926@9", Digest{KindCRC32, "cbf43926", 9}, true},
+		{"crc32:cbf43926", Digest{KindCRC32, "cbf43926", NoSize}, true},
+		{"xxh64:ef46db3751d8e999@0", Digest{KindXXH64, "ef46db3751d8e999", 0}, true},
+		{"s3-8m:" + a + "-3", Digest{KindS3x8M, a, NoSize}, true},
+		{"s3-8m:" + a + "-0", Digest{}, false},
+		{"md5:" + a + "-3", Digest{}, false},
+		{"crc32:cbf43926@-1", Digest{}, false},
+		{"crc32:cbf43926@09", Digest{}, false},
+		{"cbf43926", Digest{}, false}, // short checksums name their kind
+		{"crc32:CBF43926", Digest{}, false},
+		{"sha1:" + a, Digest{}, false},
+		{"tiger:" + a, Digest{}, false},
 		{strings.Repeat("g", 32), Digest{}, false},
 		{"release-1", Digest{}, false},
 	}
@@ -104,6 +119,11 @@ func TestParseDigest(t *testing.T) {
 		got, err := ParseDigest(tt.in)
 		if (err == nil) != tt.ok || got != tt.want {
 			t.Errorf("%s: got %v, %v", tt.in, got, err)
+		}
+		if err == nil && !strings.Contains(tt.in, "-") {
+			if again, err := ParseDigest(got.String()); err != nil || again != got {
+				t.Errorf("%s: %s parses as %v, %v", tt.in, got, again, err)
+			}
 		}
 	}
 }

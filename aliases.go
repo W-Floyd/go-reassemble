@@ -1,0 +1,207 @@
+package reassemble
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"time"
+)
+
+// AliasReport says what an alias run did.
+type AliasReport struct {
+	Objects int   // objects read, each lacking some kind
+	Bytes   int64 // their bytes
+	Added   int   // alias rows recorded
+	Failed  int   // objects that could not be read; the error names the first
+	Elapsed time.Duration
+}
+
+// aliasBatch is how many objects' aliases are committed at once.
+const aliasBatch = 256
+
+// Aliases computes, for every object stored, each alias kind of the store's setting
+// (AliasKinds) that it lacks. Objects are read WithConcurrency at once, each once, with all
+// its missing kinds taken from that read: a blob from the store, anything else by building
+// it, streamed. An object's identity hash is taken from the same read, and its aliases are
+// recorded only if it matches: what was read is the object.
+func (a *Archive) Aliases(ctx context.Context) (AliasReport, error) {
+	sizes := map[Hash]int64{}
+	if err := a.store.Blobs(func(h Hash, size int64) error { sizes[h] = size; return nil }); err != nil {
+		return AliasReport{}, err
+	}
+	if err := a.store.AllRecipes(func(r *Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil }); err != nil {
+		return AliasReport{}, err
+	}
+	return a.aliases(ctx, sizes, nil)
+}
+
+// AliasesFrom is Aliases for roots and every object their recipes build from: what an
+// ingest of roots stored. known holds bytes believed to be some of those objects, such as
+// the files just ingested, read instead of building them if they still match.
+func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]io.ReaderAt) (AliasReport, error) {
+	sizes := map[Hash]int64{}
+	stack := slices.Clone(roots)
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, ok := sizes[h]; ok {
+			continue
+		}
+		size, err := a.Size(h)
+		if err != nil {
+			return AliasReport{}, err
+		}
+		sizes[h] = size
+		rs, err := a.store.Recipes(h)
+		if err != nil {
+			return AliasReport{}, err
+		}
+		for _, r := range rs {
+			for _, in := range r.Inputs {
+				if in.Ref != nil {
+					stack = append(stack, in.Ref.ID)
+				}
+			}
+		}
+	}
+	return a.aliases(ctx, sizes, known)
+}
+
+type aliasResult struct {
+	h    Hash
+	size int64
+	as   []Alias
+	read bool
+	err  error
+}
+
+func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[Hash]io.ReaderAt) (AliasReport, error) {
+	start := time.Now()
+	var rep AliasReport
+	kinds, err := a.store.AliasKinds()
+	if err != nil {
+		return rep, err
+	}
+	if kinds = aliasKindsFor(a.id, kinds); len(kinds) == 0 {
+		return rep, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	work := make(chan Hash)
+	results := make(chan aliasResult, a.jobs)
+	var wg sync.WaitGroup
+	for range a.jobs {
+		wg.Go(func() {
+			for h := range work {
+				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h])
+			}
+		})
+	}
+	go func() {
+		defer close(work)
+		for h := range sizes {
+			select {
+			case work <- h:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var firstErr error
+	var pending []aliasResult
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		err := a.batch(func() error {
+			for _, r := range pending {
+				if err := a.store.AddAliases(r.h, r.size, r.as); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		pending = pending[:0]
+		return err
+	}
+	for r := range results {
+		switch {
+		case r.err != nil:
+			rep.Failed++
+			a.logf("%s: aliases: %v", r.h, r.err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("reassemble: aliases of %s: %w", r.h, r.err)
+			}
+		case r.read:
+			rep.Objects++
+			rep.Bytes += r.size
+			rep.Added += len(r.as)
+			pending = append(pending, r)
+			if len(pending) == aliasBatch {
+				if err := flush(); err != nil && firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+			}
+		}
+	}
+	if err := flush(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := ctx.Err(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	rep.Elapsed = time.Since(start)
+	if rep.Failed > 1 {
+		firstErr = fmt.Errorf("%d objects failed, the first: %w", rep.Failed, firstErr)
+	}
+	return rep, firstErr
+}
+
+// aliasOne computes the kinds h lacks, reading it from known if that still holds h.
+func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt) aliasResult {
+	r := aliasResult{h: h, size: size}
+	have, err := a.store.Aliases(h)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	missing := slices.DeleteFunc(slices.Clone(kinds), func(k DigestKind) bool {
+		return slices.ContainsFunc(have, func(x Alias) bool { return x.Kind == k })
+	})
+	if len(missing) == 0 {
+		return r
+	}
+	want := Digests{h, size}
+	if known != nil {
+		ah := newAliasHasher(a.id, missing, size)
+		_, err := io.CopyBuffer(writerOnly{ah}, io.NewSectionReader(known, 0, size), make([]byte, min(size, passBuffer)+1))
+		if d, as := ah.Sum(); err == nil && d == want {
+			r.as, r.read = as, true
+			return r
+		}
+	}
+	n, err := a.planner().plan(h)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	ah := newAliasHasher(a.id, missing, size)
+	_, err = a.exec(ctx, n, ah, digestNone)
+	d, as := ah.Sum()
+	if err == nil {
+		err = built(n, d)
+	}
+	if err == nil && d != want {
+		err = fmt.Errorf("built %d bytes, want %d", d.Size, size)
+	}
+	r.as, r.read, r.err = as, err == nil, err
+	return r
+}

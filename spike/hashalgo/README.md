@@ -1,5 +1,22 @@
 # Spike: an identity hash chosen per store
 
+**Status: implemented** as decided below: `init -hash blake3|sha256` (BLAKE3 by default,
+`github.com/zeebo/blake3`), recipes and the store name objects by `id`, ingest takes the
+identity hash alone, and the alias step (`reassemble aliases`, the end of `ingest` unless
+`-no-aliases`) takes every other kind into one `aliases` table. Measured locally (Apple M4
+Max, 16 cores, `GODEBUG=cpu.sha2=off` to mimic the trial server, a page-cached 512 MiB tar
+of 64 noise members, `scratch/hashpass`):
+
+| | before (SHA-256, SHA-1, MD5 on the pass) | BLAKE3 store | SHA-256 store |
+|---|---|---|---|
+| new tar | 0.33 GB/s | 1.08 GB/s | 0.36 GB/s |
+| the same tar again | 0.40 GB/s | 2.03 GB/s | 0.43 GB/s |
+| alias step, all 15 kinds, 66 objects (1 GiB) | (on the pass) | 0.55 GB/s | 0.55 GB/s |
+
+With SHA instructions on: before 0.41 to 0.54 and 0.83 GB/s, BLAKE3 1.08 and 2.03 GB/s. The
+alias step's wall time on one object is its slowest hash's (here the 512 MiB tar, built from
+its members, at SHA-256's 0.47 GB/s without SHA instructions; MD5's 0.8 GB/s with them).
+
 **Question.** Ingest and verify on the trial server are bound by SHA-256: one stream of it
 runs at 240 MB/s there (no SHA instructions), and every byte read is hashed in order. Could a
 store name its objects by a faster hash, BLAKE3, and keep SHA-256 as an alias the way it
@@ -118,7 +135,16 @@ and leaves the read pass if deferred. Verify's hashing drops to a few percent.
   and a 32-bit match is a candidate, confirmed by the identity hash of what was read before
   anything relies on it.
 
-## Open questions
+## Settled since
 
-- When the alias step runs by default: at the end of each ingest, or only on demand.
-- `lukechampine` against `zeebo` inside the real pass, where many objects are hashed at once.
+- The alias step runs at the end of each CLI ingest, on what it reached, reading the file
+  just ingested instead of building it; `ingest -no-aliases` skips it, and `aliases` runs
+  it over the whole store.
+- `zeebo` over `lukechampine`, in the real pass (`scratch/hashpass`, an ingest of 16 inner
+  tars of 16 members each, children ingested concurrently): with all 16 cores, lukechampine
+  was faster (1.3 against 1.0 GB/s new, 8 against 2 GB/s again, page-cached); held to 4
+  cores, it lost (0.45 to 0.54 against 0.73 GB/s new, and erratic re-ingest), spreading
+  each stream across cores the others were using. One core a stream already reaches the
+  trial server's disk (1.9 GB/s against 1.6 to 1.9), which runs under a background load.
+- Recipe IDs stay SHA-256 in every store: they name recipes, not bytes, and hash a few
+  hundred bytes each.

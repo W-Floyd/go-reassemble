@@ -1,6 +1,6 @@
 // Package fsstore is a reassemble.Store in a directory:
 //
-//	store.db              SQLite: every blob's size, small blobs' bytes, recipes, MD5/SHA-1/path index, refs (see db.go)
+//	store.db              SQLite: settings, every blob's size, small blobs' bytes, recipes, alias and path index, refs (see db.go)
 //	blobs/9f/9f2c…[.zst]  bytes of blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)
 //	tmp/                  files on their way in
 //
@@ -44,16 +44,46 @@ var ctx = context.Background()
 type Store struct {
 	dir string
 	db  *db
+	id  reassemble.HashAlgo
 }
 
-// Init creates a store in dir, or opens the one there.
-func Init(dir string) (*Store, error) { return open(dir, true) }
+// Settings choose how a new store works.
+type Settings struct {
+	// Hash names its objects, for good; "" is reassemble.DefaultHash.
+	Hash reassemble.HashAlgo
+	// Aliases are the alias kinds the alias step computes; nil is every kind. They can be
+	// changed later (SetAliasKinds).
+	Aliases []reassemble.DigestKind
+}
+
+// Init creates a store in dir with the default settings, or opens the one there.
+func Init(dir string) (*Store, error) { return InitWith(dir, Settings{}) }
+
+// InitWith creates a store in dir with settings set, or opens the one there, which must have
+// been created with the same hash.
+func InitWith(dir string, set Settings) (*Store, error) {
+	if set.Hash == "" {
+		set.Hash = reassemble.DefaultHash
+	}
+	if _, err := reassemble.ParseHashAlgo(string(set.Hash)); err != nil {
+		return nil, err
+	}
+	if set.Aliases == nil {
+		set.Aliases = reassemble.AllAliasKinds()
+	}
+	s, err := open(dir, &set)
+	if err == nil && s.id != set.Hash {
+		s.Close()
+		return nil, fmt.Errorf("fsstore: %s names objects by %s, not %s", dir, s.id, set.Hash)
+	}
+	return s, err
+}
 
 // Open opens an existing store.
-func Open(dir string) (*Store, error) { return open(dir, false) }
+func Open(dir string) (*Store, error) { return open(dir, nil) }
 
-func open(dir string, create bool) (*Store, error) {
-	if !create {
+func open(dir string, create *Settings) (*Store, error) {
+	if create == nil {
 		if _, err := os.Stat(filepath.Join(dir, "store.db")); err != nil {
 			return nil, fmt.Errorf("fsstore: %s is not a store: %w", dir, err)
 		}
@@ -67,8 +97,19 @@ func open(dir string, create bool) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{dir, db}, nil
+	s := &Store{dir: dir, db: db}
+	v, err := s.setting("hash")
+	if err == nil {
+		s.id, err = reassemble.ParseHashAlgo(v)
+	}
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
+	}
+	return s, nil
 }
+
+func (s *Store) Identity() reassemble.HashAlgo { return s.id }
 
 // Close folds the write-ahead log back into store.db; the store must not be used afterwards.
 func (s *Store) Close() error {
@@ -298,9 +339,6 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if _, err := s.BlobSize(d.ID); err == nil {
 		return nil
 	}
-	if err := s.index(d); err != nil {
-		return err
-	}
 	s.db.cancelRemove(d.ID)
 	if t.f == nil {
 		return s.adoptSmall(t.buf, d)
@@ -485,15 +523,12 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	if err != nil {
 		return id, err
 	}
-	if err := s.index(r.Target.Digests()); err != nil {
-		return id, err
-	}
 	// The first one stored keeps its meta.
 	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
-// object: none is indexed by SHA-256 alone.
+// object: most are not indexed by the identity hash alone.
 func (s *Store) Forget(hs []reassemble.Hash) error {
 	if len(hs) == 0 {
 		return nil
@@ -507,7 +542,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
-	for _, t := range []string{"md5", "sha1", "paths", "signatures", "bands", "heads", "analyzed"} {
+	for _, t := range []string{"aliases", "paths", "signatures", "bands", "heads", "analyzed"} {
 		if err := s.exec(`DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM gone)`); err != nil {
 			return err
 		}
@@ -520,25 +555,31 @@ func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 }
 
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
-	if d.Kind == reassemble.KindSHA256 {
+	if d.IsIdentity(s.id) {
 		h, err := reassemble.ParseHash(d.Hex)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := s.BlobSize(h); err == nil {
+		if size, err := s.BlobSize(h); err == nil {
+			if d.Size >= 0 && size != d.Size {
+				return nil, nil
+			}
 			return []reassemble.Hash{h}, nil
 		}
-		return s.hashes(`SELECT target FROM recipes WHERE target = ? LIMIT 1`, h[:])
+		rs, err := s.Recipes(h)
+		if err != nil || len(rs) == 0 || d.Size >= 0 && rs[0].Target.Size != d.Size {
+			return nil, err
+		}
+		return []reassemble.Hash{h}, nil
 	}
 	key, err := hex.DecodeString(d.Hex)
 	if err != nil {
 		return nil, err
 	}
-	table := "md5"
-	if d.Kind == reassemble.KindSHA1 {
-		table = "sha1"
+	if d.Size >= 0 {
+		return s.hashes(`SELECT id FROM aliases WHERE kind = ? AND digest = ? AND size = ?`, string(d.Kind), key, d.Size)
 	}
-	return s.hashes(`SELECT id FROM `+table+` WHERE digest = ?`, key)
+	return s.hashes(`SELECT id FROM aliases WHERE kind = ? AND digest = ?`, string(d.Kind), key)
 }
 
 var refName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$`)

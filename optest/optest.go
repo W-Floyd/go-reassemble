@@ -4,15 +4,15 @@
 // Fixtures live under one directory, a case per directory:
 //
 //	DIR/<op name>/<version>/<case>/recipe.json
-//	DIR/<op name>/<version>/<case>/inputs/<sha256 hex>
+//	DIR/<op name>/<version>/<case>/inputs/<hash hex>
 //
-// The recipe's target records the SHA-256, SHA-1, MD5 and size the op must build from those
-// inputs, forever. A lock file pins every fixture file's SHA-256, so fixtures can be added
-// but never changed or removed.
+// Fixtures name objects by reassemble.DefaultHash. The recipe's target records the hash and
+// size the op must build from those inputs, forever. A lock file pins every fixture file's
+// SHA-256, so fixtures can be added but never changed or removed.
 //
 // Inputs a Source can regenerate (deterministic synthetic data) are not written to inputs/:
 // only bytes that record past behaviour, such as an encoder's output, need committing. The
-// recipe still pins every input by SHA-256, so a generator that drifts fails the test.
+// recipe still pins every input by its hash, so a generator that drifts fails the test.
 package optest
 
 import (
@@ -36,14 +36,16 @@ import (
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
-// Source regenerates input bytes by SHA-256; ok is false for bytes it cannot make.
+// Source regenerates input bytes by identity hash; ok is false for bytes it cannot make.
 type Source func(h reassemble.Hash) (b []byte, ok bool)
 
-// Generated is a Source for exactly these byte strings.
+// Generated is a Source for exactly these byte strings, by either identity hash.
 func Generated(bs ...[]byte) Source {
 	m := map[reassemble.Hash][]byte{}
 	for _, b := range bs {
-		m[sha256.Sum256(b)] = b
+		for _, a := range []reassemble.HashAlgo{reassemble.HashBLAKE3, reassemble.HashSHA256} {
+			m[a.Sum(b)] = b
+		}
 	}
 	return func(h reassemble.Hash) ([]byte, bool) {
 		b, ok := m[h]
@@ -105,7 +107,7 @@ func Build(reg *reassemble.Registry, caseDir string, src Source) (*Result, error
 			return nil, err
 		}
 		if d := st.PutBlob(data); d.ID.String() != e.Name() {
-			return nil, fmt.Errorf("input %s has SHA-256 %s", e.Name(), d.ID)
+			return nil, fmt.Errorf("input %s has hash %s", e.Name(), d.ID)
 		}
 	}
 	for _, in := range r.Inputs {
@@ -162,7 +164,7 @@ func WriteFixture(reg *reassemble.Registry, dir, name string, r *reassemble.Reci
 		return err
 	}
 	for _, in := range inputs {
-		h := sha256.Sum256(in)
+		h := reassemble.DefaultHash.Sum(in)
 		if src != nil {
 			if _, ok := src(h); ok {
 				continue

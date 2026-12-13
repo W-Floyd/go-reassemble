@@ -78,7 +78,7 @@ func (p pkgAna) Analyze(_ context.Context, obj reassemble.Object, emit reassembl
 }
 
 func sha256of(b []byte) reassemble.Hash {
-	dg := reassemble.NewDigester()
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
 	dg.Write(b)
 	return dg.Sum().ID
 }

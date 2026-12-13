@@ -2,16 +2,19 @@ package reassemble
 
 import "io"
 
-// Store keeps blobs, recipes, refs and the digest index. Writes are idempotent: putting
+// Store keeps blobs, recipes, refs and the alias index. Writes are idempotent: putting
 // content that is already there changes nothing.
 type Store interface {
+	// Identity is the hash the store names objects by, fixed when it was created.
+	Identity() HashAlgo
+
 	// BlobSize returns ErrNotFound if h is not stored as bytes.
 	BlobSize(h Hash) (int64, error)
 	OpenBlob(h Hash) (Blob, error)
 	// CreateTemp returns scratch space for bytes on their way in, or built on the way to
 	// something else. Its contents can become a blob without being copied.
 	CreateTemp() (TempFile, error)
-	// AdoptBlob makes f, whose digests are d, a blob. f is gone afterwards, whether or not
+	// AdoptBlob makes f, whose identity hash and size are d, a blob. f is gone afterwards, whether or not
 	// the store already had it.
 	AdoptBlob(f TempFile, d Digests) error
 	// DeleteBlob removes h's bytes. The caller has checked h can still be built.
@@ -21,7 +24,7 @@ type Store interface {
 
 	// Recipes returns every recipe for h, ordered by ID; none is not an error.
 	Recipes(h Hash) ([]*Recipe, error)
-	// PutRecipe stores r under its ID and indexes its target's digests.
+	// PutRecipe stores r under its ID.
 	PutRecipe(r *Recipe) (id Hash, err error)
 	// DeleteRecipe removes the recipe with id (from Recipe.ID) that builds target. The caller
 	// has checked target can still be built. Deleting one that is not there changes nothing.
@@ -29,11 +32,23 @@ type Store interface {
 	// AllRecipes calls fn for every recipe, in no particular order.
 	AllRecipes(fn func(r *Recipe) error) error
 
-	// Lookup returns every object with digest d, stored as a blob or a recipe.
+	// Lookup returns every object with digest d: by its identity hash (d.IsIdentity), if it
+	// is stored as a blob or a recipe; otherwise every object with an alias row of d's kind
+	// and digest, and of d's size unless that is NoSize.
 	Lookup(d Digest) ([]Hash, error)
 	// Forget removes what the store records about objects beyond their bytes and recipes (the
-	// digest index, paths, signatures, analyses), once the caller has deleted those.
+	// alias index, paths, signatures, analyses), once the caller has deleted those.
 	Forget(hs []Hash) error
+
+	// AliasKinds is the store's setting: the alias kinds the alias step computes.
+	AliasKinds() ([]DigestKind, error)
+	// SetAliasKinds changes the setting. Rows of a kind dropped stay until their object is
+	// forgotten; a kind added is computed by the next alias run.
+	SetAliasKinds(kinds []DigestKind) error
+	// AddAliases records aliases computed from the bytes of h, of size bytes.
+	AddAliases(h Hash, size int64, as []Alias) error
+	// Aliases returns those recorded for h, in no particular order.
+	Aliases(h Hash) ([]Alias, error)
 
 	// AddPath records that h was found at a container path whose normalized form is key,
 	// for finding delta bases. Adding the same pair twice is harmless.
@@ -53,7 +68,7 @@ type Store interface {
 	// first, ties by hash.
 	Similar(bands []uint64, limit int) ([]Hash, error)
 
-	// AddHead records that h, of size bytes, begins with bytes whose SHA-256 is head: its
+	// AddHead records that h, of size bytes, begins with bytes whose identity hash is head: its
 	// first 64 KiB, or all of it if shorter. Adding the same row twice is harmless.
 	AddHead(head Hash, size int64, h Hash) error
 	// Heads returns the objects recorded under head and size by AddHead. Ingest takes no

@@ -32,7 +32,7 @@ func TestVerifyNamesBroken(t *testing.T) {
 			}
 			leaf := st.PutBlob([]byte("hello world"))
 			recipe := func(content string, inputs ...reassemble.InputSpec) *reassemble.Recipe {
-				dg := reassemble.NewDigester()
+				dg := reassemble.NewDigester(reassemble.DefaultHash)
 				dg.Write([]byte(content))
 				r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()),
 					Op: catOp{}.ID().String(), Params: json.RawMessage("{}"), Inputs: inputs}

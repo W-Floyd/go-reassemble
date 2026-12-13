@@ -193,7 +193,7 @@ func screen(target *minhash.Sig, bases []*node, sigs map[Hash]*minhash.Sig) (bes
 // computes. p plans the bases and the check: pack's plans as if obj's blob were gone.
 func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
-	d := named(obj) // every digest only once a delta is worth storing: most objects have none
+	d := obj.Digests()
 	r.conclusive = true
 	if differ == nil || d.Size == 0 || d.Size > maxDeltaInput || len(candidates) == 0 {
 		return r, nil
@@ -341,13 +341,6 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		a.logf("%s %s: no delta: %d bytes against %s, alone %d", d.ID, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
 		return r, nil
 	}
-	if o, ok := obj.(*blobObject); ok && o.d.SHA1 == (SHA1{}) {
-		dg := NewDigester()
-		dg.Write(target)
-		d = dg.Sum()
-	} else if d, err = fullDigests(obj); err != nil {
-		return searchResult{}, err
-	}
 	params, err := json.Marshal(best.params)
 	if err != nil {
 		return searchResult{}, err
@@ -355,7 +348,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 	if params, err = Canonical(params); err != nil {
 		return searchResult{}, err
 	}
-	deltaRef := RefTo(sha256.Sum256(best.delta), int64(len(best.delta)))
+	deltaRef := RefTo(a.id.Sum(best.delta), int64(len(best.delta)))
 	rec := &Recipe{
 		Schema: SchemaVersion,
 		Target: TargetOf(d),

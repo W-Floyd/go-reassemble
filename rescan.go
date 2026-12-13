@@ -3,7 +3,6 @@ package reassemble
 import (
 	"cmp"
 	"context"
-	"io"
 	"slices"
 )
 
@@ -200,11 +199,8 @@ func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, s *session)
 		return false, err
 	}
 	defer bl.Close()
-	dg := NewDigester()
-	if _, err := io.Copy(dg, io.NewSectionReader(bl, 0, bl.Size())); err != nil {
-		return false, err
-	}
-	obj := &blobObject{bl, dg.Sum(), hint}
+	// A recipe for it is checked against h, so bytes changed at rest are not named h.
+	obj := &blobObject{bl, Digests{h, bl.Size()}, hint}
 	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 }
 

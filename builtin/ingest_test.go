@@ -7,6 +7,8 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -387,16 +389,17 @@ func TestIngestRebuild(t *testing.T) {
 	} else {
 		t.Log("no mke2fs: ext4 rows skipped")
 	}
-	stores := map[string]func(t *testing.T) reassemble.Store{
-		"mem": func(t *testing.T) reassemble.Store { return memstore.New() },
-		"fs": func(t *testing.T) reassemble.Store {
-			s, err := fsstore.Init(t.TempDir())
+	stores := map[string]func(t *testing.T) reassemble.Store{}
+	for _, h := range []reassemble.HashAlgo{reassemble.HashBLAKE3, reassemble.HashSHA256} {
+		stores["mem/"+string(h)] = func(t *testing.T) reassemble.Store { return memstore.NewWith(h) }
+		stores["fs/"+string(h)] = func(t *testing.T) reassemble.Store {
+			s, err := fsstore.InitWith(t.TempDir(), fsstore.Settings{Hash: h})
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { s.Close() })
 			return s
-		},
+		}
 	}
 	for sname, newStore := range stores {
 		for _, tt := range tests {
@@ -455,9 +458,6 @@ func TestIngestRebuild(t *testing.T) {
 				if n := built.n.Load(); n != int64(tt.buildScratch) {
 					t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
 				}
-				if _, err := a.Verify(ctx, d.ID, true); err != nil {
-					t.Fatal(err)
-				}
 				// Ingested any other way, the store is the same: children one at a time, not
 				// streamed, or streamed and built as well as proven.
 				for _, other := range []struct {
@@ -469,7 +469,7 @@ func TestIngestRebuild(t *testing.T) {
 					{"in place", inPlace(t), reassemble.WithLog(t.Logf)},
 					{"rebuilt", reg, reassemble.WithRebuildAll(true)},
 				} {
-					o := memstore.New()
+					o := memstore.NewWith(st.Identity())
 					ingest(o, other.reg, other.opt)
 					if got, want := storeShape(t, st), storeShape(t, o); !slices.Equal(got, want) {
 						t.Errorf("stored %v, %s %v", got, other.name, want)
@@ -497,9 +497,7 @@ func TestIngestRebuild(t *testing.T) {
 
 				stored := 0
 				for _, f := range files {
-					dg := reassemble.NewDigester()
-					dg.Write(f.data)
-					if _, err := st.BlobSize(dg.Sum().ID); err == nil && len(f.data) > 0 {
+					if _, err := st.BlobSize(st.Identity().Sum(f.data)); err == nil && len(f.data) > 0 {
 						stored++
 					}
 				}
@@ -507,26 +505,54 @@ func TestIngestRebuild(t *testing.T) {
 					t.Errorf("%d of the files are stored, want %d", stored, tt.members)
 				}
 
-				// Every object stored, the original and each member, is found by MD5 and SHA-1.
-				all := []reassemble.Digests{d}
+				// Once the alias step has run, every object stored, the original and each member,
+				// is found by its aliases, which verify against its bytes.
+				if _, err := a.Aliases(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.Verify(ctx, d.ID, true); err != nil {
+					t.Fatal(err)
+				}
+				all := [][]byte{tt.data}
 				for _, f := range files {
-					dg := reassemble.NewDigester()
-					dg.Write(f.data)
-					if ok, _ := a.Exists(dg.Sum().ID); ok {
-						all = append(all, dg.Sum())
+					if ok, _ := a.Exists(st.Identity().Sum(f.data)); ok {
+						all = append(all, f.data)
 					}
 				}
-				for _, od := range all {
-					for _, dg := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: od.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: od.SHA1.String()}} {
+				for _, b := range all {
+					h := st.Identity().Sum(b)
+					for _, dg := range digestsOf(b) {
 						hs, err := a.Lookup(dg)
-						if err != nil || !slices.Contains(hs, od.ID) {
+						if err != nil || !slices.Contains(hs, h) {
 							t.Errorf("lookup %s: %v, %v", dg, hs, err)
 						}
+					}
+					if rows, _ := st.Aliases(h); len(rows) != len(reassemble.AllAliasKinds())-btoi(st.Identity() == reassemble.HashSHA256) {
+						t.Errorf("%s has %d aliases", h, len(rows))
 					}
 				}
 			})
 		}
 	}
+}
+
+// digestsOf is b's digests of a few kinds, taken here with the standard library: every
+// object is found by them once the alias step has run.
+func digestsOf(b []byte) []reassemble.Digest {
+	m, s1, s2 := md5.Sum(b), sha1.Sum(b), sha256.Sum256(b)
+	return []reassemble.Digest{
+		{Kind: reassemble.KindMD5, Hex: hex.EncodeToString(m[:]), Size: reassemble.NoSize},
+		{Kind: reassemble.KindSHA1, Hex: hex.EncodeToString(s1[:]), Size: reassemble.NoSize},
+		{Kind: reassemble.KindSHA256, Hex: hex.EncodeToString(s2[:]), Size: reassemble.NoSize},
+		{Kind: reassemble.KindCRC32, Hex: fmt.Sprintf("%08x", crc32.ChecksumIEEE(b)), Size: int64(len(b))},
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // scratchCounter counts the bytes written to its store's scratch space.
@@ -585,7 +611,7 @@ func checkHeads(t *testing.T, a *reassemble.Archive, st reassemble.Store) {
 		if err := a.Build(context.Background(), h, &b); err != nil {
 			t.Fatal(err)
 		}
-		hs, err := st.Heads(sha256.Sum256(b.Bytes()[:min(b.Len(), 64<<10)]), int64(b.Len()))
+		hs, err := st.Heads(st.Identity().Sum(b.Bytes()[:min(b.Len(), 64<<10)]), int64(b.Len()))
 		if err != nil || !slices.Contains(hs, h) {
 			t.Errorf("%s (%d bytes) is not found by its head: %v, %v", h, b.Len(), hs, err)
 		}
@@ -652,7 +678,7 @@ func TestIngestDedup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dg := reassemble.NewDigester()
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
 		dg.Write(tb)
 		if d != dg.Sum() {
 			t.Errorf("ingest returned %+v, want %+v", d, dg.Sum())
@@ -660,7 +686,7 @@ func TestIngestDedup(t *testing.T) {
 	}
 	var stored int64
 	for _, f := range append(v1, v2[1]) {
-		dg := reassemble.NewDigester()
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
 		dg.Write(f.data)
 		if n, err := st.BlobSize(dg.Sum().ID); err == nil {
 			stored += n

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/md5"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
@@ -41,6 +42,7 @@ var (
 	genFixtures = flag.Bool("gen-fixtures", false, "write op fixtures that do not exist yet")
 	updateLock  = flag.Bool("update-lock", false, "add new fixture files to ops.lock")
 	genStore    = flag.String("gen-store", "", "write a historical store with this name under testdata/stores")
+	genHash     = flag.String("gen-store-hash", string(reassemble.DefaultHash), "the identity hash of the store -gen-store writes")
 )
 
 const (
@@ -116,7 +118,7 @@ func countFrames(t *testing.T, c []byte) int {
 }
 
 func ref(b []byte) reassemble.InputSpec {
-	dg := reassemble.NewDigester()
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
 	dg.Write(b)
 	return reassemble.RefTo(dg.Sum().ID, int64(len(b)))
 }
@@ -474,18 +476,22 @@ func TestHistoricalStores(t *testing.T) {
 			if len(refs) != len(want) {
 				t.Errorf("%d refs, want %d", len(refs), len(want))
 			}
-			for name, hex := range want {
+			for name, wantHex := range want {
 				h, err := st.Ref(name)
-				if err != nil || h.String() != hex {
-					t.Errorf("ref %s = %s, %v; want %s", name, h, err, hex)
+				if err != nil || h.String() != wantHex {
+					t.Errorf("ref %s = %s, %v; want %s", name, h, err, wantHex)
 					continue
 				}
-				d, err := a.Verify(context.Background(), h, true)
-				if err != nil {
+				if _, err := a.Verify(context.Background(), h, true); err != nil {
 					t.Errorf("ref %s: %v", name, err)
 					continue
 				}
-				if hs, err := a.Lookup(reassemble.Digest{Kind: reassemble.KindMD5, Hex: d.MD5.String()}); err != nil || !slices.Contains(hs, h) {
+				var b bytes.Buffer
+				if err := a.Build(context.Background(), h, &b); err != nil {
+					t.Fatal(err)
+				}
+				sum := md5.Sum(b.Bytes())
+				if hs, err := a.Lookup(reassemble.Digest{Kind: reassemble.KindMD5, Hex: hex.EncodeToString(sum[:]), Size: reassemble.NoSize}); err != nil || !slices.Contains(hs, h) {
 					t.Errorf("ref %s: not found by its MD5 (%v)", name, err)
 				}
 			}
@@ -501,7 +507,7 @@ func writeStore(t *testing.T, dir string) {
 	if _, err := os.Stat(dir); err == nil {
 		t.Fatalf("%s exists; historical stores are never rewritten", dir)
 	}
-	st, err := fsstore.Init(filepath.Join(dir, "store"))
+	st, err := fsstore.InitWith(filepath.Join(dir, "store"), fsstore.Settings{Hash: reassemble.HashAlgo(*genHash)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,6 +522,9 @@ func writeStore(t *testing.T, dir string) {
 			t.Fatal(err)
 		}
 		want[name] = d.ID.String()
+	}
+	if _, err := a.Aliases(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	os.RemoveAll(st.TempDir())
 	if err := st.Close(); err != nil {

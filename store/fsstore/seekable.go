@@ -76,7 +76,7 @@ func compress(dst io.Writer, src io.ReaderAt, size int64) (int64, error) {
 	hdr = binary.LittleEndian.AppendUint32(hdr, skippableMagic)
 	hdr = binary.LittleEndian.AppendUint32(hdr, uint32(len(table)+footerLen))
 	table = binary.LittleEndian.AppendUint32(table, frames)
-	table = append(table, 0) // descriptor: no checksums; SHA-256 checks whole blobs
+	table = append(table, 0) // descriptor: no checksums; the identity hash checks whole blobs
 	table = binary.LittleEndian.AppendUint32(table, seekableMagic)
 	if _, err := dst.Write(append(hdr, table...)); err != nil {
 		return 0, err

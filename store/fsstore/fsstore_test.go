@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -57,7 +58,7 @@ func TestBlobs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dg := reassemble.NewDigester()
+			dg := reassemble.NewDigester(reassemble.DefaultHash)
 			// In pieces, so a blob over LargeBlob moves from memory to a file partway.
 			for p := tt.data; len(p) > 0; p = p[min(len(p), 1000):] {
 				if _, err := io.MultiWriter(tf, dg).Write(p[:min(len(p), 1000)]); err != nil {
@@ -185,7 +186,7 @@ func TestBatch(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				dg := reassemble.NewDigester()
+				dg := reassemble.NewDigester(reassemble.DefaultHash)
 				dg.Write(data)
 				d := dg.Sum()
 				adopt := func() {
@@ -242,5 +243,39 @@ func TestBatch(t *testing.T) {
 				s.Close()
 			})
 		}
+	}
+}
+
+// TestSettings checks a store keeps the hash it was created with and its alias kinds.
+func TestSettings(t *testing.T) {
+	dir := t.TempDir()
+	kinds := []reassemble.DigestKind{reassemble.KindCRC32, reassemble.KindMD5}
+	s, err := InitWith(dir, Settings{Hash: reassemble.HashSHA256, Aliases: kinds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err := Init(dir); err == nil {
+		s.Close()
+		t.Fatal("opened a SHA-256 store as a BLAKE3 one")
+	}
+	if s, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.AliasKinds()
+	if s.Identity() != reassemble.HashSHA256 || err != nil || !slices.Equal(got, kinds) {
+		t.Errorf("identity %s, kinds %v, %v", s.Identity(), got, err)
+	}
+	if err := s.SetAliasKinds([]reassemble.DigestKind{"tiger"}); err == nil {
+		t.Error("set an unknown alias kind")
+	}
+	fresh, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if got, _ := fresh.AliasKinds(); fresh.Identity() != reassemble.DefaultHash || !slices.Equal(got, reassemble.AllAliasKinds()) {
+		t.Errorf("default store: %s, %v", fresh.Identity(), got)
 	}
 }

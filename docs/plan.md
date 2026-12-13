@@ -3,7 +3,7 @@
 ## Goal
 
 Ingest arbitrary files, decompose each down to the content it holds (decrypt,
-decompress, unpack, recursively), store every distinct piece once by SHA-256, and rebuild
+decompress, unpack, recursively), store every distinct piece once by its hash, and rebuild
 any ingested object byte-exact on demand, cheaply. When a new format is learned, objects
 already stored whole are decomposed after the fact.
 
@@ -13,13 +13,14 @@ Archive update archives are the first use and set the priorities below, not the 
 
 ## Core model
 
-Two kinds of entry share one address space, the SHA-256 of the bytes:
+Two kinds of entry share one address space, the store's identity hash of the bytes (BLAKE3
+by default, or SHA-256, chosen at `init` and never changed):
 
 - **Blob**: the bytes themselves.
 - **Recipe**: how to build those bytes from other objects with one *op*.
 
-Every object's MD5 and SHA-1 are recorded too, as lookup keys only (see
-[Other digests](#other-digests)).
+Every object's other digests (SHA-256 in a BLAKE3 store, SHA-1, MD5, CRC-32, ...) are
+recorded too, as lookup keys only (see [Other digests](#other-digests)).
 
 An object is any hash that has a blob, at least one recipe, or both. Objects that exist
 only as recipes (a deflate stream inside a zip, the zero-filled base of an ext4 image) are
@@ -91,11 +92,11 @@ A recipe is one JSON document. Schema version 1:
 ```json
 {
   "reassemble": 1,
-  "target": { "sha256": "9f2c…", "size": 41873408, "sha1": "c3d0…", "md5": "7e1a…" },
+  "target": { "id": "9f2c…", "size": 41873408 },
   "op": "splice@1",
   "params": { },
   "inputs": [
-    { "sha256": "41aa…", "size": 1024 },
+    { "id": "41aa…", "size": 1024 },
     { "data": "UEsDBBQAAAAIAA==" }
   ],
   "meta": { }
@@ -105,13 +106,12 @@ A recipe is one JSON document. Schema version 1:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `reassemble` | yes | Envelope schema version. Readers must support every version ever written. |
-| `target.sha256` | yes | Lowercase hex SHA-256 of the bytes this recipe builds. |
+| `target.id` | yes | Lowercase hex identity hash (the store's) of the bytes this recipe builds. |
 | `target.size` | yes | Byte length of the output. Used to preallocate, to estimate cost, and to fail early. |
-| `target.sha1`, `target.md5` | yes | Lowercase hex digests of the same bytes, for lookup. Checked by `verify`. |
 | `op` | yes | `name@N`. Must be registered to build. |
 | `params` | yes (may be `{}`) | Op-specific. Its schema belongs to `op@N` and is frozen with it. |
 | `inputs` | yes (may be `[]`) | Positional; their meaning is defined by `op@N`. Each is a reference or inline data. |
-| `inputs[].sha256`, `inputs[].size` | | A reference to another object. `size` lets the resolver check and plan without opening it. |
+| `inputs[].id`, `inputs[].size` | | A reference to another object. `size` lets the resolver check and plan without opening it. |
 | `inputs[].data` | | Inline bytes, standard base64, at most 4 KiB decoded. Anything larger must be an object. |
 | `meta` | no | Not used to build. Provenance and browsing aids (below). |
 
@@ -133,7 +133,8 @@ build.
 **Canonical form and recipe ID.** Recipes are encoded as RFC 8785 (JCS) canonical JSON:
 sorted keys, no insignificant whitespace, integers only. A recipe's ID is the SHA-256 of
 the canonical encoding of the document *without* `meta`, so the same recipe found by two
-analyzers or two tool versions is stored once. Stored recipes are zstd-compressed at rest.
+analyzers or two tool versions is stored once. It is SHA-256 in every store: it names a
+recipe, not bytes. Stored recipes are zstd-compressed at rest.
 
 **Large params.** Params that grow with the content (block-map runs, tar headers) go into
 an input object when they exceed a few KiB, rather than into `params`, so they are
@@ -269,7 +270,8 @@ STORE/
   store.db               SQLite, format in user_version:
                            blobs      blobs under 64 KiB, zstd when that saves 5%
                            recipes    (target, recipe id) -> zstd recipe JSON
-                           md5, sha1  digest -> SHA-256s
+                           settings   identity hash, alias kinds
+                           aliases    (kind, digest, size) -> objects
                            paths      path key -> objects, oldest first
                            refs       named roots, e.g. releases/v1.2.3
                            analyzed   which analyzer@N has tried which object, with result
@@ -289,30 +291,43 @@ state tables are a cache: dropping them only means analyzers retry. From the fir
 release, the format number is a frozen contract like an op version: readers support every
 format ever written. Until then the layout changes in place.
 
-Hash agility is not built in beyond the `sha256` key names, which leave room for another
-algorithm later.
+Recipes and the store name objects by `id`: which hash that is, the store records.
 
 ### Other digests
 
-SHA-256 is the only address, but the digests people already hold for a file are often
-MD5 or SHA-1: vendor release manifests, `md5sums` in deb packages, RPM headers, download
-pages, security advisories. So every object also has those two, and the store can be
-asked "which object has MD5 x?" without the user ever computing a SHA-256.
+The identity hash is the only address, but the digests people already hold for a file are
+others: MD5 or SHA-1 in vendor release manifests, `md5sums` in deb packages, RPM headers,
+download pages, advisories; git blob ids; S3 ETags; Dropbox content hashes; and the
+checksums formats record beside compressed data (CRC-32 in zip, gzip, 7z and PNG, Adler-32
+in zlib, XXH64 in zstd frames, XXH32 in LZ4 frames, CRC-64 in xz, CRC-32/BZIP2 in bzip2), by
+which compressed data can be found without decompressing it. These are aliases, in one
+table: (kind, digest, size) -> object.
 
-- They are computed in the same pass as SHA-256: at ingest for blobs, and while the
-  verifying build runs for virtual objects. Ingest is not the hot path, so the extra
-  hashing is acceptable.
-- They are in the recipe's `target`, so the index can be rebuilt from the recipes alone
-  (`reassemble reindex`), with no virtual object built. Blob-only objects are rehashed.
-- They are never identity. Both have practical collisions, so an index entry holds a list,
-  and a lookup that matches more than one object returns all of them rather than guessing.
-  Recipe inputs and refs name objects by SHA-256 only.
-- `get` checks only SHA-256 as it builds; `verify` checks all three.
+- Ingest takes the identity hash alone, so its one read runs at that hash's rate. The
+  alias step (`Archive.Aliases`, `AliasesFrom`; `reassemble aliases`, and the end of
+  `ingest` unless `-no-aliases`) takes every kind an object lacks, many objects at once
+  (`-j`), each read once with every hash fed from that read, each hash on its own
+  goroutine for a large object. A blob is read from the store; anything else is built,
+  streamed. The identity hash is taken from the same read, and aliases are recorded only
+  if it matches. Until the step has run, lookups by an object's aliases miss.
+- Which kinds are taken is a store setting, all by default: a kind dropped is not taken, a
+  kind added is filled in by the next run.
+- They are never identity. Short checksums (32 and 64 bits) collide by chance, and MD5
+  and SHA-1 by design: a lookup returns every match rather than guessing, takes a size
+  (`crc32:HEX@SIZE`) to narrow them, and the CLI refuses to pick one. Recipe inputs and refs
+  name objects by the identity hash only.
+- They are computed from bytes, never copied from a header. A value a container declares
+  (a zip's CRC and sizes may be zero, differ between its headers, or be false) is only a
+  lookup key: a wrong one misses, it cannot make anything match the wrong object, and a
+  match by a short checksum is a candidate, confirmed by the identity hash of the bytes
+  actually read before anything relies on it.
+- `get` and `verify` check the identity hash as they build; `verify -aliases` checks the
+  alias rows too.
 
 The same index lets analyzers skip work. A container that records its members' digests
 (deb `md5sums`, RPM headers, Android OTA manifests) can look each one up through the
-`Emitter`. A member already stored is referenced by its SHA-256 without being extracted
-or hashed again, and the verifying build still proves the reference right.
+`Emitter`. A member already stored is referenced by its identity hash without being
+extracted, and the verifying build still proves the reference right.
 
 ## Resolution
 
@@ -349,7 +364,7 @@ input before writing (preflate rebuilds a whole stream) has high time to first b
 even when its throughput is good, and a caller streaming a download cares about that.
 
 **The cache.** A built copy of any object, whether a requested package or an
-intermediate, can be kept under `cache/`, addressed by SHA-256 like a blob. To the resolver
+intermediate, can be kept under `cache/`, addressed by its hash like a blob. To the resolver
 it is one more option for that hash, costing a disk read. It is never the only copy of
 anything: everything in `cache/` can be rebuilt, so evicting it is always safe.
 
@@ -534,8 +549,9 @@ consumer that wrote them may register it again.
 
 Ingest of a byte stream:
 
-1. Hash with SHA-256, in place where the reader allows and otherwise while spooling to a
-   temp file. If the store already has the hash, stop; otherwise take SHA-1 and MD5 too.
+1. Take the identity hash, in place where the reader allows and otherwise while spooling
+   to a temp file. If the store already has the hash, stop. Aliases are the alias step's,
+   after (see [Other digests](#other-digests)).
 2. Run the registered analyzers whose `Sniff` accepts the first bytes and size (with any
    filename hint from the parent's `entries`), in priority order.
 3. The first analyzer to return a proposal also emits its children (as section readers of
@@ -717,8 +733,9 @@ type Emitter interface {
 	// Child ingests r as a new object and returns the input that refers to it.
 	Child(r io.Reader, size int64, hint Hint) (InputRef, error)
 	Data(b []byte) InputRef // inline; Child is used past 4 KiB
-	// Known returns stored objects with this digest (md5, sha1 or sha256), so an analyzer
-	// whose container lists member digests can reference them without extracting.
+	// Known returns stored objects with this digest (an alias, or the identity hash), so an
+	// analyzer whose container lists member digests can reference them without
+	// extracting. A declared digest is only a lookup key; a short one's match a candidate.
 	Known(d Digest) ([]InputRef, error)
 }
 
@@ -732,7 +749,8 @@ func Open(store Store, reg *Registry, opts ...Option) (*Archive, error)
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Hash, error)
 func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, error) // verifies as it reads
 func (a *Archive) Rescan(ctx context.Context, opts RescanOptions) (RescanReport, error)
-func (a *Archive) Lookup(ctx context.Context, d Digest) ([]Hash, error) // by md5, sha1 or sha256
+func (a *Archive) Lookup(ctx context.Context, d Digest) ([]Hash, error) // by any alias kind or the identity hash
+func (a *Archive) Aliases(ctx context.Context) (AliasReport, error)     // take the alias kinds objects lack
 func (a *Archive) Verify(ctx context.Context, h Hash) error
 func (a *Archive) Unbuildable(ctx context.Context) ([]Missing, error) // recipes needing unregistered ops
 func (a *Archive) Pack(ctx context.Context, opts PackOptions) (PackReport, error)
@@ -756,13 +774,18 @@ determinism depend on whatever binary is on the path.
 
 ## CLI
 
-All commands take `--store DIR` (or `REASSEMBLE_STORE`). A HASH argument may be
-`sha256:`, `sha1:` or `md5:` prefixed, or bare hex, recognized by length. One that matches
-several objects is an error listing them.
+All commands take `--store DIR` (or `REASSEMBLE_STORE`). A HASH argument is `KIND:HEX` for
+any alias kind, `id:`, `blake3:` or `sha256:` for the identity hash of a store of that
+hash, or bare hex recognized by length (64: the identity hash; 40: SHA-1; 32: MD5; 128:
+SHA-512); `@SIZE` after it matches only objects of that size. One that matches several
+objects is an error listing them.
 
 ```
-reassemble init                           create a store
-reassemble ingest [--ref NAME] FILE...    store and decompose; prints each hash
+reassemble init [-hash H] [-aliases K]    create a store naming objects by H (blake3)
+reassemble ingest [--ref NAME] FILE...    store and decompose; prints each hash; then the
+                                          alias step on what it stored (-no-aliases skips)
+reassemble aliases [-kinds K]             take the alias kinds objects lack
+reassemble lookup DIGEST...               every object with a digest
 reassemble get HASH|REF [-o OUT]          rebuild, verified; stdout by default
 reassemble ls HASH|REF                    the recipe tree: op, size, entry paths, shared-with counts
 reassemble recipe HASH                    print the recipes for a hash, canonical JSON
@@ -890,7 +913,7 @@ Its history shows what the analyzers here will hit:
   at random from checkpoints (a bit offset and a 32 KiB window every 4 MiB), using under
   1 GiB. Copy them (they need only the standard library) for random reads of `inflate@1`
   output, such as an ext4 image's files read through `blockmap@1`, and keep the checkpoints
-  in `cache/`, keyed by the stream's SHA-256. `preflate@1` and the deflate analyzer stream
+  in `cache/`, keyed by the stream's hash. `preflate@1` and the deflate analyzer stream
   in frames of `ChunkPlain` (64 MiB) of plain text, through preflate-rs's chunked API.
 - **An opaque result is not a final one.** go-unbrick recorded images its old ext4 reader
   could not open as complete leaves, and nothing retried them until a version bump.

@@ -3,6 +3,8 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -41,7 +43,7 @@ func (copyOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, inpu
 
 func copyRecipe(t *testing.T, op string, body []byte, params string) *reassemble.Recipe {
 	t.Helper()
-	dg := reassemble.NewDigester()
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
 	dg.Write(body)
 	return &reassemble.Recipe{
 		Schema: reassemble.SchemaVersion,
@@ -54,7 +56,7 @@ func copyRecipe(t *testing.T, op string, body []byte, params string) *reassemble
 
 func TestPruneRecipes(t *testing.T) {
 	body := []byte("the object these recipes all build, byte for byte")
-	dg := reassemble.NewDigester()
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
 	dg.Write(body)
 	target := dg.Sum().ID
 
@@ -164,13 +166,11 @@ func sameSet(a, b []string) bool {
 	return true
 }
 
-func catRecipe(t *testing.T, body []byte, inputs ...reassemble.InputSpec) *reassemble.Recipe {
+func catRecipe(t *testing.T, st reassemble.Store, body []byte, inputs ...reassemble.InputSpec) *reassemble.Recipe {
 	t.Helper()
-	dg := reassemble.NewDigester()
-	dg.Write(body)
 	return &reassemble.Recipe{
 		Schema: reassemble.SchemaVersion,
-		Target: reassemble.TargetOf(dg.Sum()),
+		Target: reassemble.TargetOf(st.Identity().Digests(body)),
 		Op:     "cat@1",
 		Params: json.RawMessage("{}"),
 		Inputs: inputs,
@@ -184,7 +184,7 @@ func putBlob(t *testing.T, st reassemble.Store, b []byte) reassemble.Digests {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dg := reassemble.NewDigester()
+	dg := reassemble.NewDigester(st.Identity())
 	if _, err := io.MultiWriter(f, dg).Write(b); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func putBlob(t *testing.T, st reassemble.Store, b []byte) reassemble.Digests {
 }
 
 // TestGC sweeps a store holding one referenced object and some unreferenced ones: what no
-// ref reaches goes, with its recipes, digest index, paths, heads and analyses, and the referenced
+// ref reaches goes, with its recipes, aliases, paths, heads and analyses, and the referenced
 // object still builds.
 func TestGC(t *testing.T) {
 	type store struct {
@@ -214,16 +214,18 @@ func TestGC(t *testing.T) {
 		b := putBlob(t, st, []byte("bbbbbbbbbbbb"))
 		c := putBlob(t, st, []byte("cccc"))
 		h := putBlob(t, st, []byte("H"))
-		kept := catRecipe(t, []byte("Haaaaaaaa"), reassemble.InputSpec{Data: []byte("H")}, reassemble.RefTo(a.ID, a.Size))
+		kept := catRecipe(t, st, []byte("Haaaaaaaa"), reassemble.InputSpec{Data: []byte("H")}, reassemble.RefTo(a.ID, a.Size))
 		// Needs the "H" blob as well as A, and costs more: the first recipe dominates it.
-		wider := catRecipe(t, []byte("Haaaaaaaa"), reassemble.RefTo(h.ID, h.Size), reassemble.RefTo(a.ID, a.Size))
-		loose := catRecipe(t, []byte("Ucccc"), reassemble.InputSpec{Data: []byte("U")}, reassemble.RefTo(c.ID, c.Size))
+		wider := catRecipe(t, st, []byte("Haaaaaaaa"), reassemble.RefTo(h.ID, h.Size), reassemble.RefTo(a.ID, a.Size))
+		loose := catRecipe(t, st, []byte("Ucccc"), reassemble.InputSpec{Data: []byte("U")}, reassemble.RefTo(c.ID, c.Size))
 		for _, r := range []*reassemble.Recipe{kept, wider, loose} {
 			if _, err := st.PutRecipe(r); err != nil {
 				t.Fatal(err)
 			}
 		}
+		bMD5 := md5.Sum([]byte("bbbbbbbbbbbb"))
 		if err := errors.Join(st.SetRef("keep", kept.Target.ID),
+			st.AddAliases(b.ID, b.Size, []reassemble.Alias{{Kind: reassemble.KindMD5, Digest: bMD5[:]}}),
 			st.AddPath("b.bin", b.ID), st.AddPath("b.bin", a.ID),
 			st.AddHead(headB, b.Size, b.ID), st.AddHead(headB, b.Size, a.ID),
 			st.AddSignature(b.ID, []byte("b"), []uint64{1, 2}), st.AddSignature(a.ID, []byte("a"), []uint64{2}),
@@ -231,7 +233,7 @@ func TestGC(t *testing.T) {
 			t.Fatal(err)
 		}
 		return store{st, kept.Target.ID, a.ID, h.ID, loose.Target.ID, b.ID, c.ID,
-			reassemble.Digest{Kind: reassemble.KindMD5, Hex: b.MD5.String()}}
+			reassemble.Digest{Kind: reassemble.KindMD5, Hex: hex.EncodeToString(bMD5[:]), Size: reassemble.NoSize}}
 	}
 	stores := []struct {
 		name string

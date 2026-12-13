@@ -40,17 +40,16 @@ func ParseOpID(s string) (OpID, error) {
 	return OpID{s[:i], n}, nil
 }
 
-// Target is what a recipe builds: the bytes' digests and length.
+// Target is what a recipe builds: the bytes' identity hash and length. Aliases are not part
+// of it: the alias step computes them after the recipe is stored.
 type Target struct {
 	ID   Hash  `json:"id"`
 	Size int64 `json:"size"`
-	SHA1 SHA1  `json:"sha1"`
-	MD5  MD5   `json:"md5"`
 }
 
-func TargetOf(d Digests) Target { return Target{d.ID, d.Size, d.SHA1, d.MD5} }
+func TargetOf(d Digests) Target { return Target(d) }
 
-func (t Target) Digests() Digests { return Digests{t.ID, t.SHA1, t.MD5, t.Size} }
+func (t Target) Digests() Digests { return Digests(t) }
 
 // Ref names another object as a recipe input.
 type Ref struct {
@@ -191,7 +190,8 @@ func (r *Recipe) Encode() ([]byte, error) {
 }
 
 // ID is the SHA-256 of the canonical encoding without meta, so the same recipe found twice
-// is stored once.
+// is stored once. It names a recipe, not an object, so it is SHA-256 whatever the store's
+// identity hash: the same recipe has the same ID in every store.
 func (r *Recipe) ID() (Hash, error) {
 	c := *r
 	c.Meta = nil

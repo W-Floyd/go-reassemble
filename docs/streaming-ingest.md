@@ -6,6 +6,10 @@ members: its streamer fills in the entries it reported once it has read the dire
 ingest reads when Stream returns.
 Measured with `scratch/readamp`: a new tar, the same tar again, and a tar with one member
 changed are each read once; a change past a member's first 64 KiB costs one re-read of it.
+The pass takes the store's identity hash alone (BLAKE3 by default): aliases are taken after,
+by the alias step. The container's hash runs on a goroutine of its own beside each member's,
+so a stored tar re-ingests at about one core's rate of the hash (2 GB/s on an M4 with
+BLAKE3, against 0.4 to 0.8 GB/s when the pass took SHA-256, SHA-1 and MD5).
 
 ## Problem
 
@@ -47,9 +51,9 @@ At depth 0, ingest reads the head, and if the analyzer it would choose (the high
 one whose Sniff accepts) also implements `Streamer`, it reads the object once, start to end,
 and tees the bytes to:
 
-- the object's digester (all three digests, as now at depth 0);
+- the object's digester (its identity hash);
 - the streamer, which parses the format as it goes by and reports spans;
-- for each member span, a member digester (SHA-256), and the member's bytes to scratch space
+- for each member span, a member digester (identity hash), and the member's bytes to scratch space
   unless the member is predicted to be stored already (section 3).
 
 Everything else is the current random-access path, unchanged: other analyzers, objects
@@ -95,15 +99,15 @@ Whether a member is stored is known only after its last byte is hashed. Copying 
 to scratch space during the pass makes the source a single read, at the cost of writing (and
 then dropping) the members already stored: most of a new release.
 
-So the store keeps a head index: every object that enters it records (SHA-256 of its first
-64 KiB, or of all of it if shorter; size) → its SHA-256, whichever way it enters (ingest,
+So the store keeps a head index: every object that enters it records (identity hash of its
+first 64 KiB, or of all of it if shorter; size) → its identity hash, whichever way it enters (ingest,
 decomposition, a delta, adoption from scratch). Once a member's head has passed:
 
 - **no match:** certainly new. It is copied to scratch from its start (the head is buffered
   until then), and after the pass adopted, or analyzed further from the copy (a gzip, an ext4
   image) by the current path, concurrently as now.
-- **a match:** probably stored. It is hashed, not copied, and referenced by hash if its
-  SHA-256 is stored. If not (same head and size, another body), it is re-read once.
+- **a match:** probably stored. It is hashed, not copied, and referenced by hash if it is
+  stored. If not (same head and size, another body), it is re-read once.
 
 Unlike prediction by path, this needs no predecessor: a renamed or moved file, or one another
 model shares, is recognized too. A wrong guess costs one re-read, never a wrong result. A
@@ -118,7 +122,7 @@ when:
 - each member segment places input i's bytes `[0, Len)` at the span's `Off`, and input i is
   the member hashed from exactly that span;
 - the residue segments copy bytes recorded from the container's own spans, at their offsets;
-- the container's SHA-256 came from the same pass.
+- the container's identity hash came from the same pass.
 
 That is a check over the recipe and the recorded spans, with no I/O: a proof of what the
 rebuild shows, from the same bytes. "Every recipe is verified before it is stored" still holds;

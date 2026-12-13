@@ -33,8 +33,6 @@ const dsnPragmas = "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_prag
 const schema = `
 CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB); -- data NULL: a file
 CREATE TABLE IF NOT EXISTS recipes (target BLOB NOT NULL, id BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY (target, id));
-CREATE TABLE IF NOT EXISTS md5 (digest BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (digest, id)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (digest, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, id BLOB NOT NULL, UNIQUE (key, id));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
 CREATE TABLE IF NOT EXISTS signatures (id BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
@@ -43,6 +41,9 @@ CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, id 
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, id BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS analyzed (id BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (id, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS notes (ns TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (ns, val)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS aliases (kind TEXT NOT NULL, digest BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (kind, digest, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS aliases_id ON aliases (id);
 `
 
 // applicationID marks the file as a store ("rasm").
@@ -114,7 +115,7 @@ func (d *db) endBatch() ([]string, map[reassemble.Hash]bool) {
 	return sync, remove
 }
 
-func openDB(dir string, create bool) (*db, error) {
+func openDB(dir string, create *Settings) (*db, error) {
 	conn, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "store.db")+dsnPragmas)
 	if err != nil {
 		return nil, err
@@ -129,7 +130,9 @@ func openDB(dir string, create bool) (*db, error) {
 	return d, nil
 }
 
-func (d *db) init(create bool) error {
+// init checks the file is a store, creating one with settings create if it is empty and
+// create is not nil.
+func (d *db) init(create *Settings) error {
 	var app, version int
 	if err := d.QueryRow(`PRAGMA application_id`).Scan(&app); err != nil {
 		return err
@@ -138,9 +141,19 @@ func (d *db) init(create bool) error {
 		return err
 	}
 	switch {
-	case app == 0 && version == 0 && create:
-		_, err := d.Exec(schema + fmt.Sprintf(`PRAGMA application_id=%d; PRAGMA user_version=%d;`, applicationID, Format))
-		return err
+	case app == 0 && version == 0 && create != nil:
+		tx, err := d.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(schema + fmt.Sprintf(`PRAGMA application_id=%d; PRAGMA user_version=%d;`, applicationID, Format)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?)`, string(create.Hash), joinKinds(create.Aliases)); err != nil {
+			return err
+		}
+		return tx.Commit()
 	case app != applicationID:
 		return fmt.Errorf("not a store")
 	case version < 1 || version > Format:
@@ -272,14 +285,6 @@ func hashOf(b []byte) (reassemble.Hash, error) {
 	return h, nil
 }
 
-// index records d's MD5 and SHA-1, in the same batch as the object it indexes.
-func (s *Store) index(d reassemble.Digests) error {
-	if err := s.exec(`INSERT INTO md5 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.MD5[:], d.ID[:]); err != nil {
-		return err
-	}
-	return s.exec(`INSERT INTO sha1 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.SHA1[:], d.ID[:])
-}
-
 func (s *Store) AddPath(key string, h reassemble.Hash) error {
 	return s.exec(`INSERT INTO paths (key, id) VALUES (?, ?) ON CONFLICT DO NOTHING`, key, h[:])
 }
@@ -401,4 +406,60 @@ func (s *Store) AddNote(ns string, values []string) error {
 		}
 	}
 	return nil
+}
+
+func joinKinds(ks []reassemble.DigestKind) string {
+	ss := make([]string, len(ks))
+	for i, k := range ks {
+		ss[i] = string(k)
+	}
+	return strings.Join(ss, ",")
+}
+
+func (s *Store) setting(key string) (string, error) {
+	var v string
+	err := s.db.row(`SELECT value FROM settings WHERE key = ?`, []any{key}, &v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("fsstore: no %s setting", key)
+	}
+	return v, err
+}
+
+func (s *Store) AliasKinds() ([]reassemble.DigestKind, error) {
+	v, err := s.setting("aliases")
+	if err != nil {
+		return nil, err
+	}
+	return reassemble.ParseAliasKinds(v)
+}
+
+func (s *Store) SetAliasKinds(kinds []reassemble.DigestKind) error {
+	for _, k := range kinds {
+		if !reassemble.IsAliasKind(k) {
+			return fmt.Errorf("fsstore: %q is not an alias kind", k)
+		}
+	}
+	return s.exec(`INSERT OR REPLACE INTO settings VALUES ('aliases', ?)`, joinKinds(kinds))
+}
+
+func (s *Store) AddAliases(h reassemble.Hash, size int64, as []reassemble.Alias) error {
+	for _, a := range as {
+		if err := s.exec(`INSERT INTO aliases VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, string(a.Kind), a.Digest, size, h[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) Aliases(h reassemble.Hash) ([]reassemble.Alias, error) {
+	var out []reassemble.Alias
+	err := s.db.rows(`SELECT kind, digest FROM aliases WHERE id = ?`, []any{h[:]}, func(rows *sql.Rows) error {
+		var a reassemble.Alias
+		var kind string
+		err := rows.Scan(&kind, &a.Digest)
+		a.Kind = reassemble.DigestKind(kind)
+		out = append(out, a)
+		return err
+	})
+	return out, err
 }

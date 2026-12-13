@@ -5,11 +5,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"slices"
 	"sort"
@@ -49,7 +47,7 @@ func (a *Archive) ingestTop(ctx context.Context, sec *io.SectionReader, hint Hin
 		}
 		if ok {
 			if a.keepBlobs {
-				if d, err = a.adopt(src, d, true); err != nil {
+				if err = a.adopt(src, d); err != nil {
 					return d, nil, err
 				}
 			}
@@ -59,13 +57,13 @@ func (a *Archive) ingestTop(ctx context.Context, sec *io.SectionReader, hint Hin
 			return d, src, a.record(s, hint, d.ID)
 		}
 	} else {
-		dg, hd := NewDigester(), newHeadDigester()
+		dg, hd := NewDigester(a.id), a.newHeadDigester()
 		if _, err := io.CopyBuffer(io.MultiWriter(dg, hd), br, make([]byte, passBuffer)); err != nil {
 			return Digests{}, nil, err
 		}
 		d, src.head = dg.Sum(), hd.Sum()
 	}
-	return a.ingestSource(ctx, src, d, true, hint, 0, s, nil)
+	return a.ingestSource(ctx, src, d, hint, 0, s, nil)
 }
 
 // writerOnly hides a writer's ReadFrom, so that io.CopyBuffer uses the buffer it is given.
@@ -90,11 +88,11 @@ func (a *Archive) streamerFor(head []byte, size int64, hint Hint, s *session) (A
 }
 
 // stream reads src once through st, and stores the splice it assembles from the spans,
-// proven from them. It returns src's every digest, its head set, and whether it stored a
+// proven from them. It returns src's digests, its head set, and whether it stored a
 // recipe: if not, src is to be ingested as it would have been without streaming. Only
 // errors that would fail that too are returned.
 func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key string, src *source, br *bufio.Reader, hint Hint, s *session) (Digests, bool, error) {
-	p := &pass{a: a, br: br, dg: NewDigester(), hd: newHeadDigester(), size: src.size, routing: true, mh: sha256.New()}
+	p := &pass{a: a, br: br, dg: NewDigester(a.id), hd: a.newHeadDigester(), size: src.size, routing: true}
 	defer p.discard()
 	serr := st.Stream(ctx, p, src.size, p.span)
 	if serr == nil {
@@ -141,8 +139,8 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 }
 
 // pass is the reader a Streamer reads its object through. Every byte goes to the object's
-// digesters; once a span covers it, a member's goes to its SHA-256 and, if the store has
-// nothing with its head and size, to scratch space, and the container's own are kept.
+// digesters; once a span covers it, a member's goes to its identity hash and, if the store
+// has nothing with its head and size, to scratch space, and the container's own are kept.
 type pass struct {
 	a    *Archive
 	br   *bufio.Reader
@@ -160,8 +158,7 @@ type pass struct {
 	runs    []run // the container's own bytes, contiguous runs merged
 	members []*passMember
 	cur     *passMember
-	mh      hash.Hash // cur's SHA-256
-	mdg     *Digester // cur's every digest instead, if it is copied to scratch: it is new
+	mh      *Digester // cur's
 	scratch int       // members held in scratch space
 }
 
@@ -175,7 +172,6 @@ type passMember struct {
 	off, len int64
 	entry    *Entry // the streamer's, which it may fill in until Stream returns
 	h        Hash
-	d        Digests // every digest, if taken as it was copied
 	head     Hash
 	headBuf  []byte   // its first bytes, until its head is known
 	tmp      TempFile // its bytes, copied as they were read; nil if probably stored, or too many
@@ -263,7 +259,7 @@ func (p *pass) deliver(s Span, b []byte) error {
 	}
 	if p.cur == nil {
 		p.cur = &passMember{off: s.Off, len: s.Len, entry: s.Member, headBuf: make([]byte, 0, min(s.Len, headSize))}
-		p.mh.Reset()
+		p.mh = NewDigester(p.a.id)
 	}
 	m := p.cur
 	if m.headBuf != nil {
@@ -279,21 +275,18 @@ func (p *pass) deliver(s Span, b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
+	p.mh.Write(b)
 	if m.tmp == nil {
-		p.mh.Write(b)
 		return nil
 	}
-	p.mdg.Write(b)
 	_, err := m.tmp.Write(b)
 	return err
 }
 
 // decide, once m's head has been read, copies m to scratch space if nothing stored has its
-// head and size: it is certainly new, and every digest is taken, which a new object needs
-// and would otherwise read its copy again for. Otherwise m is probably stored, and only its
-// SHA-256 is taken.
+// head and size: it is certainly new. Otherwise m is probably stored, and only hashed.
 func (p *pass) decide(m *passMember) error {
-	m.head = sha256.Sum256(m.headBuf)
+	m.head = p.a.id.Sum(m.headBuf)
 	hs, err := p.a.store.Heads(m.head, m.len)
 	if err != nil {
 		return err
@@ -303,14 +296,11 @@ func (p *pass) decide(m *passMember) error {
 			return err
 		}
 		p.scratch++
-		p.mdg = NewDigester()
-		p.mdg.Write(m.headBuf)
 		if _, err := m.tmp.Write(m.headBuf); err != nil {
 			return err
 		}
-	} else {
-		p.mh.Write(m.headBuf)
 	}
+	p.mh.Write(m.headBuf)
 	m.headBuf = nil
 	return nil
 }
@@ -320,12 +310,7 @@ func (p *pass) finish() error {
 	m := p.cur
 	p.cur = nil
 	p.members = append(p.members, m)
-	if p.mdg != nil {
-		m.d, p.mdg = p.mdg.Sum(), nil
-		m.h = m.d.ID
-	} else {
-		p.mh.Sum(m.h[:0])
-	}
+	m.h = p.mh.Sum().ID
 	ok, err := p.a.Exists(m.h)
 	if err != nil {
 		return err
@@ -394,9 +379,9 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 		}
 		msrc := &source{ReaderAt: m.tmp, size: m.len, tmp: m.tmp, head: m.head}
 		m.tmp = nil
-		md := m.d // every digest, taken as m was copied
+		md := Digests{m.h, m.len}
 		waits = append(waits, em.async(func() (InputSpec, error) {
-			d, kept, err := a.ingestSource(actx, msrc, md, true, hint, em.depth, s, em.anc)
+			d, kept, err := a.ingestSource(actx, msrc, md, hint, em.depth, s, em.anc)
 			return em.settle(d, kept, err)
 		}))
 	}
@@ -452,11 +437,11 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 	for i, m := range p.members {
 		members[i] = spanHash{m.off, m.len, m.h}
 	}
-	if err := proveSplice(rec, d, p.runs, members, residue); err != nil {
+	if err := proveSplice(a.id, rec, d, p.runs, members, residue); err != nil {
 		return nil, err
 	}
 	if a.rebuildAll {
-		got, err := a.buildRecipe(ctx, rec, io.Discard, false)
+		got, err := a.BuildRecipe(ctx, rec, io.Discard)
 		if err != nil {
 			return nil, err
 		}
@@ -473,10 +458,10 @@ func (a *Archive) reread(src *source, m *passMember) (TempFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	dg := NewDigester()
+	dg := NewDigester(a.id)
 	_, err = io.CopyBuffer(io.MultiWriter(f, dg), io.NewSectionReader(src, m.off, m.len), make([]byte, min(m.len, passBuffer)+1))
 	if err == nil {
-		if m.d = dg.Sum(); m.d.ID != m.h {
+		if dg.Sum().ID != m.h {
 			err = fmt.Errorf("reassemble: %s changed during ingest", m.entry.Path)
 		}
 	}
@@ -531,7 +516,7 @@ func layoutSplice(runs []run, members []spanInput) (segs [][3]int64, residue []b
 	return l.Final(), residue, inputs, entries
 }
 
-// spanHash is a member span and the SHA-256 of the bytes the pass read there.
+// spanHash is a member span and the identity hash of the bytes the pass read there.
 type spanHash struct {
 	off, len int64
 	h        Hash
@@ -539,10 +524,10 @@ type spanHash struct {
 
 // proveSplice checks, with no I/O, that rec builds the container a pass read as d, whose
 // own bytes were runs and whose members were members: the spans tile the container, the
-// segments tile the target, each member segment is all of an input with the SHA-256 the
-// pass took of exactly that span, and every other segment is zeros or residue (an inline
+// segments tile the target, each member segment is all of an input with the identity hash
+// (of hash id) the pass took of exactly that span, and every other segment is zeros or residue (an inline
 // input, or residue's object) equal to the bytes the pass kept there.
-func proveSplice(rec *Recipe, d Digests, runs []run, members []spanHash, residue []byte) error {
+func proveSplice(id HashAlgo, rec *Recipe, d Digests, runs []run, members []spanHash, residue []byte) error {
 	if rec.Op != spliceID.String() {
 		return fmt.Errorf("op %s is not %s", rec.Op, spliceID)
 	}
@@ -594,7 +579,7 @@ func proveSplice(rec *Recipe, d Digests, runs []run, members []spanHash, residue
 		}
 		return out, true
 	}
-	resRef := Ref{sha256.Sum256(residue), int64(len(residue))}
+	resRef := Ref{id.Sum(residue), int64(len(residue))}
 
 	var o int64
 	for i, sg := range params.Segments {

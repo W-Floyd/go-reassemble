@@ -2,7 +2,6 @@ package reassemble
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -28,17 +27,17 @@ func TestProveSplice(t *testing.T) {
 			{64, make([]byte, 64)},
 		}
 		ins := []spanInput{
-			{45, 8, RefTo(sha256.Sum256(a), 8), Entry{Path: "a"}},
-			{56, 8, RefTo(sha256.Sum256(b), 8), Entry{Path: "b"}},
+			{45, 8, RefTo(DefaultHash.Sum(a), 8), Entry{Path: "a"}},
+			{56, 8, RefTo(DefaultHash.Sum(b), 8), Entry{Path: "b"}},
 		}
 		whole := slices.Concat(runs[0].b, a, runs[1].b, b, runs[2].b)
-		dg := NewDigester()
+		dg := NewDigester(DefaultHash)
 		dg.Write(whole)
 		d := dg.Sum()
 		segs, residue, inputs, entries := layoutSplice(runs, ins)
 		inputs = append([]InputSpec{{Data: residue}}, inputs...)
 		rec := &Recipe{Schema: SchemaVersion, Target: TargetOf(d), Op: spliceID.String(), Inputs: inputs, Meta: &Meta{Entries: entries}}
-		return &proof{rec, segs, d, runs, []spanHash{{45, 8, sha256.Sum256(a)}, {56, 8, sha256.Sum256(b)}}, residue}
+		return &proof{rec, segs, d, runs, []spanHash{{45, 8, DefaultHash.Sum(a)}, {56, 8, DefaultHash.Sum(b)}}, residue}
 	}
 	tests := []struct {
 		name    string
@@ -46,7 +45,7 @@ func TestProveSplice(t *testing.T) {
 		ok      bool
 	}{
 		{"as assembled", func(*proof) {}, true},
-		{"residue stored as an object", func(p *proof) { p.rec.Inputs[0] = RefTo(sha256.Sum256(p.residue), int64(len(p.residue))) }, true},
+		{"residue stored as an object", func(p *proof) { p.rec.Inputs[0] = RefTo(DefaultHash.Sum(p.residue), int64(len(p.residue))) }, true},
 		{"a gap in the segments", func(p *proof) { p.segs = p.segs[:len(p.segs)-1] }, false},
 		{"a gap in the spans", func(p *proof) { p.runs = slices.Delete(p.runs, 1, 2) }, false},
 		{"overlapping segments", func(p *proof) { p.segs[0][2]++ }, false},
@@ -75,7 +74,7 @@ func TestProveSplice(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.rec.Params = params
-			err = proveSplice(p.rec, p.d, p.runs, p.members, p.residue)
+			err = proveSplice(DefaultHash, p.rec, p.d, p.runs, p.members, p.residue)
 			if (err == nil) != tt.ok {
 				t.Errorf("proof: %v, want ok %v", err, tt.ok)
 			}

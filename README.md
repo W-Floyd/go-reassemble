@@ -13,7 +13,7 @@ is asked for.
 An archive of related files (archive releases, package versions, disk images) holds the
 same content many times over, but rarely in the same bytes: each release wraps it anew,
 compressed, packed, inside a filesystem image. Decomposing each container down to what it
-holds, storing every distinct piece once by SHA-256, and keeping a small verified recipe for
+holds, storing every distinct piece once by its hash (BLAKE3, or SHA-256), and keeping a small verified recipe for
 putting the container back together lets that content be shared. The design is in
 [docs/plan.md](docs/plan.md).
 
@@ -64,11 +64,13 @@ docker buildx build --platform linux/amd64 --target test .
 ## Use
 
 ```
-reassemble -store DIR init
+reassemble -store DIR init                    # -hash sha256 names objects by SHA-256, not BLAKE3
 reassemble -store DIR ingest -ref releases/v1 release-v1.tar
                                               # -ref names a root; -no-ref stores one without
 reassemble -store DIR get -o out.tar releases/v1
-reassemble -store DIR get md5:7e1a…          # any object, by SHA-256, SHA-1 or MD5
+reassemble -store DIR get md5:7e1a…          # any object, by its hash or an alias
+reassemble -store DIR lookup crc32:cbf43926@9 # every object with a digest (and size)
+reassemble -store DIR aliases                 # take the alias kinds objects lack
 reassemble -store DIR verify -all
 reassemble -store DIR rescan                  # decompose what older versions stored whole
 reassemble -store DIR pack                    # delta blobs against other releases' files
@@ -93,7 +95,18 @@ reassemble -store DIR -secrets KEYS rescan
 ```
 
 Every recipe is built, or proven from the bytes it was made from, and checked against the
-original's SHA-256 before it is stored, and every rebuild is checked again as it streams.
+original's hash before it is stored, and every rebuild is checked again as it streams.
+
+A store names objects by one hash, chosen at `init` and never changed: BLAKE3 by default,
+which on CPUs without SHA instructions is several times SHA-256's speed, or SHA-256. Ingest
+reads each object once, for that hash alone. Every other digest is an alias, taken after by
+the alias step (at the end of `ingest` unless `-no-aliases`, or by `aliases`), many objects
+at once and each read once: SHA-256 (in a BLAKE3 store), SHA-1, MD5, SHA-512, git blob ids,
+S3 multipart ETags for 8 and 16 MiB parts, Dropbox's content hash, and the checksums formats
+record beside compressed data (CRC-32, Adler-32, XXH64, XXH32, CRC-64/XZ, CRC-32/BZIP2). Which
+kinds a store takes is a setting (`init -aliases`, `aliases -kinds`). Aliases are computed
+from bytes, never copied from a header; a lookup by a short checksum may name several
+objects, and takes `@SIZE` to narrow them.
 
 ## Extending
 
@@ -126,10 +139,11 @@ test` holds them to it:
 
 - `testdata/ops/<op>/<version>/<case>/` fixtures are built and checked against the
   digests they record.
-- `ops.lock` pins every fixture file's SHA-256: fixtures can be added, never changed or
-  removed, and every registered op version must have some.
-- `testdata/stores/` holds stores written by earlier versions; every ref in them must
-  still rebuild, which also pins the store layout and the recipes' canonical encoding.
+- `ops.lock` pins every fixture file's SHA-256 (fixtures name objects by BLAKE3): fixtures
+  can be added, never changed or removed, and every registered op version must have some.
+- `testdata/stores/` holds stores written by earlier versions, of each hash; every ref in
+  them must still rebuild and verify against its aliases, which also pins the store layout
+  and the recipes' canonical encoding.
 
 `optest.Golden` and `optest.Lock` hold a consumer's ops to the same rules. To add a case or
 an op version: write it in `builtin/compat_test.go`, then

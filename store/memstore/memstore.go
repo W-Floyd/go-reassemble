@@ -3,6 +3,7 @@ package memstore
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,10 +15,13 @@ import (
 )
 
 type Store struct {
+	id      reassemble.HashAlgo
 	mu      sync.Mutex
 	blobs   map[reassemble.Hash][]byte
 	recipes map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe
-	index   map[reassemble.Digest][]reassemble.Hash
+	kinds   []reassemble.DigestKind
+	aliases map[reassemble.Hash][]reassemble.Alias
+	index   map[aliasKey][]aliasRow
 	refs    map[string]reassemble.Hash
 	paths   []pathRow
 	sigs    map[reassemble.Hash][]byte
@@ -32,6 +36,16 @@ type pathRow struct {
 	h   reassemble.Hash
 }
 
+type aliasKey struct {
+	kind   reassemble.DigestKind
+	digest string
+}
+
+type aliasRow struct {
+	h    reassemble.Hash
+	size int64
+}
+
 type headKey struct {
 	head reassemble.Hash
 	size int64
@@ -42,12 +56,19 @@ type triedKey struct {
 	kind string
 }
 
-// New returns an empty store. Its temporary files are in memory too.
-func New() *Store {
+// New returns an empty store naming objects by reassemble.DefaultHash. Its temporary files
+// are in memory too.
+func New() *Store { return NewWith(reassemble.DefaultHash) }
+
+// NewWith returns an empty store naming objects by id.
+func NewWith(id reassemble.HashAlgo) *Store {
 	return &Store{
+		id:      id,
 		blobs:   map[reassemble.Hash][]byte{},
 		recipes: map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe{},
-		index:   map[reassemble.Digest][]reassemble.Hash{},
+		kinds:   reassemble.AllAliasKinds(),
+		aliases: map[reassemble.Hash][]reassemble.Alias{},
+		index:   map[aliasKey][]aliasRow{},
 		refs:    map[string]reassemble.Hash{},
 		sigs:    map[reassemble.Hash][]byte{},
 		bands:   map[uint64][]reassemble.Hash{},
@@ -57,24 +78,15 @@ func New() *Store {
 	}
 }
 
+func (s *Store) Identity() reassemble.HashAlgo { return s.id }
+
 // PutBlob stores b, for setting up tests.
 func (s *Store) PutBlob(b []byte) reassemble.Digests {
-	dg := reassemble.NewDigester()
-	dg.Write(b)
-	d := dg.Sum()
+	d := s.id.Digests(b)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blobs[d.ID] = bytes.Clone(b)
-	s.indexLocked(d)
 	return d
-}
-
-func (s *Store) indexLocked(d reassemble.Digests) {
-	for _, k := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: d.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: d.SHA1.String()}} {
-		if !slices.Contains(s.index[k], d.ID) {
-			s.index[k] = append(s.index[k], d.ID)
-		}
-	}
 }
 
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
@@ -134,7 +146,6 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blobs[d.ID] = b
-	s.indexLocked(d)
 	return nil
 }
 
@@ -215,7 +226,6 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	if _, ok := m[id]; !ok {
 		m[id] = c
 	}
-	s.indexLocked(r.Target.Digests())
 	return id, nil
 }
 
@@ -242,9 +252,12 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 		return slices.DeleteFunc(l, func(h reassemble.Hash) bool { return gone[h] })
 	}
 	for k, l := range s.index {
-		if s.index[k] = drop(l); len(s.index[k]) == 0 {
+		if s.index[k] = slices.DeleteFunc(l, func(r aliasRow) bool { return gone[r.h] }); len(s.index[k]) == 0 {
 			delete(s.index, k)
 		}
+	}
+	for h := range gone {
+		delete(s.aliases, h)
 	}
 	s.paths = slices.DeleteFunc(s.paths, func(r pathRow) bool { return gone[r.h] })
 	for h := range gone {
@@ -271,17 +284,73 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if d.Kind == reassemble.KindSHA256 {
+	if d.IsIdentity(s.id) {
 		h, err := reassemble.ParseHash(d.Hex)
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := s.blobs[h]; ok || len(s.recipes[h]) > 0 {
-			return []reassemble.Hash{h}, nil
+		size := int64(-1)
+		if b, ok := s.blobs[h]; ok {
+			size = int64(len(b))
+		} else {
+			for _, r := range s.recipes[h] {
+				size = r.Target.Size
+			}
 		}
-		return nil, nil
+		if size < 0 || d.Size >= 0 && size != d.Size {
+			return nil, nil
+		}
+		return []reassemble.Hash{h}, nil
 	}
-	return slices.Clone(s.index[d]), nil
+	key, err := hex.DecodeString(d.Hex)
+	if err != nil {
+		return nil, err
+	}
+	var out []reassemble.Hash
+	for _, r := range s.index[aliasKey{d.Kind, string(key)}] {
+		if d.Size < 0 || r.size == d.Size {
+			out = append(out, r.h)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) AliasKinds() ([]reassemble.DigestKind, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.kinds), nil
+}
+
+func (s *Store) SetAliasKinds(kinds []reassemble.DigestKind) error {
+	for _, k := range kinds {
+		if !reassemble.IsAliasKind(k) {
+			return fmt.Errorf("memstore: %q is not an alias kind", k)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.kinds = slices.Clone(kinds)
+	return nil
+}
+
+func (s *Store) AddAliases(h reassemble.Hash, size int64, as []reassemble.Alias) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range as {
+		k := aliasKey{a.Kind, string(a.Digest)}
+		if slices.ContainsFunc(s.index[k], func(r aliasRow) bool { return r.h == h }) {
+			continue
+		}
+		s.index[k] = append(s.index[k], aliasRow{h, size})
+		s.aliases[h] = append(s.aliases[h], reassemble.Alias{Kind: a.Kind, Digest: bytes.Clone(a.Digest)})
+	}
+	return nil
+}
+
+func (s *Store) Aliases(h reassemble.Hash) ([]reassemble.Alias, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.aliases[h]), nil
 }
 
 func (s *Store) AddPath(key string, h reassemble.Hash) error {

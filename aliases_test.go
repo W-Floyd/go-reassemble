@@ -1,0 +1,188 @@
+package reassemble_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"slices"
+	"strings"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+// TestAliases runs the alias step on a store of blobs and a recipe, for each store and
+// identity hash: it takes the kinds the store's setting names, a kind added later on the next
+// run, nothing on a run with nothing missing; lookups by them find the objects, short ones
+// with and without a size, colliding ones all; and Verify checks the rows recorded.
+func TestAliases(t *testing.T) {
+	// "plumless" and "buckeroo" share a CRC-32, and so, CRCs being linear, do "plumless!"
+	// (built by a recipe) and "buckeroo!".
+	plum, buck := []byte("plumless"), []byte("buckeroo")
+	if crc32.ChecksumIEEE(plum) != crc32.ChecksumIEEE(buck) {
+		t.Fatal("not a CRC-32 collision")
+	}
+	crcHex := fmt.Sprintf("%08x", crc32.ChecksumIEEE(plum))
+	md5Of := func(b []byte) string { s := md5.Sum(b); return hex.EncodeToString(s[:]) }
+	sha256Of := func(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+	catBytes := []byte("plumless!")
+
+	for _, id := range []reassemble.HashAlgo{reassemble.HashBLAKE3, reassemble.HashSHA256} {
+		stores := map[string]func(t *testing.T) reassemble.Store{
+			"mem": func(*testing.T) reassemble.Store { return memstore.NewWith(id) },
+			"fs": func(t *testing.T) reassemble.Store {
+				st, err := fsstore.InitWith(t.TempDir(), fsstore.Settings{Hash: id, Aliases: []reassemble.DigestKind{reassemble.KindMD5}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { st.Close() })
+				return st
+			},
+		}
+		for sname, open := range stores {
+			t.Run(sname+"/"+string(id), func(t *testing.T) {
+				st := open(t)
+				if st.Identity() != id {
+					t.Fatalf("identity %s", st.Identity())
+				}
+				if err := st.SetAliasKinds([]reassemble.DigestKind{reassemble.KindMD5, reassemble.KindSHA256}); err != nil {
+					t.Fatal(err)
+				}
+				p, b := putBlob(t, st, plum), putBlob(t, st, buck)
+				putBlob(t, st, []byte("buckeroo!"))
+				cat := catRecipe(t, st, catBytes, reassemble.RefTo(p.ID, p.Size), reassemble.InputSpec{Data: []byte("!")})
+				if _, err := st.PutRecipe(cat); err != nil {
+					t.Fatal(err)
+				}
+				reg := reassemble.NewRegistry()
+				if err := reg.RegisterOp(catOp{}); err != nil {
+					t.Fatal(err)
+				}
+				a := reassemble.New(st, reg)
+				ctx := context.Background()
+				// sha256 is no alias in a SHA-256 store: it is the identity.
+				perObject := 2
+				if id == reassemble.HashSHA256 {
+					perObject = 1
+				}
+				runs := []struct {
+					kinds   []reassemble.DigestKind // set before the run; nil leaves them
+					objects int
+				}{
+					{nil, 4},
+					{nil, 0},
+					{[]reassemble.DigestKind{reassemble.KindMD5, reassemble.KindSHA256, reassemble.KindCRC32}, 4},
+					{[]reassemble.DigestKind{reassemble.KindCRC32}, 0},
+				}
+				for i, r := range runs {
+					if r.kinds != nil {
+						if err := st.SetAliasKinds(r.kinds); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rep, err := a.Aliases(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					added := r.objects * perObject
+					if i == 2 {
+						added = r.objects // crc32 alone
+					}
+					if rep.Objects != r.objects || rep.Added != added || rep.Failed != 0 {
+						t.Errorf("run %d: %+v, want %d objects, %d added", i, rep, r.objects, added)
+					}
+				}
+
+				lookups := []struct {
+					d    string
+					want []reassemble.Hash
+				}{
+					{"md5:" + md5Of(catBytes), []reassemble.Hash{cat.Target.ID}},
+					{md5Of(plum), []reassemble.Hash{p.ID}},
+					{"sha256:" + sha256Of(catBytes), []reassemble.Hash{cat.Target.ID}},
+					{"id:" + cat.Target.ID.String(), []reassemble.Hash{cat.Target.ID}},
+					{cat.Target.ID.String() + "@9", []reassemble.Hash{cat.Target.ID}},
+					{cat.Target.ID.String() + "@8", nil},
+					{string(id) + ":" + p.ID.String(), []reassemble.Hash{p.ID}},
+					{"crc32:" + crcHex, []reassemble.Hash{p.ID, b.ID}},
+					{"crc32:" + crcHex + "@8", []reassemble.Hash{p.ID, b.ID}},
+					{"crc32:" + crcHex + "@9", nil},
+					{fmt.Sprintf("crc32:%08x@9", crc32.ChecksumIEEE(catBytes)), []reassemble.Hash{cat.Target.ID, putBlob(t, st, []byte("buckeroo!")).ID}},
+					{"xxh64:0123456789abcdef", nil}, // a kind never computed
+				}
+				for _, l := range lookups {
+					d, err := reassemble.ParseDigest(l.d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := a.Lookup(d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					slices.SortFunc(got, func(x, y reassemble.Hash) int { return bytes.Compare(x[:], y[:]) })
+					slices.SortFunc(l.want, func(x, y reassemble.Hash) int { return bytes.Compare(x[:], y[:]) })
+					if !slices.Equal(got, l.want) {
+						t.Errorf("lookup %s: %v, want %v", l.d, got, l.want)
+					}
+				}
+
+				if _, err := a.Verify(ctx, cat.Target.ID, true); err != nil {
+					t.Fatal(err)
+				}
+				wrong := md5.Sum([]byte("not it"))
+				if err := st.AddAliases(cat.Target.ID, cat.Target.Size, []reassemble.Alias{{Kind: reassemble.KindMD5, Digest: wrong[:]}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.Verify(ctx, cat.Target.ID, false); err != nil {
+					t.Errorf("verify without aliases: %v", err)
+				}
+				if _, err := a.Verify(ctx, cat.Target.ID, true); err == nil || !strings.Contains(err.Error(), hex.EncodeToString(wrong[:])) {
+					t.Errorf("verify of a wrong alias row: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestAliasesFrom takes the aliases of an object and what it is built from, reading known
+// bytes in place of building only when they are that object.
+func TestAliasesFrom(t *testing.T) {
+	for _, known := range []string{"its own bytes", "other bytes"} {
+		t.Run(known, func(t *testing.T) {
+			st := memstore.New()
+			leaf := putBlob(t, st, []byte("leaf"))
+			putBlob(t, st, []byte("unrelated"))
+			top := catRecipe(t, st, []byte("leaf!"), reassemble.RefTo(leaf.ID, leaf.Size), reassemble.InputSpec{Data: []byte("!")})
+			if _, err := st.PutRecipe(top); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetAliasKinds([]reassemble.DigestKind{reassemble.KindMD5}); err != nil {
+				t.Fatal(err)
+			}
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(catOp{}); err != nil {
+				t.Fatal(err)
+			}
+			b := []byte("leaf!")
+			if known == "other bytes" {
+				b = []byte("leaf?")
+			}
+			rep, err := reassemble.New(st, reg).AliasesFrom(context.Background(), []reassemble.Hash{top.Target.ID},
+				map[reassemble.Hash]io.ReaderAt{top.Target.ID: bytes.NewReader(b)})
+			if err != nil || rep.Objects != 2 {
+				t.Fatalf("%+v, %v; want 2 objects", rep, err)
+			}
+			want := md5.Sum([]byte("leaf!"))
+			if hs, _ := st.Lookup(reassemble.Digest{Kind: reassemble.KindMD5, Hex: hex.EncodeToString(want[:]), Size: reassemble.NoSize}); !slices.Equal(hs, []reassemble.Hash{top.Target.ID}) {
+				t.Errorf("found by its MD5: %v", hs)
+			}
+		})
+	}
+}

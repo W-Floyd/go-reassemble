@@ -1,11 +1,11 @@
 {
   "inputs": [
     {
-      "id": "cdbee88b8f239b8d6a7556def817bf45e9d16134cee4dd253baea88a9a19824a",
+      "id": "60e0d07a595f223790eb4e78a5f93e382cc87efec164b8b597f0405e87fdedd7",
       "size": 20000
     },
     {
-      "id": "6fb8543883dafcc2ed0934866b8b3f775231f5b0933add08bf502e9e84944cbd",
+      "id": "dcf5b9a7b68d91d66f8942a20d164d6bab419ad6ba3ac6da62c81c604f70b1b2",
       "size": 9
     }
   ],
@@ -15,9 +15,7 @@
   },
   "reassemble": 1,
   "target": {
-    "id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "md5": "d41d8cd98f00b204e9800998ecf8427e",
-    "sha1": "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+    "id": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
     "size": 0
   }
 }

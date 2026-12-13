@@ -1,20 +1,18 @@
 {
   "inputs": [
     {
-      "id": "f32caac98c7a07dd2f9480346f2a11d04f44fc454d07749100ab12d639b85df0",
+      "id": "5fc2b0f7a217334d5c0418e50b45f14fea32450dc39c5964684bd8ddbf12fa32",
       "size": 30000
     }
   ],
   "op": "zipcrypto@1",
   "params": {
-    "header": "3c0710df3648c1ef9c5bdb9d",
+    "header": "8e8e4b94a7f9192993b40c9e",
     "password": "pw"
   },
   "reassemble": 1,
   "target": {
-    "id": "8f9c2ad85838707b97ab899517f2714f10ab4e2e2eabc3649a94d757c5ae52ae",
-    "md5": "75cfe6252449a0ded6929d68b6a3efcc",
-    "sha1": "cd48857e897ef3ebf7ed0dd7006462c4c6060c8d",
+    "id": "b8188c615e2b03a82bcb153e503eaad7465f12c0050f41424172410ca822b7a7",
     "size": 30012
   }
 }

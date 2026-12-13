@@ -42,7 +42,11 @@ The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at 
 (default: one per CPU); a deflate stream holds a 64 MiB frame of it in memory at a time
 (all of it, up to 1 GiB, if one block is larger). -cpuprofile writes a Go CPU profile of
 the command to FILE; time in preflate shows as its cgo calls. An OBJECT is a ref name, or
-a digest: sha256:, sha1: or md5: followed by hex, or bare hex recognized by its length.
+a digest: the store's identity hash as bare hex, or KIND:HEX for KIND id, the store's hash
+(blake3 or sha256), or an alias kind (see aliases), or bare hex of 40, 32 or 128 digits
+for SHA-1, MD5 or SHA-512. @SIZE after it matches only objects of that size: short
+checksums (crc32, adler32, xxh32, crc32-bzip2, xxh64, crc64) collide, and an OBJECT
+matching several is an error that lists them (crc32:cbf43926@9).
 
 -secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on
 ingest and rescan: hex files, an IV's name having the word "iv" (iv.dat, v2_iv.txt).
@@ -53,14 +57,24 @@ line. A key or password that opens an object is kept in its recipe.
 dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-maxlen
 (4). Off by default; a deflated member is held to a short length and 1 MiB.
 
-  init                          create a store
-  ingest (-ref NAME | -no-ref) [-keep-blobs] [-deltas] [-v] FILE...
-                                store and decompose files; prints each one's SHA-256;
-                                -deltas: also make deltas, which pack makes otherwise
+  init [-hash blake3|sha256] [-aliases KINDS]
+                                create a store naming objects by -hash (blake3; never
+                                changed), computing the alias kinds -aliases lists (all)
+  ingest (-ref NAME | -no-ref) [-keep-blobs] [-deltas] [-no-aliases] [-v] FILE...
+                                store and decompose files; prints each one's identity hash;
+                                -deltas: also make deltas, which pack makes otherwise;
+                                then computes the aliases of what it stored, unless
+                                -no-aliases
+  aliases [-kinds KINDS] [-v]   compute the alias kinds objects lack, -j objects at once,
+                                each read once; -kinds first sets the store's kinds: a
+                                comma list, "all" or "none", of sha256 sha1 md5 sha512
+                                git-sha1 git-sha256 s3-8m s3-16m dropbox crc32 adler32
+                                xxh64 xxh32 crc64 crc32-bzip2
+  lookup DIGEST...              list every object with a digest: identity hash and size
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
   verify [-all] [-aliases] [OBJECT...]
-                                rebuild and check SHA-256 and size; -aliases: SHA-1 and MD5
-                                too; -all: every ref
+                                rebuild and check the identity hash and size; -aliases:
+                                the aliases recorded too; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
   pack [-v]                     store blobs as deltas of other releases' files, -j at
                                 once; a blob is searched again only once its bases change
@@ -174,6 +188,10 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return c.init(args)
 	case "ingest":
 		return c.ingest(args)
+	case "aliases":
+		return c.aliases(args)
+	case "lookup":
+		return c.lookup(args)
 	case "get":
 		return c.get(args)
 	case "verify":
@@ -254,19 +272,33 @@ func (c *command) resolve(st *fsstore.Store, arg string) (reassemble.Hash, error
 		for i, h := range hs {
 			names[i] = h.String()
 		}
-		return reassemble.Hash{}, fmt.Errorf("%s matches %d objects, name one by SHA-256: %s", d, len(hs), strings.Join(names, ", "))
+		return reassemble.Hash{}, fmt.Errorf("%s matches %d objects, name one by its identity hash: %s", d, len(hs), strings.Join(names, ", "))
 	}
 	return st.Ref(arg)
 }
 
 func (c *command) init(args []string) error {
-	if len(args) != 0 {
+	fs := c.flags("init")
+	hash := fs.String("hash", string(reassemble.DefaultHash), "")
+	kinds := fs.String("aliases", "all", "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
 		return usageError{"init takes no arguments"}
 	}
 	if c.storeDir == "" {
 		return usageError{"no store: pass -store DIR or set REASSEMBLE_STORE"}
 	}
-	st, err := fsstore.Init(c.storeDir)
+	h, err := reassemble.ParseHashAlgo(*hash)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	ks, err := reassemble.ParseAliasKinds(*kinds)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	st, err := fsstore.InitWith(c.storeDir, fsstore.Settings{Hash: h, Aliases: ks})
 	if err != nil {
 		return err
 	}
@@ -279,6 +311,7 @@ func (c *command) ingest(args []string) error {
 	noRef := fs.Bool("no-ref", false, "")
 	keep := fs.Bool("keep-blobs", false, "")
 	deltas := fs.Bool("deltas", false, "")
+	noAliases := fs.Bool("no-aliases", false, "")
 	verbose := fs.Bool("v", false, "")
 	if err := c.parse(fs, args); err != nil {
 		return err
@@ -305,19 +338,96 @@ func (c *command) ingest(args []string) error {
 		}
 		start := time.Now()
 		d, err := a.Ingest(c.ctx, f, reassemble.Hint{Path: filepath.Base(p)}) // a file as it is: read at offsets, not spooled
+		if err == nil && *ref != "" {
+			err = st.SetRef(*ref, d.ID)
+		}
+		if err == nil && !*noAliases {
+			var rep reassemble.AliasReport
+			rep, err = a.AliasesFrom(c.ctx, []reassemble.Hash{d.ID}, map[reassemble.Hash]io.ReaderAt{d.ID: f})
+			if *verbose {
+				fmt.Fprintf(c.stderr, "%s: aliases of %d objects (%d bytes) in %s\n", p, rep.Objects, rep.Bytes, rep.Elapsed.Round(time.Millisecond))
+			}
+		}
 		f.Close()
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)
-		}
-		if *ref != "" {
-			if err := st.SetRef(*ref, d.ID); err != nil {
-				return err
-			}
 		}
 		fmt.Fprintf(c.stdout, "%s  %s\n", d.ID, p)
 		if *verbose {
 			fmt.Fprintf(c.stderr, "%s: %d bytes in %s\n", p, d.Size, time.Since(start).Round(time.Millisecond))
 		}
+	}
+	return nil
+}
+
+func (c *command) aliases(args []string) error {
+	fs := c.flags("aliases")
+	kinds := fs.String("kinds", "", "")
+	verbose := fs.Bool("v", false, "")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return usageError{"aliases takes no arguments"}
+	}
+	var opts []reassemble.Option
+	if *verbose {
+		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	}
+	st, a, err := c.open(opts...)
+	if err != nil {
+		return err
+	}
+	if *kinds != "" {
+		ks, err := reassemble.ParseAliasKinds(*kinds)
+		if err != nil {
+			return usageError{err.Error()}
+		}
+		if err := st.SetAliasKinds(ks); err != nil {
+			return err
+		}
+	}
+	rep, err := a.Aliases(c.ctx)
+	fmt.Fprintf(c.stdout, "%d objects read (%d bytes), %d aliases added, %d failed, %s\n",
+		rep.Objects, rep.Bytes, rep.Added, rep.Failed, rep.Elapsed.Round(time.Millisecond))
+	return err
+}
+
+func (c *command) lookup(args []string) error {
+	if len(args) == 0 {
+		return usageError{"lookup takes digests"}
+	}
+	st, a, err := c.open()
+	if err != nil {
+		return err
+	}
+	missing := 0
+	for _, arg := range args {
+		d, err := reassemble.ParseDigest(arg)
+		if err != nil {
+			return usageError{err.Error()}
+		}
+		hs, err := st.Lookup(d)
+		if err != nil {
+			return err
+		}
+		if len(hs) == 0 {
+			missing++
+			fmt.Fprintf(c.stderr, "%s: not found\n", d)
+		}
+		if len(hs) > 1 {
+			fmt.Fprintf(c.stderr, "%s: %d objects\n", d, len(hs))
+		}
+		for _, h := range hs {
+			size, err := a.Size(h)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(c.stdout, "%s  %d  %s\n", h, size, d)
+		}
+	}
+	if missing > 0 {
+		return fmt.Errorf("%d of %d not found", missing, len(args))
 	}
 	return nil
 }

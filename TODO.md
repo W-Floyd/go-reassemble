@@ -37,6 +37,11 @@
 - Pairs over the delta memory budget (about 600 MB each at 4 GiB) are not encoded:
   HDiffPatch's stream diff (`hdiffpatch.DiffStream`, about 35 MB, patches about twice the
   size) could take them, or pack could run them alone over budget.
+- libsais builds HDiffPatch's suffix array on one thread (internal/hdiffpatch/sais.c): its
+  OpenMP build halved the sort again (108 MB: 1.67s to 0.85s on 8 threads, macOS with
+  Homebrew libomp), but the zig static builds have no OpenMP runtime. Options: build LLVM's
+  libomp statically with zig, or a minimal runtime for the few constructs libsais uses
+  (parallel, barrier, master, single, critical, for).
 - `hdiffpatch.Diff` holds the patch twice while it is handed to Go (C++ vector, then a Go
   copy); writing it straight into Go-allocated or C memory would save one copy.
 - Signatures are computed by `pack`. The alias step (aliases.go) reads every new object

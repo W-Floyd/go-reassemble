@@ -25,6 +25,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/W-Floyd/go-reassemble/internal/libzstd"
 	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 )
 
@@ -122,8 +123,9 @@ func compare(label string, base, target []byte) error {
 	} else {
 		rs = append(rs, result{name: "go (klauspost, best)", err: errors.New("over its 512 MiB window")})
 	}
-	rs = append(rs, cliEncode(dir, 3, true), cliEncode(dir, 19, true), cliEncode(dir, 19, false))
-	files := []string{"go.zst", "cli3.zst", "cli19.zst", "cli19.zst"}
+	rs = append(rs, child("libzstd in process, -3, long", os.Args[0], "encode-lib", filepath.Join(dir, "base"), filepath.Join(dir, "target"), filepath.Join(dir, "lib.zst")),
+		cliEncode(dir, 3, true), cliEncode(dir, 19, true), cliEncode(dir, 19, false))
+	files := []string{"go.zst", "lib.zst", "cli3.zst", "cli19.zst", "cli19.zst"}
 	for i, r := range rs {
 		if r.err != nil {
 			fmt.Printf("  %-36s %v\n", r.name, r.err)
@@ -236,6 +238,16 @@ func main() {
 			if target, err = os.ReadFile(os.Args[3]); err == nil {
 				var d []byte
 				if d, _, err = zstdpatch.Encode(base, target); err == nil {
+					err = os.WriteFile(os.Args[4], d, 0o600)
+				}
+			}
+		}
+	case len(os.Args) == 5 && os.Args[1] == "encode-lib":
+		var base, target []byte
+		if base, err = os.ReadFile(os.Args[2]); err == nil {
+			if target, err = os.ReadFile(os.Args[3]); err == nil {
+				var d []byte
+				if d, _, err = libzstd.Delta(base, target, 3, 0); err == nil {
 					err = os.WriteFile(os.Args[4], d, 0o600)
 				}
 			}

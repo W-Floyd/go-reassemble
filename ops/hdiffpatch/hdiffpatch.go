@@ -121,8 +121,8 @@ func (Differ) Alloc(n int) ([]byte, func()) {
 	return b.Bytes(), b.Free
 }
 
-// AloneSize is the target compressed by zstd at the patch's level and window.
-func (Differ) AloneSize(r io.Reader, n int64) (int64, error) { return hdiffpatch.AloneSize(r, n) }
+// AloneSize is the target compressed by zstd at the patch's level and window, on threads().
+func (Differ) AloneSize(r io.Reader, n int64) (int64, error) { return hdiffpatch.AloneSize(r, n, threads()) }
 
 // EncodeMemory is what Diff holds beyond base and target.
 func (Differ) EncodeMemory(base, target int64) int64 {
@@ -135,4 +135,4 @@ func (Differ) CMemory() int64 { return hdiffpatch.Live() }
 // threads is how many threads one diff searches and compresses with: deltas run a few at
 // a time. A 120 MB pair took 21s on 1, 8.2s on 4, 5.8s on 8 and 5.3s on 16, the rest
 // mostly the suffix sort's serial phases.
-func threads() int { return min(runtime.GOMAXPROCS(0), 8) }
+func threads() int { return min(runtime.GOMAXPROCS(0), hdiffpatch.MaxThreads) }

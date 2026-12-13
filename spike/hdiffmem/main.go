@@ -163,7 +163,7 @@ func pair(basePath, targetPath string) {
 	check(err)
 	sb, stt := minhash.Sum(base), minhash.Sum(target)
 	fmt.Printf("minhash 64: %.3f  32: %.3f\n", stt.W64.Similarity(&sb.W64), stt.W32.Similarity(&sb.W32))
-	alone, err := hdiffpatch.AloneSize(bytes.NewReader(target), int64(len(target)))
+	alone, err := hdiffpatch.AloneSize(bytes.NewReader(target), int64(len(target)), 1)
 	check(err)
 	fmt.Printf("alone (zstd-%d): %d bytes\n", hdiffpatch.Level, alone)
 	t0 := time.Now()

@@ -194,10 +194,11 @@ func Screen(old io.ReaderAt, oldSize int64, new io.ReaderAt, newSize int64) (int
 // AloneSize is n bytes read from r compressed on their own by zstd at Level and DictBits:
 // what a patch of them against nothing costs, less a header, and the size a patch has to
 // beat. It holds only the encoder.
-func AloneSize(r io.Reader, n int64) (int64, error) {
-	live.Add(zstdEncoder)
-	defer live.Add(-zstdEncoder)
-	ctx := C.hdp_zstd_new(Level, C.int(windowLog(n)), C.uint64_t(n))
+func AloneSize(r io.Reader, n int64, threads int) (int64, error) {
+	mem := zstdMemory(threads)
+	live.Add(mem)
+	defer live.Add(-mem)
+	ctx := C.hdp_zstd_new(Level, C.int(windowLog(n)), C.uint64_t(n), C.int(threads))
 	if ctx == nil {
 		return 0, errors.New("hdiffpatch: zstd encoder")
 	}
@@ -289,11 +290,17 @@ func DiffMemory(old, new int64) int64 {
 	if old >= 2<<30 {
 		k = 9
 	}
-	return old + new + max(k*old+new/8, 2*new) + zstdEncoder
+	return old + new + max(k*old+new/8, 2*new) + zstdMemory(MaxThreads)
 }
 
-// zstdEncoder is about what zstd holds compressing at Level with an 8 MiB window.
-const zstdEncoder = 48 << 20
+// MaxThreads is the most threads a Diff or AloneSize is given.
+const MaxThreads = 8
+
+// zstdEncoder is about what zstd holds compressing at Level with an 8 MiB window, and
+// zstdWorker what each worker past the first adds: 8 took 70 MB more than 1.
+const zstdEncoder, zstdWorker = 48 << 20, 16 << 20
+
+func zstdMemory(threads int) int64 { return zstdEncoder + int64(max(threads-1, 0))*zstdWorker }
 
 // StreamMemory is about what DiffStream holds: hdiffz documents oldSize×16/matchBlock +
 // matchBlock×5, but the uncompressed patch is held whole before zstd takes it, as large as

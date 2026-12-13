@@ -22,7 +22,7 @@ int hdp_diff_stream(uintptr_t newh, uint64_t newn, uintptr_t oldh, uint64_t oldn
 		char *err, size_t errcap);
 void hdp_patch_free(hdp_patch *p);
 // A zstd encoder that only measures what it would write, fed in pieces.
-void *hdp_zstd_new(int level, int window_log, uint64_t pledged);
+void *hdp_zstd_new(int level, int window_log, uint64_t pledged, int workers);
 int hdp_zstd_feed(void *ctx, const unsigned char *p, size_t n, int end, uint64_t *size);
 void hdp_zstd_free(void *ctx);
 

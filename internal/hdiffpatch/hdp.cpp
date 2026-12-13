@@ -231,11 +231,12 @@ extern "C" int hdp_patch_stream(uintptr_t oldh, uint64_t oldn, uintptr_t diffh, 
 	return 0;
 }
 
-extern "C" void *hdp_zstd_new(int level, int window_log, uint64_t pledged) {
+extern "C" void *hdp_zstd_new(int level, int window_log, uint64_t pledged, int workers) {
 	ZSTD_CCtx *c = ZSTD_createCCtx();
 	if (!c) return 0;
 	size_t r = ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, level);
 	if (!ZSTD_isError(r)) r = ZSTD_CCtx_setParameter(c, ZSTD_c_windowLog, window_log);
+	if (!ZSTD_isError(r) && workers > 1) r = ZSTD_CCtx_setParameter(c, ZSTD_c_nbWorkers, workers);
 	if (!ZSTD_isError(r)) r = ZSTD_CCtx_setPledgedSrcSize(c, pledged);
 	if (ZSTD_isError(r)) {
 		ZSTD_freeCCtx(c);

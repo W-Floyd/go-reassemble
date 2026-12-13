@@ -56,7 +56,7 @@ func TestPruneRecipes(t *testing.T) {
 	body := []byte("the object these recipes all build, byte for byte")
 	dg := reassemble.NewDigester()
 	dg.Write(body)
-	target := dg.Sum().SHA256
+	target := dg.Sum().ID
 
 	tests := []struct {
 		name    string
@@ -214,23 +214,23 @@ func TestGC(t *testing.T) {
 		b := putBlob(t, st, []byte("bbbbbbbbbbbb"))
 		c := putBlob(t, st, []byte("cccc"))
 		h := putBlob(t, st, []byte("H"))
-		kept := catRecipe(t, []byte("Haaaaaaaa"), reassemble.InputSpec{Data: []byte("H")}, reassemble.RefTo(a.SHA256, a.Size))
+		kept := catRecipe(t, []byte("Haaaaaaaa"), reassemble.InputSpec{Data: []byte("H")}, reassemble.RefTo(a.ID, a.Size))
 		// Needs the "H" blob as well as A, and costs more: the first recipe dominates it.
-		wider := catRecipe(t, []byte("Haaaaaaaa"), reassemble.RefTo(h.SHA256, h.Size), reassemble.RefTo(a.SHA256, a.Size))
-		loose := catRecipe(t, []byte("Ucccc"), reassemble.InputSpec{Data: []byte("U")}, reassemble.RefTo(c.SHA256, c.Size))
+		wider := catRecipe(t, []byte("Haaaaaaaa"), reassemble.RefTo(h.ID, h.Size), reassemble.RefTo(a.ID, a.Size))
+		loose := catRecipe(t, []byte("Ucccc"), reassemble.InputSpec{Data: []byte("U")}, reassemble.RefTo(c.ID, c.Size))
 		for _, r := range []*reassemble.Recipe{kept, wider, loose} {
 			if _, err := st.PutRecipe(r); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := errors.Join(st.SetRef("keep", kept.Target.SHA256),
-			st.AddPath("b.bin", b.SHA256), st.AddPath("b.bin", a.SHA256),
-			st.AddHead(headB, b.Size, b.SHA256), st.AddHead(headB, b.Size, a.SHA256),
-			st.AddSignature(b.SHA256, []byte("b"), []uint64{1, 2}), st.AddSignature(a.SHA256, []byte("a"), []uint64{2}),
-			st.AddTried(b.SHA256, "", []string{"x@1"})); err != nil {
+		if err := errors.Join(st.SetRef("keep", kept.Target.ID),
+			st.AddPath("b.bin", b.ID), st.AddPath("b.bin", a.ID),
+			st.AddHead(headB, b.Size, b.ID), st.AddHead(headB, b.Size, a.ID),
+			st.AddSignature(b.ID, []byte("b"), []uint64{1, 2}), st.AddSignature(a.ID, []byte("a"), []uint64{2}),
+			st.AddTried(b.ID, "", []string{"x@1"})); err != nil {
 			t.Fatal(err)
 		}
-		return store{st, kept.Target.SHA256, a.SHA256, h.SHA256, loose.Target.SHA256, b.SHA256, c.SHA256,
+		return store{st, kept.Target.ID, a.ID, h.ID, loose.Target.ID, b.ID, c.ID,
 			reassemble.Digest{Kind: reassemble.KindMD5, Hex: b.MD5.String()}}
 	}
 	stores := []struct {

@@ -202,7 +202,7 @@ func TestProve(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rs, err := st.Recipes(d.SHA256)
+			rs, err := st.Recipes(d.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

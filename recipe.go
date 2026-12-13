@@ -42,20 +42,20 @@ func ParseOpID(s string) (OpID, error) {
 
 // Target is what a recipe builds: the bytes' digests and length.
 type Target struct {
-	SHA256 Hash  `json:"sha256"`
-	Size   int64 `json:"size"`
-	SHA1   SHA1  `json:"sha1"`
-	MD5    MD5   `json:"md5"`
+	ID   Hash  `json:"id"`
+	Size int64 `json:"size"`
+	SHA1 SHA1  `json:"sha1"`
+	MD5  MD5   `json:"md5"`
 }
 
-func TargetOf(d Digests) Target { return Target{d.SHA256, d.Size, d.SHA1, d.MD5} }
+func TargetOf(d Digests) Target { return Target{d.ID, d.Size, d.SHA1, d.MD5} }
 
-func (t Target) Digests() Digests { return Digests{t.SHA256, t.SHA1, t.MD5, t.Size} }
+func (t Target) Digests() Digests { return Digests{t.ID, t.SHA1, t.MD5, t.Size} }
 
 // Ref names another object as a recipe input.
 type Ref struct {
-	SHA256 Hash
-	Size   int64
+	ID   Hash
+	Size int64
 }
 
 // InputSpec is one recipe input: a reference to an object, or inline bytes. Exactly one of
@@ -70,9 +70,9 @@ func RefTo(h Hash, size int64) InputSpec { return InputSpec{Ref: &Ref{h, size}} 
 func (s InputSpec) MarshalJSON() ([]byte, error) {
 	if s.Ref != nil {
 		return json.Marshal(struct {
-			SHA256 Hash  `json:"sha256"`
-			Size   int64 `json:"size"`
-		}{s.Ref.SHA256, s.Ref.Size})
+			ID   Hash  `json:"id"`
+			Size int64 `json:"size"`
+		}{s.Ref.ID, s.Ref.Size})
 	}
 	if s.Data == nil {
 		return nil, errors.New("reassemble: input has neither a reference nor data")
@@ -84,9 +84,9 @@ func (s InputSpec) MarshalJSON() ([]byte, error) {
 
 func (s *InputSpec) UnmarshalJSON(b []byte) error {
 	var v struct {
-		SHA256 *Hash   `json:"sha256"`
-		Size   *int64  `json:"size"`
-		Data   *string `json:"data"`
+		ID   *Hash   `json:"id"`
+		Size *int64  `json:"size"`
+		Data *string `json:"data"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -94,12 +94,12 @@ func (s *InputSpec) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("reassemble: input: %w", err)
 	}
 	switch {
-	case v.SHA256 != nil && v.Size != nil && v.Data == nil:
+	case v.ID != nil && v.Size != nil && v.Data == nil:
 		if *v.Size < 0 {
 			return errors.New("reassemble: input: negative size")
 		}
-		*s = RefTo(*v.SHA256, *v.Size)
-	case v.SHA256 == nil && v.Size == nil && v.Data != nil:
+		*s = RefTo(*v.ID, *v.Size)
+	case v.ID == nil && v.Size == nil && v.Data != nil:
 		d, err := base64.StdEncoding.Strict().DecodeString(*v.Data)
 		if err != nil {
 			return fmt.Errorf("reassemble: input data: %w", err)
@@ -109,7 +109,7 @@ func (s *InputSpec) UnmarshalJSON(b []byte) error {
 		}
 		*s = InputSpec{Data: d}
 	default:
-		return errors.New("reassemble: input must be {sha256, size} or {data}")
+		return errors.New("reassemble: input must be {id, size} or {data}")
 	}
 	return nil
 }

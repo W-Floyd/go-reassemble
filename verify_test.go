@@ -41,10 +41,10 @@ func TestVerifyNamesBroken(t *testing.T) {
 				}
 				return r
 			}
-			inner := recipe("hello world!", reassemble.RefTo(leaf.SHA256, leaf.Size), reassemble.InputSpec{Data: []byte("!")})
-			top := recipe("hello world!?", reassemble.RefTo(inner.Target.SHA256, inner.Target.Size), reassemble.InputSpec{Data: []byte("?")})
+			inner := recipe("hello world!", reassemble.RefTo(leaf.ID, leaf.Size), reassemble.InputSpec{Data: []byte("!")})
+			top := recipe("hello world!?", reassemble.RefTo(inner.Target.ID, inner.Target.Size), reassemble.InputSpec{Data: []byte("?")})
 			if tt.leaf != "hello world" {
-				if err := st.DeleteBlob(leaf.SHA256); err != nil {
+				if err := st.DeleteBlob(leaf.ID); err != nil {
 					t.Fatal(err)
 				}
 				tf, _ := st.CreateTemp()
@@ -55,8 +55,8 @@ func TestVerifyNamesBroken(t *testing.T) {
 			}
 			a := reassemble.New(st, reg)
 			for _, aliases := range []bool{false, true} {
-				_, err := a.Verify(context.Background(), top.Target.SHA256, aliases)
-				switch want := map[string]string{"inner": inner.Target.SHA256.String()}[tt.wantIn]; {
+				_, err := a.Verify(context.Background(), top.Target.ID, aliases)
+				switch want := map[string]string{"inner": inner.Target.ID.String()}[tt.wantIn]; {
 				case want == "" && err != nil:
 					t.Errorf("aliases %v: %v", aliases, err)
 				case want != "" && (err == nil || !strings.Contains(err.Error(), want)):

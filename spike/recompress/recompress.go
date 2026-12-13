@@ -238,7 +238,7 @@ func gzipStreams(data []byte) ([]Stream, error) {
 			return nil, fmt.Errorf("gzip member %d: %w", len(out), err)
 		}
 		out = append(out, Stream{Name: fmt.Sprintf("gzip member %d", len(out)), Format: Deflate, Offset: int64(start), Compressed: data[start : start+n], Plain: s})
-		off = start + n + 8 // CRC32, ISIZE
+		off = start + n + 8                     // CRC32, ISIZE
 		for off < len(data) && data[off] == 0 { // zero padding some tools append
 			off++
 		}

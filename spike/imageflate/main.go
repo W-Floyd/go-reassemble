@@ -197,7 +197,7 @@ func main() {
 			}
 			switch strings.ToLower(path.Ext(e.Path)) {
 			case ".png", ".webp", ".jpg", ".jpeg", ".gif":
-				paths[r.Inputs[e.Input].Ref.SHA256] = e.Path
+				paths[r.Inputs[e.Input].Ref.ID] = e.Path
 			}
 		}
 		return nil

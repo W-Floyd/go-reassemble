@@ -72,7 +72,7 @@ func Golden(t *testing.T, reg *reassemble.Registry, dir string, src Source) {
 			}
 			if r.Got != r.Recipe.Target.Digests() {
 				t.Errorf("built %s (%d bytes), fixture records %s (%d bytes)",
-					r.Got.SHA256, r.Got.Size, r.Recipe.Target.SHA256, r.Recipe.Target.Size)
+					r.Got.ID, r.Got.Size, r.Recipe.Target.ID, r.Recipe.Target.Size)
 			}
 		})
 	}
@@ -104,24 +104,24 @@ func Build(reg *reassemble.Registry, caseDir string, src Source) (*Result, error
 		if err != nil {
 			return nil, err
 		}
-		if d := st.PutBlob(data); d.SHA256.String() != e.Name() {
-			return nil, fmt.Errorf("input %s has SHA-256 %s", e.Name(), d.SHA256)
+		if d := st.PutBlob(data); d.ID.String() != e.Name() {
+			return nil, fmt.Errorf("input %s has SHA-256 %s", e.Name(), d.ID)
 		}
 	}
 	for _, in := range r.Inputs {
 		if in.Ref == nil {
 			continue
 		}
-		if _, err := st.BlobSize(in.Ref.SHA256); err == nil {
+		if _, err := st.BlobSize(in.Ref.ID); err == nil {
 			continue
 		}
 		var b []byte
 		ok := false
 		if src != nil {
-			b, ok = src(in.Ref.SHA256)
+			b, ok = src(in.Ref.ID)
 		}
 		if !ok {
-			return nil, fmt.Errorf("input %s is neither committed nor regenerated", in.Ref.SHA256)
+			return nil, fmt.Errorf("input %s is neither committed nor regenerated", in.Ref.ID)
 		}
 		st.PutBlob(b)
 	}

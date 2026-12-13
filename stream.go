@@ -56,7 +56,7 @@ func (a *Archive) ingestTop(ctx context.Context, sec *io.SectionReader, hint Hin
 			if err := a.recordHead(src, d); err != nil {
 				return d, nil, err
 			}
-			return d, src, a.record(s, hint, d.SHA256)
+			return d, src, a.record(s, hint, d.ID)
 		}
 	} else {
 		dg, hd := NewDigester(), newHeadDigester()
@@ -118,25 +118,25 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 		return Digests{}, false, fmt.Errorf("reassemble: read %d bytes of %d", d.Size, src.size)
 	}
 	if serr != nil {
-		a.logf("%s %s: %s stream failed, analyzing in place: %v", d.SHA256, hint.Path, an.ID(), serr)
+		a.logf("%s %s: %s stream failed, analyzing in place: %v", d.ID, hint.Path, an.ID(), serr)
 		return d, false, nil
 	}
 	// As decompose would find: nothing new to do, or this analyzer to be skipped.
-	if ok, err := a.Exists(d.SHA256); err != nil || ok {
+	if ok, err := a.Exists(d.ID); err != nil || ok {
 		return d, false, err
 	}
-	if tried, err := a.store.Tried(d.SHA256, hint.Kind); err != nil || slices.Contains(tried, key) {
+	if tried, err := a.store.Tried(d.ID, hint.Kind); err != nil || slices.Contains(tried, key) {
 		return d, false, err
 	}
 	rec, err := a.assemble(ctx, an, p, d, src, s)
 	if err != nil {
-		a.logf("%s %s: %s streamed, rejected: %v", d.SHA256, hint.Path, an.ID(), err)
+		a.logf("%s %s: %s streamed, rejected: %v", d.ID, hint.Path, an.ID(), err)
 		return d, false, nil
 	}
 	if _, err := a.store.PutRecipe(rec); err != nil {
 		return d, false, err
 	}
-	a.logf("%s %s: %s, proven from one pass", d.SHA256, hint.Path, rec.Op)
+	a.logf("%s %s: %s, proven from one pass", d.ID, hint.Path, rec.Op)
 	return d, true, nil
 }
 
@@ -322,7 +322,7 @@ func (p *pass) finish() error {
 	p.members = append(p.members, m)
 	if p.mdg != nil {
 		m.d, p.mdg = p.mdg.Sum(), nil
-		m.h = m.d.SHA256
+		m.h = m.d.ID
 	} else {
 		p.mh.Sum(m.h[:0])
 	}
@@ -375,7 +375,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 	}
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	em := &emitter{a: a, ctx: actx, depth: 1, s: s, anc: &ancestors{h: d.SHA256}, noHold: !a.rebuildAll}
+	em := &emitter{a: a, ctx: actx, depth: 1, s: s, anc: &ancestors{h: d.ID}, noHold: !a.rebuildAll}
 	defer em.release()
 	waits := make([]func() (InputSpec, error), 0, len(p.members))
 	var err error
@@ -460,8 +460,8 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 		if err != nil {
 			return nil, err
 		}
-		if got.SHA256 != d.SHA256 || got.Size != d.Size {
-			return nil, fmt.Errorf("built %s (%d bytes), not the original", got.SHA256, got.Size)
+		if got.ID != d.ID || got.Size != d.Size {
+			return nil, fmt.Errorf("built %s (%d bytes), not the original", got.ID, got.Size)
 		}
 	}
 	return rec, nil
@@ -476,7 +476,7 @@ func (a *Archive) reread(src *source, m *passMember) (TempFile, error) {
 	dg := NewDigester()
 	_, err = io.CopyBuffer(io.MultiWriter(f, dg), io.NewSectionReader(src, m.off, m.len), make([]byte, min(m.len, passBuffer)+1))
 	if err == nil {
-		if m.d = dg.Sum(); m.d.SHA256 != m.h {
+		if m.d = dg.Sum(); m.d.ID != m.h {
 			err = fmt.Errorf("reassemble: %s changed during ingest", m.entry.Path)
 		}
 	}
@@ -619,7 +619,7 @@ func proveSplice(rec *Recipe, d Digests, runs []run, members []spanHash, residue
 			}
 			if !ok && spec.Ref != nil && off == 0 && spec.Ref.Size == n {
 				pc := pieces[at(o)]
-				ok = pc.b == nil && pc.off == o && pc.len == n && pc.h == spec.Ref.SHA256
+				ok = pc.b == nil && pc.off == o && pc.len == n && pc.h == spec.Ref.ID
 			}
 		}
 		if !ok {

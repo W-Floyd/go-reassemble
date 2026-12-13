@@ -203,12 +203,12 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 	}
 	var bases []*node
 	for _, c := range candidates {
-		if c == d.SHA256 || a.deltaDepth(c) >= maxDeltaChain {
+		if c == d.ID || a.deltaDepth(c) >= maxDeltaChain {
 			continue
 		}
 		n, err := p.plan(c)
 		if err != nil {
-			a.logf("%s: delta base %s: %v", d.SHA256, c, err)
+			a.logf("%s: delta base %s: %v", d.ID, c, err)
 			r.conclusive = false
 			continue
 		}
@@ -223,7 +223,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 	// similar enough: encoding is what costs, and most candidates share little. With every
 	// signature stored, as pack's usually are, that is decided before reading anything.
 	screened := func(sim float64) searchResult {
-		a.logf("%s %s: no delta: bases too dissimilar (at most %.2f)", d.SHA256, obj.Hint().Path, sim)
+		a.logf("%s %s: no delta: bases too dissimilar (at most %.2f)", d.ID, obj.Hint().Path, sim)
 		r.screened = true
 		return r
 	}
@@ -231,7 +231,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 	sigs := map[Hash]*minhash.Sig{}
 	ranked := d.Size < screenMin
 	if !ranked {
-		if tsig, err = a.signature(d.SHA256); err != nil {
+		if tsig, err = a.signature(d.ID); err != nil {
 			return searchResult{}, err
 		}
 		for _, n := range bases {
@@ -266,7 +266,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 			s := minhash.Sum(target)
 			tsig = &s
 			r.signed++
-			if err := a.putSignature(d.SHA256, tsig); err != nil {
+			if err := a.putSignature(d.ID, tsig); err != nil {
 				return searchResult{}, err
 			}
 		}
@@ -280,7 +280,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 				if sigs[n.hash] == nil {
 					h := minhash.New()
 					if _, err := a.run(ctx, n, h); err != nil {
-						a.logf("%s: delta base %s: %v", d.SHA256, n.hash, err)
+						a.logf("%s: delta base %s: %v", d.ID, n.hash, err)
 						r.conclusive = false
 						continue
 					}
@@ -315,13 +315,13 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		var base bytes.Buffer
 		base.Grow(int(n.size))
 		if _, err := a.run(ctx, n, &base); err != nil {
-			a.logf("%s: delta base %s: %v", d.SHA256, n.hash, err)
+			a.logf("%s: delta base %s: %v", d.ID, n.hash, err)
 			r.conclusive = false
 			continue
 		}
 		delta, params, err := differ.Diff(base.Bytes(), target)
 		if err != nil {
-			a.logf("%s: delta against %s: %v", d.SHA256, n.hash, err)
+			a.logf("%s: delta against %s: %v", d.ID, n.hash, err)
 			continue
 		}
 		if best.delta == nil || len(delta) < len(best.delta) {
@@ -338,7 +338,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		return searchResult{}, err
 	}
 	if float64(len(best.delta)) > deltaWorth*float64(len(alone)) {
-		a.logf("%s %s: no delta: %d bytes against %s, alone %d", d.SHA256, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
+		a.logf("%s %s: no delta: %d bytes against %s, alone %d", d.ID, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
 		return r, nil
 	}
 	if o, ok := obj.(*blobObject); ok && o.d.SHA1 == (SHA1{}) {
@@ -365,7 +365,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		Meta:   &Meta{Analyzer: "delta", Tool: a.tool},
 	}
 	// Checked with the delta in memory, before anything is stored.
-	held := &node{hash: deltaRef.Ref.SHA256, size: deltaRef.Ref.Size, held: io.NewSectionReader(bytes.NewReader(best.delta), 0, deltaRef.Ref.Size)}
+	held := &node{hash: deltaRef.Ref.ID, size: deltaRef.Ref.Size, held: io.NewSectionReader(bytes.NewReader(best.delta), 0, deltaRef.Ref.Size)}
 	prev, had := p.memo[held.hash]
 	p.memo[held.hash] = held
 	n, err := p.planRecipe(rec)
@@ -378,10 +378,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		delete(p.memo, held.hash)
 	}
 	if err != nil {
-		a.logf("%s: delta against %s does not rebuild it: %v", d.SHA256, best.base.hash, err)
+		a.logf("%s: delta against %s does not rebuild it: %v", d.ID, best.base.hash, err)
 		return r, nil
 	}
-	a.logf("%s %s: delta of %d bytes against %s (alone %d)", d.SHA256, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
+	a.logf("%s %s: delta of %d bytes against %s (alone %d)", d.ID, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
 	r.found = &deltaFound{rec, best.delta}
 	return r, nil
 }
@@ -394,7 +394,7 @@ func (a *Archive) storeDelta(ctx context.Context, f *deltaFound) error {
 		return err
 	}
 	if *ref.Ref != *f.rec.Inputs[1].Ref {
-		return fmt.Errorf("reassemble: delta stored as %s, want %s", ref.Ref.SHA256, f.rec.Inputs[1].Ref.SHA256)
+		return fmt.Errorf("reassemble: delta stored as %s, want %s", ref.Ref.ID, f.rec.Inputs[1].Ref.ID)
 	}
 	_, err = a.store.PutRecipe(f.rec)
 	return err
@@ -412,7 +412,7 @@ func (a *Archive) deltaDepth(h Hash) int {
 		if i < 0 {
 			return depth
 		}
-		h = rs[i].Inputs[0].Ref.SHA256
+		h = rs[i].Inputs[0].Ref.ID
 	}
 	return maxDeltaChain
 }
@@ -772,7 +772,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	if err != nil {
 		return err
 	}
-	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{SHA256: h, Size: size}, Hint{}}, cands, p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, cands, p)
 	bl.Close()
 	pk.mu.Lock()
 	pk.rep.Signed += r.signed
@@ -840,7 +840,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 		}
 		p := a.planner()
 		p.without = &h
-		if _, err := p.plan(f.rec.Inputs[0].Ref.SHA256); err != nil {
+		if _, err := p.plan(f.rec.Inputs[0].Ref.ID); err != nil {
 			a.logf("%s: keeping the blob: %v", h, err)
 			return nil
 		}

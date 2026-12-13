@@ -31,17 +31,17 @@ const dsnPragmas = "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_prag
 	"&_pragma=wal_autocheckpoint(100000)&_pragma=cache_size(-262144)&_txlock=immediate"
 
 const schema = `
-CREATE TABLE IF NOT EXISTS blobs (sha256 BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB); -- data NULL: a file
+CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB); -- data NULL: a file
 CREATE TABLE IF NOT EXISTS recipes (target BLOB NOT NULL, id BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY (target, id));
-CREATE TABLE IF NOT EXISTS md5 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (digest, sha256)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (digest, sha256)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, sha256 BLOB NOT NULL, UNIQUE (key, sha256));
+CREATE TABLE IF NOT EXISTS md5 (digest BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (digest, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (digest, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, id BLOB NOT NULL, UNIQUE (key, id));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
-CREATE TABLE IF NOT EXISTS signatures (sha256 BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS bands (band INTEGER NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (band, sha256)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (head, size, sha256)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, sha256 BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS analyzed (sha256 BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (sha256, kind)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS signatures (id BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bands (band INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (band, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (head, size, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, id BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS analyzed (id BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (id, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS notes (ns TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (ns, val)) WITHOUT ROWID;
 `
 
@@ -274,18 +274,18 @@ func hashOf(b []byte) (reassemble.Hash, error) {
 
 // index records d's MD5 and SHA-1, in the same batch as the object it indexes.
 func (s *Store) index(d reassemble.Digests) error {
-	if err := s.exec(`INSERT INTO md5 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.MD5[:], d.SHA256[:]); err != nil {
+	if err := s.exec(`INSERT INTO md5 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.MD5[:], d.ID[:]); err != nil {
 		return err
 	}
-	return s.exec(`INSERT INTO sha1 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.SHA1[:], d.SHA256[:])
+	return s.exec(`INSERT INTO sha1 VALUES (?, ?) ON CONFLICT DO NOTHING`, d.SHA1[:], d.ID[:])
 }
 
 func (s *Store) AddPath(key string, h reassemble.Hash) error {
-	return s.exec(`INSERT INTO paths (key, sha256) VALUES (?, ?) ON CONFLICT DO NOTHING`, key, h[:])
+	return s.exec(`INSERT INTO paths (key, id) VALUES (?, ?) ON CONFLICT DO NOTHING`, key, h[:])
 }
 
 func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
-	return s.hashes(`SELECT sha256 FROM paths WHERE key = ? ORDER BY seq`, key)
+	return s.hashes(`SELECT id FROM paths WHERE key = ? ORDER BY seq`, key)
 }
 
 // PathRows reads every row first: with one connection, fn could not write while the rows
@@ -296,7 +296,7 @@ func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
 		h   reassemble.Hash
 	}
 	var all []row
-	err := s.db.rows(`SELECT key, sha256 FROM paths ORDER BY seq`, nil, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT key, id FROM paths ORDER BY seq`, nil, func(rows *sql.Rows) error {
 		var r row
 		var b []byte
 		err := rows.Scan(&r.key, &b)
@@ -331,7 +331,7 @@ func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) erro
 
 func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
 	var sig []byte
-	err := s.db.row(`SELECT sig FROM signatures WHERE sha256 = ?`, []any{h[:]}, &sig)
+	err := s.db.row(`SELECT sig FROM signatures WHERE id = ?`, []any{h[:]}, &sig)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -347,8 +347,8 @@ func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
 		args = append(args, int64(b))
 	}
 	args = append(args, limit)
-	return s.hashes(`SELECT sha256 FROM bands WHERE band IN (?`+strings.Repeat(`, ?`, len(bands)-1)+
-		`) GROUP BY sha256 ORDER BY COUNT(*) DESC, sha256 LIMIT ?`, args...)
+	return s.hashes(`SELECT id FROM bands WHERE band IN (?`+strings.Repeat(`, ?`, len(bands)-1)+
+		`) GROUP BY id ORDER BY COUNT(*) DESC, id LIMIT ?`, args...)
 }
 
 func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {
@@ -356,13 +356,13 @@ func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) err
 }
 
 func (s *Store) Heads(head reassemble.Hash, size int64) ([]reassemble.Hash, error) {
-	return s.hashes(`SELECT sha256 FROM heads WHERE head = ? AND size = ?`, head[:], size)
+	return s.hashes(`SELECT id FROM heads WHERE head = ? AND size = ?`, head[:], size)
 }
 
 // tried is a newline-separated, sorted set: one row per opaque object, not per analyzer.
 func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {
 	var tried string
-	err := s.db.row(`SELECT tried FROM analyzed WHERE sha256 = ? AND kind = ?`, []any{h[:], kind}, &tried)
+	err := s.db.row(`SELECT tried FROM analyzed WHERE id = ? AND kind = ?`, []any{h[:], kind}, &tried)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -189,10 +189,10 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 			src.Discard()
 		}
 	}()
-	ok, err := a.Exists(d.SHA256)
+	ok, err := a.Exists(d.ID)
 	if err != nil || ok {
 		if err == nil {
-			err = a.record(s, hint, d.SHA256)
+			err = a.record(s, hint, d.ID)
 		}
 		return d, src, err
 	}
@@ -204,15 +204,15 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 		if err != nil {
 			return d, nil, err
 		}
-		return d, nil, a.record(s, hint, d.SHA256)
+		return d, nil, a.record(s, hint, d.ID)
 	}
 	// An object nested in itself, or nested too deep, is stored as it is.
-	if anc.has(d.SHA256) || depth >= a.maxDepth {
+	if anc.has(d.ID) || depth >= a.maxDepth {
 		return adopt()
 	}
 
 	obj := &fileObject{a: a, src: src, d: d, full: full, hint: hint}
-	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{d.SHA256, anc})
+	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{d.ID, anc})
 	if err != nil {
 		return Digests{}, nil, err
 	}
@@ -233,7 +233,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 	}
 	if !ok {
 		s.mu.Lock()
-		s.opaque = append(s.opaque, opaqueObject{d.SHA256, hint})
+		s.opaque = append(s.opaque, opaqueObject{d.ID, hint})
 		s.mu.Unlock()
 	}
 	// A recipe took every digest if one verified; a leaf takes them as it is copied.
@@ -244,7 +244,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 	if err := a.recordHead(src, d); err != nil {
 		return d, nil, err
 	}
-	return d, src, a.record(s, hint, d.SHA256)
+	return d, src, a.record(s, hint, d.ID)
 }
 
 // decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.
@@ -253,7 +253,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 // anc are obj and the objects above it.
 func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session, anc *ancestors) (bool, error) {
 	d, hint := named(obj), obj.Hint()
-	tried, err := a.store.Tried(d.SHA256, hint.Kind)
+	tried, err := a.store.Tried(d.ID, hint.Kind)
 	if err != nil {
 		return false, err
 	}
@@ -278,19 +278,19 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		}
 		rec, err := a.propose(ctx, an, obj, em)
 		if err != nil {
-			a.logf("%s %s: %s rejected: %v", d.SHA256, hint.Path, an.ID(), err)
+			a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
 			continue
 		}
 		if _, err := a.store.PutRecipe(rec); err != nil {
 			return false, err
 		}
-		a.logf("%s %s: %s", d.SHA256, hint.Path, rec.Op)
+		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
 		return true, nil
 	}
 	if len(keys) == 0 {
 		return false, nil
 	}
-	return false, a.store.AddTried(d.SHA256, hint.Kind, keys)
+	return false, a.store.AddTried(d.ID, hint.Kind, keys)
 }
 
 // propose runs an analyzer and verifies its proposal by building it.
@@ -346,8 +346,8 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	if err != nil {
 		return nil, err
 	}
-	if got.SHA256 != full.SHA256 || got.Size != full.Size {
-		return nil, fmt.Errorf("built %s (%d bytes), not the original", got.SHA256, got.Size)
+	if got.ID != full.ID || got.Size != full.Size {
+		return nil, fmt.Errorf("built %s (%d bytes), not the original", got.ID, got.Size)
 	}
 	return rec, nil
 }
@@ -436,8 +436,8 @@ func (a *Archive) adopt(src *source, d Digests, full bool) (Digests, error) {
 	dg := digester(!full)
 	_, err = io.Copy(io.MultiWriter(f, dg), io.NewSectionReader(src, 0, src.size))
 	got := dg.Sum()
-	if err == nil && (got.Size != d.Size || got.SHA256 != d.SHA256) {
-		err = fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
+	if err == nil && (got.Size != d.Size || got.ID != d.ID) {
+		err = fmt.Errorf("reassemble: %s changed during ingest", d.ID)
 	}
 	if err != nil {
 		f.Discard()
@@ -489,7 +489,7 @@ func (w *headDigester) Sum() (h Hash) {
 
 // recordHead files src, stored as d, under its head.
 func (a *Archive) recordHead(src *source, d Digests) error {
-	return a.store.AddHead(src.head, d.Size, d.SHA256)
+	return a.store.AddHead(src.head, d.Size, d.ID)
 }
 
 // digests reads src again for every digest, and checks it still has the SHA-256 open took.
@@ -499,8 +499,8 @@ func (a *Archive) digests(src *source, d Digests) (Digests, error) {
 		return Digests{}, err
 	}
 	full := dg.Sum()
-	if full.SHA256 != d.SHA256 || full.Size != d.Size {
-		return Digests{}, fmt.Errorf("reassemble: %s changed during ingest", d.SHA256)
+	if full.ID != d.ID || full.Size != d.Size {
+		return Digests{}, fmt.Errorf("reassemble: %s changed during ingest", d.ID)
 	}
 	return full, nil
 }
@@ -582,7 +582,7 @@ type heldFile struct {
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
 	if err == nil {
-		e.recordOrigin(d.SHA256, r)
+		e.recordOrigin(d.ID, r)
 	}
 	return e.settle(d, src, err)
 }
@@ -591,9 +591,9 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 // verified, and gives its input.
 func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 	if src != nil {
-		if err == nil && !e.noHold && e.a.hold(d.SHA256, src, d.Size) {
+		if err == nil && !e.noHold && e.a.hold(d.ID, src, d.Size) {
 			e.mu.Lock()
-			e.held = append(e.held, heldFile{d.SHA256, src})
+			e.held = append(e.held, heldFile{d.ID, src})
 			e.mu.Unlock()
 		} else {
 			src.Discard()
@@ -602,7 +602,7 @@ func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 	if err != nil {
 		return InputSpec{}, err
 	}
-	return RefTo(d.SHA256, d.Size), nil
+	return RefTo(d.ID, d.Size), nil
 }
 
 func (e *emitter) ChildAsync(r io.Reader, hint Hint) func() (InputSpec, error) {
@@ -652,8 +652,8 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 		return InputSpec{}, err
 	}
 	defer src.Discard()
-	if ok, err := e.a.Exists(d.SHA256); err != nil || ok {
-		return RefTo(d.SHA256, d.Size), err
+	if ok, err := e.a.Exists(d.ID); err != nil || ok {
+		return RefTo(d.ID, d.Size), err
 	}
 	if d, err = e.a.adopt(src, d, false); err != nil {
 		return InputSpec{}, err
@@ -661,7 +661,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if err := e.a.recordHead(src, d); err != nil {
 		return InputSpec{}, err
 	}
-	return RefTo(d.SHA256, d.Size), e.a.store.AddTried(d.SHA256, "", []string{rawKey})
+	return RefTo(d.ID, d.Size), e.a.store.AddTried(d.ID, "", []string{rawKey})
 }
 
 // rawKey marks an object Raw stored, such as an op's encoding of its own parameters, as

@@ -36,11 +36,11 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		}
 		for _, e := range r.Meta.Entries {
 			if in := r.Inputs[e.Input]; in.Ref != nil {
-				hints[in.Ref.SHA256] = Hint{Path: e.Path, Kind: e.Kind}
+				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind}
 			}
 		}
 		if id, err := ParseOpID(r.Meta.Analyzer); err == nil {
-			h := r.Target.SHA256
+			h := r.Target.ID
 			if prov[h] == nil {
 				prov[h] = map[string]int{}
 				tgt[h] = r.Target

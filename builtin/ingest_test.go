@@ -446,7 +446,7 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				var got bytes.Buffer
 				built := &scratchCounter{Store: st}
-				if err := reassemble.New(built, reg).Build(ctx, d.SHA256, &got); err != nil {
+				if err := reassemble.New(built, reg).Build(ctx, d.ID, &got); err != nil {
 					t.Fatal(err)
 				}
 				if !bytes.Equal(got.Bytes(), tt.data) {
@@ -455,7 +455,7 @@ func TestIngestRebuild(t *testing.T) {
 				if n := built.n.Load(); n != int64(tt.buildScratch) {
 					t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
 				}
-				if _, err := a.Verify(ctx, d.SHA256, true); err != nil {
+				if _, err := a.Verify(ctx, d.ID, true); err != nil {
 					t.Fatal(err)
 				}
 				// Ingested any other way, the store is the same: children one at a time, not
@@ -481,11 +481,11 @@ func TestIngestRebuild(t *testing.T) {
 					}
 				}
 
-				rs, err := st.Recipes(d.SHA256)
+				rs, err := st.Recipes(d.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, blobErr := st.BlobSize(d.SHA256)
+				_, blobErr := st.BlobSize(d.ID)
 				switch {
 				case tt.wantOp == "" && (len(rs) != 0 || blobErr != nil):
 					t.Errorf("want the original stored as a blob, got %d recipes, blob: %v", len(rs), blobErr)
@@ -499,7 +499,7 @@ func TestIngestRebuild(t *testing.T) {
 				for _, f := range files {
 					dg := reassemble.NewDigester()
 					dg.Write(f.data)
-					if _, err := st.BlobSize(dg.Sum().SHA256); err == nil && len(f.data) > 0 {
+					if _, err := st.BlobSize(dg.Sum().ID); err == nil && len(f.data) > 0 {
 						stored++
 					}
 				}
@@ -512,14 +512,14 @@ func TestIngestRebuild(t *testing.T) {
 				for _, f := range files {
 					dg := reassemble.NewDigester()
 					dg.Write(f.data)
-					if ok, _ := a.Exists(dg.Sum().SHA256); ok {
+					if ok, _ := a.Exists(dg.Sum().ID); ok {
 						all = append(all, dg.Sum())
 					}
 				}
 				for _, od := range all {
 					for _, dg := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: od.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: od.SHA1.String()}} {
 						hs, err := a.Lookup(dg)
-						if err != nil || !slices.Contains(hs, od.SHA256) {
+						if err != nil || !slices.Contains(hs, od.ID) {
 							t.Errorf("lookup %s: %v, %v", dg, hs, err)
 						}
 					}
@@ -574,7 +574,7 @@ func checkHeads(t *testing.T, a *reassemble.Archive, st reassemble.Store) {
 		objs[h] = true
 		return nil
 	}), st.AllRecipes(func(r *reassemble.Recipe) error {
-		objs[r.Target.SHA256] = true
+		objs[r.Target.ID] = true
 		return nil
 	}))
 	if err != nil {
@@ -662,7 +662,7 @@ func TestIngestDedup(t *testing.T) {
 	for _, f := range append(v1, v2[1]) {
 		dg := reassemble.NewDigester()
 		dg.Write(f.data)
-		if n, err := st.BlobSize(dg.Sum().SHA256); err == nil {
+		if n, err := st.BlobSize(dg.Sum().ID); err == nil {
 			stored += n
 		}
 	}
@@ -691,7 +691,7 @@ func TestRescan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.BlobSize(d.SHA256); err != nil {
+	if _, err := st.BlobSize(d.ID); err != nil {
 		t.Fatal("without a gzip analyzer the file should be stored whole")
 	}
 	if rep, err := reassemble.New(st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
@@ -708,12 +708,12 @@ func TestRescan(t *testing.T) {
 	if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 || rep.Skipped == 0 {
 		t.Errorf("second rescan: %+v, %v", rep, err)
 	}
-	if _, err := st.BlobSize(d.SHA256); err == nil {
+	if _, err := st.BlobSize(d.ID); err == nil {
 		t.Error("the gzip's bytes are still stored")
 	}
 	checkHeads(t, a, st)
 	var got bytes.Buffer
-	if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+	if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
 		t.Fatalf("rebuild after rescan: %v", err)
 	}
 }
@@ -870,7 +870,7 @@ func TestDeltas(t *testing.T) {
 			}
 			for v := range tools {
 				for i, tool := range tools[v] {
-					h := ref(tool).Ref.SHA256
+					h := ref(tool).Ref.ID
 					rs, _ := st.Recipes(h)
 					_, blobErr := st.BlobSize(h)
 					want := tt.delta == v+1
@@ -888,10 +888,10 @@ func TestDeltas(t *testing.T) {
 			checkHeads(t, a, st)
 			for i, d := range refs {
 				var got bytes.Buffer
-				if err := a.Build(ctx, d.SHA256, &got); err != nil {
+				if err := a.Build(ctx, d.ID, &got); err != nil {
 					t.Fatalf("release %d: %v", i, err)
 				}
-				if _, err := a.Verify(ctx, d.SHA256, true); err != nil {
+				if _, err := a.Verify(ctx, d.ID, true); err != nil {
 					t.Fatalf("release %d: %v", i, err)
 				}
 			}
@@ -992,7 +992,7 @@ func TestDecrypt(t *testing.T) {
 			if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 {
 				t.Errorf("rescan with the same keys: %+v, %v", rep, err)
 			}
-			encHash := ref(enc).Ref.SHA256
+			encHash := ref(enc).Ref.ID
 			rs, _ := st.Recipes(encHash)
 			opened := len(rs) == 1 && rs[0].Op == "aes-cbc@1"
 			if opened != tt.opened {
@@ -1007,13 +1007,13 @@ func TestDecrypt(t *testing.T) {
 					if len(f.data) == 0 {
 						continue
 					}
-					if ok, _ := a.Exists(ref(f.data).Ref.SHA256); !ok {
+					if ok, _ := a.Exists(ref(f.data).Ref.ID); !ok {
 						t.Errorf("%s not decomposed out of the image", f.name)
 					}
 				}
 			}
 			var got bytes.Buffer
-			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
+			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
 				t.Fatalf("rebuild differs (%v)", err)
 			}
 			// The image is built through a pipe into aes-cbc@1: its inputs' temporary
@@ -1029,7 +1029,7 @@ func TestDecrypt(t *testing.T) {
 // confirms the bounds (length, deflate cap, member size) that keep it off.
 func TestSearchPassword(t *testing.T) {
 	inner := makeTar([]file{{"secret.bin", rnd(77, 4096)}})
-	want := ref(inner).Ref.SHA256
+	want := ref(inner).Ref.ID
 	full := &zipcryptoana.Search{NumericMaxLen: 4, Charset: zipcryptoana.DefaultCharset, MaxLen: 3, MaxDeflateLen: 2, MaxSize: 1 << 20}
 	tests := []struct {
 		name     string
@@ -1065,7 +1065,7 @@ func TestSearchPassword(t *testing.T) {
 				t.Errorf("member opened = %v, want %v", ok, tt.open)
 			}
 			var got bytes.Buffer
-			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
 				t.Fatalf("rebuild differs (%v)", err)
 			}
 		})
@@ -1091,7 +1091,7 @@ func TestRememberPassword(t *testing.T) {
 	}
 	ctx := context.Background()
 	has := func(a *reassemble.Archive, b []byte) bool {
-		ok, _ := a.Exists(ref(b).Ref.SHA256)
+		ok, _ := a.Exists(ref(b).Ref.ID)
 		return ok
 	}
 
@@ -1177,10 +1177,10 @@ func storeShape(t *testing.T, st reassemble.Store) []string {
 			}
 		}
 		out = append(out, "recipe "+id.String()+" "+string(meta))
-		objs[r.Target.SHA256] = true
+		objs[r.Target.ID] = true
 		for _, in := range r.Inputs {
 			if in.Ref != nil {
-				objs[in.Ref.SHA256] = true
+				objs[in.Ref.ID] = true
 			}
 		}
 		return err
@@ -1249,7 +1249,7 @@ func (keyCarver) Analyze(_ context.Context, obj reassemble.Object, emit reassemb
 // is retried once the ingest has remembered something.
 func TestInjectKey(t *testing.T) {
 	inner := makeTar([]file{{"payload.bin", rnd(90, 2048)}})
-	want := ref(inner).Ref.SHA256
+	want := ref(inner).Ref.ID
 	key, iv := rnd(91, 16), rnd(92, 16)
 	p := aescbc.Params{Mode: "cbc", Padding: "pkcs7", Key: hex.EncodeToString(key), IV: hex.EncodeToString(iv)}
 	enc := encryptAES(key, p, inner)
@@ -1288,11 +1288,11 @@ func TestInjectKey(t *testing.T) {
 			if ok, _ := a.Exists(want); !ok {
 				t.Error("the encrypted member was not opened from the injected key")
 			}
-			if _, err := st.BlobSize(ref(enc).Ref.SHA256); err == nil {
+			if _, err := st.BlobSize(ref(enc).Ref.ID); err == nil {
 				t.Error("the encrypted member's bytes are still stored beside its recipe")
 			}
 			var got bytes.Buffer
-			if err := a.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
+			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
 				t.Fatalf("rebuild differs (%v)", err)
 			}
 		})

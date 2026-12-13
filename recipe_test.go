@@ -38,7 +38,7 @@ func TestCanonical(t *testing.T) {
 func TestRecipeID(t *testing.T) {
 	r, err := DecodeRecipe([]byte(`{
 		"reassemble": 1,
-		"target": {"sha256": "` + strings.Repeat("ab", 32) + `", "size": 12,
+		"target": {"id": "` + strings.Repeat("ab", 32) + `", "size": 12,
 		           "sha1": "` + strings.Repeat("cd", 20) + `", "md5": "` + strings.Repeat("ef", 16) + `"},
 		"op": "splice@1",
 		"params": {"segments": [[0, 0, 5], [-1, 0, 7]]},
@@ -52,7 +52,7 @@ func TestRecipeID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantEnc = `{"inputs":[{"data":"aGVsbG8="}],"meta":{"analyzer":"x@1","entries":[{"input":0,"path":"p"}]},"op":"splice@1","params":{"segments":[[0,0,5],[-1,0,7]]},"reassemble":1,"target":{"md5":"efefefefefefefefefefefefefefefef","sha1":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","sha256":"abababababababababababababababababababababababababababababababab","size":12}}`
+	const wantEnc = `{"inputs":[{"data":"aGVsbG8="}],"meta":{"analyzer":"x@1","entries":[{"input":0,"path":"p"}]},"op":"splice@1","params":{"segments":[[0,0,5],[-1,0,7]]},"reassemble":1,"target":{"id":"abababababababababababababababababababababababababababababababab","md5":"efefefefefefefefefefefefefefefef","sha1":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","size":12}}`
 	if string(enc) != wantEnc {
 		t.Errorf("encoding changed:\n got %s\nwant %s", enc, wantEnc)
 	}
@@ -65,16 +65,16 @@ func TestRecipeID(t *testing.T) {
 	}
 }
 
-const recipeIDPin = "cb64cbf635fea0cef59620fec1549b3f703aa365c327c39fa973cfbb75fa60f9"
+const recipeIDPin = "468b4242b0cec87976ee9cad5d48412c6448a5cbef3e9ff8fa15754e8b6712bb"
 
 func TestDecodeRejects(t *testing.T) {
-	target := `"target":{"sha256":"` + strings.Repeat("ab", 32) + `","size":1,"sha1":"` + strings.Repeat("cd", 20) + `","md5":"` + strings.Repeat("ef", 16) + `"}`
+	target := `"target":{"id":"` + strings.Repeat("ab", 32) + `","size":1,"sha1":"` + strings.Repeat("cd", 20) + `","md5":"` + strings.Repeat("ef", 16) + `"}`
 	tests := []struct{ name, doc, wantErr string }{
 		{"future schema", `{"reassemble":2,` + target + `,"op":"a@1","params":{},"inputs":[]}`, "schema 2"},
 		{"unknown field", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[],"x":1}`, "unknown field"},
 		{"bad op", `{"reassemble":1,` + target + `,"op":"a@01","params":{},"inputs":[]}`, "positive integer"},
 		{"params not object", `{"reassemble":1,` + target + `,"op":"a@1","params":[],"inputs":[]}`, "object"},
-		{"input both forms", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[{"data":"","sha256":"` + strings.Repeat("ab", 32) + `","size":0}]}`, "must be"},
+		{"input both forms", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[{"data":"","id":"` + strings.Repeat("ab", 32) + `","size":0}]}`, "must be"},
 		{"inline too big", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[{"data":"` + strings.Repeat("AAAA", 1366) + `"}]}`, "over"},
 		{"uppercase hex", strings.Replace(`{"reassemble":1,`+target+`,"op":"a@1","params":{},"inputs":[]}`, "abab", "ABAB", 1), "lowercase"},
 		{"entry past inputs", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[],"meta":{"entries":[{"input":0,"path":"p"}]}}`, "names input"},

@@ -118,7 +118,7 @@ func countFrames(t *testing.T, c []byte) int {
 func ref(b []byte) reassemble.InputSpec {
 	dg := reassemble.NewDigester()
 	dg.Write(b)
-	return reassemble.RefTo(dg.Sum().SHA256, int64(len(b)))
+	return reassemble.RefTo(dg.Sum().ID, int64(len(b)))
 }
 
 func recipe(op reassemble.OpID, params any, inputs ...reassemble.InputSpec) *reassemble.Recipe {
@@ -378,7 +378,7 @@ func TestGenerateFixtures(t *testing.T) {
 			t.Errorf("%s/%s: %v", id, f.name, err)
 			continue
 		}
-		if f.want != nil && f.recipe.Target.SHA256 != ref(f.want).Ref.SHA256 {
+		if f.want != nil && f.recipe.Target.ID != ref(f.want).Ref.ID {
 			t.Errorf("%s/%s: the op built something other than the expected output", id, f.name)
 		}
 	}
@@ -401,8 +401,8 @@ func TestFixtureOutputs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := ref(f.want); r.Target.SHA256 != want.Ref.SHA256 || r.Target.Size != want.Ref.Size {
-			t.Errorf("%s/%s records %s, want %s", id, f.name, r.Target.SHA256, want.Ref.SHA256)
+		if want := ref(f.want); r.Target.ID != want.Ref.ID || r.Target.Size != want.Ref.Size {
+			t.Errorf("%s/%s records %s, want %s", id, f.name, r.Target.ID, want.Ref.ID)
 		}
 	}
 }
@@ -512,10 +512,10 @@ func writeStore(t *testing.T, dir string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetRef(name, d.SHA256); err != nil {
+		if err := st.SetRef(name, d.ID); err != nil {
 			t.Fatal(err)
 		}
-		want[name] = d.SHA256.String()
+		want[name] = d.ID.String()
 	}
 	os.RemoveAll(st.TempDir())
 	if err := st.Close(); err != nil {
@@ -562,7 +562,7 @@ func FuzzIngest(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, _, err := a.Open(ctx, d.SHA256)
+		r, _, err := a.Open(ctx, d.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -612,7 +612,7 @@ func dropRegenerable(store, list string) error {
 		return err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT sha256 FROM blobs WHERE zstd = 0 AND data IS NOT NULL`)
+	rows, err := db.Query(`SELECT id FROM blobs WHERE zstd = 0 AND data IS NOT NULL`)
 	if err != nil {
 		return err
 	}
@@ -631,7 +631,7 @@ func dropRegenerable(store, list string) error {
 	}
 	rows.Close()
 	for _, h := range small {
-		if _, err := db.Exec(`DELETE FROM blobs WHERE sha256 = ?`, h[:]); err != nil {
+		if _, err := db.Exec(`DELETE FROM blobs WHERE id = ?`, h[:]); err != nil {
 			return err
 		}
 		dropped = append(dropped, h.String())

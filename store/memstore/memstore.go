@@ -64,15 +64,15 @@ func (s *Store) PutBlob(b []byte) reassemble.Digests {
 	d := dg.Sum()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.blobs[d.SHA256] = bytes.Clone(b)
+	s.blobs[d.ID] = bytes.Clone(b)
 	s.indexLocked(d)
 	return d
 }
 
 func (s *Store) indexLocked(d reassemble.Digests) {
 	for _, k := range []reassemble.Digest{{Kind: reassemble.KindMD5, Hex: d.MD5.String()}, {Kind: reassemble.KindSHA1, Hex: d.SHA1.String()}} {
-		if !slices.Contains(s.index[k], d.SHA256) {
-			s.index[k] = append(s.index[k], d.SHA256)
+		if !slices.Contains(s.index[k], d.ID) {
+			s.index[k] = append(s.index[k], d.ID)
 		}
 	}
 }
@@ -133,7 +133,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	f.b = nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.blobs[d.SHA256] = b
+	s.blobs[d.ID] = b
 	s.indexLocked(d)
 	return nil
 }
@@ -207,10 +207,10 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := s.recipes[r.Target.SHA256]
+	m := s.recipes[r.Target.ID]
 	if m == nil {
 		m = map[reassemble.Hash]*reassemble.Recipe{}
-		s.recipes[r.Target.SHA256] = m
+		s.recipes[r.Target.ID] = m
 	}
 	if _, ok := m[id]; !ok {
 		m[id] = c

@@ -213,18 +213,18 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	if err := op.Check(r.Params, sizes, r.Target.Size); err != nil {
 		return nil, fmt.Errorf("%s: %w", id, err)
 	}
-	n := &node{hash: r.Target.SHA256, size: r.Target.Size, recipe: r, op: op, inputs: make([]*node, len(r.Inputs)),
+	n := &node{hash: r.Target.ID, size: r.Target.Size, recipe: r, op: op, inputs: make([]*node, len(r.Inputs)),
 		cost: op.Estimate().Seconds(r.Target.Size)}
 	for i, in := range r.Inputs {
 		if in.Ref == nil {
 			continue
 		}
-		c, err := p.plan(in.Ref.SHA256)
+		c, err := p.plan(in.Ref.ID)
 		if err != nil {
 			return nil, fmt.Errorf("%s input %d: %w", id, i, err)
 		}
 		if c.size != in.Ref.Size {
-			return nil, fmt.Errorf("%s input %d: %s is %d bytes, recipe says %d", id, i, in.Ref.SHA256, c.size, in.Ref.Size)
+			return nil, fmt.Errorf("%s input %d: %s is %d bytes, recipe says %d", id, i, in.Ref.ID, c.size, in.Ref.Size)
 		}
 		n.inputs[i] = c
 		n.cost += c.cost
@@ -391,8 +391,8 @@ func (w *sizeWriter) Sum() Digests                { return Digests{Size: w.n} }
 
 // built checks that what was built for n is n.
 func built(n *node, d Digests) error {
-	if d.SHA256 != n.hash || d.Size != n.size {
-		return fmt.Errorf("reassemble: built %s (%d bytes), want %s (%d bytes)", d.SHA256, d.Size, n.hash, n.size)
+	if d.ID != n.hash || d.Size != n.size {
+		return fmt.Errorf("reassemble: built %s (%d bytes), want %s (%d bytes)", d.ID, d.Size, n.hash, n.size)
 	}
 	return nil
 }

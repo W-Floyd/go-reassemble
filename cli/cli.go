@@ -310,11 +310,11 @@ func (c *command) ingest(args []string) error {
 			return fmt.Errorf("%s: %w", p, err)
 		}
 		if *ref != "" {
-			if err := st.SetRef(*ref, d.SHA256); err != nil {
+			if err := st.SetRef(*ref, d.ID); err != nil {
 				return err
 			}
 		}
-		fmt.Fprintf(c.stdout, "%s  %s\n", d.SHA256, p)
+		fmt.Fprintf(c.stdout, "%s  %s\n", d.ID, p)
 		if *verbose {
 			fmt.Fprintf(c.stderr, "%s: %d bytes in %s\n", p, d.Size, time.Since(start).Round(time.Millisecond))
 		}

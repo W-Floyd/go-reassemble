@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	lblake3 "lukechampine.com/blake3"
 	zblake3 "github.com/zeebo/blake3"
+	lblake3 "lukechampine.com/blake3"
 )
 
 const size = 1 << 30 // 1 GiB per measurement

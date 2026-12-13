@@ -180,7 +180,7 @@ func (e *emitter) originsOf(h Hash) []origin {
 // built instead.
 func (a *Archive) prove(ctx context.Context, rec *Recipe, op Op, obj Object, em *emitter) (bool, error) {
 	if _, ok := op.(Invertible); ok && len(rec.Inputs) == 1 && rec.Inputs[0].Ref != nil {
-		for _, o := range em.originsOf(rec.Inputs[0].Ref.SHA256) {
+		for _, o := range em.originsOf(rec.Inputs[0].Ref.ID) {
 			if o.params == nil || !same(o.from, obj) || o.op != op.ID() {
 				continue
 			}
@@ -241,7 +241,7 @@ func (a *Archive) proveSegment(rec *Recipe, s Segment, x int64, obj Object, inpu
 		return zeroAt(obj, x, s.Len)
 	}
 	if ref := rec.Inputs[s.Input].Ref; ref != nil {
-		for _, o := range em.originsOf(ref.SHA256) {
+		for _, o := range em.originsOf(ref.ID) {
 			if o.params != nil || !same(o.from, obj) {
 				continue
 			}

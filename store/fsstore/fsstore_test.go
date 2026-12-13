@@ -68,14 +68,14 @@ func TestBlobs(t *testing.T) {
 			if err := s.AdoptBlob(tf, d); err != nil {
 				t.Fatal(err)
 			}
-			sizes[d.SHA256] = d.Size
-			if got := compressed(t, s, d.SHA256); got != tt.compressed {
+			sizes[d.ID] = d.Size
+			if got := compressed(t, s, d.ID); got != tt.compressed {
 				t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
 			}
-			if _, err := os.Stat(s.blobPath(d.SHA256) + map[bool]string{true: zstSuffix}[tt.compressed]); (err == nil) != (len(tt.data) >= LargeBlob) {
+			if _, err := os.Stat(s.blobPath(d.ID) + map[bool]string{true: zstSuffix}[tt.compressed]); (err == nil) != (len(tt.data) >= LargeBlob) {
 				t.Errorf("stored as a file: %v, want %v", err == nil, len(tt.data) >= LargeBlob)
 			}
-			b, err := s.OpenBlob(d.SHA256)
+			b, err := s.OpenBlob(d.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +101,7 @@ func TestBlobs(t *testing.T) {
 			}
 			if tt.compressed && len(tt.data) >= LargeBlob {
 				if _, err := exec.LookPath("zstd"); err == nil {
-					out, err := exec.Command("zstd", "-d", "-c", s.blobPath(d.SHA256)+zstSuffix).Output()
+					out, err := exec.Command("zstd", "-d", "-c", s.blobPath(d.ID)+zstSuffix).Output()
 					if err != nil || !bytes.Equal(out, tt.data) {
 						t.Errorf("zstd -d does not read the blob back (%v)", err)
 					}
@@ -152,7 +152,7 @@ func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64) {
 
 func compressed(t *testing.T, s *Store, h reassemble.Hash) bool {
 	var z bool
-	if err := s.db.QueryRow(`SELECT zstd FROM blobs WHERE sha256 = ?`, h[:]).Scan(&z); err == nil {
+	if err := s.db.QueryRow(`SELECT zstd FROM blobs WHERE id = ?`, h[:]).Scan(&z); err == nil {
 		return z
 	}
 	_, err := os.Stat(s.blobPath(h) + zstSuffix)
@@ -200,14 +200,14 @@ func TestBatch(t *testing.T) {
 				}
 				err = s.Batch(func() error {
 					if tt.del {
-						if err := s.DeleteBlob(d.SHA256); err != nil {
+						if err := s.DeleteBlob(d.ID); err != nil {
 							return err
 						}
 						checkSizes(t, s, map[reassemble.Hash]int64{})
 					}
 					if tt.adopt {
 						adopt()
-						checkSizes(t, s, map[reassemble.Hash]int64{d.SHA256: d.Size})
+						checkSizes(t, s, map[reassemble.Hash]int64{d.ID: d.Size})
 					}
 					if tt.fail {
 						return errFail
@@ -219,11 +219,11 @@ func TestBatch(t *testing.T) {
 				}
 				want := map[reassemble.Hash]int64{}
 				if tt.wantBlob {
-					want[d.SHA256] = d.Size
+					want[d.ID] = d.Size
 				}
 				for range 2 {
 					checkSizes(t, s, want)
-					if b, err := s.OpenBlob(d.SHA256); err == nil {
+					if b, err := s.OpenBlob(d.ID); err == nil {
 						all, err := io.ReadAll(b)
 						b.Close()
 						if err != nil || !bytes.Equal(all, data) {

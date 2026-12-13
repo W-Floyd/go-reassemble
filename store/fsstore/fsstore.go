@@ -97,7 +97,7 @@ const minSaving = 0.05
 
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
 	var size int64
-	err := s.db.row(`SELECT size FROM blobs WHERE sha256 = ?`, []any{h[:]}, &size)
+	err := s.db.row(`SELECT size FROM blobs WHERE id = ?`, []any{h[:]}, &size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
 	}
@@ -118,7 +118,7 @@ func (b blob) Size() int64 { return b.size }
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 	var data []byte
 	var z, file bool
-	err := s.db.row(`SELECT zstd, data IS NULL, data FROM blobs WHERE sha256 = ?`, []any{h[:]}, &z, &file, &data)
+	err := s.db.row(`SELECT zstd, data IS NULL, data FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &data)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
@@ -152,7 +152,7 @@ func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 }
 
 func (s *Store) DeleteBlob(h reassemble.Hash) error {
-	if err := s.exec(`DELETE FROM blobs WHERE sha256 = ?`, h[:]); err != nil {
+	if err := s.exec(`DELETE FROM blobs WHERE id = ?`, h[:]); err != nil {
 		return err
 	}
 	if s.db.deferRemove(h) {
@@ -176,7 +176,7 @@ func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 		size int64
 	}
 	var all []blob // read first: fn may write
-	err := s.db.rows(`SELECT sha256, size FROM blobs`, nil, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT id, size FROM blobs`, nil, func(rows *sql.Rows) error {
 		var b []byte
 		var bl blob
 		err := rows.Scan(&b, &bl.size)
@@ -293,15 +293,15 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 		size = fi.Size()
 	}
 	if size != d.Size {
-		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.SHA256, size, d.Size)
+		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.ID, size, d.Size)
 	}
-	if _, err := s.BlobSize(d.SHA256); err == nil {
+	if _, err := s.BlobSize(d.ID); err == nil {
 		return nil
 	}
 	if err := s.index(d); err != nil {
 		return err
 	}
-	s.db.cancelRemove(d.SHA256)
+	s.db.cancelRemove(d.ID)
 	if t.f == nil {
 		return s.adoptSmall(t.buf, d)
 	}
@@ -309,7 +309,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := t.f.Close(); err != nil {
 		return err
 	}
-	dst := s.blobPath(d.SHA256)
+	dst := s.blobPath(d.ID)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -333,7 +333,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 			return err
 		}
 	}
-	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.SHA256[:], d.Size, z)
+	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z)
 }
 
 // syncPaths makes files, and their renames into place, durable.
@@ -371,7 +371,7 @@ func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
 	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
 		data, z = c, true
 	}
-	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.SHA256[:], d.Size, z, data)
+	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data)
 }
 
 // maybeCompress writes path's contents compressed to a new temporary file, and returns that
@@ -465,8 +465,8 @@ func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
 	}
-	if !bytes.Equal(r.Target.SHA256[:], target) {
-		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.SHA256, target)
+	if !bytes.Equal(r.Target.ID[:], target) {
+		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.ID, target)
 	}
 	// The ID it was stored under; a mismatch means the canonical encoding, which is as
 	// frozen as any op, has changed.
@@ -489,7 +489,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		return id, err
 	}
 	// The first one stored keeps its meta.
-	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.SHA256[:], id[:], zenc.EncodeAll(b, nil))
+	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
@@ -498,7 +498,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	if len(hs) == 0 {
 		return nil
 	}
-	if err := s.exec(`CREATE TEMP TABLE IF NOT EXISTS gone (sha256 BLOB PRIMARY KEY) WITHOUT ROWID`); err != nil {
+	if err := s.exec(`CREATE TEMP TABLE IF NOT EXISTS gone (id BLOB PRIMARY KEY) WITHOUT ROWID`); err != nil {
 		return err
 	}
 	defer s.exec(`DELETE FROM gone`)
@@ -508,7 +508,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 		}
 	}
 	for _, t := range []string{"md5", "sha1", "paths", "signatures", "bands", "heads", "analyzed"} {
-		if err := s.exec(`DELETE FROM ` + t + ` WHERE sha256 IN (SELECT sha256 FROM gone)`); err != nil {
+		if err := s.exec(`DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM gone)`); err != nil {
 			return err
 		}
 	}
@@ -538,7 +538,7 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 	if d.Kind == reassemble.KindSHA1 {
 		table = "sha1"
 	}
-	return s.hashes(`SELECT sha256 FROM `+table+` WHERE digest = ?`, key)
+	return s.hashes(`SELECT id FROM `+table+` WHERE digest = ?`, key)
 }
 
 var refName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$`)
@@ -552,7 +552,7 @@ func (s *Store) SetRef(name string, h reassemble.Hash) error {
 
 func (s *Store) Ref(name string) (reassemble.Hash, error) {
 	var b []byte
-	err := s.db.row(`SELECT sha256 FROM refs WHERE name = ?`, []any{name}, &b)
+	err := s.db.row(`SELECT id FROM refs WHERE name = ?`, []any{name}, &b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return reassemble.Hash{}, fmt.Errorf("%w: ref %s", reassemble.ErrNotFound, name)
 	}
@@ -564,7 +564,7 @@ func (s *Store) Ref(name string) (reassemble.Hash, error) {
 
 func (s *Store) Refs() (map[string]reassemble.Hash, error) {
 	out := map[string]reassemble.Hash{}
-	err := s.db.rows(`SELECT name, sha256 FROM refs`, nil, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT name, id FROM refs`, nil, func(rows *sql.Rows) error {
 		var name string
 		var b []byte
 		err := rows.Scan(&name, &b)

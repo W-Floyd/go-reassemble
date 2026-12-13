@@ -4,7 +4,7 @@
       "data": "aGVsbG8="
     },
     {
-      "sha256": "710ad5e58575944ae1440f6ea52130dc6331acb826a5804ce60c5cdfe69d586d",
+      "id": "710ad5e58575944ae1440f6ea52130dc6331acb826a5804ce60c5cdfe69d586d",
       "size": 100
     }
   ],
@@ -30,9 +30,9 @@
   },
   "reassemble": 1,
   "target": {
+    "id": "50b94314d8f3bc5ce613bf691db2ec2911a7c7c634d644cb234b7e1bddf137d9",
     "md5": "ee60e472b87bee0f4c3288b614d10376",
     "sha1": "1ef8442d0ee2e4a7d6ec6a07acece9dab6f164a0",
-    "sha256": "50b94314d8f3bc5ce613bf691db2ec2911a7c7c634d644cb234b7e1bddf137d9",
     "size": 19
   }
 }

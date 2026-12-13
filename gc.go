@@ -52,7 +52,7 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 	var targets []Hash
 	seen := map[Hash]bool{}
 	err := a.store.AllRecipes(func(r *Recipe) error {
-		if h := r.Target.SHA256; !seen[h] {
+		if h := r.Target.ID; !seen[h] {
 			seen[h] = true
 			targets = append(targets, h)
 		}
@@ -128,11 +128,11 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 		if dropped[id] {
 			return nil
 		}
-		h := r.Target.SHA256
+		h := r.Target.ID
 		recipes = append(recipes, recipeID{h, id})
 		for _, in := range r.Inputs {
 			if in.Ref != nil {
-				inputs[h] = append(inputs[h], in.Ref.SHA256)
+				inputs[h] = append(inputs[h], in.Ref.ID)
 			}
 		}
 		return nil
@@ -227,7 +227,7 @@ func (a *Archive) costRecipes(rs []*Recipe) ([]costedRecipe, error) {
 		ins := map[Hash]bool{}
 		for _, in := range r.Inputs {
 			if in.Ref != nil {
-				ins[in.Ref.SHA256] = true
+				ins[in.Ref.ID] = true
 			}
 		}
 		out = append(out, costedRecipe{id, n.cost, ins})

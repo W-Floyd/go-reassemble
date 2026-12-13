@@ -80,7 +80,7 @@ func (p pkgAna) Analyze(_ context.Context, obj reassemble.Object, emit reassembl
 func sha256of(b []byte) reassemble.Hash {
 	dg := reassemble.NewDigester()
 	dg.Write(b)
-	return dg.Sum().SHA256
+	return dg.Sum().ID
 }
 
 // TestRescanNewerVersion decomposes an object with pkg@1, then registers pkg@2 and rescans:
@@ -130,11 +130,11 @@ func TestRescanNewerVersion(t *testing.T) {
 		}
 	}
 	// The object has both recipes now and still builds byte for byte.
-	if rs, err := st.Recipes(d.SHA256); err != nil || len(rs) != 2 {
+	if rs, err := st.Recipes(d.ID); err != nil || len(rs) != 2 {
 		t.Fatalf("recipes %d, want 2 (%v)", len(rs), err)
 	}
 	var got bytes.Buffer
-	if err := a2.Build(ctx, d.SHA256, &got); err != nil || !bytes.Equal(got.Bytes(), obj) {
+	if err := a2.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), obj) {
 		t.Fatalf("rebuild differs (%v)", err)
 	}
 

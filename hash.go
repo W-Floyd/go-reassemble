@@ -55,10 +55,10 @@ func decodeHex(dst []byte, s string) error {
 
 // Digests are what is known about an object's bytes without reading them again.
 type Digests struct {
-	SHA256 Hash
-	SHA1   SHA1
-	MD5    MD5
-	Size   int64
+	ID   Hash
+	SHA1 SHA1
+	MD5  MD5
+	Size int64
 }
 
 // Digester computes all of an object's digests in one pass. Up to digestChunk bytes are hashed
@@ -148,7 +148,7 @@ func (d *Digester) Sum() Digests {
 		}
 	}
 	var r Digests
-	d.h[0].Sum(r.SHA256[:0])
+	d.h[0].Sum(r.ID[:0])
 	d.h[1].Sum(r.SHA1[:0])
 	d.h[2].Sum(r.MD5[:0])
 	r.Size = d.n
@@ -178,7 +178,7 @@ func (d *sha256Digester) Write(p []byte) (int, error) {
 
 func (d *sha256Digester) Sum() Digests {
 	r := Digests{Size: d.n}
-	d.h.Sum(r.SHA256[:0])
+	d.h.Sum(r.ID[:0])
 	return r
 }
 

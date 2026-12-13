@@ -64,7 +64,7 @@ func TestProveSplice(t *testing.T) {
 		}, false},
 		{"wrong residue bytes", func(p *proof) { p.rec.Inputs[0].Data[1] ^= 1 }, false},
 		{"zeros where the pass read other bytes", func(p *proof) { p.runs[0].b[10] = 1 }, false},
-		{"another target", func(p *proof) { p.rec.Target.SHA256[0] ^= 1 }, false},
+		{"another target", func(p *proof) { p.rec.Target.ID[0] ^= 1 }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

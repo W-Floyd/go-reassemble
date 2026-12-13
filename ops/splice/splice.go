@@ -73,6 +73,19 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	return nil
 }
 
+// Layout is the segments as they are.
+func (Op) Layout(params json.RawMessage, _ []reassemble.Input, _ int64) ([]reassemble.Segment, error) {
+	p, err := parse(params)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]reassemble.Segment, len(p.Segments))
+	for i, s := range p.Segments {
+		out[i] = reassemble.Segment{Input: s[0], Off: s[1], Len: s[2]}
+	}
+	return out, nil
+}
+
 // Build reads each input in order where segments allow, so an input that is built on
 // demand streams; it reads at random only to go backwards, or for stored inputs.
 func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, _ int64, w io.Writer) error {

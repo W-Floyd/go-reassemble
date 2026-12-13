@@ -7,11 +7,13 @@ import (
 	"testing"
 
 	goext4 "github.com/W-Floyd/go-ext4"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-// TestFileAt reads files through their block runs at every offset and several lengths, and
-// compares each read with the file assembled block by block.
-func TestFileAt(t *testing.T) {
+// TestFilePieces reads files through their block runs at every offset and several lengths,
+// and compares each read with the file assembled block by block.
+func TestFilePieces(t *testing.T) {
 	const bs = 16
 	image := make([]byte, 64*bs)
 	rnd := rand.New(rand.NewPCG(1, 2))
@@ -38,7 +40,10 @@ func TestFileAt(t *testing.T) {
 				copy(want[r.Logical*bs:], image[r.Physical*bs:(r.Physical+r.Count)*bs])
 			}
 			want = want[:tt.size]
-			f := &fileAt{obj: bytes.NewReader(image), runs: tt.runs, bs: bs, size: tt.size}
+			f := reassemble.NewPieces(bytes.NewReader(image), filePieces(tt.runs, bs, tt.size))
+			if f.Size() != tt.size {
+				t.Fatalf("size %d, want %d", f.Size(), tt.size)
+			}
 			if got, err := io.ReadAll(io.NewSectionReader(f, 0, tt.size)); err != nil || !bytes.Equal(got, want) {
 				t.Fatalf("sequential read differs (%v)", err)
 			}

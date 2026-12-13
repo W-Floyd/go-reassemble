@@ -543,9 +543,12 @@ Ingest of a byte stream:
    Each child is analyzed recursively, so each analyzer handles one layer: zip emits a
    deflate stream, the deflate analyzer turns that into a file, the ext4 analyzer turns
    that into files.
-4. Build the proposal and compare hashes (a splice streamed from the pass is instead proven
-   from the bytes it was made from: [streaming-ingest.md](streaming-ingest.md)). On a match,
-   store the recipes in both directions.
+4. Build the proposal and compare hashes, or prove it without building (`prove.go`): a
+   splice streamed from the pass, from the pass's spans
+   ([streaming-ingest.md](streaming-ingest.md)); a splice or blockmap, from where in the
+   original its children were read (a section of it, or `Pieces` of it), its other bytes
+   compared; an aes-cbc, from its plaintext having been read through the op's own
+   inverse. On a match, store the recipes in both directions.
    On a mismatch or error, record the analyzer's failure in `state/`.
 5. Decide what to store as bytes (see [Choosing what to store](#choosing-what-to-store)).
    Children that are not stored stay virtual, reachable through their unpack recipes.

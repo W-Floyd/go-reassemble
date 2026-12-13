@@ -139,7 +139,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		// Its own copy of the runs: the slack check below trims frs, and an object read in place
 		// is read again when the image's recipe is verified.
-		fa := &fileAt{obj: obj, runs: slices.Clone(frs), bs: bs, size: fsize}
+		fa := reassemble.NewPieces(obj, filePieces(frs, bs, fsize))
 		i := int64(len(inputs))
 		inputs = append(inputs, reassemble.InputSpec{})
 		waits = append(waits, pendingFile{i, name, emit.ChildAsync(io.NewSectionReader(fa, 0, fsize), reassemble.Hint{Path: name})})
@@ -177,13 +177,21 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		inputs[w.input] = in
 	}
 	runs = claim(runs)
-	meta := &metaReader{obj: obj, bs: bs, nBlocks: nBlocks, files: runs}
+	metaRuns, err := scanMeta(ctx, obj, bs, nBlocks, runs)
+	if err != nil {
+		return nil, err
+	}
+	var mp []reassemble.Piece
+	for _, r := range metaRuns {
+		mp = append(mp, reassemble.Piece{Off: r.Block * bs, Len: r.Count * bs})
+	}
+	meta := reassemble.NewPieces(obj, mp)
 	hint := reassemble.Hint{Path: obj.Hint().Path + "#ext4-metadata", Kind: KindMetadata}
-	if inputs[0], err = emit.Child(meta, hint); err != nil {
+	if inputs[0], err = emit.Child(io.NewSectionReader(meta, 0, meta.Size()), hint); err != nil {
 		return nil, err
 	}
 	entries = append(entries, reassemble.Entry{Input: 0, Path: hint.Path, Kind: hint.Kind})
-	runs = merge(runs, meta.runs)
+	runs = merge(runs, metaRuns)
 
 	params := blockmap.Params{BlockSize: bs}
 	if len(runs) <= inlineRuns {
@@ -249,104 +257,68 @@ type pendingFile struct {
 	wait  func() (reassemble.InputSpec, error)
 }
 
-// fileAt reads a file's bytes from the image through its block runs, holes as zeros. Read at
-// offsets, ingest hashes the file in place and copies it only when it is new: across releases
-// of an image, most files already are stored.
-type fileAt struct {
-	obj  io.ReaderAt
-	runs []goext4.BlockRun // ascending by Logical
-	bs   int64
-	size int64
+// filePieces are where a file's bytes lie in the image: its block runs, holes as zeros.
+// Read in place through them, ingest hashes a file and copies it only when it is new: across
+// releases of an image, most files already are stored.
+func filePieces(runs []goext4.BlockRun, bs, size int64) []reassemble.Piece {
+	var out []reassemble.Piece
+	var pos int64 // file offset
+	for _, r := range runs {
+		start := min(int64(r.Logical)*bs, size)
+		if start > pos {
+			out = append(out, reassemble.Piece{Off: -1, Len: start - pos})
+		}
+		n := min(int64(r.Count)*bs, size-start)
+		if n > 0 {
+			out = append(out, reassemble.Piece{Off: int64(r.Physical) * bs, Len: n})
+		}
+		pos = start + n
+	}
+	if pos < size {
+		out = append(out, reassemble.Piece{Off: -1, Len: size - pos})
+	}
+	return out
 }
 
-func (f *fileAt) ReadAt(p []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, errors.New("ext4: negative offset")
-	}
-	if off >= f.size {
-		return 0, io.EOF
-	}
-	want := min(int64(len(p)), f.size-off)
-	var n int64
-	for n < want {
-		pos := off + n
-		lb := pos / f.bs
-		i, _ := slices.BinarySearchFunc(f.runs, lb, func(r goext4.BlockRun, b int64) int {
-			return cmp.Compare(int64(r.Logical+r.Count)-1, b)
-		})
-		chunk := p[n:want]
-		if i == len(f.runs) || int64(f.runs[i].Logical) > lb { // a hole, up to the next run
-			end := f.size
-			if i < len(f.runs) {
-				end = min(end, int64(f.runs[i].Logical)*f.bs)
+// scanMeta finds the image's metadata: every non-zero block no file claims, as runs of input
+// 0 in image order.
+func scanMeta(ctx context.Context, obj io.ReaderAt, bs, nBlocks int64, files []fileRun) ([]fileRun, error) {
+	const chunk = 256 // blocks read at once
+	var runs []fileRun
+	var out int64 // metadata blocks so far
+	buf := make([]byte, chunk*bs)
+	gap := func(from, to int64) error {
+		for b := from; b < to; b += chunk {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			chunk = chunk[:min(int64(len(chunk)), end-pos)]
-			clear(chunk)
-			n += int64(len(chunk))
-			continue
-		}
-		r := f.runs[i]
-		chunk = chunk[:min(int64(len(chunk)), min(f.size, int64(r.Logical+r.Count)*f.bs)-pos)]
-		k, err := f.obj.ReadAt(chunk, int64(r.Physical)*f.bs+pos-int64(r.Logical)*f.bs)
-		n += int64(k)
-		if k < len(chunk) {
-			if err == nil || err == io.EOF {
-				err = io.ErrUnexpectedEOF
+			n := min(chunk, to-b)
+			if k, err := obj.ReadAt(buf[:n*bs], b*bs); int64(k) < n*bs {
+				if err == nil || err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return err
 			}
-			return int(n), err
+			for i := int64(0); i < n; i++ {
+				if isZero(buf[i*bs : (i+1)*bs]) {
+					continue
+				}
+				if k := len(runs) - 1; k >= 0 && runs[k].Block+runs[k].Count == b+i {
+					runs[k].Count++
+				} else {
+					runs = append(runs, fileRun{Block: b + i, Input: 0, InputBlock: out, Count: 1})
+				}
+				out++
+			}
 		}
+		return nil
 	}
-	if want < int64(len(p)) {
-		return int(n), io.EOF
+	var pos int64
+	for _, f := range files {
+		if err := gap(pos, f.Block); err != nil {
+			return nil, err
+		}
+		pos = max(pos, f.Block+f.Count)
 	}
-	return int(n), nil
-}
-
-// metaReader yields every non-zero block that no file claims, in image order, and records
-// where each came from as runs of input 0.
-type metaReader struct {
-	obj     io.ReaderAt
-	bs      int64
-	nBlocks int64
-	files   []fileRun // sorted, not overlapping
-	block   int64     // next image block to consider
-	out     int64     // blocks yielded so far
-	runs    []fileRun
-	buf     []byte
-}
-
-func (m *metaReader) Read(p []byte) (int, error) {
-	if len(m.buf) > 0 {
-		n := copy(p, m.buf)
-		m.buf = m.buf[n:]
-		return n, nil
-	}
-	blk := make([]byte, m.bs)
-	for m.block < m.nBlocks {
-		for len(m.files) > 0 && m.files[0].Block+m.files[0].Count <= m.block {
-			m.files = m.files[1:]
-		}
-		if len(m.files) > 0 && m.files[0].Block <= m.block {
-			m.block = m.files[0].Block + m.files[0].Count
-			continue
-		}
-		b := m.block
-		m.block++
-		if _, err := m.obj.ReadAt(blk, b*m.bs); err != nil && err != io.EOF {
-			return 0, err
-		}
-		if isZero(blk) {
-			continue
-		}
-		if n := len(m.runs); n > 0 && m.runs[n-1].Block+m.runs[n-1].Count == b {
-			m.runs[n-1].Count++
-		} else {
-			m.runs = append(m.runs, fileRun{Block: b, Input: 0, InputBlock: m.out, Count: 1})
-		}
-		m.out++
-		n := copy(p, blk)
-		m.buf = blk[n:]
-		return n, nil
-	}
-	return 0, io.EOF
+	return runs, gap(pos, nBlocks)
 }

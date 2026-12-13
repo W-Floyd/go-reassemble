@@ -10,6 +10,7 @@ package aescbc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -18,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -165,4 +167,110 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 			return err
 		}
 	}
+}
+
+// Invertible: Build of what Decrypt reads gives back the ciphertext it read, Decrypt having
+// checked the framing; TestInverse checks it.
+func (Op) Invertible() {}
+
+// Plain reads the plaintext that an aes-cbc@1 of its params encrypts to a ciphertext, as
+// the op's reassemble.Inverse.
+type Plain struct {
+	p      parsed
+	ct     io.ReaderAt
+	base   int64 // ciphertext offset of plaintext offset 0: the IV, in front
+	size   int64
+	params Params
+}
+
+// Decrypt reads ct, of ctSize bytes, as plaintext under params, once its framing is such
+// that encrypting the plaintext again gives ct: an IV in front is the params' IV, and a
+// pkcs7 pad is whole.
+func Decrypt(params Params, ct io.ReaderAt, ctSize int64) (*Plain, error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	p, err := parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	d := &Plain{p: p, ct: ct, params: params}
+	if p.IVPrefix {
+		d.base = aes.BlockSize
+		iv := make([]byte, aes.BlockSize)
+		if _, err := ct.ReadAt(iv, 0); err != nil && err != io.EOF || !bytes.Equal(iv, p.iv) {
+			return nil, errors.New("aescbc: the IV in front is not the params' IV")
+		}
+	}
+	body := ctSize - d.base
+	if body < 0 || body%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("aescbc: %d bytes of ciphertext are not whole blocks", body)
+	}
+	d.size = body
+	if p.Padding == "pkcs7" {
+		if body == 0 {
+			return nil, errors.New("aescbc: no block for a pkcs7 pad")
+		}
+		last := make([]byte, aes.BlockSize)
+		d.size = body // read the pad as plaintext
+		if _, err := d.ReadAt(last, body-aes.BlockSize); err != nil && err != io.EOF {
+			return nil, err
+		}
+		n := int(last[aes.BlockSize-1])
+		if n < 1 || n > aes.BlockSize || bytes.Count(last[aes.BlockSize-n:], last[aes.BlockSize-1:]) != n {
+			return nil, errors.New("aescbc: no whole pkcs7 pad")
+		}
+		d.size = body - int64(n)
+	}
+	if p.OutputSize(d.size) != ctSize {
+		return nil, fmt.Errorf("aescbc: %d bytes of plaintext do not encrypt to %d", d.size, ctSize)
+	}
+	return d, nil
+}
+
+func (d *Plain) Size() int64 { return d.size }
+
+func (d *Plain) Inverse() (reassemble.OpID, any, io.ReaderAt) { return ID, d.params, d.ct }
+
+// ReadAt decrypts the blocks holding [off, off+len(b)): in CBC a block decrypts from itself
+// and the ciphertext block before it.
+func (d *Plain) ReadAt(b []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("aescbc: negative offset")
+	}
+	if off >= d.size {
+		return 0, io.EOF
+	}
+	want := min(int64(len(b)), d.size-off)
+	start := off &^ (aes.BlockSize - 1)
+	end := (off + want + aes.BlockSize - 1) &^ (aes.BlockSize - 1)
+	lead := int64(aes.BlockSize) // the ciphertext block chaining into start
+	if d.p.Mode == "ecb" || start == 0 {
+		lead = 0
+	}
+	buf := make([]byte, end-start+lead)
+	if k, err := d.ct.ReadAt(buf, d.base+start-lead); k < len(buf) {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return 0, err
+	}
+	plain := buf[lead:]
+	if d.p.Mode == "ecb" {
+		for i := 0; i < len(plain); i += aes.BlockSize {
+			d.p.block.Decrypt(plain[i:], plain[i:])
+		}
+	} else {
+		iv := d.p.iv
+		if lead > 0 {
+			iv = slices.Clone(buf[:aes.BlockSize])
+		}
+		cipher.NewCBCDecrypter(d.p.block, iv).CryptBlocks(plain, plain)
+	}
+	n := copy(b, plain[off-start:])
+	if n < len(b) {
+		return n, io.EOF
+	}
+	return n, nil
 }

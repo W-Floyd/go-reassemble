@@ -77,8 +77,8 @@ func WithMaxDepth(n int) Option { return func(a *Archive) { a.maxDepth = n } }
 // WithKeepBlobs keeps an ingested object's bytes even when a recipe for it verifies.
 func WithKeepBlobs(keep bool) Option { return func(a *Archive) { a.keepBlobs = keep } }
 
-// WithRebuildAll verifies every recipe by building it, as before streaming: a container
-// ingested in one pass is otherwise proven from the bytes its recipe was made from.
+// WithRebuildAll verifies every recipe by building it: those Ingest can prove are otherwise
+// proven from the bytes they were made from.
 func WithRebuildAll(on bool) Option { return func(a *Archive) { a.rebuildAll = on } }
 
 // WithTool names the program writing recipes, for their provenance.

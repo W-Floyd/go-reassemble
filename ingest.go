@@ -18,10 +18,11 @@ import (
 const headSize = 64 << 10
 
 // Ingest stores r and decomposes it with the registry's analyzers, recursively. A recipe is
-// stored only after it has been built and its output matched the original's SHA-256, or,
-// for a container read once through a Streamer, proven from the bytes it was made from. The
-// original's bytes are then dropped, unless WithKeepBlobs; with no verified recipe they are
-// stored as a blob.
+// stored only after it has been built and its output matched the original's SHA-256, or
+// proven from the bytes it was made from: a container read once through a Streamer, a
+// Layout op's recipe of children read from the original, an Invertible op's of its own
+// inverse (prove.go). WithRebuildAll builds them all instead. The original's bytes are then
+// dropped, unless WithKeepBlobs; with no verified recipe they are stored as a blob.
 //
 // Children are stored as they are found, so a proposal that then fails verification leaves
 // them behind, unreferenced, until a GC.
@@ -332,6 +333,15 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 		Inputs: inputs,
 		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: p.Entries},
 	}
+	if !a.rebuildAll {
+		if op, ok := a.reg.Op(p.Op); ok {
+			if judged, err := a.prove(ctx, rec, op, obj, em); err != nil {
+				return nil, err
+			} else if judged {
+				return rec, nil
+			}
+		}
+	}
 	got, err := a.buildRecipe(ctx, rec, io.Discard, false)
 	if err != nil {
 		return nil, err
@@ -560,7 +570,8 @@ type emitter struct {
 
 	mu      sync.Mutex
 	held    []heldFile
-	pending sync.WaitGroup // ChildAsync children not yet done
+	origins map[Hash][]origin // where children were read from, to prove the proposal
+	pending sync.WaitGroup    // ChildAsync children not yet done
 }
 
 type heldFile struct {
@@ -570,6 +581,9 @@ type heldFile struct {
 
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
+	if err == nil {
+		e.recordOrigin(d.SHA256, r)
+	}
 	return e.settle(d, src, err)
 }
 

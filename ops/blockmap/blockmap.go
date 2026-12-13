@@ -101,24 +101,60 @@ func checkRuns(runs []Run, bs int64, inputs []int64, size int64) error {
 }
 
 func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
-	p, err := parse(params)
+	p, runs, err := resolve(params, inputs, size)
 	if err != nil {
 		return err
 	}
-	runs := p.Runs
-	if p.RunsInput != nil {
-		if runs, err = readRuns(inputs[*p.RunsInput]); err != nil {
-			return err
-		}
-		sizes := make([]int64, len(inputs))
-		for i, in := range inputs {
-			sizes[i] = in.Size()
-		}
-		if err := checkRuns(runs, p.BlockSize, sizes, size); err != nil {
-			return err
+	return Build(ctx, w, size, p.BlockSize, runs, func(i int64) (io.ReaderAt, error) { return inputs[i].ReaderAt() })
+}
+
+// resolve is params' runs, read from their input if they are in one.
+func resolve(params json.RawMessage, inputs []reassemble.Input, size int64) (Params, []Run, error) {
+	p, err := parse(params)
+	if err != nil || p.RunsInput == nil {
+		return p, p.Runs, err
+	}
+	runs, err := readRuns(inputs[*p.RunsInput])
+	if err != nil {
+		return p, nil, err
+	}
+	sizes := make([]int64, len(inputs))
+	for i, in := range inputs {
+		sizes[i] = in.Size()
+	}
+	return p, runs, checkRuns(runs, p.BlockSize, sizes, size)
+}
+
+// Layout is what Build writes: zeros between runs, and each run's input blocks, zeros past
+// the input's end.
+func (Op) Layout(params json.RawMessage, inputs []reassemble.Input, size int64) ([]reassemble.Segment, error) {
+	p, runs, err := resolve(params, inputs, size)
+	if err != nil {
+		return nil, err
+	}
+	var out []reassemble.Segment
+	zeros := func(n int64) {
+		if n > 0 {
+			out = append(out, reassemble.Segment{Input: -1, Len: n})
 		}
 	}
-	return Build(ctx, w, size, p.BlockSize, runs, func(i int64) (io.ReaderAt, error) { return inputs[i].ReaderAt() })
+	var pos int64
+	for _, r := range runs {
+		start, end := r.Block*p.BlockSize, (r.Block+r.Count)*p.BlockSize
+		if start < pos || end > size {
+			return nil, fmt.Errorf("run at block %d is out of order or past the image", r.Block)
+		}
+		zeros(start - pos)
+		off := r.InputBlock * p.BlockSize
+		n := min(end-start, max(inputs[r.Input].Size()-off, 0))
+		if n > 0 {
+			out = append(out, reassemble.Segment{Input: r.Input, Off: off, Len: n})
+		}
+		zeros(end - start - n)
+		pos = end
+	}
+	zeros(size - pos)
+	return out, nil
 }
 
 // Build writes the image: zeros, overlaid with each run copied from its input.

@@ -406,21 +406,10 @@ func (a Analyzer) best(i int, blk cipher.Block, d *decrypter) Secret {
 }
 
 func (a Analyzer) propose(obj reassemble.Object, d *decrypter, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	plainSize := d.ctSize - d.base()
-	padding := "none"
-	if pad := d.pkcs7(plainSize); pad > 0 {
-		padding, plainSize = "pkcs7", plainSize-pad
+	params := aescbc.Params{Key: hex.EncodeToString(d.s.Key), Mode: d.s.Mode, IVPrefix: d.s.IVPrefix, Padding: "none"}
+	if d.pkcs7(d.ctSize-d.base()) > 0 {
+		params.Padding = "pkcs7"
 	}
-	hint := reassemble.Hint{}
-	if p := obj.Hint().Path; p != "" {
-		dir, base := path.Split(p)
-		hint.Path = dir + strings.TrimSuffix(strings.TrimPrefix(base, "enc_"), ".enc")
-	}
-	in, err := emit.Child(io.NewSectionReader(d, 0, plainSize), hint)
-	if err != nil {
-		return nil, err
-	}
-	params := aescbc.Params{Key: hex.EncodeToString(d.s.Key), Mode: d.s.Mode, IVPrefix: d.s.IVPrefix, Padding: padding}
 	if d.s.Mode == "cbc" {
 		iv := d.s.IV
 		if d.s.IVPrefix {
@@ -430,6 +419,20 @@ func (a Analyzer) propose(obj reassemble.Object, d *decrypter, emit reassemble.E
 			}
 		}
 		params.IV = hex.EncodeToString(iv)
+	}
+	// Read through the op's own inverse, the plaintext's recipe is proven, not rebuilt.
+	plain, err := aescbc.Decrypt(params, obj, obj.Size())
+	if err != nil {
+		return nil, err
+	}
+	hint := reassemble.Hint{}
+	if p := obj.Hint().Path; p != "" {
+		dir, base := path.Split(p)
+		hint.Path = dir + strings.TrimSuffix(strings.TrimPrefix(base, "enc_"), ".enc")
+	}
+	in, err := emit.Child(io.NewSectionReader(plain, 0, plain.Size()), hint)
+	if err != nil {
+		return nil, err
 	}
 	return &reassemble.Proposal{
 		Op:      aescbc.ID,

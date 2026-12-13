@@ -13,7 +13,9 @@
 // directory, so each up_*.c(pp) includes one upstream source; hdp.cpp is the C face.
 //
 // zstd is internal/libzstd's (1.5.7), linked from there rather than vendored twice: Go
-// links externally once a package leaves C symbols for another to define. Its divsufsort,
-// for zstd's dictionary builder, collides with HDiffPatch's: up_divsufsort.cpp renames
-// HDiffPatch's.
+// links externally once a package leaves C symbols for another to define.
+//
+// The suffix array is libsais's, not HDiffPatch's divsufsort (sais.c says why): libsais/ is
+// github.com/IlyaGrebnov/libsais v2.12.3 (9dfb327003f4fd62a649ff31e5538e7f7b734cba),
+// Apache-2.0 (libsais/LICENSE), libsais.c, libsais64.c and their headers, unchanged.
 package hdiffpatch

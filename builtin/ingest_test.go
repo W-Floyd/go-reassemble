@@ -811,9 +811,13 @@ func TestDeltas(t *testing.T) {
 		large[i], largeOther[i] = byte(r.Uint32()), byte(r.Uint32())
 	}
 	// Compressible, as text and tables are, and sharing no window with each other.
-	var text, textOther []byte
-	for range 100_000 {
-		text, textOther = append(text, "acgt"[r.IntN(4)]), append(textOther, "acgt"[r.IntN(4)])
+	var text, textOther, largeText, largeTextOther []byte
+	for i := range 3 << 20 {
+		c, o := "acgt"[r.IntN(4)], "acgt"[r.IntN(4)]
+		if i < 100_000 {
+			text, textOther = append(text, c), append(textOther, o)
+		}
+		largeText, largeTextOther = append(largeText, c), append(largeTextOther, o)
 	}
 	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
 	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
@@ -846,6 +850,8 @@ func TestDeltas(t *testing.T) {
 		encoded  int    // pack's searches that reached the full diff
 		dropped  int    // pack's candidates found by content and turned away by similarity
 		sized    int    // pack's searches with no candidate of a size worth trying
+		probed   int    // pack's searches turned away by a probe diff
+		probe    bool   // probe targets from 1 MiB (WithDeltaProbe), slices of 128 KiB
 		faint    bool   // signatures planted to share two minima, one band: found by content, below the bar
 		w64      bool   // the 64-byte windows alone score under the bar, the 32-byte ones over it
 		jobs     int    // concurrency (default 1)
@@ -859,6 +865,9 @@ func TestDeltas(t *testing.T) {
 		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
 		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", screened: 2, dropped: 2},
 		{name: "unrelated, compressible, by pack", v1: text, v2: textOther, how: "pack", encoded: 2},
+		// Large targets are probed before the full diff.
+		{name: "large, unrelated, compressible, probed, by pack", v1: largeText, v2: largeTextOther, how: "pack", probe: true, probed: 2},
+		{name: "large, edited, probed, by pack", v1: large, v2: largeEdited, how: "pack", probe: true, delta: 1, encoded: 1},
 		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
 		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
 		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1, encoded: 1},
@@ -904,6 +913,9 @@ func TestDeltas(t *testing.T) {
 			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithConcurrency(max(tt.jobs, 1))}
 			if tt.how == "ingest" {
 				opts = append(opts, reassemble.WithDeltas(true))
+			}
+			if tt.probe {
+				opts = append(opts, reassemble.WithDeltaProbe(1<<20))
 			}
 			a := reassemble.New(st, Registry(), opts...)
 			ctx := context.Background()
@@ -977,9 +989,9 @@ func TestDeltas(t *testing.T) {
 						deltas = 1
 					}
 				}
-				if rep.Screened != tt.screened || rep.Encoded != tt.encoded || rep.Dropped != tt.dropped || rep.Sized != tt.sized {
-					t.Errorf("pack screened out %d, encoded %d, dropped %d candidates, sized out %d; want %d, %d, %d, %d",
-						rep.Screened, rep.Encoded, rep.Dropped, rep.Sized, tt.screened, tt.encoded, tt.dropped, tt.sized)
+				if rep.Screened != tt.screened || rep.Encoded != tt.encoded || rep.Dropped != tt.dropped || rep.Sized != tt.sized || rep.Probed != tt.probed {
+					t.Errorf("pack screened out %d, encoded %d, dropped %d candidates, sized out %d, probed out %d; want %d, %d, %d, %d, %d",
+						rep.Screened, rep.Encoded, rep.Dropped, rep.Sized, rep.Probed, tt.screened, tt.encoded, tt.dropped, tt.sized, tt.probed)
 				}
 				if rep.MemoryPeak <= 0 && tt.encoded > 0 {
 					t.Errorf("pack budgeted %d bytes at most", rep.MemoryPeak)

@@ -45,6 +45,7 @@ type Archive struct {
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *semaphore.Weighted
 	deltaBudget int64
+	probeMin    int64 // WithDeltaProbe's
 	// gate admits alias work onto idle cores, shared by every ingest's alias pool alive.
 	gateMu               sync.Mutex
 	gate                 *idleGate
@@ -106,6 +107,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	WithDeltaMemory(4 << 30)(a)
+	WithDeltaProbe(256 << 20)(a)
 	for _, o := range opts {
 		o(a)
 	}

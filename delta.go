@@ -62,6 +62,11 @@ func WithDeltaMemory(n int64) Option {
 	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, semaphore.NewWeighted(n) }
 }
 
+// WithDeltaProbe sets the size from which a target is probed before its full diff
+// (default 256 MiB): probeSlices slices of an eighth of it, spread over the target, are
+// diffed against the base, and the pair is dropped if their delta is not worth storing.
+func WithDeltaProbe(n int64) Option { return func(a *Archive) { a.probeMin = max(n, probeSlices) } }
+
 // WithDeltas turns delta search at ingest on or off (off by default): Pack makes deltas
 // for what is stored, when there is time.
 func WithDeltas(on bool) Option { return func(a *Archive) { a.deltas = on } }
@@ -211,6 +216,7 @@ const (
 	tierNone     tier = iota // no candidate at all, or a base could not be built
 	tierSized                // tier 0: no candidate within the size, ratio, chain and memory limits
 	tierScreened             // tier 1: no candidate at the path, and none found by content similar enough
+	tierProbed               // tier 2: every candidate's probe diff showed no delta worth storing
 	tierEncoded              // tier 3: encoded in full; found is nil if no delta was worth storing
 )
 
@@ -283,8 +289,9 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 // since files at one path proved related even with nothing in common by signature, unless
 // the target is incompressible. A
 // target from screenMin is then encoded against its most similar base only (a peer on a
-// tie), a smaller one against all. Tier 3: the full diff, stored if under deltaWorth of the
-// target alone. (Tier 2, a cheap stream diff, turned related pairs away: see docs/plan.md.)
+// tie), a smaller one against all. Tier 2: a target from probeMin is probed (probe). Tier
+// 3: the full diff, stored if under deltaWorth of the target alone. (A cheap stream diff at
+// tier 2 turned related pairs away: see docs/plan.md.)
 func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := obj.Digests()
@@ -427,6 +434,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			return searchResult{}, err
 		}
 	}
+	probedOut := 0
 	var bestDelta struct {
 		base   *node
 		delta  []byte
@@ -454,6 +462,34 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			continue
 		}
 		t := time.Now()
+		if d.Size >= a.probeMin {
+			worth, ratio, err := a.probe(differ, base, target)
+			diffTime += time.Since(t)
+			if err != nil {
+				freeBase()
+				a.logf("%s: probe against %s: %v", d.ID, n.hash, err)
+				continue
+			}
+			if !worth {
+				freeBase()
+				probedOut++
+				a.logf("%s %s: no delta: probe against %s kept %.2f of its slices alone %s", d.ID, obj.Hint().Path, n.hash, ratio, took())
+				continue
+			}
+			// Built again: the probe's diff may have scrambled it.
+			w := &sliceWriter{b: base}
+			_, err = a.run(ctx, n, w)
+			if err == nil && w.n != len(base) {
+				err = fmt.Errorf("built %d bytes, want %d", w.n, len(base))
+			}
+			if err != nil {
+				freeBase()
+				a.logf("%s: delta base %s: %v", d.ID, n.hash, err)
+				r.conclusive = false
+				continue
+			}
+			t = time.Now()
+		}
 		delta, params, err := differ.Diff(base, target)
 		diffTime += time.Since(t)
 		freeBase()
@@ -466,6 +502,9 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	if bestDelta.delta == nil {
+		if probedOut == len(bases) {
+			r.tier = tierProbed
+		}
 		return r, nil
 	}
 	// Measured only now: most objects have no usable base, and this compresses the whole
@@ -578,8 +617,8 @@ func (a *Archive) recordPath(hint Hint, h Hash) error {
 }
 
 // PackReport says what Pack changed, and how far its searches got through the cascade
-// (searchDelta): of the blobs tried, Sized stopped at tier 0, Screened at tier 1, Encoded
-// reached the full diff, and Deltas of those were stored.
+// (searchDelta): of the blobs tried, Sized stopped at tier 0, Screened at tier 1, Probed at
+// tier 2, Encoded reached the full diff, and Deltas of those were stored.
 type PackReport struct {
 	Signed   int   // objects signed by content, for finding bases
 	Tried    int   // blobs searched for a delta
@@ -587,6 +626,7 @@ type PackReport struct {
 	Sized    int   // blobs with no candidate within the size, ratio, chain and memory limits
 	Dropped  int   // candidates turned away by similarity: found by content, or peers of an incompressible blob
 	Screened int   // blobs with no candidate left after that: none at their path
+	Probed   int   // blobs whose every candidate's probe diff showed no delta worth storing
 	Encoded  int   // blobs diffed in full against a base
 	Deltas   int   // blobs stored as deltas
 	Freed    int64 // bytes of the blobs deltas replaced
@@ -946,6 +986,8 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		pk.rep.Sized++
 	case tierScreened:
 		pk.rep.Screened++
+	case tierProbed:
+		pk.rep.Probed++
 	case tierEncoded:
 		pk.rep.Encoded++
 	}
@@ -1164,4 +1206,46 @@ func incompressibleTarget(obj io.ReaderAt, size int64) (bool, error) {
 		packed += len(sampleEncoder().EncodeAll(buf[:n], nil))
 	}
 	return float64(packed) > incompressible*float64(raw), nil
+}
+
+const (
+	// probeSlices is how many slices of a target probe diffs.
+	probeSlices = 4
+	// probeWorth is the most a probe's delta may keep of its slices alone for the full diff
+	// to run. Probes run a little over the full diff: of twelve pairs, at slices of 1/16 to
+	// 1/64 of the target, related ones' rose by up to 0.11 (to 0.65 at most), unrelated ones
+	// stayed at 1.00 or more, as the 2 GB pair's did (1.003, in 17s against 160s).
+	probeWorth = 0.75
+)
+
+// probe diffs probeSlices slices of target, an eighth of probeMin each and spread over it,
+// against base, and reports whether the full diff may be worth running (probeWorth), and
+// what fraction of the slices compressed alone their delta is. Most of a large diff is the search for matches,
+// which grows with the target: a 2 GB target unlike its base took 300s to make a delta
+// larger than itself compressed. The probe searches about a sixteenth of that. It may
+// scramble base (Differ.Diff); target it only reads.
+func (a *Archive) probe(differ Differ, base, target []byte) (worth bool, ratio float64, err error) {
+	slice := min(a.probeMin/8, int64(len(target))/probeSlices)
+	sample := make([]byte, 0, probeSlices*slice)
+	for i := range int64(probeSlices) {
+		off := (int64(len(target)) - slice) * i / (probeSlices - 1)
+		sample = append(sample, target[off:off+slice]...)
+	}
+	delta, _, err := differ.Diff(base, sample)
+	if err != nil {
+		return false, 0, err
+	}
+	var alone int64
+	if as, ok := differ.(AloneSizer); ok {
+		alone, err = as.AloneSize(bytes.NewReader(sample), int64(len(sample)))
+	} else {
+		var b []byte
+		b, _, err = differ.Diff(nil, sample)
+		alone = int64(len(b))
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	ratio = float64(len(delta)) / float64(max(alone, 1))
+	return ratio <= probeWorth, ratio, nil
 }

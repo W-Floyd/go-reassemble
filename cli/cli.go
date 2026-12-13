@@ -25,6 +25,7 @@ import (
 	"runtime/debug"
 	"runtime/pprof"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -76,7 +77,9 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
                                 rebuild and check the identity hash and size; -aliases:
                                 the aliases recorded too; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
-  pack [-v]                     store blobs as deltas of other releases' files, -j at
+  pack [-v] [-mem SIZE]         store blobs as deltas of other releases' files; -mem bounds
+                                the memory diffs hold at once (default 4G): more runs more
+                                large pairs side by side, -j at
                                 once; a blob is searched again only once its bases change
   gc [-prune-recipes] [-dry-run] [-v]
                                 remove objects no ref reaches; -prune-recipes
@@ -582,6 +585,7 @@ func (c *command) verify(args []string) error {
 func (c *command) pack(args []string) error {
 	fs := c.flags("pack")
 	verbose := fs.Bool("v", false, "")
+	mem := fs.String("mem", "", "")
 	if err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -589,6 +593,13 @@ func (c *command) pack(args []string) error {
 		return usageError{"pack takes no arguments"}
 	}
 	var opts []reassemble.Option
+	if *mem != "" {
+		n, err := parseSize(*mem)
+		if err != nil {
+			return usageError{"pack -mem: " + err.Error()}
+		}
+		opts = append(opts, reassemble.WithDeltaMemory(n))
+	}
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
@@ -839,4 +850,29 @@ func debugBuild(ctx context.Context, mapPath, dir, out string) error {
 		err = cerr
 	}
 	return err
+}
+
+// parseSize reads a byte count, with an optional K, M, G or T suffix (powers of 1024).
+func parseSize(s string) (int64, error) {
+	mul := int64(1)
+	if n := len(s); n > 0 {
+		switch strings.ToUpper(s[n-1:]) {
+		case "K":
+			mul = 1 << 10
+		case "M":
+			mul = 1 << 20
+		case "G":
+			mul = 1 << 30
+		case "T":
+			mul = 1 << 40
+		}
+		if mul > 1 {
+			s = s[:n-1]
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 || v > (1<<62)/mul {
+		return 0, fmt.Errorf("%q is not a size", s)
+	}
+	return v * mul, nil
 }

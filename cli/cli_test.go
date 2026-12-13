@@ -118,6 +118,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) removed"},
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"-store", store, "verify", "-all", "-aliases"}, want: "ok "},
+		{args: []string{"-store", store, "pack", "-mem", "64M"}, want: "blobs tried"},
+		{args: []string{"-store", store, "pack", "-mem", "lots"}, wantErr: "not a size"},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
 		// Short checksums collide: a lookup lists every match, and naming an object by one
 		// that matches several is an error.

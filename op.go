@@ -141,6 +141,13 @@ type Streamer interface {
 	Stream(ctx context.Context, r io.Reader, size int64, span func(Span) error) error
 }
 
+// Viewer is an Analyzer that gives views of an object (Emitter.View) once its recipe for it is
+// stored, on either path: a Streamer sees its object only in passing, and a view with a
+// decode op is checked against the whole object.
+type Viewer interface {
+	Views(ctx context.Context, obj Object, emit Emitter) error
+}
+
 // Span is a run of a streamed object's bytes.
 type Span struct {
 	Off, Len int64

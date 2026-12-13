@@ -354,6 +354,9 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			return false, err
 		}
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
+		if v, ok := an.(Viewer); ok {
+			return true, a.views(ctx, an, v, obj, em, rec)
+		}
 		return true, em.dropDecoded(rec)
 	}
 	if err := em.dropDecoded(nil); err != nil {
@@ -797,6 +800,24 @@ func (e *emitter) decodable(d Digests, op OpID, params any) error {
 		Meta:   &Meta{Analyzer: e.by, Tool: e.a.tool, Created: e.a.now().UTC().Format(time.RFC3339)},
 	})
 	return err
+}
+
+// views has v give its views of obj, whose recipe rec it has stored. A view that fails is
+// logged, not an error: the object is stored whole either way.
+func (a *Archive) views(ctx context.Context, an Analyzer, v Viewer, obj Object, em *emitter, rec *Recipe) error {
+	vctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	em.ctx, em.by, em.obj = vctx, an.ID().String(), obj
+	err := v.Views(vctx, obj, em)
+	em.wait()
+	em.ctx = nil
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		a.logf("%s %s: %s views: %v", obj.Digests().ID, obj.Hint().Path, an.ID(), err)
+	}
+	return em.dropDecoded(rec)
 }
 
 // dropDecoded deletes the blobs of views given a recipe from their object, but not of one

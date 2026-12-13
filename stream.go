@@ -135,6 +135,13 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 		return d, false, err
 	}
 	a.logf("%s %s: %s, proven from one pass", d.ID, hint.Path, rec.Op)
+	if v, ok := an.(Viewer); ok {
+		em := &emitter{a: a, depth: 1, s: s, anc: &ancestors{h: d.ID, src: src}, noHold: true}
+		defer em.release()
+		if err := a.views(ctx, an, v, &fileObject{src: src, d: d, hint: hint}, em, rec); err != nil {
+			return d, true, err
+		}
+	}
 	return d, true, nil
 }
 

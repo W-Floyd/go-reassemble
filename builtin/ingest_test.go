@@ -1432,30 +1432,63 @@ func (lossyOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, in 
 	return err
 }
 
+// viewedTar is the tar analyzer giving a view of each archive it decomposes, its first
+// viewedHead bytes by headOp, as a Viewer: tar streams at the top level.
+type viewedTar struct{ tarana.Analyzer }
+
+const viewedHead = 100
+
+func (viewedTar) ID() reassemble.OpID { return reassemble.OpID{Name: "viewedtar", Version: 1} }
+func (viewedTar) Views(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) error {
+	_, err := emit.View(io.NewSectionReader(obj, 0, viewedHead), reassemble.Hint{Path: "head"}, headOp{}.ID(), struct{}{})
+	return err
+}
+
+// headOp builds the first size bytes of its input.
+type headOp struct{}
+
+func (headOp) ID() reassemble.OpID                         { return reassemble.OpID{Name: "head", Version: 1} }
+func (headOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1e9} }
+func (headOp) Check(json.RawMessage, []int64, int64) error { return nil }
+func (headOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, in []reassemble.Input, size int64, w io.Writer) error {
+	r, err := in[0].Open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = io.CopyN(w, r, size)
+	return err
+}
+
 // TestViews checks that a view is found from either end, reads back, is kept while its
-// object is and swept with it, and leaves the object it came from whole. A view with a
+// object is and swept with it, and is never an input of the object's recipe. A view with a
 // decode op keeps no bytes of its own.
 func TestViews(t *testing.T) {
 	member := []byte("text inside a format we can only decode\n")
 	// Opaque, so that a decoded view's bytes would otherwise be a blob.
-	view := slices.Concat([]byte("OPAQUE "), member)
-	noise := rnd(93, len(view))
-	orig := []byte("LOSSY\n")
-	for i, c := range view {
-		orig = append(orig, c|noise[i]&0x80)
+	lossyView := slices.Concat([]byte("OPAQUE "), member)
+	noise := rnd(93, len(lossyView))
+	lossy := []byte("LOSSY\n")
+	for i, c := range lossyView {
+		lossy = append(lossy, c|noise[i]&0x80)
 	}
-	origID, viewID := ref(orig).Ref.ID, ref(view).Ref.ID
+	archive := makeTar([]file{{"a.txt", member}, {"b.bin", rnd(94, 3000)}})
 	tests := []struct {
-		name   string
-		onDisk bool
-		rescan bool // ingested before the decoder was registered; rescan gives the view
-		bare   bool // no decode op: the view's bytes are kept
+		name     string
+		onDisk   bool
+		rescan   bool // ingested before the decoder was registered; rescan gives the view
+		bare     bool // no decode op: the view's bytes are kept
+		streamed bool // viewedTar on a tar, streamed: its view comes once the pass is done
+		nested   bool // that tar inside another: analyzed in place, its view after its recipe
 	}{
 		{name: "ingest"},
 		{name: "ingest, on disk", onDisk: true},
 		{name: "rescan", rescan: true},
 		{name: "bare", bare: true},
 		{name: "bare, on disk", onDisk: true, bare: true},
+		{name: "streamed", streamed: true},
+		{name: "streamed, on disk", onDisk: true, streamed: true},
+		{name: "nested", nested: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1468,21 +1501,47 @@ func TestViews(t *testing.T) {
 				defer fst.Close()
 				st = fst
 			}
+			orig, view, name, by := lossy, lossyView, "decoded", "lossy@1"
+			var an reassemble.Analyzer = lossyDecoder{tt.bare}
+			input := &orig
+			if tt.streamed || tt.nested {
+				orig, view, name, by, an = archive, archive[:viewedHead], "head", "viewedtar@1", viewedTar{}
+			}
+			origID, viewID := ref(orig).Ref.ID, ref(view).Ref.ID
+			if tt.nested {
+				outer := makeTar([]file{{"inner.tar", archive}})
+				input = &outer
+			}
 			with := Registry().Clone()
-			if err := with.RegisterAnalyzer(lossyDecoder{tt.bare}, 500); err != nil {
+			if err := with.RegisterAnalyzer(an, 500); err != nil {
 				t.Fatal(err)
 			}
-			if err := with.RegisterOp(lossyOp{}); err != nil {
-				t.Fatal(err)
+			for _, op := range []reassemble.Op{lossyOp{}, headOp{}} {
+				if err := with.RegisterOp(op); err != nil {
+					t.Fatal(err)
+				}
 			}
 			reg := with
 			if tt.rescan {
 				reg = Registry()
 			}
 			ctx := context.Background()
-			a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
-			if _, err := a.Ingest(ctx, bytes.NewReader(orig), reassemble.Hint{Path: "data.lossy"}); err != nil {
+			var mu sync.Mutex
+			streamed := false
+			logf := func(format string, args ...any) {
+				if strings.Contains(format, "proven from one pass") {
+					mu.Lock()
+					streamed = true
+					mu.Unlock()
+				}
+				t.Logf(format, args...)
+			}
+			a := reassemble.New(st, reg, reassemble.WithLog(logf))
+			if _, err := a.Ingest(ctx, bytes.NewReader(*input), reassemble.Hint{Path: "data"}); err != nil {
 				t.Fatal(err)
+			}
+			if streamed != (tt.streamed || tt.nested) {
+				t.Errorf("streamed: %v; want %v", streamed, tt.streamed || tt.nested)
 			}
 			if tt.rescan {
 				if vs, _ := a.Views(origID); len(vs) != 0 {
@@ -1493,7 +1552,7 @@ func TestViews(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := []reassemble.View{{Of: origID, ID: viewID, Name: "decoded", By: "lossy@1"}}
+			want := []reassemble.View{{Of: origID, ID: viewID, Name: name, By: by}}
 			for name, vs := range map[string]func() ([]reassemble.View, error){
 				"views of the object": func() ([]reassemble.View, error) { return a.Views(origID) },
 				"the view's":          func() ([]reassemble.View, error) { return a.ViewsOf(viewID) },
@@ -1509,8 +1568,14 @@ func TestViews(t *testing.T) {
 			if err := a.Build(ctx, viewID, &vb); err != nil || !bytes.Equal(vb.Bytes(), view) {
 				t.Fatalf("the view does not read back (%v)", err)
 			}
-			if rs, _ := st.Recipes(origID); len(rs) != 0 {
+			rs, _ := st.Recipes(origID)
+			if (len(rs) != 0) != (tt.streamed || tt.nested) {
 				t.Errorf("the object has %d recipes; a view must not make one", len(rs))
+			}
+			for _, r := range rs {
+				if slices.ContainsFunc(r.Inputs, func(in reassemble.InputSpec) bool { return in.Ref != nil && in.Ref.ID == viewID }) {
+					t.Errorf("the object's %s recipe takes its view as an input", r.Op)
+				}
 			}
 			var got bytes.Buffer
 			if err := a.Build(ctx, origID, &got); err != nil || !bytes.Equal(got.Bytes(), orig) {

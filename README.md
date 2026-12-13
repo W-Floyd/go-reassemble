@@ -141,7 +141,8 @@ re-encrypt it) stays stored whole, but an analyzer can still give what it decode
 `lookup`, listed by `views OBJECT`, and kept while its object is, but no recipe builds the
 object from it. With a registered decode op, the view is given the recipe `op(object)`, checked
 by building it, and its bytes are not kept: a read decodes it again. With none, its bytes are
-stored.
+stored. An analyzer that decomposes its object and also has views of it implements `Viewer`,
+called once its recipe is stored: a streamed container's views come after its one pass.
 
 ## Compatibility
 

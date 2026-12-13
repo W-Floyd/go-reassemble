@@ -480,7 +480,7 @@ func TestHistoricalStores(t *testing.T) {
 					t.Errorf("ref %s = %s, %v; want %s", name, h, err, hex)
 					continue
 				}
-				d, err := a.Verify(context.Background(), h)
+				d, err := a.Verify(context.Background(), h, true)
 				if err != nil {
 					t.Errorf("ref %s: %v", name, err)
 					continue

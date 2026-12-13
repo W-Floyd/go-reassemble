@@ -447,7 +447,7 @@ func TestIngestRebuild(t *testing.T) {
 				if !bytes.Equal(got.Bytes(), tt.data) {
 					t.Fatal("rebuild differs from the original")
 				}
-				if _, err := a.Verify(ctx, d.SHA256); err != nil {
+				if _, err := a.Verify(ctx, d.SHA256, true); err != nil {
 					t.Fatal(err)
 				}
 				// Ingested any other way, the store is the same: children one at a time, not
@@ -791,7 +791,7 @@ func TestDeltas(t *testing.T) {
 				if err := a.Build(ctx, d.SHA256, &got); err != nil {
 					t.Fatalf("release %d: %v", i, err)
 				}
-				if _, err := a.Verify(ctx, d.SHA256); err != nil {
+				if _, err := a.Verify(ctx, d.SHA256, true); err != nil {
 					t.Fatalf("release %d: %v", i, err)
 				}
 			}

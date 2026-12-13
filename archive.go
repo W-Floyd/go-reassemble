@@ -259,7 +259,11 @@ func (a *Archive) buildRecipe(ctx context.Context, r *Recipe, w io.Writer, full 
 	if err != nil {
 		return Digests{}, err
 	}
-	return a.exec(ctx, n, w, full)
+	mode := digestSHA256
+	if full {
+		mode = digestAll
+	}
+	return a.exec(ctx, n, w, mode)
 }
 
 // Open streams object h, verified as Build verifies it: a mismatch is a read error.
@@ -295,18 +299,31 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 	return err == nil, err
 }
 
-// Verify builds h and checks every digest recorded for it, SHA-1 and MD5 included.
-func (a *Archive) Verify(ctx context.Context, h Hash) (Digests, error) {
+// Verify builds h and checks its SHA-256 and size; with aliases, also the SHA-1 and MD5
+// recorded for it, which only an alias recorded wrong could fail once SHA-256 matches. On a
+// mismatch it builds h again checking every object built on the way, to name the first
+// that is wrong.
+func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
 	n, err := a.planner().plan(h)
 	if err != nil {
 		return Digests{}, err
 	}
-	d, err := a.exec(ctx, n, io.Discard, true)
+	mode := digestSHA256
+	if aliases {
+		mode = digestAll
+	}
+	d, err := a.exec(ctx, n, io.Discard, mode)
 	if err == nil {
 		err = built(n, d)
 	}
 	if err != nil {
+		if _, ierr := a.exec(withInnerChecks(ctx), n, io.Discard, digestSHA256); ierr != nil {
+			err = ierr
+		}
 		return d, err
+	}
+	if !aliases {
+		return d, nil
 	}
 	rs, err := a.store.Recipes(h)
 	if err != nil {
@@ -327,12 +344,50 @@ func (a *Archive) Lookup(d Digest) ([]Hash, error) { return a.store.Lookup(d) }
 // run builds n to w and checks the result is n's hash and size. It returns SHA-256 and size
 // only: SHA-1 and MD5 were taken from the same bytes when n was stored.
 func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error) {
-	d, err := a.exec(ctx, n, w, false)
+	d, err := a.exec(ctx, n, w, digestSHA256)
 	if err != nil {
 		return d, err
 	}
 	return d, built(n, d)
 }
+
+// runInner builds n as an input of what is being built, checking its size: its SHA-256 is
+// checked only withInnerChecks, since a wrong input makes a wrong output, which is checked.
+func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
+	if innerChecks(ctx) {
+		_, err := a.run(ctx, n, w)
+		return err
+	}
+	d, err := a.exec(ctx, n, w, digestNone)
+	if err == nil && d.Size != n.size {
+		err = fmt.Errorf("reassemble: built %d bytes for %s, want %d", d.Size, n.hash, n.size)
+	}
+	return err
+}
+
+type innerChecksKey struct{}
+
+// withInnerChecks has builds under ctx check every object's SHA-256, not just the output's.
+func withInnerChecks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, innerChecksKey{}, true)
+}
+
+func innerChecks(ctx context.Context) bool { return ctx.Value(innerChecksKey{}) != nil }
+
+// digestMode is what exec takes of what it builds.
+type digestMode int
+
+const (
+	digestNone   digestMode = iota // the size alone
+	digestSHA256                   // and SHA-256
+	digestAll                      // and SHA-1 and MD5
+)
+
+// sizeWriter counts what it is given.
+type sizeWriter struct{ n int64 }
+
+func (w *sizeWriter) Write(p []byte) (int, error) { w.n += int64(len(p)); return len(p), nil }
+func (w *sizeWriter) Sum() Digests                { return Digests{Size: w.n} }
 
 // built checks that what was built for n is n.
 func built(n *node, d Digests) error {
@@ -342,10 +397,15 @@ func built(n *node, d Digests) error {
 	return nil
 }
 
-// exec builds n to w and digests it: SHA-256 alone unless full.
-func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, full bool) (Digests, error) {
-	var dg digestWriter = newSHA256Digester()
-	if full {
+// exec builds n to w and digests it as mode says.
+func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
+	var dg digestWriter
+	switch mode {
+	case digestNone:
+		dg = &sizeWriter{}
+	case digestSHA256:
+		dg = newSHA256Digester()
+	default:
 		dg = NewDigester()
 	}
 	mw := io.MultiWriter(w, dg)
@@ -437,8 +497,7 @@ func (a *Archive) pipe(ctx context.Context, n *node) *pipeReader {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := a.run(ctx, n, pw)
-		pw.CloseWithError(err)
+		pw.CloseWithError(a.runInner(ctx, n, pw))
 	}()
 	return &pipeReader{pr, done}
 }
@@ -475,7 +534,7 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 		return nil, err
 	}
 	in.closers = append(in.closers, f.Discard)
-	if _, err := in.a.run(in.ctx, in.n, f); err != nil {
+	if err := in.a.runInner(in.ctx, in.n, f); err != nil {
 		return nil, err
 	}
 	in.ra = f

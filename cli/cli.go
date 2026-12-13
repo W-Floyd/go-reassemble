@@ -56,7 +56,9 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   ingest (-ref NAME | -no-ref) [-keep-blobs] [-no-deltas] [-v] FILE...
                                 store and decompose files; prints each one's SHA-256
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
-  verify [-all] [OBJECT...]     rebuild and check every digest recorded; -all: every ref
+  verify [-all] [-aliases] [OBJECT...]
+                                rebuild and check SHA-256 and size; -aliases: SHA-1 and MD5
+                                too; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
   pack [-v]                     store blobs as deltas of other releases' files
   gc [-prune-recipes] [-dry-run] [-v]
@@ -364,6 +366,7 @@ func (c *command) get(args []string) error {
 func (c *command) verify(args []string) error {
 	fs := c.flags("verify")
 	all := fs.Bool("all", false, "")
+	aliases := fs.Bool("aliases", false, "")
 	if err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -405,7 +408,7 @@ func (c *command) verify(args []string) error {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			_, err := a.Verify(c.ctx, h)
+			_, err := a.Verify(c.ctx, h, *aliases)
 			mu.Lock()
 			errs[h] = err
 			mu.Unlock()

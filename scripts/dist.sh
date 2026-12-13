@@ -5,7 +5,8 @@
 #
 # Linux binaries are static: the Rust library is built for musl and zig cc and c++ compile
 # the C and C++ (HDiffPatch) and link them, so any host with zig and rustup builds any of
-# them. macOS binaries need a Mac's clang.
+# them. macOS binaries need a Mac's clang. LLVM's OpenMP runtime, which libsais threads with,
+# is built from source (internal/hdiffpatch/omp/build.sh): cmake, ninja and python3.
 # With -tests, each Linux target's test binaries are built too, as <package dir>/pkg.test,
 # for running on the target (the Dockerfile's test stage does).
 set -eu
@@ -42,6 +43,7 @@ for target in "$@"; do
 	*) echo "dist.sh: unsupported OS $goos" >&2; exit 1 ;;
 	esac
 	export CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch
+	internal/hdiffpatch/omp/build.sh
 	go build "$@" -o "dist/reassemble-$goos-$goarch" ./cmd/reassemble
 	echo "dist/reassemble-$goos-$goarch"
 	if [ -n "$tests" ] && [ "$goos" = linux ]; then

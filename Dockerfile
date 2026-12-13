@@ -12,9 +12,10 @@
 ARG GO_VERSION=1.27.4
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS build
-# binutils only, for objcopy: build.sh strips bitcode from the Rust archive.
+# binutils only, for objcopy: build.sh strips bitcode from the Rust archive. cmake, ninja and
+# python3 build LLVM's OpenMP runtime (internal/hdiffpatch/omp/build.sh).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-		binutils-x86-64-linux-gnu binutils-aarch64-linux-gnu xz-utils \
+		binutils-x86-64-linux-gnu binutils-aarch64-linux-gnu xz-utils cmake ninja-build python3 \
 	&& rm -rf /var/lib/apt/lists/*
 ARG ZIG_VERSION=0.17.1
 ARG BUILDARCH
@@ -42,6 +43,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 	--mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
 	--mount=type=cache,target=/root/.cache/zig \
+	--mount=type=cache,target=/root/.cache/reassemble \
 	scripts/dist.sh -tests $TARGETOS/$TARGETARCH \
 	&& mkdir /out && cp dist/reassemble-$TARGETOS-$TARGETARCH /out/reassemble
 

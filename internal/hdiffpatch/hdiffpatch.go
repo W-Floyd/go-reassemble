@@ -4,10 +4,16 @@ package hdiffpatch
 #cgo CFLAGS: -O3 -DNDEBUG -I${SRCDIR}/../libzstd -D_CompressPlugin_zstd -D_IS_USED_MULTITHREAD=1 -D_HPATCH_IS_USED_MULTITHREAD=0 -DIS_NOTICE_compress_canceled=0
 #cgo CXXFLAGS: -O3 -DNDEBUG -std=c++11 -Wno-nontrivial-memcall -I${SRCDIR}/../libzstd -D_CompressPlugin_zstd -D_IS_USED_MULTITHREAD=1 -D_HPATCH_IS_USED_MULTITHREAD=0 -DIS_NOTICE_compress_canceled=0
 #cgo linux LDFLAGS: -lpthread
+#cgo darwin,arm64 LDFLAGS: ${SRCDIR}/omp/target/darwin_arm64/libsais.a ${SRCDIR}/omp/target/darwin_arm64/libomp.a
+#cgo darwin,amd64 LDFLAGS: ${SRCDIR}/omp/target/darwin_amd64/libsais.a ${SRCDIR}/omp/target/darwin_amd64/libomp.a
+#cgo linux,arm64 LDFLAGS: ${SRCDIR}/omp/target/linux_arm64/libsais.a ${SRCDIR}/omp/target/linux_arm64/libomp.a
+#cgo linux,amd64 LDFLAGS: ${SRCDIR}/omp/target/linux_amd64/libsais.a ${SRCDIR}/omp/target/linux_amd64/libomp.a
 #include <stdlib.h>
 #include "hdp.h"
 */
 import "C"
+
+//go:generate ./omp/build.sh
 
 import (
 	"errors"

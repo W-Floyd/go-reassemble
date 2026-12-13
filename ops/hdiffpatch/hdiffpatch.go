@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
@@ -109,9 +110,14 @@ type Differ struct{}
 
 func (Differ) Op() reassemble.OpID { return ID }
 
+// diffing counts the Diffs running, which share the CPUs.
+var diffing atomic.Int32
+
 // Diff copies base and target into C memory unless Alloc made them, which it scrambles.
 func (Differ) Diff(base, target []byte) ([]byte, any, error) {
-	p, err := hdiffpatch.Diff(base, target, threads())
+	n := diffing.Add(1)
+	defer diffing.Add(-1)
+	p, err := hdiffpatch.Diff(base, target, threadsFor(int(n)))
 	return p, Params{}, err
 }
 
@@ -122,7 +128,9 @@ func (Differ) Alloc(n int) ([]byte, func()) {
 }
 
 // AloneSize is the target compressed by zstd at the patch's level and window, on threads().
-func (Differ) AloneSize(r io.Reader, n int64) (int64, error) { return hdiffpatch.AloneSize(r, n, threads()) }
+func (Differ) AloneSize(r io.Reader, n int64) (int64, error) {
+	return hdiffpatch.AloneSize(r, n, threads())
+}
 
 // EncodeMemory is what Diff holds beyond base and target.
 func (Differ) EncodeMemory(base, target int64) int64 {
@@ -132,7 +140,12 @@ func (Differ) EncodeMemory(base, target int64) int64 {
 // CMemory is how much of what this differ holds is outside the Go heap right now.
 func (Differ) CMemory() int64 { return hdiffpatch.Live() }
 
-// threads is how many threads one diff searches and compresses with: deltas run a few at
-// a time. A 120 MB pair took 21s on 1, 8.2s on 4, 5.8s on 8 and 5.3s on 16, the rest
-// mostly the suffix sort's serial phases.
-func threads() int { return min(runtime.GOMAXPROCS(0), hdiffpatch.MaxThreads) }
+// threads is how many threads AloneSize compresses with.
+func threads() int { return min(runtime.GOMAXPROCS(0), hdiffpatch.ZstdThreads) }
+
+// threadsFor is a Diff's share of the CPUs while n run, as pack's tail runs one large pair
+// at a time. Most of a large diff is the search, bound by memory latency more than by cores;
+// on the 40-core server a 2 GB pair took 303s on 8 threads, 166-183s on 32.
+func threadsFor(n int) int {
+	return max(1, min(runtime.GOMAXPROCS(0)/max(n, 1), hdiffpatch.MaxThreads))
+}

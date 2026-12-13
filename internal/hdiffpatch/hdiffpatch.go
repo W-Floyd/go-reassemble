@@ -66,6 +66,16 @@ type Buffer struct {
 	n int
 }
 
+// SetHugePages sets whether Linux is asked to back Buffers with huge pages, compacting
+// memory for them if it must (on by default): the diff's search reads them at random. On the
+// fragmented trial server, a 2 GB target's buffer got 15% huge pages with it.
+func SetHugePages(on bool) {
+	C.hdp_huge = 0
+	if on {
+		C.hdp_huge = 1
+	}
+}
+
 // buffers are the live Buffers by address, so that Diff knows a slice of one.
 var buffers sync.Map // unsafe.Pointer -> *Buffer
 
@@ -77,6 +87,7 @@ func NewBuffer(n int) *Buffer {
 		if b.p == nil {
 			panic(fmt.Sprintf("hdiffpatch: cannot allocate %d bytes", n))
 		}
+		C.hdp_hugepages(b.p, C.size_t(n))
 		live.Add(int64(n))
 		buffers.Store(b.p, b)
 	}
@@ -195,6 +206,7 @@ func Screen(old io.ReaderAt, oldSize int64, new io.ReaderAt, newSize int64) (int
 // what a patch of them against nothing costs, less a header, and the size a patch has to
 // beat. It holds only the encoder.
 func AloneSize(r io.Reader, n int64, threads int) (int64, error) {
+	threads = min(threads, ZstdThreads)
 	mem := zstdMemory(threads)
 	live.Add(mem)
 	defer live.Add(-mem)
@@ -290,11 +302,12 @@ func DiffMemory(old, new int64) int64 {
 	if old >= 2<<30 {
 		k = 9
 	}
-	return old + new + max(k*old+new/8, 2*new) + zstdMemory(MaxThreads)
+	return old + new + max(k*old+new/8, 2*new) + zstdMemory(ZstdThreads)
 }
 
-// MaxThreads is the most threads a Diff or AloneSize is given.
-const MaxThreads = 8
+// MaxThreads is the most threads a Diff searches with, and ZstdThreads the most its zstd
+// and AloneSize's compress with: past 8, zstd's jobs outnumber a patch's.
+const MaxThreads, ZstdThreads = 32, 8
 
 // zstdEncoder is about what zstd holds compressing at Level with an 8 MiB window, and
 // zstdWorker what each worker past the first adds: 8 took 70 MB more than 1.

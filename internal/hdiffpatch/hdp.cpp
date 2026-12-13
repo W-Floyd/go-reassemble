@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <exception>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "HDiffPatch/libHDiffPatch/HDiff/diff.h"
 #include "HDiffPatch/libHDiffPatch/HPatch/patch.h"
 #include "HDiffPatch/compress_plugin_demo.h"
@@ -77,7 +80,7 @@ TCompressPlugin_zstd zstdPlugin(int level, int dictBits, int threads) {
 	TCompressPlugin_zstd p = zstdCompressPlugin;
 	p.compress_level = level;
 	p.dict_bits = dictBits;
-	p.thread_num = threads;
+	p.thread_num = threads < 8 ? threads : 8; // ZstdThreads
 	return p;
 }
 
@@ -259,3 +262,21 @@ extern "C" int hdp_zstd_feed(void *ctx, const unsigned char *p, size_t n, int en
 }
 
 extern "C" void hdp_zstd_free(void *ctx) { ZSTD_freeCCtx((ZSTD_CCtx *)ctx); }
+
+extern "C" int hdp_huge = 1;
+
+// hdp_hugepages advises Linux, while hdp_huge is set, to back the 2 MiB-aligned part of
+// [p, p+n) with huge pages, compacting memory for them on fault. HDiffPatch's suffix array
+// is zeroed before libsais sees it; collapsing it (MADV_COLLAPSE) failed on a fragmented
+// server, so it is not advised.
+extern "C" void hdp_hugepages(void *p, size_t n) {
+#ifdef __linux__
+	if (!hdp_huge) return;
+	const uintptr_t huge = 2 << 20;
+	uintptr_t start = ((uintptr_t)p + huge - 1) & ~(huge - 1), end = ((uintptr_t)p + n) & ~(huge - 1);
+	if (end <= start) return;
+	madvise((void *)start, end - start, MADV_HUGEPAGE);
+#else
+	(void)p; (void)n;
+#endif
+}

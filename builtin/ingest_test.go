@@ -344,8 +344,8 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "tar.gz in tar", data: makeTar([]file{{"payload.tar.gz", makeGzip(makeTar(files))}, {"readme", []byte("hello")}}), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "tar, stream fails", data: makeTar(files), wantOp: "splice@1", members: 3, failStream: true},
 		{name: "zip stored", data: makeZip(files, zip.Store), wantOp: "splice@1", members: 3, streamed: true},
-		// Deflated members decompose through preflate, except streams too small to be worth it.
-		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 2, streamed: true},
+		// Deflated members decompose through preflate, the smallest too.
+		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
 		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3},
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
@@ -373,7 +373,7 @@ func TestIngestRebuild(t *testing.T) {
 		tests = append(tests,
 			ingestCase{name: "zip encrypted, stored, by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), wantOp: "splice@1", members: 3, streamed: true},
 			ingestCase{name: "zip encrypted, streamed by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), wantOp: "splice@1", members: 3, streamed: true},
-			ingestCase{name: "zip by Info-ZIP", data: infoZip(t, files, "", false, false), wantOp: "splice@1", members: 2, streamed: true},
+			ingestCase{name: "zip by Info-ZIP", data: infoZip(t, files, "", false, false), wantOp: "splice@1", members: 3, streamed: true},
 			ingestCase{name: "zip64 by Info-ZIP", data: infoZipStdin(t, makeTar(files), false), wantOp: "splice@1", members: 3, streamed: true},
 			ingestCase{name: "zip64 piped by Info-ZIP", data: infoZipStdin(t, makeTar(files), true), wantOp: "splice@1", members: 3, streamed: true},
 		)

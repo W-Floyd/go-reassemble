@@ -13,7 +13,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 1}
+var ID = reassemble.OpID{Name: "deflate", Version: 2}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"
@@ -22,6 +22,10 @@ const Kind = "deflate"
 // stream is no better stored as its content: preflate does not know its compressor, and
 // every read would pay for a rebuild that saves little.
 const maxCorrections = 0.25
+
+// minCorrections is corrections always allowed: preflate's are 24 to 38 bytes even for a
+// stream that needs none, which would hold every stream under ~150 bytes past the share.
+const minCorrections = 64
 
 type Analyzer struct{}
 
@@ -65,7 +69,7 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		corr, n, aerr = preflate.Stream(obj, obj.Size(), chunk, pw, int(maxCorrections*float64(obj.Size())))
+		corr, n, aerr = preflate.Stream(obj, obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})

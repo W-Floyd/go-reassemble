@@ -35,6 +35,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/tree"
 )
 
 const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] [-cpuprofile FILE] COMMAND [ARGS]
@@ -89,13 +90,16 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   views OBJECT                  list what analyzers decoded from an object without a way
                                 back: identity hash, size, name and analyzer of each view
   ref [NAME [OBJECT]]           list refs, show one, or set one
-  tree [-n] DIR [REF...]        lay refs (all by default) out under DIR for browsing:
-                                a container as a directory, a file the store keeps as a
-                                hard link to its blob (".zst" if compressed; DIR must be
-                                on the store's filesystem); a small blob or a delta is
-                                written once, built and verified, its repeats linked to
-                                it; each name clash logged; -n: write nothing, only count
-                                and log. Read-only links: never chmod and edit them
+  tree [DIR | -rm DIR | -n DIR [REF...]]
+                                list the trees kept, or keep DIR as one: every ref laid
+                                out for browsing, a container as a directory, a blob the
+                                store keeps as a file hard-linked to it (".zst" if
+                                compressed; DIR must be on the store's filesystem), others
+                                (small blobs, deltas) written once and their repeats
+                                linked; ingest -ref, ref, pack, gc and rescan update it.
+                                -rm: stop keeping DIR (its files stay); -n: write nothing,
+                                count files and log name clashes. Files are the store's:
+                                never chmod and edit one
   ops                           list registered ops and analyzers
   debug blockmap map IMAGE FILESDIR OUT.json
   debug blockmap build MAP.json FILESDIR OUT
@@ -409,7 +413,10 @@ func (c *command) ingest(args []string) error {
 			return err
 		}
 	}
-	return nil
+	if *ref == "" {
+		return nil
+	}
+	return c.syncTrees(st, a, tree.Refs)
 }
 
 func (c *command) aliases(args []string) error {
@@ -633,7 +640,7 @@ func (c *command) pack(args []string) error {
 	if os.Getenv("GOGC") == "" {
 		defer debug.SetGCPercent(debug.SetGCPercent(10))
 	}
-	_, a, err := c.open(opts...)
+	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
@@ -642,7 +649,10 @@ func (c *command) pack(args []string) error {
 		rep.Tried, rep.Skipped, rep.Deltas, rep.Freed, rep.Added, rep.Elapsed.Round(time.Millisecond))
 	fmt.Fprintf(c.stdout, "cascade: %d sized out, %d screened out (%d candidates dropped), %d probed out, %d encoded; at most %d MB budgeted at once\n",
 		rep.Sized, rep.Screened, rep.Dropped, rep.Probed, rep.Encoded, rep.MemoryPeak>>20)
-	return err
+	if err != nil {
+		return err
+	}
+	return c.syncTrees(st, a, tree.Storage)
 }
 
 func (c *command) rescan(args []string) error {
@@ -658,7 +668,7 @@ func (c *command) rescan(args []string) error {
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
-	_, a, err := c.open(opts...)
+	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
@@ -666,7 +676,10 @@ func (c *command) rescan(args []string) error {
 	rep, err := a.Rescan(c.ctx)
 	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes freed, %s\n",
 		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Freed, time.Since(start).Round(time.Millisecond))
-	return err
+	if err != nil {
+		return err
+	}
+	return c.syncTrees(st, a, tree.Full)
 }
 
 func (c *command) gc(args []string) error {
@@ -684,7 +697,7 @@ func (c *command) gc(args []string) error {
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
-	_, a, err := c.open(opts...)
+	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
@@ -699,7 +712,10 @@ func (c *command) gc(args []string) error {
 	}
 	fmt.Fprintf(c.stdout, "%d unreferenced objects (%d recipes, %d blob bytes) %s, %s\n",
 		rep.Swept, rep.SweptRecipes, rep.Freed, verb, time.Since(start).Round(time.Millisecond))
-	return err
+	if err != nil || *dry {
+		return err
+	}
+	return c.syncTrees(st, a, tree.Storage)
 }
 
 func (c *command) views(args []string) error {
@@ -763,7 +779,7 @@ func (c *command) recipe(args []string) error {
 }
 
 func (c *command) ref(args []string) error {
-	st, _, err := c.open()
+	st, a, err := c.open()
 	if err != nil {
 		return err
 	}
@@ -789,7 +805,10 @@ func (c *command) ref(args []string) error {
 		if err != nil {
 			return err
 		}
-		return st.SetRef(args[0], h)
+		if err := st.SetRef(args[0], h); err != nil {
+			return err
+		}
+		return c.syncTrees(st, a, tree.Refs)
 	}
 	return usageError{"ref takes at most a name and an object"}
 }

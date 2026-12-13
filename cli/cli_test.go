@@ -90,6 +90,7 @@ func TestCLI(t *testing.T) {
 	mf.Write([]byte("Manifest-Version: 1.0\n"))
 	jw.Close()
 	jar := filepath.Join(dir, "x.jar")
+	jarID := reassemble.HashBLAKE3.Sum(jb.Bytes()).String()
 	if err := os.WriteFile(jar, jb.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -140,13 +141,23 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
-		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree")}, want: "10 linked, 2 copied (6000 bytes)", tree: "tree"},
-		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, want: "0 linked, 0 copied (0 bytes), 0 rebuilt from deltas (0 bytes), 4 name clashes", log: "clash: "},
-		{args: []string{"-store", store, "ingest", "-ref", "jar", jar}},
-		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "jar"}, want: "0 name clashes",
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree")},
+			want: "3 refs walked, 0 unchanged; 10 linked, 2 copied (6000 bytes), 0 rebuilt (0 bytes), 0 removed, 0 name clashes", tree: "tree"},
+		// Walked again, it finds nothing to change.
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree")}, want: "3 refs walked, 0 unchanged; 0 linked, 0 copied", tree: "tree"},
+		{args: []string{"-store", store, "tree"}, want: filepath.Join(dir, "tree")},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, wantErr: "only -n takes refs"},
+		{args: []string{"-store", store, "tree", dir}, wantErr: "not a tree"},
+		// Ingest keeps the tree in step: only the new ref is walked.
+		{args: []string{"-store", store, "ingest", "-ref", "jar", jar}, log: "1 refs walked, 3 unchanged; 0 linked, 1 copied (22 bytes)",
 			has: map[string][]byte{"tree/jar/META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\n")}},
-		{args: []string{"-store", store, "tree", "-n", filepath.Join(dir, "dry")}, want: "10 linked, 3 copied (0 bytes)"},
-		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "nope"}, wantErr: "not found"},
+		{args: []string{"-store", store, "tree", "-n", filepath.Join(dir, "dry")}, want: "13 files, 0 name clashes"},
+		{args: []string{"-store", store, "tree", "-n", filepath.Join(dir, "dry"), "nope"}, wantErr: "not found"},
+		// A ref moved: its old files go, its new ones come, linked to copies already there.
+		{args: []string{"-store", store, "ref", "jar", "rel/1"}, log: "1 refs walked, 3 unchanged; 4 linked, 0 copied (0 bytes), 0 rebuilt (0 bytes), 1 removed",
+			has: map[string][]byte{"tree/jar/a": members["a"]}},
+		{args: []string{"-store", store, "ref", "jar", jarID}, log: "1 refs walked, 3 unchanged; 0 linked, 1 copied (22 bytes), 0 rebuilt (0 bytes), 4 removed",
+			has: map[string][]byte{"tree/jar/META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\n")}},
 		{args: []string{"-store", store, "gc"}, want: "0 unreferenced objects"},
 		{args: []string{"-store", store, "ingest", "-no-ref", "-no-aliases", loose}, want: "loose.bin"},
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
@@ -158,9 +169,12 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"-store", store, "verify", "-all", "-aliases"}, want: "ok "},
 		{args: []string{"-store", store, "pack", "-mem", "64M"}, want: "blobs tried"},
-		{args: []string{"-store", store, "ingest", "-deltas", "-ref", "v2", noise2}},
-		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "v2"}, want: "1 rebuilt from deltas (102400 bytes)",
-			has: map[string][]byte{"tree/v2": noise2Data}},
+		{args: []string{"-store", store, "ingest", "-ref", "v2", noise2}, log: "1 refs walked, 4 unchanged; 1 linked"},
+		// Pack makes one release's noise a delta: its links go, for a copy built from it.
+		{args: []string{"-store", store, "pack"}, log: "2 linked, 0 copied (0 bytes), 1 rebuilt (102400 bytes), 3 removed",
+			has: map[string][]byte{"tree/v2": noise2Data, "tree/rel/1/noise": members["noise"], "tree/locked/x.tar/noise": members["noise"]}},
+		{args: []string{"-store", store, "tree", "-rm", filepath.Join(dir, "tree")}},
+		{args: []string{"-store", store, "tree"}, want: ""},
 		{args: []string{"-store", store, "pack", "-mem", "lots"}, wantErr: "not a size"},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
 		// Short checksums collide: a lookup lists every match, and naming an object by one

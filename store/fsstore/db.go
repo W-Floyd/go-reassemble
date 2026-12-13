@@ -46,6 +46,7 @@ CREATE INDEX IF NOT EXISTS views_id ON views (id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS aliases (kind TEXT NOT NULL, digest BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (kind, digest, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS aliases_id ON aliases (id);
+CREATE TABLE IF NOT EXISTS trees (dir TEXT PRIMARY KEY);
 `
 
 // applicationID marks the file as a store ("rasm").
@@ -509,3 +510,23 @@ func (s *Store) views(q string, args ...any) ([]reassemble.View, error) {
 	})
 	return out, err
 }
+
+// Trees are the directories kept as browsable trees of this store (package tree), absolute.
+func (s *Store) Trees() ([]string, error) {
+	var out []string
+	err := s.db.rows(`SELECT dir FROM trees ORDER BY dir`, nil, func(rows *sql.Rows) error {
+		var d string
+		err := rows.Scan(&d)
+		out = append(out, d)
+		return err
+	})
+	return out, err
+}
+
+// AddTree records dir as a tree to keep in step with the store.
+func (s *Store) AddTree(dir string) error {
+	return s.exec(`INSERT INTO trees VALUES (?) ON CONFLICT DO NOTHING`, dir)
+}
+
+// RemoveTree forgets dir as a tree; its files stay.
+func (s *Store) RemoveTree(dir string) error { return s.exec(`DELETE FROM trees WHERE dir = ?`, dir) }

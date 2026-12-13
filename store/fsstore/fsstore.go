@@ -214,6 +214,26 @@ func (s *Store) BlobFile(h reassemble.Hash) (path string, zstd bool, err error) 
 	return s.blobPath(h), false, nil
 }
 
+// BlobFiles calls fn with every blob held in a file, as BlobFile gives it.
+func (s *Store) BlobFiles(fn func(h reassemble.Hash, path string, zstd bool) error) error {
+	return s.db.rows(`SELECT id, zstd FROM blobs WHERE data IS NULL`, nil, func(rows *sql.Rows) error {
+		var b []byte
+		var z bool
+		if err := rows.Scan(&b, &z); err != nil {
+			return err
+		}
+		h, err := hashOf(b)
+		if err != nil {
+			return err
+		}
+		p := s.blobPath(h)
+		if z {
+			p += zstSuffix
+		}
+		return fn(h, p, z)
+	})
+}
+
 func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 	p := s.blobPath(h)
 	if z {

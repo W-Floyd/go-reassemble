@@ -6,8 +6,8 @@ members: its streamer fills in the entries it reported once it has read the dire
 ingest reads when Stream returns.
 Measured with `scratch/readamp`: a new tar, the same tar again, and a tar with one member
 changed are each read once; a change past a member's first 64 KiB costs one re-read of it.
-The pass takes the store's identity hash alone (BLAKE3 by default): aliases are taken after,
-by the alias step. The container's hash runs on a goroutine of its own beside each member's,
+The pass takes the store's identity hash alone (BLAKE3 by default): aliases are taken by the
+alias step, during ingest on cores it leaves idle (section 6). The container's hash runs on a goroutine of its own beside each member's,
 so a stored tar re-ingests at about one core's rate of the hash (2 GB/s on an M4 with
 BLAKE3, against 0.4 to 0.8 GB/s when the pass took SHA-256, SHA-1 and MD5).
 
@@ -162,6 +162,42 @@ reading it raw, and its in-place members are decoded twice (hashed, then copied 
 It still writes half the bytes, and its members are written once instead of twice, so the
 nested tar above is faster overall. Incompressible members (a gzip) cost 16 frames' compression. Memory is digest state, the container's own bytes (headers: small),
 and one span record per member. A million-member tar is about 100 MB of records.
+
+### 6. Aliases during ingest
+
+`WithIngestAliases` (the CLI's default; `-no-aliases` turns it off) starts a pool of alias
+workers (`WithConcurrency` of them) with each ingest. Each object is queued as soon as it is
+stored (a leaf once adopted, a container once its recipe is stored) and read back by the alias
+step's code (`aliasOne`: one read, every hash on its own goroutine, rows only if the identity
+hash of the bytes read matches), while it is likely still in the page cache. A decomposed
+object is read from its scratch copy, or from the copy it was read in place from, which is
+pinned until then (2 GiB at most; past that, and with no copy, it is built: a deflate stream
+by preflate). The top object, read in place, is read from the start, behind the pass, unless
+its head and size are stored; its rows are recorded only if it is the object ingest names.
+Rows join the ingest's batch. Ingest waits for the queue before it returns, with every core
+the workers' by then; what they could not take is left for `aliases`.
+
+They run only on cores ingest leaves idle. Goroutines have no priorities, and ingest's work is
+not all on its slots (the pass, compression, preflate's threads), so an `idleGate` watches the
+process's CPU time (getrusage) every 20 ms: ingest's share is that less the core-time the
+workers held. They may use the cores ingest left idle at its busiest over the last 240 ms, less
+GOMAXPROCS/8, halving that when the process saturates; each takes cores 4 MiB of hashing at a
+time, and a large object's hashes share as many goroutines as it was granted. Slots alone
+were not enough: on an M4 two spinning goroutines beside a preflate-bound ingest that averaged
+12 of 16 cores slowed it 10 to 20%, and a gate admitting on average idleness slowed it ~10%.
+
+Measured with `scratch/ingestbench`, GODEBUG=cpu.sha2=off (SHA-256 as slow as the server's),
+on an M4; "after" is the old order, AliasesFrom once ingest returns:
+
+| ingest of | ingest alone | aliases after | with workers: ingest's own work, then the rest |
+|---|---|---|---|
+| 8 new 256 MiB map-like members, source read at 450 MB/s | 4.8 s | +7.2 s | 4.8 s, +2.6 to 3.3 s |
+| 96 gzip members (preflate-bound, ~12 of 16 cores) | 4.4 to 5.1 s | +3.6 to 4.1 s (50 CPU-s: preflate rebuilds) | 5.0 to 5.3 s, +0.8 to 1.0 s (13 CPU-s) |
+
+The I/O-bound tail is the top tar's SHA-256 (2 GiB at ~300 MB/s), which cannot go faster
+than one core; the members are done during the pass. The CPU-bound ingest took ~20 of 386
+objects during its own work, the rest once it was done, in a third of the old time: read from
+pinned copies instead of rebuilt.
 
 ## What changes
 

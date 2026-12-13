@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"cmp"
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"hash/adler32"
 	"hash/crc32"
 	"hash/crc64"
+	"io"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -123,19 +125,79 @@ func (a Alias) Format(size int64) string {
 }
 
 // aliasHasher computes aliases of one object of a known size, with its identity hash, from
-// one read of it: each hash on its own goroutine once the object is large (multiHash).
+// one read of it: once the object is large, each hash on its own goroutine (multiHash), or
+// the hashes in groups, a goroutine each, balanced by their speed.
 type aliasHasher struct {
 	kinds []DigestKind
-	id    hash.Hash
+	hs    []hash.Hash // the identity hash, then kinds'
 	m     *multiHash
 }
 
-func newAliasHasher(a HashAlgo, kinds []DigestKind, size int64) *aliasHasher {
+// newAliasHasher hashes on up to groups goroutines; 0 is one per hash.
+func newAliasHasher(a HashAlgo, kinds []DigestKind, size int64, groups int) *aliasHasher {
 	hs := []hash.Hash{a.New()}
 	for _, k := range kinds {
 		hs = append(hs, aliasSpecs[k].new(size))
 	}
-	return &aliasHasher{kinds: kinds, id: hs[0], m: newMultiHash(hs)}
+	ws := make([]io.Writer, len(hs))
+	for i, h := range hs {
+		ws[i] = h
+	}
+	if groups > 0 && groups < len(hs) {
+		ws = groupHashes(a, kinds, hs, groups)
+	}
+	return &aliasHasher{kinds: kinds, hs: hs, m: newMultiHash(ws)}
+}
+
+// hashCost is roughly how long each kind takes per byte, without SHA instructions, relative
+// to SHA-256: what groupHashes balances.
+var hashCost = map[DigestKind]float64{
+	KindSHA256: 1, KindGitSHA256: 1, KindDropbox: 1, KindSHA512: 0.7, KindMD5: 0.6, KindS3x8M: 0.6, KindS3x16M: 0.6,
+	KindSHA1: 0.5, KindGitSHA1: 0.5, KindCRC32BZIP2: 0.3, KindCRC64: 0.2,
+}
+
+// groupHashes deals hs, the identity hash then kinds', into n writers, costliest first,
+// each to the group with the least cost so far.
+func groupHashes(a HashAlgo, kinds []DigestKind, hs []hash.Hash, n int) []io.Writer {
+	cost := func(i int) float64 {
+		if i == 0 {
+			if a == HashSHA256 {
+				return 1
+			}
+			return 0.2
+		}
+		if c, ok := hashCost[kinds[i-1]]; ok {
+			return c
+		}
+		return 0.05
+	}
+	order := make([]int, len(hs))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(x, y int) int { return cmp.Compare(cost(y), cost(x)) })
+	groups := make([]multiWriter, n)
+	load := make([]float64, n)
+	for _, i := range order {
+		g := slices.Index(load, slices.Min(load))
+		groups[g] = append(groups[g], hs[i])
+		load[g] += cost(i)
+	}
+	ws := make([]io.Writer, n)
+	for i, g := range groups {
+		ws[i] = g
+	}
+	return ws
+}
+
+// multiWriter writes to each of its hashes in turn; hashes never fail.
+type multiWriter []hash.Hash
+
+func (m multiWriter) Write(p []byte) (int, error) {
+	for _, h := range m {
+		h.Write(p)
+	}
+	return len(p), nil
 }
 
 func (h *aliasHasher) Write(p []byte) (int, error) { return h.m.Write(p) }
@@ -144,10 +206,10 @@ func (h *aliasHasher) Write(p []byte) (int, error) { return h.m.Write(p) }
 func (h *aliasHasher) Sum() (Digests, []Alias) {
 	h.m.wait()
 	d := Digests{Size: h.m.n}
-	h.id.Sum(d.ID[:0])
+	h.hs[0].Sum(d.ID[:0])
 	as := make([]Alias, len(h.kinds))
 	for i, k := range h.kinds {
-		as[i] = Alias{k, h.m.h[i+1].Sum(nil)}
+		as[i] = Alias{k, h.hs[i+1].Sum(nil)}
 	}
 	return d, as
 }

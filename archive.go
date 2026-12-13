@@ -29,6 +29,8 @@ type Archive struct {
 	now        func() time.Time
 	logf       func(format string, args ...any)
 
+	ingestAliases bool
+
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
 	// costliest work of ingest (a preflate rebuild, for a deflate stream).
@@ -145,6 +147,9 @@ type planner struct {
 	// without is a blob to plan as if it were deleted, to check a deletion leaves its
 	// object buildable.
 	without *Hash
+	// noHeld plans without bytes an ingest holds, which it may discard while a build reads
+	// them: for alias workers, which outlive the proposals they are held for.
+	noHeld bool
 }
 
 func (a *Archive) planner() *planner {
@@ -169,7 +174,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 	var reasons []string
 	if p.without != nil && *p.without == h {
 		// planned as if deleted
-	} else if ra := p.a.heldBytes(h); ra != nil {
+	} else if ra := p.a.heldBytes(h); ra != nil && !p.noHeld {
 		best = &node{hash: h, size: ra.Size(), held: ra, cost: float64(ra.Size()) / diskSpeed}
 	} else if size, err := p.a.store.BlobSize(h); err == nil {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
@@ -311,7 +316,7 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 	for i, r := range rows {
 		kinds[i] = r.Kind
 	}
-	ah := newAliasHasher(a.id, kinds, n.size)
+	ah := newAliasHasher(a.id, kinds, n.size, 0)
 	_, err = a.exec(ctx, n, ah, digestNone)
 	d, got := ah.Sum()
 	if err == nil {

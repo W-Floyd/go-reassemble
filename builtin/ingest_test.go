@@ -467,20 +467,35 @@ func TestIngestRebuild(t *testing.T) {
 					t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
 				}
 				// Ingested any other way, the store is the same: children one at a time, not
-				// streamed, or streamed and built as well as proven.
+				// streamed, streamed and built as well as proven, or with aliases taken as
+				// objects are stored, which leaves the alias step nothing to do.
 				for _, other := range []struct {
-					name string
-					reg  *reassemble.Registry
-					opt  reassemble.Option
+					name    string
+					reg     *reassemble.Registry
+					opt     reassemble.Option
+					aliased bool // in a store of the row's kind
 				}{
-					{"one at a time", reg, reassemble.WithConcurrency(1)},
-					{"in place", inPlace(t), reassemble.WithLog(t.Logf)},
-					{"rebuilt", reg, reassemble.WithRebuildAll(true)},
+					{"one at a time", reg, reassemble.WithConcurrency(1), false},
+					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false},
+					{"rebuilt", reg, reassemble.WithRebuildAll(true), false},
+					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true},
 				} {
-					o := memstore.NewWith(st.Identity())
-					ingest(o, other.reg, other.opt)
+					var o reassemble.Store = memstore.NewWith(st.Identity())
+					if other.aliased {
+						o = newStore(t)
+					}
+					oa, od, _, _ := ingest(o, other.reg, other.opt, reassemble.WithLog(t.Logf))
 					if got, want := storeShape(t, st), storeShape(t, o); !slices.Equal(got, want) {
 						t.Errorf("stored %v, %s %v", got, other.name, want)
+					}
+					if !other.aliased {
+						continue
+					}
+					if rep, err := oa.Aliases(ctx); err != nil || rep.Objects != 0 {
+						t.Errorf("alias step after ingest took them: %+v, %v", rep, err)
+					}
+					if _, err := oa.Verify(ctx, od.ID, true); err != nil {
+						t.Error(err)
 					}
 				}
 				if fs, ok := st.(interface{ TempDir() string }); ok {

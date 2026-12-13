@@ -360,7 +360,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 	}
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	em := &emitter{a: a, ctx: actx, depth: 1, s: s, anc: &ancestors{h: d.ID}, noHold: !a.rebuildAll}
+	em := &emitter{a: a, ctx: actx, depth: 1, s: s, anc: &ancestors{h: d.ID, src: src}, noHold: !a.rebuildAll}
 	defer em.release()
 	waits := make([]func() (InputSpec, error), 0, len(p.members))
 	var err error

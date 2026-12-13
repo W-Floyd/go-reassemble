@@ -131,24 +131,27 @@ func TestAliasKinds(t *testing.T) {
 		data[i] = byte(rnd.Uint32())
 	}
 	pieces := []struct {
-		name  string
-		size  int
-		piece int
+		name   string
+		size   int
+		piece  int
+		groups int // goroutines the hashes share; 0 is one each
 	}{
-		{"empty", 0, 1},
-		{"small", 1000, 7},
-		{"one chunk exactly", digestChunk, 32 << 10},
-		{"just past one chunk", digestChunk + 1, 32 << 10},
-		{"one write past the threshold", 3*digestChunk + 5, 3*digestChunk + 5},
-		{"many chunks, odd pieces", len(data), 100_003},
-		{"more chunks than in flight", len(data), 4096},
+		{"empty", 0, 1, 0},
+		{"small", 1000, 7, 0},
+		{"one chunk exactly", digestChunk, 32 << 10, 0},
+		{"just past one chunk", digestChunk + 1, 32 << 10, 0},
+		{"one write past the threshold", 3*digestChunk + 5, 3*digestChunk + 5, 0},
+		{"many chunks, odd pieces", len(data), 100_003, 0},
+		{"more chunks than in flight", len(data), 4096, 0},
+		{"many chunks, three goroutines", len(data), 100_003, 3},
+		{"many chunks, one goroutine", len(data), 100_003, 1},
 	}
 	for _, id := range []HashAlgo{HashBLAKE3, HashSHA256} {
 		for _, tt := range pieces {
 			t.Run(string(id)+"/"+tt.name, func(t *testing.T) {
 				b := data[:tt.size]
 				kinds := aliasKindsFor(id, AllAliasKinds())
-				h := newAliasHasher(id, kinds, int64(len(b)))
+				h := newAliasHasher(id, kinds, int64(len(b)), tt.groups)
 				for p := b; len(p) > 0; p = p[min(len(p), tt.piece):] {
 					h.Write(p[:min(len(p), tt.piece)])
 				}
@@ -175,7 +178,7 @@ func BenchmarkAliases(b *testing.B) {
 	buf := make([]byte, 32<<10)
 	b.SetBytes(64 << 20)
 	for b.Loop() {
-		h := newAliasHasher(HashBLAKE3, AllAliasKinds(), 64<<20)
+		h := newAliasHasher(HashBLAKE3, AllAliasKinds(), 64<<20, 0)
 		for range (64 << 20) / len(buf) {
 			h.Write(buf)
 		}

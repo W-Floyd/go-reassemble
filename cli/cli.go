@@ -63,8 +63,8 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   ingest (-ref NAME | -no-ref) [-keep-blobs] [-deltas] [-no-aliases] [-v] FILE...
                                 store and decompose files; prints each one's identity hash;
                                 -deltas: also make deltas, which pack makes otherwise;
-                                then computes the aliases of what it stored, unless
-                                -no-aliases
+                                computes the aliases of what it stores as it stores it,
+                                on cores ingest leaves idle, unless -no-aliases
   aliases [-kinds KINDS] [-v]   compute the alias kinds objects lack, -j objects at once,
                                 each read once; -kinds first sets the store's kinds: a
                                 comma list, "all" or "none", of sha256 sha1 md5 sha512
@@ -323,7 +323,7 @@ func (c *command) ingest(args []string) error {
 	if (*ref != "") == *noRef {
 		return usageError{"ingest needs -ref NAME, or -no-ref to store it unreferenced"}
 	}
-	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(*deltas)}
+	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(*deltas), reassemble.WithIngestAliases(!*noAliases)}
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
@@ -341,6 +341,8 @@ func (c *command) ingest(args []string) error {
 		if err == nil && *ref != "" {
 			err = st.SetRef(*ref, d.ID)
 		}
+		// The ingest took its new objects' aliases; this takes what it reached already stored
+		// without them.
 		if err == nil && !*noAliases {
 			var rep reassemble.AliasReport
 			rep, err = a.AliasesFrom(c.ctx, []reassemble.Hash{d.ID}, map[reassemble.Hash]io.ReaderAt{d.ID: f})

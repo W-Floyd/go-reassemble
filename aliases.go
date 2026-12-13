@@ -95,7 +95,7 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	for range a.jobs {
 		wg.Go(func() {
 			for h := range work {
-				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h])
+				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h], nil)
 			}
 		})
 	}
@@ -165,8 +165,9 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	return rep, firstErr
 }
 
-// aliasOne computes the kinds h lacks, reading it from known if that still holds h.
-func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt) aliasResult {
+// aliasOne computes the kinds h lacks, reading it from known if that still holds h. With a
+// gate, hashing waits for cores it leaves free, and the build is paced by it.
+func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt, gate *idleGate) aliasResult {
 	r := aliasResult{h: h, size: size}
 	have, err := a.store.Aliases(h)
 	if err != nil {
@@ -180,21 +181,34 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		return r
 	}
 	want := Digests{h, size}
+	hasher := func() (*aliasHasher, io.Writer, func(), error) { return a.newHasher(ctx, missing, size, gate) }
 	if known != nil {
-		ah := newAliasHasher(a.id, missing, size)
-		_, err := io.CopyBuffer(writerOnly{ah}, io.NewSectionReader(known, 0, size), make([]byte, min(size, passBuffer)+1))
+		ah, w, done, err := hasher()
+		if err != nil {
+			r.err = err
+			return r
+		}
+		_, err = io.CopyBuffer(w, io.NewSectionReader(known, 0, size), make([]byte, min(size, passBuffer)+1))
+		done()
 		if d, as := ah.Sum(); err == nil && d == want {
 			r.as, r.read = as, true
 			return r
 		}
 	}
-	n, err := a.planner().plan(h)
+	p := a.planner()
+	p.noHeld = gate != nil
+	n, err := p.plan(h)
 	if err != nil {
 		r.err = err
 		return r
 	}
-	ah := newAliasHasher(a.id, missing, size)
-	_, err = a.exec(ctx, n, ah, digestNone)
+	ah, w, done, err := hasher()
+	if err != nil {
+		r.err = err
+		return r
+	}
+	_, err = a.exec(ctx, n, w, digestNone)
+	done()
 	d, as := ah.Sum()
 	if err == nil {
 		err = built(n, d)
@@ -204,4 +218,24 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	}
 	r.as, r.read, r.err = as, err == nil, err
 	return r
+}
+
+// newHasher returns an alias hasher of kinds for an object of size bytes, the writer to read
+// it into, and what ends the read. Behind a gate, writes wait for cores it leaves free, and a
+// large object's hashes share as many goroutines as it grants cores.
+func (a *Archive) newHasher(ctx context.Context, kinds []DigestKind, size int64, gate *idleGate) (*aliasHasher, io.Writer, func(), error) {
+	if gate == nil {
+		ah := newAliasHasher(a.id, kinds, size, 0)
+		return ah, writerOnly{ah}, func() {}, nil
+	}
+	gw := &gatedWriter{ctx: ctx, g: gate, cost: 1}
+	if size > digestChunk {
+		c, err := gate.acquireUpTo(ctx, len(kinds)+1)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		gw.cost, gw.held = c, true
+	}
+	gw.ah = newAliasHasher(a.id, kinds, size, gw.cost)
+	return gw.ah, gw, gw.end, nil
 }

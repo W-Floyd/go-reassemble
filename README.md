@@ -100,9 +100,9 @@ original's hash before it is stored, and every rebuild is checked again as it st
 
 A store names objects by one hash, chosen at `init` and never changed: BLAKE3 by default,
 which on CPUs without SHA instructions is several times SHA-256's speed, or SHA-256. Ingest
-reads each object once, for that hash alone. Every other digest is an alias, taken after by
-the alias step (at the end of `ingest` unless `-no-aliases`, or by `aliases`), many objects
-at once and each read once: SHA-256 (in a BLAKE3 store), SHA-1, MD5, SHA-512, git blob ids,
+reads each object once, for that hash alone. Every other digest is an alias, taken by alias
+workers during `ingest` on cores it leaves idle, each object as soon as it is stored (unless
+`-no-aliases`), or by `aliases`, many objects at once and each read once: SHA-256 (in a BLAKE3 store), SHA-1, MD5, SHA-512, git blob ids,
 S3 multipart ETags for 8 and 16 MiB parts, Dropbox's content hash, and the checksums formats
 record beside compressed data (CRC-32, Adler-32, XXH64, XXH32, CRC-64/XZ, CRC-32/BZIP2). Which
 kinds a store takes is a setting (`init -aliases`, `aliases -kinds`). Aliases are computed

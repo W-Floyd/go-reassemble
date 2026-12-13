@@ -102,7 +102,7 @@ type Digester struct {
 
 func NewDigester(a HashAlgo) *Digester {
 	h := a.New()
-	return &Digester{h, newMultiHash([]hash.Hash{h})}
+	return &Digester{h, newMultiHash([]io.Writer{h})}
 }
 
 func (d *Digester) Write(p []byte) (int, error) { return d.m.Write(p) }
@@ -126,7 +126,7 @@ type digestWriter interface {
 // its own goroutine, so a large object hashes at the slowest hash's rate rather than at all
 // of theirs combined, and the writer moves on while they work.
 type multiHash struct {
-	h    []hash.Hash
+	h    []io.Writer // hashes, or groups of them (alias.go)
 	n    int64
 	cur  *[]byte         // the chunk being gathered
 	prev []chan struct{} // closed once that hash has taken the last chunk dispatched
@@ -140,7 +140,7 @@ const (
 
 var digestBufs = sync.Pool{New: func() any { b := make([]byte, 0, digestChunk); return &b }}
 
-func newMultiHash(hs []hash.Hash) *multiHash {
+func newMultiHash(hs []io.Writer) *multiHash {
 	return &multiHash{h: hs, prev: make([]chan struct{}, len(hs))}
 }
 

@@ -26,20 +26,42 @@ const headSize = 64 << 10
 // Children are stored as they are found, so a proposal that then fails verification leaves
 // them behind, unreferenced, until a GC.
 //
-// Ingest reads r once for its identity hash: aliases are computed after, by Aliases or
-// AliasesFrom.
+// Ingest reads r once for its identity hash: aliases are computed by Aliases or AliasesFrom,
+// or WithIngestAliases on cores ingest leaves idle as it stores each object.
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (d Digests, err error) {
 	err = a.batch(func() error {
 		var src *source
-		s := a.newSession(a.analyzers())
-		d, src, err = a.ingest(ctx, r, hint, 0, s, nil)
-		if src != nil {
-			src.Discard()
-		}
+		actx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		pool, err := a.startAliases(actx)
 		if err != nil {
 			return err
 		}
-		return a.retryOpaque(ctx, s)
+		if sec, ok := inPlace(r); ok {
+			r = sec // inPlace leaves r at its end
+			if err := pool.early(sec); err != nil {
+				return err
+			}
+		}
+		s := a.newSession(a.analyzers())
+		s.aliases = pool
+		d, src, err = a.ingest(ctx, r, hint, 0, s, nil)
+		if err == nil {
+			err = a.retryOpaque(ctx, s)
+		}
+		switch {
+		case err != nil:
+			cancel()
+			pool.finish(nil, nil)
+		case src != nil: // in place, or spooled: either lasts until finish
+			pool.finish(&d, src)
+		default:
+			pool.finish(&d, nil)
+		}
+		if src != nil {
+			src.Discard()
+		}
+		return err
 	})
 	return d, err
 }
@@ -78,6 +100,7 @@ func (a *Archive) retryOpaque(ctx context.Context, s *session) error {
 				continue
 			}
 			sub := a.newSession(ans)
+			sub.aliases = s.aliases
 			ok, err := a.rescanBlob(ctx, o.h, o.hint, sub)
 			if err != nil {
 				return err
@@ -110,6 +133,8 @@ type session struct {
 	// for the same file in an earlier release.
 	recorded map[Hash]bool
 	opaque   []opaqueObject // what analysis left as blobs, for retryOpaque
+
+	aliases *aliasPool // nil without WithIngestAliases
 }
 
 type opaqueObject struct {
@@ -124,8 +149,9 @@ func (a *Archive) newSession(an analyzers) *session {
 // ancestors are the objects being decomposed above one: an object nested in itself is
 // stored whole. Siblings are ingested at once, so this is per chain, not per session.
 type ancestors struct {
-	h  Hash
-	up *ancestors
+	h   Hash
+	up  *ancestors
+	src *source // h's bytes, if read in this ingest: what its children are read in place from
 }
 
 func (c *ancestors) has(h Hash) bool {
@@ -180,6 +206,25 @@ func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int,
 	return a.ingestSource(ctx, src, d, hint, depth, s, anc)
 }
 
+// lasting returns where alias workers can read src, a decomposed object, after the ingest
+// is done with it, so as not to build it again (a deflate stream by preflate): src itself, if
+// it is a scratch copy, or read in place from parents back to one, or to the top object read
+// in place, which lasts the ingest. The scratch copy is returned too, for the workers to pin.
+func (a *Archive) lasting(src *source, anc *ancestors) (io.ReaderAt, *source) {
+	if src.tmp != nil {
+		return src, src
+	}
+	for c := anc; c != nil && c.src != nil; c = c.up {
+		if c.src.tmp != nil {
+			return src, c.src
+		}
+		if c.up == nil {
+			return src, nil
+		}
+	}
+	return nil, nil
+}
+
 // ingestSource is ingest of src once it is named d. It owns src, and returns it as ingest
 // does.
 func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
@@ -203,6 +248,9 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		if err != nil {
 			return d, nil, err
 		}
+		if depth > 0 { // Ingest takes the top object's last
+			s.aliases.add(d, nil, nil)
+		}
 		return d, nil, a.record(s, hint, d.ID)
 	}
 	// An object nested in itself, or nested too deep, is stored as it is.
@@ -211,7 +259,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	}
 
 	obj := &fileObject{src: src, d: d, hint: hint}
-	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{d.ID, anc})
+	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{h: d.ID, up: anc, src: src})
 	if err != nil {
 		return Digests{}, nil, err
 	}
@@ -240,6 +288,10 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	}
 	if err := a.recordHead(src, d); err != nil {
 		return d, nil, err
+	}
+	if depth > 0 && s.aliases != nil {
+		known, pin := a.lasting(src, anc)
+		s.aliases.add(d, known, pin)
 	}
 	return d, src, a.record(s, hint, d.ID)
 }
@@ -355,11 +407,79 @@ type source struct {
 	size int64
 	tmp  TempFile // nil when in place
 	head Hash     // identity hash of its first headSize bytes, for the store's head index
+
+	mu        sync.Mutex
+	cond      *sync.Cond // on mu, for revoke
+	pins      int        // alias workers yet to read tmp, or reading it
+	readers   int        // alias workers reading it now
+	discarded bool       // by its owner, which pins put off
+	revoked   bool       // tmp is being adopted, so no longer to be read
 }
 
 func (s *source) Discard() {
-	if s.tmp != nil {
+	if s.tmp == nil {
+		return
+	}
+	s.mu.Lock()
+	s.discarded = true
+	free := s.pins == 0
+	s.mu.Unlock()
+	if free {
 		s.tmp.Discard()
+	}
+}
+
+// pin puts off discarding s's scratch copy until unpin; false if it is discarded already.
+func (s *source) pin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.discarded || s.revoked {
+		return false
+	}
+	s.pins++
+	return true
+}
+
+func (s *source) unpin() {
+	s.mu.Lock()
+	s.pins--
+	free := s.pins == 0 && s.discarded
+	s.mu.Unlock()
+	if free {
+		s.tmp.Discard()
+	}
+}
+
+// begin starts a pinned read of s, until end; false if s is no longer to be read.
+func (s *source) begin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revoked {
+		return false
+	}
+	s.readers++
+	return true
+}
+
+func (s *source) end() {
+	s.mu.Lock()
+	if s.readers--; s.readers == 0 && s.cond != nil {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+// revoke stops pinned reads of s, waiting for those under way, before its scratch copy is
+// adopted: a pin outlives the copy's use by the ingest, not its adoption.
+func (s *source) revoke() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revoked = true
+	for s.readers > 0 {
+		if s.cond == nil {
+			s.cond = sync.NewCond(&s.mu)
+		}
+		s.cond.Wait()
 	}
 }
 
@@ -404,6 +524,7 @@ func inPlace(r io.Reader) (*io.SectionReader, bool) {
 // caller's file may have changed since it was hashed.
 func (a *Archive) adopt(src *source, d Digests) error {
 	if src.tmp != nil {
+		src.revoke()
 		return a.store.AdoptBlob(src.tmp, d)
 	}
 	f, err := a.store.CreateBlobTemp()
@@ -577,6 +698,9 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	}
 	if err := e.a.recordHead(src, d); err != nil {
 		return InputSpec{}, err
+	}
+	if e.s != nil {
+		e.s.aliases.add(d, nil, nil)
 	}
 	return RefTo(d.ID, d.Size), e.a.store.AddTried(d.ID, "", []string{rawKey})
 }

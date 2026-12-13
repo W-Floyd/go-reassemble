@@ -1,0 +1,429 @@
+package reassemble
+
+import (
+	"context"
+	"io"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+)
+
+// WithIngestAliases has Ingest compute the aliases of each object it stores (off by
+// default): on alias workers that take an object as soon as it is stored, while its bytes are
+// likely still in the page cache, and run only on cores ingest leaves idle (idleGate). Ingest
+// waits for them before it returns. What they could not take, such as an object whose read
+// failed, is left for Aliases or AliasesFrom.
+func WithIngestAliases(on bool) Option { return func(a *Archive) { a.ingestAliases = on } }
+
+// aliasPinBudget bounds the scratch copies of decomposed objects kept for the alias workers
+// to read instead of building the objects again. Past it they are built (a deflate stream
+// by preflate, at about deflate's speed).
+const aliasPinBudget = 2 << 30
+
+// aliasPool is one ingest's alias workers.
+type aliasPool struct {
+	a     *Archive
+	ctx   context.Context
+	kinds []DigestKind
+	gate  *idleGate
+	wg    sync.WaitGroup
+
+	mu      sync.Mutex
+	cond    *sync.Cond
+	queue   []aliasItem
+	seen    map[Hash]bool
+	closed  bool
+	pinned  int64
+	pending []aliasResult
+	rep     AliasReport
+	left    int // queued when ingest's own work ended
+
+	top *earlyRead
+}
+
+// earlyRead is the top object read for its aliases while ingest reads it, before it is named.
+type earlyRead struct {
+	done chan struct{}
+	d    Digests
+	as   []Alias
+	err  error
+}
+
+// early starts reading the top object, in place, as ingest does: it is read once more anyway,
+// and the largest object, its read can take longest; its rows are recorded only if it is the
+// object ingest names. Not if its head and size are stored: it is probably stored already.
+func (p *aliasPool) early(sec *io.SectionReader) error {
+	if p == nil {
+		return nil
+	}
+	hd := p.a.newHeadDigester()
+	if _, err := io.Copy(hd, io.NewSectionReader(sec, 0, min(sec.Size(), headSize))); err != nil {
+		return err
+	}
+	if hs, err := p.a.store.Heads(hd.Sum(), sec.Size()); err != nil || len(hs) > 0 {
+		return err
+	}
+	e := &earlyRead{done: make(chan struct{})}
+	p.top = e
+	p.wg.Go(func() {
+		defer close(e.done)
+		size := sec.Size()
+		ah, w, done, err := p.a.newHasher(p.ctx, p.kinds, size, p.gate)
+		if err != nil {
+			e.err = err
+			return
+		}
+		_, e.err = io.CopyBuffer(w, io.NewSectionReader(sec, 0, size), make([]byte, min(size, passBuffer)+1))
+		done()
+		e.d, e.as = ah.Sum()
+	})
+	return nil
+}
+
+type aliasItem struct {
+	h     Hash
+	size  int64
+	known io.ReaderAt // nil: read from the store
+	pin   *source     // what known reads, pinned; nil if it lasts
+}
+
+// startAliases starts s's alias workers, if the archive takes aliases at ingest and the
+// store has kinds to take.
+func (a *Archive) startAliases(ctx context.Context) (*aliasPool, error) {
+	if !a.ingestAliases {
+		return nil, nil
+	}
+	kinds, err := a.store.AliasKinds()
+	if err != nil {
+		return nil, err
+	}
+	if kinds = aliasKindsFor(a.id, kinds); len(kinds) == 0 {
+		return nil, nil
+	}
+	p := &aliasPool{a: a, ctx: ctx, kinds: kinds, gate: newIdleGate(), seen: map[Hash]bool{}}
+	p.cond = sync.NewCond(&p.mu)
+	for range a.jobs {
+		p.wg.Go(p.work)
+	}
+	return p, nil
+}
+
+// add queues d, to be read from known if that is not nil and can still be read then: pin,
+// if not nil, is the scratch copy known is read from, pinned so that it outlives the
+// ingest's use of it until it is read; otherwise known lasts until finish.
+func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seen[d.ID] || p.closed {
+		return
+	}
+	p.seen[d.ID] = true
+	it := aliasItem{h: d.ID, size: d.Size}
+	switch {
+	case known == nil:
+	case pin == nil:
+		it.known = known
+	case p.pinned+d.Size <= aliasPinBudget && pin.pin():
+		it.known, it.pin = known, pin
+		p.pinned += d.Size
+	}
+	p.queue = append(p.queue, it)
+	p.cond.Signal()
+}
+
+func (p *aliasPool) work() {
+	for {
+		p.mu.Lock()
+		for len(p.queue) == 0 && !p.closed {
+			p.cond.Wait()
+		}
+		if len(p.queue) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		it := p.queue[0]
+		p.queue = p.queue[1:]
+		p.mu.Unlock()
+		p.record(p.take(it))
+	}
+}
+
+func (p *aliasPool) take(it aliasItem) aliasResult {
+	if it.pin == nil {
+		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate)
+	}
+	defer func() {
+		it.pin.unpin()
+		p.mu.Lock()
+		p.pinned -= it.size
+		p.mu.Unlock()
+	}()
+	if !it.pin.begin() {
+		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, nil, p.gate)
+	}
+	defer it.pin.end()
+	return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate)
+}
+
+func (p *aliasPool) record(r aliasResult) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case r.err != nil && p.ctx.Err() != nil:
+		// the ingest failed
+	case r.err != nil:
+		p.rep.Failed++
+		p.a.logf("%s: aliases: %v", r.h, r.err)
+	case r.read:
+		p.rep.Objects++
+		p.rep.Bytes += r.size
+		p.rep.Added += len(r.as)
+		p.pending = append(p.pending, r)
+		if len(p.pending) == aliasBatch {
+			p.flush()
+		}
+	}
+}
+
+// flush records the aliases computed. They join the ingest's batch, and commit with the
+// objects they are of. p.mu is held.
+func (p *aliasPool) flush() {
+	for _, r := range p.pending {
+		if err := p.a.store.AddAliases(r.h, r.size, r.as); err != nil {
+			p.rep.Failed++
+			p.a.logf("%s: aliases: %v", r.h, err)
+		}
+	}
+	p.pending = p.pending[:0]
+}
+
+// finish takes top, read from known if that is not nil, and waits for the workers to take
+// everything queued, with every core theirs now that ingest's own work is done. top is nil
+// if the ingest failed.
+func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
+	if p == nil {
+		return
+	}
+	end := time.Now()
+	p.mu.Lock()
+	p.left = len(p.queue)
+	p.mu.Unlock()
+	p.gate.open()
+	if top != nil {
+		if e := p.top; e != nil {
+			<-e.done
+			if e.err == nil && e.d == *top {
+				p.mu.Lock()
+				p.seen[top.ID] = true
+				p.mu.Unlock()
+				p.record(p.lacking(aliasResult{h: top.ID, size: top.Size, as: e.as, read: true}))
+			}
+		}
+		p.add(*top, known, nil)
+	}
+	p.mu.Lock()
+	p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	p.wg.Wait()
+	p.gate.close()
+	p.mu.Lock()
+	p.flush()
+	p.mu.Unlock()
+	p.a.logf("aliases of %d objects (%d bytes) during ingest, %d failed; %d queued at its end, done %s after",
+		p.rep.Objects, p.rep.Bytes, p.rep.Failed, p.left, time.Since(end).Round(time.Millisecond))
+}
+
+// lacking keeps of r's aliases those of kinds its object has no row of.
+func (p *aliasPool) lacking(r aliasResult) aliasResult {
+	have, err := p.a.store.Aliases(r.h)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	r.as = slices.DeleteFunc(r.as, func(x Alias) bool {
+		return slices.ContainsFunc(have, func(y Alias) bool { return y.Kind == x.Kind })
+	})
+	return r
+}
+
+// idleGate admits alias work onto cores ingest leaves idle. Goroutines have no priorities,
+// and ingest's work is not all on its slots (the pass, compression, preflate's threads), so
+// it watches the process's CPU time: ingest's share is that less the core-time alias work
+// held. Alias work may use the cores ingest left idle at its busiest over the last
+// gateWindow, less a reserve, and halves what it may once the process saturates. A CPU-bound
+// ingest is busiest often enough that alias work then waits for its end: on an M4, two
+// spinning goroutines beside one slowed it 10 to 20%. Alias work takes cores a chunk at a
+// time, so it yields within one chunk's hashing.
+type idleGate struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	cores  float64 // GOMAXPROCS
+	limit  float64 // cores alias work may use
+	inUse  int
+	held   time.Duration // core-time alias work held since the last tick
+	since  time.Time     // when inUse last changed
+	opened bool
+	stop   chan struct{}
+}
+
+const (
+	gateTick   = 20 * time.Millisecond
+	gateWindow = 12      // ticks
+	gateChunk  = 4 << 20 // bytes hashed per admission
+)
+
+func newIdleGate() *idleGate {
+	g := &idleGate{cores: float64(runtime.GOMAXPROCS(0)), stop: make(chan struct{}), since: time.Now()}
+	g.cond = sync.NewCond(&g.mu)
+	go g.watch()
+	return g
+}
+
+// account adds the core-time held since inUse last changed. g.mu is held.
+func (g *idleGate) account(now time.Time) {
+	g.held += time.Duration(g.inUse) * now.Sub(g.since)
+	g.since = now
+}
+
+func (g *idleGate) watch() {
+	t := time.NewTicker(gateTick)
+	defer t.Stop()
+	reserve := max(1, g.cores/8)
+	cpu0, ok := processCPU()
+	if !ok {
+		g.open()
+		return
+	}
+	wall0 := time.Now()
+	var busiest [gateWindow]float64 // ingest's cores, per tick
+	for i := 0; ; i++ {
+		select {
+		case <-g.stop:
+			return
+		case now := <-t.C:
+			cpu, _ := processCPU()
+			wall := now.Sub(wall0).Seconds()
+			busy := (cpu - cpu0).Seconds() / wall
+			cpu0, wall0 = cpu, now
+			g.mu.Lock()
+			g.account(now)
+			alias := g.held.Seconds() / wall
+			g.held = 0
+			ingest := max(0, busy-alias)
+			if busy > g.cores-0.5 && alias > 0 {
+				ingest = g.cores // how much more it wants is hidden
+			}
+			busiest[i%gateWindow] = ingest
+			if ingest == g.cores {
+				g.limit /= 2
+			} else {
+				g.limit = max(0, g.cores-reserve-slices.Max(busiest[:]))
+			}
+			g.cond.Broadcast()
+			g.mu.Unlock()
+		}
+	}
+}
+
+// acquire waits until cost more cores may be used.
+func (g *idleGate) acquire(ctx context.Context, cost int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if g.opened || float64(g.inUse+cost) <= g.limit {
+			break
+		}
+		g.cond.Wait() // woken each tick
+	}
+	g.account(time.Now())
+	g.inUse += cost
+	return nil
+}
+
+// acquireUpTo waits until a core may be used, and takes as many as may, up to want.
+func (g *idleGate) acquireUpTo(ctx context.Context, want int) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if g.opened || g.limit-float64(g.inUse) >= 1 {
+			break
+		}
+		g.cond.Wait()
+	}
+	n := want
+	if !g.opened {
+		n = min(want, int(g.limit-float64(g.inUse)))
+	}
+	g.account(time.Now())
+	g.inUse += n
+	return n, nil
+}
+
+func (g *idleGate) release(cost int) {
+	g.mu.Lock()
+	g.account(time.Now())
+	g.inUse -= cost
+	g.cond.Broadcast()
+	g.mu.Unlock()
+}
+
+// open admits everything from now on.
+func (g *idleGate) open() {
+	g.mu.Lock()
+	g.opened = true
+	g.cond.Broadcast()
+	g.mu.Unlock()
+}
+
+func (g *idleGate) close() { close(g.stop) }
+
+// gatedWriter hashes into an aliasHasher a chunk at a time, each admitted by the gate and
+// hashed in full before the next is asked for, so that what it holds is what it uses.
+type gatedWriter struct {
+	ctx  context.Context
+	g    *idleGate
+	ah   *aliasHasher
+	cost int
+	held bool
+	n    int // since admitted
+}
+
+func (w *gatedWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		if !w.held {
+			if err := w.g.acquire(w.ctx, w.cost); err != nil {
+				return total - len(p), err
+			}
+			w.held = true
+		}
+		k := min(len(p), gateChunk-w.n)
+		w.ah.Write(p[:k])
+		w.n += k
+		p = p[k:]
+		if w.n == gateChunk {
+			w.end()
+		}
+	}
+	return total, nil
+}
+
+// end gives back the cores held, once what was written is hashed.
+func (w *gatedWriter) end() {
+	if w.held {
+		w.ah.m.wait()
+		w.g.release(w.cost)
+		w.held, w.n = false, 0
+	}
+}

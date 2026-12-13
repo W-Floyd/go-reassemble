@@ -92,8 +92,9 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   tree DIR [REF...]             lay refs (all by default) out under DIR for browsing:
                                 a container as a directory, a file the store keeps as a
                                 hard link to its blob (".zst" if compressed; DIR must be
-                                on the store's filesystem); small blobs are copied, deltas
-                                left out. Read-only links: never chmod and edit them
+                                on the store's filesystem); a small blob is copied once,
+                                its repeats linked to it; deltas left out. Read-only
+                                links: never chmod and edit them
   ops                           list registered ops and analyzers
   debug blockmap map IMAGE FILESDIR OUT.json
   debug blockmap build MAP.json FILESDIR OUT

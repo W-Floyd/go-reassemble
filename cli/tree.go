@@ -21,6 +21,7 @@ var decoders = map[string]bool{"preflate": true, "zipcrypto": true, "aes-cbc": t
 type treeCounts struct {
 	linked, copied, unbuilt, clashes int
 	copiedBytes                      int64
+	copies                           map[reassemble.Hash]string // a blob from store.db: its first copy, which later ones link to
 }
 
 func (c *command) tree(args []string) error {
@@ -45,7 +46,7 @@ func (c *command) tree(args []string) error {
 			}
 		})
 	}
-	var n treeCounts
+	n := treeCounts{copies: map[reassemble.Hash]string{}}
 	for _, name := range names {
 		h, ok := refs[name]
 		if !ok {
@@ -57,7 +58,7 @@ func (c *command) tree(args []string) error {
 		}
 		fmt.Fprintf(c.stdout, "%s  %d files\n", name, n.linked+n.copied-before.linked-before.copied)
 	}
-	fmt.Fprintf(c.stdout, "%d linked, %d copied from store.db (%d bytes), %d without a file (deltas), %d name clashes\n",
+	fmt.Fprintf(c.stdout, "%d linked, %d copied (%d bytes), %d without a file (deltas), %d name clashes\n",
 		n.linked, n.copied, n.copiedBytes, n.unbuilt, n.clashes)
 	return nil
 }
@@ -111,7 +112,11 @@ func (c *command) place(st *fsstore.Store, h reassemble.Hash, path string, n *tr
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return n.clash(err)
 	}
-	if file != "" {
+	if first, ok := n.copies[h]; ok {
+		file, zst = first, false
+	}
+	switch {
+	case file != "":
 		if zst {
 			path += ".zst"
 		}
@@ -119,12 +124,13 @@ func (c *command) place(st *fsstore.Store, h reassemble.Hash, path string, n *tr
 		if err == nil {
 			n.linked++
 		}
-	} else {
+	default:
 		var size int64
 		size, err = copyBlob(st, h, path)
 		if err == nil {
 			n.copied++
 			n.copiedBytes += size
+			n.copies[h] = path
 		}
 	}
 	return n.clash(err)

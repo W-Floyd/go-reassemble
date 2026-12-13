@@ -3,8 +3,9 @@
 #
 #   scripts/dist.sh linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 #
-# Linux binaries are static: the Rust library is built for musl and zig cc links them, so
-# any host with zig and rustup builds any of them. macOS binaries need a Mac's clang.
+# Linux binaries are static: the Rust library is built for musl and zig cc and c++ compile
+# the C and C++ (HDiffPatch) and link them, so any host with zig and rustup builds any of
+# them. macOS binaries need a Mac's clang.
 # With -tests, each Linux target's test binaries are built too, as <package dir>/pkg.test,
 # for running on the target (the Dockerfile's test stage does).
 set -eu
@@ -29,13 +30,14 @@ for target in "$@"; do
 		# Rust's panics unwind (the FFI catches them) and musl has no unwinder: zig links
 		# LLVM's.
 		set -- -trimpath -tags=netgo,osusergo -ldflags='-linkmode=external -extldflags=-static'
-		export CC="zig cc -target $arch-linux-musl" CGO_LDFLAGS=-lunwind
+		# Go links with CXX once a package has C++: zig c++ brings its static libc++.
+		export CC="zig cc -target $arch-linux-musl" CXX="zig c++ -target $arch-linux-musl" CGO_LDFLAGS=-lunwind
 		;;
 	darwin)
 		GOOS=$goos GOARCH=$goarch ops/preflate/build.sh
 		[ "$arch" = aarch64 ] && arch=arm64
 		set -- -trimpath
-		export CC="clang -arch $arch" CGO_LDFLAGS=
+		export CC="clang -arch $arch" CXX="clang++ -arch $arch" CGO_LDFLAGS=
 		;;
 	*) echo "dist.sh: unsupported OS $goos" >&2; exit 1 ;;
 	esac
@@ -47,5 +49,5 @@ for target in "$@"; do
 			go test -c "$@" -o "$dir/pkg.test" "$dir"
 		done
 	fi
-	unset CC CGO_LDFLAGS CGO_ENABLED GOOS GOARCH
+	unset CC CXX CGO_LDFLAGS CGO_ENABLED GOOS GOARCH
 done

@@ -5,8 +5,10 @@ go 1.26.5
 require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365
 	github.com/klauspost/compress v1.20.5
+	github.com/zeebo/blake3 v0.3.0
 	go.etcd.io/bbolt v1.5.1
 	golang.org/x/sync v0.24.0
+	lukechampine.com/blake3 v1.5.3
 	modernc.org/sqlite v1.64.0
 )
 
@@ -19,6 +21,7 @@ require (
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect

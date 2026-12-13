@@ -296,13 +296,17 @@ func Patch(old io.ReaderAt, oldSize int64, patch io.Reader, patchSize int64, new
 // documents new + 5×old counting old once), or later the patch twice as it is handed over,
 // and zstd's encoder. Fitted to peak RSS (spike/hdiffmem): 5.07×old beyond the inputs for
 // similar inputs of 16 to 256 MiB, 3.6×old for unrelated ones, under 0.1×old for inputs a
-// block match takes whole.
+// block match takes whole. From 64 MiB of old, the suffix array's 3-byte prefix table adds
+// 64 MiB (128 from 2 GiB).
 func DiffMemory(old, new int64) int64 {
-	k := int64(5)
-	if old >= 2<<30 {
-		k = 9
+	k, table := int64(5), int64(0)
+	if old >= 64<<20 {
+		table = 64 << 20
 	}
-	return old + new + max(k*old+new/8, 2*new) + zstdMemory(ZstdThreads)
+	if old >= 2<<30 {
+		k, table = 9, 128<<20
+	}
+	return old + new + max(k*old+new/8+table, 2*new) + zstdMemory(ZstdThreads)
 }
 
 // MaxThreads is the most threads a Diff searches with, and ZstdThreads the most its zstd

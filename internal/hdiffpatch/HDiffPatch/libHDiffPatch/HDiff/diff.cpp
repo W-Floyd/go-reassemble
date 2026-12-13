@@ -200,11 +200,10 @@ struct TDiffLimit{
 
  
 //Get the longest match length and its position.
-static TInt getBestMatch(TInt* out_pos,const TSuffixString& sstring,
+static TInt getBestMatch(TInt* out_pos,const TSuffixString& sstring,TSuffixString::TInt sai,
                          const TByte* newData,const TByte* newData_end,
                          TInt curNewPos,TDiffLimit* diffLimit=0,size_t* out_limitSkip=0){
     typedef TSuffixString::TInt TSAInt;
-    TSAInt sai=sstring.lower_bound(newData,newData_end);
     if (sai<0) return 0;
     const TInt matchDeep = diffLimit?diffLimit->kMaxMatchDeep:2;
     const TInt kLimitOldPos=(TInt)(diffLimit?diffLimit->recoverOldPos:0);
@@ -350,6 +349,39 @@ static void tryCollinear(TOldCover& lastCover,const TOldCover& matchCover,const 
 }
 
 
+//lower_bound for each new position, looked up ahead in batches that sstring.lower_bounds runs
+//  interleaved. A cover jumps the search past what it covers and wastes the rest of a batch, so
+//  batches shrink while covers keep coming and grow while positions go unmatched.
+struct TLowerBoundAhead{
+    enum{ kMinBatch=1, kMaxBatch=64 };
+    TLowerBoundAhead(const TSuffixString& _sstring,const TByte* _newData,const TByte* _newData_end,TInt _maxPos)
+    :sstring(_sstring),newData(_newData),newData_end(_newData_end),maxPos(_maxPos),
+     begin(0),count(0),batch(kMinBatch){}
+    TSuffixString::TInt get(TInt pos){
+        if ((pos>=begin)&&(pos<begin+count))
+            return sai[pos-begin];
+        if (count>0){
+            if (pos==begin+count)
+                batch=(batch*2<=kMaxBatch)?batch*2:kMaxBatch;
+            else
+                batch=(batch/2>=kMinBatch)?batch/2:kMinBatch;
+        }
+        begin=pos;
+        count=(maxPos-pos+1<batch)?(maxPos-pos+1):batch;
+        sstring.lower_bounds(newData+pos,(size_t)count,newData_end,sai);
+        return sai[0];
+    }
+private:
+    const TSuffixString& sstring;
+    const TByte*  newData;
+    const TByte*  newData_end;
+    const TInt    maxPos;
+    TInt          begin;
+    TInt          count;
+    TInt          batch;
+    TSuffixString::TInt sai[kMaxBatch];
+};
+
 // Find suitable cover lines.
 static void _search_cover(std::vector<TOldCover>& covers,const TDiffData& diff,
                           const TSuffixString& sstring,TDiffLimit* diffLimit,bool isExtendCover){
@@ -361,10 +393,13 @@ static void _search_cover(std::vector<TOldCover>& covers,const TDiffData& diff,
     const size_t cover_begin=covers.size();
 
     TOldCover lastCover(0,0,0);
+    TLowerBoundAhead ahead(sstring,diff.newData,diff.newData+newEnd,maxSearchNewPos);
     while (newPos<=maxSearchNewPos) {
         TInt matchOldPos=0;
         size_t limitSkip=1;
-        TInt matchEqLength=getBestMatch(&matchOldPos,sstring,diff.newData+newPos,diff.newData+newEnd,newPos,
+        TSuffixString::TInt sai=diffLimit?sstring.lower_bound(diff.newData+newPos,diff.newData+newEnd)
+                                         :ahead.get(newPos);
+        TInt matchEqLength=getBestMatch(&matchOldPos,sstring,sai,diff.newData+newPos,diff.newData+newEnd,newPos,
                                         diffLimit,&limitSkip);
         if (matchEqLength<kMinMatchLen){
             newPos+=limitSkip;

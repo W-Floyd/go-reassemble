@@ -93,6 +93,9 @@ public:
             return (TInt)m_SA_limit[i];
     }
     TInt lower_bound(const TChar* str,const TChar* str_end)const;//return index in SA; must str_end-str>=2 !
+    //out[i]=lower_bound(str+i,str_end) for i<n, the searches interleaved: each is a chain of
+    //  cache misses, so running several at once overlaps them. must str_end-(str+n-1)>=kMinStrLen.
+    void lower_bounds(const TChar* str,size_t n,const TChar* str_end,TInt* out)const;
 private:
     TSuffixString(const TSuffixString &); //empty
     TSuffixString &operator=(const TSuffixString &); //empty
@@ -117,12 +120,14 @@ private:
     const void*         m_cached_SA_end;
     const void*         m_cached1char_range[256+1];
     void*               m_cached2char_range;//[256*256+1]
+    void*               m_cached3char_range;//[256*256*256+1], for a large SA: fewer probes, each a miss
     typedef TInt (*t_lower_bound_func)(const void* rbegin,const void* rend,
                                        const TChar* str,const TChar* str_end,
                                        const TChar* src_begin,const TChar* src_end,
                                        const void* SA_begin,size_t min_eq);
     t_lower_bound_func  m_lower_bound;
     void                build_cache(size_t threadNum);
+    void                build_cache3(size_t threadNum);
     void                clear_cache();
 };
 

@@ -38,6 +38,19 @@ func TestRoundTrip(t *testing.T) {
 	for i := 0; i < len(scattered); i += 997 {
 		scattered[i]++
 	}
+	// From 2 MiB of old the search runs batched over a 2-byte prefix table, from 64 MiB over a
+	// 3-byte one. New is short runs from all over old, too short for the block match and
+	// apart in old, so each needs the search: a wrong table would lose them.
+	big := noise(r, 65<<20)
+	chunks := func(old []byte) []byte {
+		var b []byte
+		for len(b) < 2<<20 {
+			n := 64 + r.IntN(192)
+			i := r.IntN(len(old) - n)
+			b = append(b, old[i:i+n]...)
+		}
+		return b
+	}
 	tests := []struct {
 		name     string
 		old, new []byte
@@ -54,6 +67,8 @@ func TestRoundTrip(t *testing.T) {
 		{"step boundary", base[:StepMem], slices.Concat(base[:StepMem-1], []byte{1, 2}), 1 << 10},
 		{"window boundary", recs[:1<<DictBits>>4], slices.Concat(recs[:1<<DictBits>>4], recs[:1<<10]), 2 << 10},
 		{"one byte", []byte{1}, []byte{2}, 0},
+		{"batched search", big[:3<<20], chunks(big[:3<<20]), 128 << 10},
+		{"prefix table", big, chunks(big), 128 << 10},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

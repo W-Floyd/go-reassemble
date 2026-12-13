@@ -21,19 +21,25 @@ func TestSimilarity(t *testing.T) {
 	for i := 0; i < len(scattered); i += 6 << 10 {
 		scattered[i] ^= 0xff
 	}
+	values := slices.Clone(base)
+	for i := 0; i < len(values); i += 50 {
+		values[i]++
+	}
 	tests := []struct {
 		name     string
 		target   []byte
 		min, max float64
-		bands    bool // shares a band key with base
+		bands    bool    // shares a band key with base
+		max64    float64 // the most the 64-byte windows alone may score, if not 0
 	}{
-		{"identical", base, 1, 1, true},
-		{"1 byte edited every 6 KiB", scattered, 0.9, 1, true},
-		{"insertion shifts the rest", slices.Concat(base[:1<<20], []byte("inserted"), base[1<<20:]), 0.95, 1, true},
-		{"half shared", slices.Concat(base[:2<<20], other[:2<<20]), 0.22, 0.45, true},
-		{"unrelated", other, 0, 0, false},
-		{"too short", base[:window], 0, 0, false},
-		{"empty", nil, 0, 0, false},
+		{"identical", base, 1, 1, true, 0},
+		{"1 byte edited every 6 KiB", scattered, 0.9, 1, true, 0},
+		{"insertion shifts the rest", slices.Concat(base[:1<<20], []byte("inserted"), base[1<<20:]), 0.95, 1, true, 0},
+		{"half shared", slices.Concat(base[:2<<20], other[:2<<20]), 0.22, 0.45, true, 0},
+		{"1 byte changed every 50", values, 0.1, 0.4, true, 0.01}, // every 64-byte window spoilt
+		{"unrelated", other, 0, 0, false, 0},
+		{"too short", base[:window32], 0, 0, false, 0},
+		{"empty", nil, 0, 0, false, 0},
 	}
 	want := Sum(base)
 	for _, tt := range tests {
@@ -42,6 +48,9 @@ func TestSimilarity(t *testing.T) {
 			s := got.Similarity(&want)
 			if s < tt.min || s > tt.max {
 				t.Errorf("similarity %.3f, want %.2f to %.2f", s, tt.min, tt.max)
+			}
+			if s64 := got.W64.Similarity(&want.W64); tt.max64 > 0 && s64 > tt.max64 {
+				t.Errorf("64-byte windows: similarity %.3f, want at most %.2f", s64, tt.max64)
 			}
 			shared := 0
 			wk := want.BandKeys()
@@ -66,7 +75,7 @@ func TestSimilarity(t *testing.T) {
 				}
 			}
 			b, _ := got.MarshalBinary()
-			var back Sig
+			var back Sigs
 			if err := back.UnmarshalBinary(b); err != nil || back != got {
 				t.Errorf("round trip: %v", err)
 			}

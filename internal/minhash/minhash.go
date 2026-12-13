@@ -4,6 +4,11 @@
 // the features within 64 bytes of it: edits a few KiB apart, which spoil every
 // content-defined chunk, leave most features alone (spike/simhash).
 //
+// A second signature takes 32-byte windows (the gear shifted by 2): values changed every few
+// dozen bytes, as in a new release of a table, spoil nearly every 64-byte window but leave
+// some 32-byte ones (a pair whose delta was 34% of the target alone: 0.055 at 64 bytes, 0.164
+// at 32; unrelated files 0 at both).
+//
 // Signatures are stored, so everything here is fixed: a change makes every stored one stale.
 package minhash
 
@@ -25,8 +30,9 @@ const (
 	// Size is the length of a marshaled signature.
 	Size = 8 * K
 
-	window = 64
-	sample = 1<<8 - 1
+	window   = 64
+	window32 = 32
+	sample   = 1<<8 - 1
 )
 
 var gear, mixers = func() (g [256]uint64, m [K]uint64) {
@@ -51,47 +57,81 @@ func splitmix(s *uint64) uint64 {
 // Sig is a signature: the least of each of K permutations of an object's features.
 type Sig [K]uint64
 
-// Hasher computes a signature from bytes written to it in pieces of any size.
+// Sigs are an object's signatures over 64- and 32-byte windows.
+type Sigs struct{ W64, W32 Sig }
+
+// Hasher computes signatures from bytes written to it in pieces of any size.
 type Hasher struct {
-	h   uint64
-	n   int64
-	sig Sig
+	h, h32 uint64
+	n      int64
+	sigs   Sigs
 }
 
 func New() *Hasher {
 	h := &Hasher{}
-	for i := range h.sig {
-		h.sig[i] = ^uint64(0)
+	for i := range K {
+		h.sigs.W64[i], h.sigs.W32[i] = ^uint64(0), ^uint64(0)
 	}
 	return h
 }
 
 func (h *Hasher) Write(p []byte) (int, error) {
-	g, n := h.h, h.n
+	g, g32, n := h.h, h.h32, h.n
 	for _, c := range p {
 		g = g<<1 + gear[c]
+		g32 = g32<<2 + gear[c]
 		n++
 		if g&sample == 0 && n > window {
-			h.add(g)
+			h.sigs.W64.add(g)
+		}
+		if g32&sample == 0 && n > window32 {
+			h.sigs.W32.add(g32)
 		}
 	}
-	h.h, h.n = g, n
+	h.h, h.h32, h.n = g, g32, n
 	return len(p), nil
 }
 
-func (h *Hasher) add(f uint64) {
-	for i := range h.sig {
+func (s *Sig) add(f uint64) {
+	for i := range s {
 		v := bits.RotateLeft64(f*mixers[i], 31) * mixers[K-1-i]
-		h.sig[i] = min(h.sig[i], v)
+		s[i] = min(s[i], v)
 	}
 }
 
-func (h *Hasher) Sum() Sig { return h.sig }
+func (h *Hasher) Sum() Sigs { return h.sigs }
 
-func Sum(b []byte) Sig {
+func Sum(b []byte) Sigs {
 	h := New()
 	h.Write(b)
 	return h.Sum()
+}
+
+// Similarity is the greater of the two windows' estimates.
+func (s *Sigs) Similarity(t *Sigs) float64 {
+	return max(s.W64.Similarity(&t.W64), s.W32.Similarity(&t.W32))
+}
+
+// Empty is whether neither signature has a feature.
+func (s *Sigs) Empty() bool { return s.W64.Empty() && s.W32.Empty() }
+
+// BandKeys are both signatures' keys, the 32-byte one's in bands of their own.
+func (s *Sigs) BandKeys() []uint64 { return append(s.W64.bandKeys(0), s.W32.bandKeys(Bands)...) }
+
+func (s *Sigs) MarshalBinary() ([]byte, error) {
+	a, _ := s.W64.MarshalBinary()
+	b, _ := s.W32.MarshalBinary()
+	return append(a, b...), nil
+}
+
+func (s *Sigs) UnmarshalBinary(b []byte) error {
+	if len(b) != 2*Size {
+		return errors.New("minhash: signatures of the wrong length")
+	}
+	if err := s.W64.UnmarshalBinary(b[:Size]); err != nil {
+		return err
+	}
+	return s.W32.UnmarshalBinary(b[Size:])
 }
 
 // Empty is whether s has no features: too short, or too uniform, to be compared.
@@ -112,14 +152,14 @@ func (s *Sig) Similarity(t *Sig) float64 {
 	return float64(n) / K
 }
 
-// BandKeys are s's keys in a band index, none if it is empty.
-func (s *Sig) BandKeys() []uint64 {
+// bandKeys are s's keys in a band index, numbered from first, none if it is empty.
+func (s *Sig) bandKeys(first int) []uint64 {
 	if s.Empty() {
 		return nil
 	}
 	out := make([]uint64, Bands)
 	for b := range out {
-		k := uint64(b)
+		k := uint64(first + b)
 		for _, v := range s[b*Rows : (b+1)*Rows] {
 			k = (k ^ v) * 0x9e3779b97f4a7c15
 			k ^= k >> 29

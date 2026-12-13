@@ -25,21 +25,27 @@
 - fsstore leaves a large blob's file behind when its adoption never commits, or a busy
   checkpoint defers removing a deleted one: rowless garbage until the same content returns.
   Sweep it, ruling out another process's uncommitted adoption first.
-- Delta search holds the base it encodes against whole: klauspost takes a dictionary only
-  as bytes. Screening streams the rest, when their signatures are not stored yet.
-- Window MinHash misses edits denser than its 64-byte window: 1 byte edited every 64 scores
-  0.01 yet deltas to 0.03 of the target alone, and is screened out. Only such regular
-  strides do it (every 128 scores 0.34).
+- Tune the cascade's constants (delta.go: `contentSimilar`, `sizeRatio`, `deltaWorth`)
+  on the ground-truth pairs as that set grows. `contentSimilar` 0.02 only turns away a
+  base found by content with exactly two minima in common in one band (2/128): one band
+  key shared means at least that.
+- Edits denser than 32 bytes spoil both signatures; same-path bases are not gated, so only
+  bases found by content are missed that way.
+- Small edited text files: zstd-patch@1 made patches 10–20% smaller than hdiffpatch@1
+  (3–60 KB of source and Markdown, a few hundred bytes each); for targets under
+  `screenMin` pack could encode with both and keep the smaller.
+- Pairs over the delta memory budget (about 600 MB each at 4 GiB) are not encoded:
+  HDiffPatch's stream diff (`hdiffpatch.DiffStream`, about 35 MB, patches about twice the
+  size) could take them, or pack could run them alone over budget.
+- `hdiffpatch.Diff` holds the patch twice while it is handed to Go (C++ vector, then a Go
+  copy); writing it straight into Go-allocated or C memory would save one copy.
 - Signatures are computed by `pack`. The alias step (aliases.go) reads every new object
   once, off the read pass: sign them there (`minhash.Hasher` takes the bytes as they stream).
 - Ingest's deltas (`-deltas`) still look only at the same path; the band index could
   supply candidates there too.
-- klauspost's best level with a raw dictionary misses most matches in large pairs: a 128 MiB
-  text file with one edit made a 3.9 MB delta against its predecessor, `zstd -19 --long=28
-  --patch-from` 60 KB; a 128 MiB random file with one edit made none worth storing. Encode
-  large pairs with the zstd CLI (same frame format, zstd-patch@1 decodes it).
-- Delta memory counts only zstd-patch chains in building a base (`buildMemory`); a base
-  built through other ops is assumed to stream.
+- Delta memory counts only delta chains in building a base (`buildMemory`); a base built
+  through other ops is assumed to stream. The budget leaves out the process's own ~60 MB
+  (a 48 MB pair budgeted 390 MB peaked at 464 MB RSS).
 - Pack records a blob searched in vain under a key of its bases, one more key each time they
   change; nothing prunes the old keys short of gc forgetting the object.
 - Low priority, no ext2/3 archive seen yet: go-ext4 refuses images without extents (ext2/3) in `NewSuperblockWithReader`, though it
@@ -47,12 +53,8 @@
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
   ingest. Walking extents would make it proportional to extents.
-- A delta of 1 MiB or more still builds a best-level encoder for its base (klauspost takes a
-  dictionary only at construction): 68 MB of tables an attempt. A dictionary-reset API, or
-  encoding through the zstd CLI for large inputs, would avoid it.
-- Navigation map members (200–620 MB, most of a vendor package) are over `maxDeltaInput`
-  and stored whole each release. Measure `zstd --patch-from --long` on a pair from
-  consecutive releases before raising it.
+- Run pack on a real vendor pair of releases: navigation map members (200–620 MB) are now
+  within reach at the default budget; check peak RSS against `PackReport.MemoryPeak`.
 - `analyze/ext4` accepts a PNG now and then on the 2-byte superblock magic alone; check
   more superblock fields before trying it.
 - `analyze/zipcrypto`'s password search is confirmed on synthetic and Info-ZIP archives and

@@ -50,6 +50,8 @@ type Archive struct {
 	gate                 *idleGate
 	gateUsers, ingesting int
 	aliasPinned          atomic.Int64 // bytes of scratch copies pinned for alias workers
+	// deltaHeld is what searches hold of deltaMem now; deltaPeak the most since Pack began.
+	deltaHeld, deltaPeak atomic.Int64
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
 	notes atomic.Int64
 }

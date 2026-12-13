@@ -181,7 +181,8 @@ func plainEncoder(wl int) (*zstd.Encoder, error) {
 	return e, nil
 }
 
-// Differ makes zstd-patch@1 deltas for the archive's delta search.
+// Differ makes zstd-patch@1 deltas for the archive's delta search. hdiffpatch@1's made
+// smaller deltas of every real pair measured; this one stays for tests and comparisons.
 type Differ struct{}
 
 func (Differ) Op() reassemble.OpID { return ID }
@@ -204,6 +205,9 @@ func (Differ) EncodeMemory(base, target int64) int64 {
 	return 2<<bits.Len64(uint64(need-1)) + tables + 2*target
 }
 
-// DecodeMemory is about what Build holds: the base read whole, a history as long as the
+// DecodeMemory is about what Build holds beyond the base: a history as long as the
 // output, and buffers.
-func (Differ) DecodeMemory(base, target int64) int64 { return base + target + 4<<20 }
+func (Op) DecodeMemory(base, target int64) int64 { return target + 4<<20 }
+
+// HoldsBase is true: a raw zstd dictionary is held whole.
+func (Op) HoldsBase() bool { return true }

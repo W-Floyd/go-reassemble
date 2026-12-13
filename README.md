@@ -25,7 +25,7 @@ putting the container back together lets that content be shared. The design is i
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | other block-aligned filesystem images | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
-| deltas between similar files | `zstd-patch@1`, against the same path in other releases or similar content anywhere (MinHash band index), made by `pack` | working |
+| deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack`; `zstd-patch@1` still builds | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `-secrets` directory | working (CBC, ECB, IV in front) |
 | zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `-secrets` password list, a vendor's date scheme, or an opt-in `-search` | working (stored, deflated); WinZip AES not yet |
 
@@ -38,7 +38,8 @@ ingest writes a new object in that form as it reads it, so storing it costs one 
 
 preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup
 (`ops/preflate/ffi/rust-toolchain` pins the version), and on macOS Homebrew's `llvm` (to
-strip bitcode Go refuses to link):
+strip bitcode Go refuses to link). HDiffPatch and zstd are vendored C and C++ that cgo
+compiles itself, with the C and C++ compilers (`CC`, `CXX`):
 
 ```
 go generate ./ops/preflate
@@ -47,7 +48,8 @@ go build ./cmd/reassemble
 
 `scripts/dist.sh` cross-builds release binaries, `dist/reassemble-<os>-<arch>`, from any
 machine with rustup, Homebrew's `llvm` on macOS, and [zig](https://ziglang.org) for
-Linux targets. Linux binaries are static (musl), so they run on any distribution; macOS
+Linux targets (`zig cc` and `zig c++`, which brings a static libc++). Linux binaries are
+static (musl), so they run on any distribution; macOS
 targets need a Mac:
 
 ```

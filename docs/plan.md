@@ -177,6 +177,13 @@ at 512 MiB, so deltas over larger bases are made with the zstd CLI. Encoding hap
 at analysis, where tool versions do not matter. The analyzer only proposes it when `base`
 fits the window.
 
+**`hdiffpatch@1`**: `inputs: [base, patch]`; output is `patch` applied to `base` by
+HDiffPatch 5.1.3's `patch_single_stream` (what `hpatchz base patch out` does). `params: {}`.
+The patch is HDiffPatch's single compressed diff, header `HDIFFSF20`, compressed with zstd
+(compress type `zstd`, any level, window up to 2^30) or not at all, with a step of at most
+64 MiB. Building reads the base at random and the patch once, in order. Pack's differ
+(`hdiffz -m`) has no window: pairs are bounded by the delta memory budget instead.
+
 An ext4 image is then two recipes:
 
 ```
@@ -608,7 +615,8 @@ Decomposition only shares content that is byte-identical. Most of what differs b
 two releases is a file that changed a little: `libfoo.so` rebuilt, a config with one line
 edited. Storing such a file as a delta against its predecessor is a second source of
 savings, and it needs nothing new in the recipe format: the delta is a recipe like any
-other, `zstd-patch@1(base, delta)`, verified before it is stored.
+other, `hdiffpatch@1(base, patch)`, verified before it is stored. (`zstd-patch@1` stays
+registered for the deltas it made, and for zstd's CLI.)
 
 Deltas need uncompressed bytes. Two compressed packages that differ a little have almost
 nothing in common byte for byte; the files inside them do. So a compressed container is
@@ -618,7 +626,7 @@ it may be a file unpacked from a container kept whole, as in the zip example und
 
 An *uncompressed* container (ext4 or FAT image, tar, cpio, raw disk image) is different:
 it can be deltaed whole against its predecessor, and that is often cheaper than unpacking
-it. Release 2's ext4 image as `zstd-patch@1(release 1's image, delta)` is one recipe and
+it. Release 2's ext4 image as `hdiffpatch@1(release 1's image, patch)` is one recipe and
 one sequential decode, with the filesystem metadata covered by the same delta. The
 alternative is a block map over every file, a delta per changed file, and a metadata delta
 on top. Both are candidates, and the cheaper one by the store's cost function wins (rule 5
@@ -630,23 +638,69 @@ come from two places, in order:
 1. Same path: an object whose `meta.entries` path matches, under an earlier ref of the same
    name family (`releases/v1.2.2` for `releases/v1.2.3`). Cheap, and right most of the
    time.
-2. Similar content: a signature per object of 64 KiB or more (`internal/minhash`: 128
-   minima over sampled 64-byte windows, 1 KiB) in the store's `signatures` table, and its
-   64 band keys (bands of 2) in `bands`, an exact-match index: objects sharing a band key
-   are candidates, the 3 sharing most.
+2. Similar content: signatures per object of 64 KiB or more (`internal/minhash`: 128
+   minima over sampled 64-byte windows, and 128 over 32-byte ones, 2 KiB) in the store's
+   `signatures` table, and their 128 band keys (bands of 2) in `bands`, an exact-match
+   index: objects sharing a band key are candidates, the 3 sharing most.
 
-Candidates are ranked by estimated similarity; a target of 64 KiB or more is encoded only
-against the most similar, and against none under 0.1 (a delta is worth storing from about
-0.28, half shared; spike/simhash). The delta is kept if it is under half the blob's
-compressed size.
+**The encoder.** HDiffPatch's in-memory diff (`hdiffz -m`: a suffix array over the base,
+then covers), patch compressed with zstd level 9 (`internal/hdiffpatch`, vendored, cgo).
+Against the target compressed alone at zstd -9, on real archive map files from two
+releases, it beat every zstd option tried (`--patch-from --long` at -19 included):
+
+| pair | alone | best zstd delta | hdiffpatch (Xeon E5-2698 v4) |
+|---|---|---|---|
+| VIT_NA.hafls 25 MB | 16.7 MB | 1.64 MB | 1.26 MB, 1.8 s |
+| SYMBOL_48.hafmma 47 MB | 4.04 MB | 235 KB | 144 KB, 1.4 s |
+| POI_MATCHINFO 121 MB | 84.1 MB | 43 MB | 28.8 MB, 29 s, 690 MB |
+| NA_POIFRAME 537 MB | 271 MB | 173 MB | 97 MB, 110 s, 2.9 GB |
+| VIT_NA.hafp08 625 MB | 385 MB | 21 MB | 12.3 MB, 28 s, 0.9 GB |
+
+klauspost's encoder (zstd-patch@1's in-process differ) cannot take a pair over its 512 MiB
+window at all. Locally, a Go binary against its predecessor (18 and 21 MB) made 9.18 MB
+against zstd-patch's 9.74 MB (alone 12.9 MB); small text files (3–60 KB of source and
+Markdown, edited) made patches 10–20% larger than zstd-patch's, a few hundred bytes each:
+zstd compresses new text against the base, HDiffPatch compresses it on its own. Pack does
+not try both (see TODO.md).
+
+The diff holds base and target in C memory, which it scrambles, plus 5 bytes a byte of base
+(9 from 2 GiB) and zstd's encoder: 5.07×base beyond the inputs at peak RSS for similar
+inputs of 16–512 MiB, 3.6× for unrelated ones (`spike/hdiffmem`; `hdiffpatch.DiffMemory`).
+Building a patch reads the base at random (from a temporary file if it is not stored) and
+the patch once in order, holding about 10 MB. The patch format is HDiffPatch's single
+compressed diff (`HDIFFSF20`), byte for byte what `hdiffz -m -SD -c-zstd-9-23 -p-1` writes;
+fixtures include patches upstream's `hdiffz` made, compressed and not.
+
+**The cascade.** Every candidate passes cheapest checks first, and pack reports how many
+stopped where (`PackReport`):
+
+0. Free: sources as above, chain depth, a base within 8× of the target's size either way
+   (a far smaller base cannot halve it; a far larger costs by its own size), both under
+   2 GiB, and the pair's estimated memory within the delta budget (WithDeltaMemory, C
+   allocations counted). At the default 4 GiB that admits pairs of about 600 MB each.
+1. Signatures: a base found by content must score `contentSimilar` (0.02), the greater of
+   its 64- and 32-byte windows' estimates. A base at the target's path is not gated: on a
+   ground-truth set of twelve real pairs, all nine same-path pairs were related (the full
+   diff beat alone on each, 3.6% to 55%), including one that scored 0.000 at 32 bytes and
+   0.008 at 64 (40%); the three pairs of different files scored exactly 0 at both. Values
+   changed every few dozen bytes (a table's new release) spoil every 64-byte window but
+   not every 32-byte one: a POI pair scored 0.055 at 64 bytes, 0.164 at 32, and diffed to
+   34%. A target of 64 KiB or more is then encoded against its most similar base only (a
+   peer on a tie, the newest), a smaller one against all.
+2. (Dropped.) HDiffPatch's stream diff (`-s-64`, zstd -3) is cheap, about 35 MB and a
+   tenth of the full diff's time, but it misses approximate similarity: POI, a SQLite
+   database and the 0.000 pair came out over 87% of the target alone where the full diff
+   gave 31–40%. `hdiffpatch.Screen` stays, unused by pack.
+3. The full diff, stored if under half the target compressed alone (zstd -9, measured only
+   then). mid12 and mid42 of the ground truth, 54–55%, cost an encode and are not stored.
 
 **Bounding rebuild cost.** A delta's base may itself be a delta. Chains are capped (proposed:
 depth 8, as git caps pack deltas), and the resolver's cost model already charges for every
 link. Bases are chosen among objects that are cheap to build. A hot base is kept in the
 cache. Which way the chain runs is an open question below.
 
-**Freezing is cheap.** Building a delta only decodes it, and the zstd format fixes the
-decoder's output. The encoder that chose the delta can change freely, and so can the
+**Freezing is cheap.** Building a delta only decodes it, and the patch format fixes the
+patcher's output. The encoder that chose the delta can change freely, and so can the
 base-selection logic, since neither runs at build time.
 
 **When it runs.** In `reassemble pack`, a pass of its own run whenever there is time, like
@@ -700,7 +754,8 @@ old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded
 - **A cheaper middle step.** bsdiff's approximate matches (bytes added to a base, not only
   copied) absorb addresses shifted by the same amount without parsing anything. A
   `bsdiff@1` op is worth measuring against `zstd-patch@1` on the same binaries before
-  writing disassemblers.
+  writing disassemblers. (HDiffPatch, `hdiffpatch@1`, is bsdiff's lineage: covers, then
+  the new bytes as differences from the old.)
 
 Other delta ops can follow as their own versions, for files past zstd's window.
 
@@ -957,9 +1012,10 @@ Its history shows what the analyzers here will hit:
 
 ## Open questions
 
-- **Deltas over 2 GiB.** zstd's window caps `zstd-patch@1`. Options: split the image into
-  window-sized `splice` pieces each with its own patch, or a VCDIFF op with an unbounded
-  source window.
+- **Deltas over 2 GiB.** `hdiffpatch@1` builds any size, but pack's in-memory diff needs
+  about 6× the base in memory (10× past 2 GiB). Options: HDiffPatch's stream diff (`-s`,
+  about 35 MB, patches about twice the size) for pairs over the budget, or split the image
+  into `splice` pieces each with its own patch.
 - **Images whose free space is not zeroed.** Leftover data has no file to come from, so it
   lands in the delta. Measure how often real images have it before designing for it.
 - **Delta direction.** Forward (each release a delta of the last) is simplest at ingest

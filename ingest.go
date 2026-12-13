@@ -293,6 +293,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		if len(cands) > deltaCandidates {
 			cands = cands[len(cands)-deltaCandidates:]
 		}
+		slices.Reverse(cands) // newest first
 		if ok, err = a.tryDelta(ctx, obj, cands); err != nil {
 			return Digests{}, nil, err
 		}

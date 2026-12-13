@@ -32,6 +32,7 @@ import (
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
+	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -821,6 +822,12 @@ func TestDeltas(t *testing.T) {
 	for i := 0; i < len(largeDense); i += 2 << 10 {
 		largeDense[i] ^= 0xff
 	}
+	// A value changed every 50 bytes, as in a new release of a table: no 64-byte window
+	// survives, some 32-byte ones do.
+	largeValues := slices.Clone(large)
+	for i := 0; i < len(largeValues); i += 50 {
+		largeValues[i]++
+	}
 	tests := []struct {
 		name     string
 		v1, v2   []byte
@@ -831,30 +838,40 @@ func TestDeltas(t *testing.T) {
 		same     bool   // the same bytes at every path
 		renamed  bool   // release 2's tools at other paths: found by content alone
 		screened int    // searches turned away as too dissimilar to encode against
+		encoded  int    // pack's searches that reached the full diff
+		dropped  int    // pack's candidates found by content and turned away by similarity
+		sized    int    // pack's searches with no candidate of a size worth trying
+		faint    bool   // signatures planted to share two minima, one band: found by content, below the bar
+		w64      bool   // the 64-byte windows alone score under the bar, the 32-byte ones over it
 		jobs     int    // concurrency (default 1)
 		onDisk   bool   // fsstore, whose batches are SQLite transactions
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
-		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1},
+		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
 		{name: "edited, by default none", v1: small, v2: edited},
-		{name: "unrelated", v1: small, v2: unrelated, how: "ingest", screened: 1},
-		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", screened: 2},
+		// At one path, bases are encoded against whatever their signatures say.
+		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
+		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", encoded: 2},
 		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
 		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
-		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1},
+		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1, encoded: 1},
 		{name: "large, a third shared", v1: large, v2: largeHalf, how: "ingest"},
 		{name: "large, scattered edits", v1: large, v2: largeScattered, how: "ingest", delta: 2},
-		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1},
-		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest", screened: 1},
-		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack", screened: 2},
-		{name: "edited, renamed, by pack", v1: small, v2: edited, how: "pack", delta: 1, renamed: true},
-		{name: "large, edited, renamed, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, renamed: true, paths: 4, jobs: 4, onDisk: true},
+		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1, encoded: 1},
+		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest"},
+		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack", encoded: 2},
+		{name: "edited, renamed, by pack", v1: small, v2: edited, how: "pack", delta: 1, renamed: true, encoded: 1},
+		{name: "large, edited, renamed, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, renamed: true, paths: 4, jobs: 4, onDisk: true, encoded: 4},
+		// Found by content only through the 32-byte signature.
+		{name: "large, values changed, renamed, by pack", v1: large, v2: largeValues, how: "pack", delta: 1, renamed: true, encoded: 1, w64: true},
 		{name: "unrelated, renamed, by pack", v1: small, v2: unrelated, how: "pack", renamed: true},
-		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true},
-		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true},
+		{name: "far larger, by pack", v1: small, v2: large, how: "pack", sized: 2},
+		{name: "large, unrelated, renamed, faint, by pack", v1: large, v2: largeOther, how: "pack", renamed: true, faint: true, screened: 2, dropped: 2},
+		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true, encoded: 8},
+		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Every group holds the same two objects: packed once, whichever group is first.
-		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true},
-		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", screened: 16, paths: 8, jobs: 4, onDisk: true},
+		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true, encoded: 1},
+		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true, encoded: 16},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -922,6 +939,24 @@ func TestDeltas(t *testing.T) {
 				}
 				refs = append(refs, d)
 			}
+			if tt.w64 {
+				s1, s2 := minhash.Sum(tt.v1), minhash.Sum(tt.v2)
+				if s2.W64.Similarity(&s1.W64) >= 0.02 || s2.W32.Similarity(&s1.W32) < 0.02 {
+					t.Fatalf("64-byte windows score %.3f, 32-byte %.3f", s2.W64.Similarity(&s1.W64), s2.W32.Similarity(&s1.W32))
+				}
+			}
+			if tt.faint {
+				// Release 2's signatures are its own but for two minima of release 1's, which
+				// make one band key in common and a similarity of 2/128.
+				s1, s2 := minhash.Sum(tools[0][0]), minhash.Sum(tools[1][0])
+				s2.W64[0], s2.W64[1] = s1.W64[0], s1.W64[1]
+				for v, s := range []minhash.Sigs{s1, s2} {
+					b, _ := s.MarshalBinary()
+					if err := st.AddSignature(ref(tools[v][0]).Ref.ID, b, s.BandKeys()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			if tt.how == "pack" {
 				rep, err := a.Pack(ctx)
 				if err != nil {
@@ -935,8 +970,12 @@ func TestDeltas(t *testing.T) {
 						deltas = 1
 					}
 				}
-				if rep.Screened != tt.screened {
-					t.Errorf("pack screened out %d, want %d", rep.Screened, tt.screened)
+				if rep.Screened != tt.screened || rep.Encoded != tt.encoded || rep.Dropped != tt.dropped || rep.Sized != tt.sized {
+					t.Errorf("pack screened out %d, encoded %d, dropped %d candidates, sized out %d; want %d, %d, %d, %d",
+						rep.Screened, rep.Encoded, rep.Dropped, rep.Sized, tt.screened, tt.encoded, tt.dropped, tt.sized)
+				}
+				if rep.MemoryPeak <= 0 && tt.encoded > 0 {
+					t.Errorf("pack budgeted %d bytes at most", rep.MemoryPeak)
 				}
 				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Freed) {
 					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
@@ -954,7 +993,7 @@ func TestDeltas(t *testing.T) {
 					_, blobErr := st.BlobSize(h)
 					want := tt.delta == v+1
 					switch {
-					case want && (len(rs) != 1 || rs[0].Op != "zstd-patch@1" || blobErr == nil):
+					case want && (len(rs) != 1 || rs[0].Op != "hdiffpatch@1" || blobErr == nil):
 						t.Errorf("release %d's tool %d: want one delta recipe and no blob, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)
 					case !want && (len(rs) != 0 || blobErr != nil):
 						t.Errorf("release %d's tool %d: want a blob and no recipe, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)

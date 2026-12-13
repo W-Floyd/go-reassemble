@@ -28,6 +28,8 @@ import (
 	_ "github.com/W-Floyd/go-reassemble/internal/libzstd"
 )
 
+func init() { C.hdp_omp_init() }
+
 const (
 	// Level is the zstd level patches are compressed at: what the measurements behind this op
 	// used (hdiffz -m -c-zstd-9), within a few percent of 19 at a fraction of the time.

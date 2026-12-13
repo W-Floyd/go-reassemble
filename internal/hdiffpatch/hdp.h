@@ -36,6 +36,7 @@ int hdp_patch_stream(uintptr_t oldh, uint64_t oldn, uintptr_t diffh, uint64_t di
 		hdp_info *info, char *err, size_t errcap);
 
 extern int hdp_huge;
+void hdp_omp_init(void);
 void hdp_hugepages(void *p, size_t n);
 
 #ifdef __cplusplus

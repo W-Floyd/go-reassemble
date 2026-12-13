@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -394,8 +395,18 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		cands = cands[:1]
 	}
 	bases := make([]*node, len(cands))
+	// sim says, in the log, what screening saw of a base: its similarity, and whether it is
+	// at the target's path.
+	sims := map[Hash]string{}
 	for i, c := range cands {
 		bases[i] = c.n
+		sims[c.n.hash] = "sim ?"
+		if c.sim >= 0 {
+			sims[c.n.hash] = fmt.Sprintf("sim %.3f", c.sim)
+		}
+		if c.peer {
+			sims[c.n.hash] += ", at its path"
+		}
 	}
 	r.tier = tierEncoded
 	r.weight = min(a.searchMemory(d.Size, bases), a.deltaBudget)
@@ -473,7 +484,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			if !worth {
 				freeBase()
 				probedOut++
-				a.logf("%s %s: no delta: probe against %s kept %.2f of its slices alone %s", d.ID, obj.Hint().Path, n.hash, ratio, took())
+				a.logf("%s %s: no delta: probe against %s (%s) kept %.2f of its slices alone %s", d.ID, obj.Hint().Path, n.hash, sims[n.hash], ratio, took())
 				continue
 			}
 			// Built again: the probe's diff may have scrambled it.
@@ -523,7 +534,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		return searchResult{}, err
 	}
 	if float64(len(bestDelta.delta)) > deltaWorth*float64(alone) {
-		a.logf("%s %s: no delta: %d bytes against %s, alone %d %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, alone, took())
+		a.logf("%s %s: no delta: %d bytes against %s (%s), alone %d %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, sims[bestDelta.base.hash], alone, took())
 		return r, nil
 	}
 	params, err := json.Marshal(bestDelta.params)
@@ -559,7 +570,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		a.logf("%s: delta against %s does not rebuild it: %v", d.ID, bestDelta.base.hash, err)
 		return r, nil
 	}
-	a.logf("%s %s: delta of %d bytes against %s (alone %d) %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, alone, took())
+	a.logf("%s %s: delta of %d bytes against %s (%s; alone %d) %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, sims[bestDelta.base.hash], alone, took())
 	r.found = &deltaFound{rec, bestDelta.delta}
 	return r, nil
 }
@@ -608,12 +619,40 @@ func hintKey(hint Hint) string {
 	return k
 }
 
-// recordPath files h under hint's key, for later delta searches.
+// nameKey is hintKey keeping the file name's digits, marked by a leading "=": the parts of
+// one file (VIT_NA.hafp00 to hafp09) share a hintKey, and were each other's bases and one
+// serial chain in pack, while only part 3 of one release is part 3's base in the next.
+func nameKey(hint Hint) string {
+	dir, name := path.Split(strings.TrimPrefix(hint.Path, "./"))
+	k := "=" + strings.TrimSuffix(PathKey(dir+"x"), "x") + name
+	if hint.Kind != "" {
+		k += "|" + hint.Kind
+	}
+	return k
+}
+
+// recordPath files h under hint's keys, for later delta searches.
 func (a *Archive) recordPath(hint Hint, h Hash) error {
 	if hint.Path == "" {
 		return nil
 	}
+	if err := a.store.AddPath(nameKey(hint), h); err != nil {
+		return err
+	}
 	return a.store.AddPath(hintKey(hint), h)
+}
+
+// pathPeers are the objects at hint's name key if there are others there, else at its path
+// key, oldest first.
+func (a *Archive) pathPeers(hint Hint, self Hash) ([]Hash, error) {
+	hs, err := a.store.Paths(nameKey(hint))
+	if err != nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(hs, func(h Hash) bool { return h != self }) {
+		return hs, nil
+	}
+	return a.store.Paths(hintKey(hint))
 }
 
 // PackReport says what Pack changed, and how far its searches got through the cascade
@@ -831,10 +870,28 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	return g.Wait()
 }
 
+// pathKeys are h's name keys if another object shares one, else its path keys (nameKey).
+func (pk *packer) pathKeys(h Hash) []string {
+	var named, paths []string
+	shared := false
+	for _, k := range pk.keys[h] {
+		if !strings.HasPrefix(k, "=") {
+			paths = append(paths, k)
+			continue
+		}
+		named = append(named, k)
+		shared = shared || len(pk.byKey[k]) > 1
+	}
+	if shared {
+		return named
+	}
+	return paths
+}
+
 // peers are the other objects at h's paths, newest first.
 func (pk *packer) peers(h Hash) []Hash {
 	var out []Hash
-	for _, k := range pk.keys[h] {
+	for _, k := range pk.pathKeys(h) {
 		out = append(out, pk.byKey[k]...)
 	}
 	slices.SortFunc(out, func(x, y Hash) int { return pk.age[y] - pk.age[x] })
@@ -869,10 +926,10 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 		next[i] = append(next[i], j)
 		waits[j]++
 	}
-	for _, hs := range pk.byKey {
+	for k, hs := range pk.byKey {
 		var prev *Hash
 		for _, h := range slices.SortedFunc(slices.Values(hs), func(x, y Hash) int { return pk.age[x] - pk.age[y] }) {
-			if _, ok := idx[h]; !ok {
+			if _, ok := idx[h]; !ok || !slices.Contains(pk.pathKeys(h), k) {
 				continue
 			}
 			if prev != nil {

@@ -819,6 +819,9 @@ func TestDeltas(t *testing.T) {
 		}
 		largeText, largeTextOther = append(largeText, c), append(largeTextOther, o)
 	}
+	// Under screenMin, so pack diffs a target against every candidate it has.
+	part := rnd(95, 30_000)
+	partEdited := slices.Concat(part[:10_000], []byte("a small edit"), part[10_100:])
 	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
 	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
 	// An edit every few KiB spoils most chunks, yet leaves a delta a fraction of the file.
@@ -856,6 +859,8 @@ func TestDeltas(t *testing.T) {
 		w64      bool   // the 64-byte windows alone score under the bar, the 32-byte ones over it
 		jobs     int    // concurrency (default 1)
 		onDisk   bool   // fsstore, whose batches are SQLite transactions
+		numbered bool   // the paths are the numbered parts of one file (tool01, tool02): one path key
+		diffs    int    // if set, the diffs against a base pack runs
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
@@ -884,6 +889,8 @@ func TestDeltas(t *testing.T) {
 		{name: "far larger, by pack", v1: small, v2: large, how: "pack", sized: 2},
 		{name: "large, unrelated, renamed, faint, by pack", v1: large, v2: largeOther, how: "pack", renamed: true, faint: true, screened: 2, dropped: 2},
 		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true, encoded: 8},
+		// Each part is tried against its counterpart only, not the other parts.
+		{name: "numbered parts, by pack", v1: part, v2: partEdited, how: "pack", delta: 1, paths: 4, numbered: true, encoded: 4, diffs: 4},
 		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Every group holds the same two objects: packed once, whichever group is first.
 		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true, encoded: 1},
@@ -917,7 +924,13 @@ func TestDeltas(t *testing.T) {
 			if tt.probe {
 				opts = append(opts, reassemble.WithDeltaProbe(1<<20))
 			}
-			a := reassemble.New(st, Registry(), opts...)
+			reg := Registry()
+			var diffs atomic.Int32
+			if tt.diffs > 0 {
+				reg = reg.Clone()
+				reg.SetDiffer(countingDiffer{reg.Differ(), &diffs})
+			}
+			a := reassemble.New(st, reg, opts...)
 			ctx := context.Background()
 			// tools[v][i] is release v+1's tool at path i.
 			var tools [2][][]byte
@@ -939,6 +952,9 @@ func TestDeltas(t *testing.T) {
 				fs := []file{{"app/" + version + "/README", []byte("hello")}}
 				for i, tool := range tools[v] {
 					name := fmt.Sprintf("app/%s/bin/%c/tool", version, 'a'+i)
+					if tt.numbered {
+						name = fmt.Sprintf("app/%s/bin/tool%02d", version, i)
+					}
 					if tt.renamed && v == 1 {
 						name = fmt.Sprintf("app/%s/lib/%c/renamed", version, 'a'+i)
 					}
@@ -992,6 +1008,9 @@ func TestDeltas(t *testing.T) {
 				if rep.Screened != tt.screened || rep.Encoded != tt.encoded || rep.Dropped != tt.dropped || rep.Sized != tt.sized || rep.Probed != tt.probed {
 					t.Errorf("pack screened out %d, encoded %d, dropped %d candidates, sized out %d, probed out %d; want %d, %d, %d, %d, %d",
 						rep.Screened, rep.Encoded, rep.Dropped, rep.Sized, rep.Probed, tt.screened, tt.encoded, tt.dropped, tt.sized, tt.probed)
+				}
+				if tt.diffs > 0 && int(diffs.Load()) != tt.diffs {
+					t.Errorf("pack ran %d diffs against a base; want %d", diffs.Load(), tt.diffs)
 				}
 				if rep.MemoryPeak <= 0 && tt.encoded > 0 {
 					t.Errorf("pack budgeted %d bytes at most", rep.MemoryPeak)
@@ -1665,4 +1684,17 @@ func TestInjectKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+// countingDiffer counts the diffs run against a base.
+type countingDiffer struct {
+	reassemble.Differ
+	n *atomic.Int32
+}
+
+func (c countingDiffer) Diff(base, target []byte) ([]byte, any, error) {
+	if base != nil {
+		c.n.Add(1)
+	}
+	return c.Differ.Diff(base, target)
 }

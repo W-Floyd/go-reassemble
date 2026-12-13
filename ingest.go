@@ -283,7 +283,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		return Digests{}, nil, err
 	}
 	if !ok && a.deltas && hint.Path != "" {
-		cands, err := a.store.Paths(hintKey(hint))
+		cands, err := a.pathPeers(hint, d.ID)
 		if err != nil {
 			return Digests{}, nil, err
 		}

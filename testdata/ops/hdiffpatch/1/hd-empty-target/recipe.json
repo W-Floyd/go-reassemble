@@ -1,0 +1,19 @@
+{
+  "inputs": [
+    {
+      "id": "60e0d07a595f223790eb4e78a5f93e382cc87efec164b8b597f0405e87fdedd7",
+      "size": 20000
+    },
+    {
+      "id": "9d6c7704694c6865c773abc9840144452ff45b8e9137404e70f15c0c2b0acd3c",
+      "size": 29
+    }
+  ],
+  "op": "hdiffpatch@1",
+  "params": {},
+  "reassemble": 1,
+  "target": {
+    "id": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "size": 0
+  }
+}

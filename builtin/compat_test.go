@@ -27,6 +27,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
+	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
@@ -219,6 +220,23 @@ func fixtures(t *testing.T) []fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// hdiffpatch@1 patches: in-memory and stream diffs, and against nothing.
+	hdiff := func(old, new []byte) []byte {
+		p, err := hdiffpatch.Diff(old, new, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	hdEdit, hdEmptyTarget, hdNoBase := hdiff(base, target), hdiff(base, nil), hdiff(nil, fixText)
+	textEdited := bytes.Clone(fixText)
+	for i := 0; i < len(textEdited); i += 700 {
+		textEdited[i] = '#'
+	}
+	hdStream, _, err := hdiffpatch.DiffStream(bytes.NewReader(fixText), int64(len(fixText)), bytes.NewReader(textEdited), int64(len(textEdited)), hdiffpatch.Level, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Deflate streams: inflate@1 decodes them, preflate@1 rebuilds them.
 	flated := func(level int, p []byte) []byte {
 		var b bytes.Buffer
@@ -265,6 +283,10 @@ func fixtures(t *testing.T) []fixture {
 		{"no-runs", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs": []blockmap.Run{}}), nil, nil, false},
 		{"edit", recipe(ID("zstd-patch", 1), dp, ref(base), ref(delta)), [][]byte{base, delta}, nil, false},
 		{"empty-target", recipe(ID("zstd-patch", 1), edp, ref(base), ref(emptyDelta)), [][]byte{base, emptyDelta}, nil, false},
+		{"hd-edit", recipe(ID("hdiffpatch", 1), struct{}{}, ref(base), ref(hdEdit)), [][]byte{base, hdEdit}, target, false},
+		{"hd-stream", recipe(ID("hdiffpatch", 1), struct{}{}, ref(fixText), ref(hdStream)), [][]byte{fixText, hdStream}, textEdited, false},
+		{"hd-empty-target", recipe(ID("hdiffpatch", 1), struct{}{}, ref(base), ref(hdEmptyTarget)), [][]byte{base, hdEmptyTarget}, empty, false},
+		{"hd-no-base", recipe(ID("hdiffpatch", 1), struct{}{}, ref(empty), ref(hdNoBase)), [][]byte{empty, hdNoBase}, fixText, false},
 		{"range-with-trailing", recipe(ID("inflate", 1), inflate.Params{Offset: 7, Length: int64(len(text6)) + 5}, ref(ranged)), [][]byte{ranged}, fixText, false},
 		{"stored-blocks", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(a0))}, ref(a0)), [][]byte{a0}, a, false},
 		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6)), [][]byte{fixText, corr6}, text6, true},
@@ -331,6 +353,24 @@ func fixtures(t *testing.T) []fixture {
 			t.Fatal(err)
 		}
 		fs = append(fs, fixture{"zstd-cli", recipe(ID("zstd-patch", 1), zstdpatch.Params{WindowLog: 27}, ref(base), ref(out)), [][]byte{base, out}, nil, false})
+	}
+	// Patches made by upstream's hdiffz, at another level and window, and uncompressed:
+	// hdiffpatch@1 must read whatever single compressed diff it makes.
+	if _, err := exec.LookPath("hdiffz"); err == nil {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "base"), base, 0o644)
+		os.WriteFile(filepath.Join(dir, "target"), fixText, 0o644)
+		for _, c := range []struct{ name, compress string }{{"hdiffz-cli", "-c-zstd-19-20"}, {"hdiffz-cli-uncompressed", "-c-no"}} {
+			out := filepath.Join(dir, c.name)
+			if b, err := exec.Command("hdiffz", "-m", "-SD", c.compress, "-f", filepath.Join(dir, "base"), filepath.Join(dir, "target"), out).CombinedOutput(); err != nil {
+				t.Fatalf("hdiffz: %v: %s", err, b)
+			}
+			p, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs = append(fs, fixture{c.name, recipe(ID("hdiffpatch", 1), struct{}{}, ref(base), ref(p)), [][]byte{base, p}, fixText, false})
+		}
 	}
 	want := map[string][]byte{
 		"ranges-zeros-backwards": slices.Concat(a[10:30], make([]byte, 7), b, a[:10]),

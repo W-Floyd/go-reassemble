@@ -89,12 +89,13 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   views OBJECT                  list what analyzers decoded from an object without a way
                                 back: identity hash, size, name and analyzer of each view
   ref [NAME [OBJECT]]           list refs, show one, or set one
-  tree DIR [REF...]             lay refs (all by default) out under DIR for browsing:
+  tree [-n] DIR [REF...]        lay refs (all by default) out under DIR for browsing:
                                 a container as a directory, a file the store keeps as a
                                 hard link to its blob (".zst" if compressed; DIR must be
-                                on the store's filesystem); a small blob is copied once,
-                                its repeats linked to it; deltas left out. Read-only
-                                links: never chmod and edit them
+                                on the store's filesystem); a small blob or a delta is
+                                written once, built and verified, its repeats linked to
+                                it; each name clash logged; -n: write nothing, only count
+                                and log. Read-only links: never chmod and edit them
   ops                           list registered ops and analyzers
   debug blockmap map IMAGE FILESDIR OUT.json
   debug blockmap build MAP.json FILESDIR OUT

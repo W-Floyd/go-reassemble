@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -50,6 +51,13 @@ func TestCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	looseSum := md5.Sum(looseData)
+	// The next release of "noise", stored as a delta of it.
+	noise2Data := slices.Clone(members["noise"])
+	copy(noise2Data[5000:], "a small edit")
+	noise2 := filepath.Join(dir, "v2", "noise")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(noise2), 0o755), os.WriteFile(noise2, noise2Data, 0o644)); err != nil {
+		t.Fatal(err)
+	}
 
 	// The tar in a zip under a password from a secrets directory's list.
 	var zb bytes.Buffer
@@ -89,8 +97,9 @@ func TestCLI(t *testing.T) {
 		want    string // in stdout
 		log     string // in stderr
 		wantErr string
-		file    string // compare this file with the archive afterwards
-		tree    string // a tree under dir: each member of the archive is in it, under x.tar in locked
+		file    string            // compare this file with the archive afterwards
+		tree    string            // a tree under dir: each member of the archive is in it, under x.tar in locked
+		has     map[string][]byte // files under dir and their bytes
 	}{
 		{args: []string{"ingest", "-no-ref", archive}, wantErr: "no store"},
 		{args: []string{"-store", store, "init"}},
@@ -118,7 +127,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree")}, want: "10 linked, 2 copied (6000 bytes)", tree: "tree"},
-		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, want: "0 linked, 0 copied (0 bytes), 0 without a file (deltas), 4 name clashes"},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, want: "0 linked, 0 copied (0 bytes), 0 rebuilt from deltas (0 bytes), 4 name clashes", log: "clash: "},
+		{args: []string{"-store", store, "tree", "-n", filepath.Join(dir, "dry")}, want: "10 linked, 2 copied (0 bytes)"},
 		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "nope"}, wantErr: "not found"},
 		{args: []string{"-store", store, "gc"}, want: "0 unreferenced objects"},
 		{args: []string{"-store", store, "ingest", "-no-ref", "-no-aliases", loose}, want: "loose.bin"},
@@ -131,6 +141,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"-store", store, "verify", "-all", "-aliases"}, want: "ok "},
 		{args: []string{"-store", store, "pack", "-mem", "64M"}, want: "blobs tried"},
+		{args: []string{"-store", store, "ingest", "-deltas", "-ref", "v2", noise2}},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "v2"}, want: "1 rebuilt from deltas (102400 bytes)",
+			has: map[string][]byte{"tree/v2": noise2Data}},
 		{args: []string{"-store", store, "pack", "-mem", "lots"}, wantErr: "not a size"},
 		{args: []string{"-store", store, "get", "nope"}, wantErr: "not found"},
 		// Short checksums collide: a lookup lists every match, and naming an object by one
@@ -163,6 +176,11 @@ func TestCLI(t *testing.T) {
 			t.Errorf("%s: stdout %q lacks %q", name, stdout.String(), s.want)
 		case !strings.Contains(stderr.String(), s.log):
 			t.Errorf("%s: stderr %q lacks %q", name, stderr.String(), s.log)
+		}
+		for p, data := range s.has {
+			if got, err := os.ReadFile(filepath.Join(dir, p)); err != nil || !bytes.Equal(got, data) {
+				t.Errorf("%s: %s: %v, or wrong bytes", name, p, err)
+			}
 		}
 		if s.file != "" {
 			got, err := os.ReadFile(s.file)

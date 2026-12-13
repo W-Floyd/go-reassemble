@@ -11,6 +11,7 @@ package hdiffpatch
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -52,15 +53,24 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	return nil
 }
 
-// Build reads the base at random, built to a temporary file first if it is not stored, and
-// the patch once in order: it holds DecodeMemory, not the base.
+// Build reads the base whole into memory, once in order, then the patch once in order. The
+// patch reads the base at random, a cover at a time, and covers can be tens of bytes: read
+// where it is stored, each decoded a 1 MiB frame, 87 GB read for a 2 GB target.
 func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
 	if err := parse(params); err != nil {
 		return err
 	}
-	base, err := inputs[0].ReaderAt()
+	buf := hdiffpatch.NewBuffer(int(inputs[0].Size()))
+	defer buf.Free()
+	base := buf.Bytes()
+	br, err := inputs[0].Open()
 	if err != nil {
 		return err
+	}
+	_, err = io.ReadFull(br, base)
+	br.Close()
+	if err != nil {
+		return fmt.Errorf("reading base: %w", err)
 	}
 	patch, err := inputs[1].Open()
 	if err != nil {
@@ -68,7 +78,7 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	}
 	defer patch.Close()
 	bw := bufio.NewWriterSize(&ctxWriter{ctx, w}, 1<<20)
-	if _, err := hdiffpatch.Patch(base, inputs[0].Size(), bufio.NewReaderSize(patch, 1<<20), inputs[1].Size(), size, bw); err != nil {
+	if _, err := hdiffpatch.Patch(bytes.NewReader(base), inputs[0].Size(), bufio.NewReaderSize(patch, 1<<20), inputs[1].Size(), size, bw); err != nil {
 		return err
 	}
 	return bw.Flush()
@@ -90,8 +100,8 @@ func (c *ctxWriter) Write(p []byte) (int, error) {
 // DecodeMemory is about what Build holds: its step and caches, and zstd's window.
 func (Op) DecodeMemory(base, target int64) int64 { return hdiffpatch.PatchMemory() + 2<<20 }
 
-// HoldsBase is false: Build reads the base where it is stored, or from a temporary file.
-func (Op) HoldsBase() bool { return false }
+// HoldsBase is true: Build reads the base into memory.
+func (Op) HoldsBase() bool { return true }
 
 // Differ makes hdiffpatch@1 patches for the archive's delta search with HDiffPatch's
 // in-memory diff.

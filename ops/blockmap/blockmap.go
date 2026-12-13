@@ -100,12 +100,14 @@ func checkRuns(runs []Run, bs int64, inputs []int64, size int64) error {
 	return nil
 }
 
-func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
-	p, runs, err := resolve(params, inputs, size)
+// Build streams each input built on demand once, in image order, so that most files in an
+// image, one extent each or fragmented in order, need no scratch space.
+func (o Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
+	segs, err := o.Layout(params, inputs, size)
 	if err != nil {
 		return err
 	}
-	return Build(ctx, w, size, p.BlockSize, runs, func(i int64) (io.ReaderAt, error) { return inputs[i].ReaderAt() })
+	return reassemble.CopySegments(ctx, env, inputs, segs, w)
 }
 
 // resolve is params' runs, read from their input if they are in one.
@@ -157,7 +159,8 @@ func (Op) Layout(params json.RawMessage, inputs []reassemble.Input, size int64) 
 	return out, nil
 }
 
-// Build writes the image: zeros, overlaid with each run copied from its input.
+// Build writes the image: zeros, overlaid with each run copied from its input. Op.Build
+// writes the same bytes, reading its inputs as streams where it can.
 func Build(ctx context.Context, w io.Writer, size, bs int64, runs []Run, open func(input int64) (io.ReaderAt, error)) error {
 	var pos int64
 	for _, r := range runs {

@@ -3,11 +3,14 @@ package blockmap
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"math/rand/v2"
 	"testing"
 
+	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
 const bs = 4096
@@ -44,6 +47,13 @@ func TestMapBuild(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	a, b := randBytes(rng, 5*bs), randBytes(rng, 3*bs+100)
 	withZeroBlock := append(append(randBytes(rng, bs), make([]byte, bs)...), randBytes(rng, bs)...)
+	// More files, each read twice far apart, than CopySegments streams at once.
+	var many [][]byte
+	var interleaved []extent
+	for i := range 70 {
+		many = append(many, randBytes(rng, 2*bs))
+		interleaved = append(interleaved, extent{i, 0, int64(i), 1}, extent{i, 1, int64(100 + i), 1})
+	}
 
 	tests := []struct {
 		name    string
@@ -51,14 +61,23 @@ func TestMapBuild(t *testing.T) {
 		files   [][]byte
 		extents []extent
 		meta    []int64
+		// Built by Op.Build from inputs built on demand: bytes kept aside in scratch space,
+		// read again behind their input's stream, and inputs read at random instead.
+		scratch   int64
+		readerAts int
 	}{
-		{"contiguous", 32 * bs, [][]byte{a, b}, []extent{{0, 0, 2, 5}, {1, 0, 10, 4}}, []int64{0, 1, 20}},
-		{"fragmented out of order", 32 * bs, [][]byte{a}, []extent{{0, 3, 4, 2}, {0, 0, 12, 3}}, []int64{0}},
-		{"same content twice", 32 * bs, [][]byte{a, a}, []extent{{0, 0, 2, 5}, {1, 0, 20, 5}}, []int64{0}},
-		{"partial tail block", 16 * bs, [][]byte{b}, []extent{{0, 0, 3, 4}}, nil},
-		{"image not block aligned", 16*bs + 1234, [][]byte{a}, []extent{{0, 0, 1, 5}}, []int64{15}},
-		{"zero block inside a file", 16 * bs, [][]byte{withZeroBlock}, []extent{{0, 0, 5, 3}}, []int64{0}},
-		{"no sources", 8 * bs, nil, nil, []int64{0, 7}},
+		{"contiguous", 32 * bs, [][]byte{a, b}, []extent{{0, 0, 2, 5}, {1, 0, 10, 4}}, []int64{0, 1, 20}, 0, 0},
+		{"fragmented out of order", 32 * bs, [][]byte{a}, []extent{{0, 3, 4, 2}, {0, 0, 12, 3}}, []int64{0}, 3 * bs, 0},
+		// The second extent starts behind the stream and ends ahead of it.
+		{"fragmented, partly behind", 32 * bs, [][]byte{a}, []extent{{0, 2, 4, 2}, {0, 1, 10, 4}}, []int64{0}, 3 * bs, 0},
+		{"fragmented in order", 32 * bs, [][]byte{a}, []extent{{0, 0, 4, 2}, {0, 3, 12, 2}}, []int64{0}, 0, 0},
+		// Mapped to the first file's blocks both times.
+		{"same content twice", 32 * bs, [][]byte{a, a}, []extent{{0, 0, 2, 5}, {1, 0, 20, 5}}, []int64{0}, 5 * bs, 0},
+		{"partial tail block", 16 * bs, [][]byte{b}, []extent{{0, 0, 3, 4}}, nil, 0, 0},
+		{"image not block aligned", 16*bs + 1234, [][]byte{a}, []extent{{0, 0, 1, 5}}, []int64{15}, 0, 0},
+		{"zero block inside a file", 16 * bs, [][]byte{withZeroBlock}, []extent{{0, 0, 5, 3}}, []int64{0}, 0, 0},
+		{"no sources", 8 * bs, nil, nil, []int64{0, 7}, 0, 0},
+		{"more files open than streams", 200 * bs, many, interleaved, nil, 0, 6},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -109,6 +128,42 @@ func TestMapBuild(t *testing.T) {
 			if _, _, err := zstdpatch.Encode(got, img); err != nil {
 				t.Fatal(err)
 			}
+
+			// The op, from inputs built on demand, writes the same bytes, opening each input
+			// once and keeping aside only what it reads again behind the stream.
+			shifted := make([]Run, len(runs)) // input 0 holds them
+			for i, r := range runs {
+				r.Input++
+				shifted[i] = r
+			}
+			inputs := []reassemble.Input{bytesInput(EncodeRuns(shifted))}
+			counts := make([]onDemand, len(tt.files))
+			for i, f := range tt.files {
+				counts[i].b = f
+				inputs = append(inputs, &counts[i])
+			}
+			params, _ := json.Marshal(Params{BlockSize: bs, RunsInput: new(int64)})
+			if err := (Op{}).Check(params, inputSizes(inputs), size); err != nil {
+				t.Fatal(err)
+			}
+			env := &scratch{Store: memstore.New()}
+			var op bytes.Buffer
+			if err := (Op{}).Build(context.Background(), env, params, inputs, size, &op); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(op.Bytes(), got) {
+				t.Error("Op.Build differs from Build")
+			}
+			readerAts := 0
+			for i, c := range counts {
+				if c.opens > 1 {
+					t.Errorf("input %d opened %d times", i, c.opens)
+				}
+				readerAts += c.readerAts
+			}
+			if env.n != tt.scratch || readerAts != tt.readerAts {
+				t.Errorf("kept %d bytes aside and read %d inputs at random, want %d and %d", env.n, readerAts, tt.scratch, tt.readerAts)
+			}
 		})
 	}
 }
@@ -131,3 +186,49 @@ func (b bytesInput) Size() int64                    { return int64(len(b)) }
 func (b bytesInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(b)), nil }
 func (b bytesInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
 func (b bytesInput) Stored() bool                   { return true }
+
+func inputSizes(inputs []reassemble.Input) []int64 {
+	out := make([]int64, len(inputs))
+	for i, in := range inputs {
+		out[i] = in.Size()
+	}
+	return out
+}
+
+// onDemand is an input that is not stored, counting how it is read.
+type onDemand struct {
+	b                []byte
+	opens, readerAts int
+}
+
+func (o *onDemand) Size() int64 { return int64(len(o.b)) }
+func (o *onDemand) Open() (io.ReadCloser, error) {
+	o.opens++
+	return io.NopCloser(bytes.NewReader(o.b)), nil
+}
+func (o *onDemand) ReaderAt() (io.ReaderAt, error) {
+	o.readerAts++
+	return bytes.NewReader(o.b), nil
+}
+func (o *onDemand) Stored() bool { return false }
+
+// scratch counts bytes written to its store's scratch space.
+type scratch struct {
+	*memstore.Store
+	n int64
+}
+
+type countedTemp struct {
+	reassemble.TempFile
+	n *int64
+}
+
+func (t countedTemp) Write(p []byte) (int, error) {
+	*t.n += int64(len(p))
+	return t.TempFile.Write(p)
+}
+
+func (s *scratch) CreateTemp() (reassemble.TempFile, error) {
+	f, err := s.Store.CreateTemp()
+	return countedTemp{f, &s.n}, err
+}

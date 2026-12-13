@@ -86,76 +86,12 @@ func (Op) Layout(params json.RawMessage, _ []reassemble.Input, _ int64) ([]reass
 	return out, nil
 }
 
-// Build reads each input in order where segments allow, so an input that is built on
-// demand streams; it reads at random only to go backwards, or for stored inputs.
-func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, _ int64, w io.Writer) error {
-	p, err := parse(params)
+// Build streams each input built on demand once, keeping aside what segments read again
+// behind the stream.
+func (o Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
+	segs, err := o.Layout(params, inputs, size)
 	if err != nil {
 		return err
 	}
-	type stream struct {
-		r   io.ReadCloser
-		pos int64
-	}
-	streams := make([]*stream, len(inputs))
-	defer func() {
-		for _, s := range streams {
-			if s != nil {
-				s.r.Close()
-			}
-		}
-	}()
-	for _, s := range p.Segments {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		in, off, n := s[0], s[1], s[2]
-		if in == Zeros {
-			if err := writeZeros(w, n); err != nil {
-				return err
-			}
-			continue
-		}
-		input := inputs[in]
-		st := streams[in]
-		if !input.Stored() && (st == nil || off >= st.pos) {
-			if st == nil {
-				r, err := input.Open()
-				if err != nil {
-					return err
-				}
-				st = &stream{r: r}
-				streams[in] = st
-			}
-			if _, err := io.CopyN(io.Discard, st.r, off-st.pos); err != nil {
-				return err
-			}
-			if _, err := io.CopyN(w, st.r, n); err != nil {
-				return err
-			}
-			st.pos = off + n
-			continue
-		}
-		ra, err := input.ReaderAt()
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(w, io.NewSectionReader(ra, off, n)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-var zeros = make([]byte, 64<<10)
-
-func writeZeros(w io.Writer, n int64) error {
-	for n > 0 {
-		k := min(n, int64(len(zeros)))
-		if _, err := w.Write(zeros[:k]); err != nil {
-			return err
-		}
-		n -= k
-	}
-	return nil
+	return reassemble.CopySegments(ctx, env, inputs, segs, w)
 }

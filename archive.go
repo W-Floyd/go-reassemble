@@ -548,5 +548,6 @@ func (in *nodeInput) close() error {
 			err = cerr
 		}
 	}
+	in.ra, in.closers = nil, nil
 	return err
 }

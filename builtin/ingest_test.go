@@ -299,6 +299,9 @@ type ingestCase struct {
 	reread     int
 	scratch    int  // with before: bytes written to scratch space ingesting data
 	failStream bool // tar's Stream fails partway, and ingest falls back
+	// buildScratch is bytes written to scratch space building data: inputs built on demand
+	// are streamed, and only what is read again behind a stream is kept aside.
+	buildScratch int
 }
 
 func TestIngestRebuild(t *testing.T) {
@@ -441,11 +444,15 @@ func TestIngestRebuild(t *testing.T) {
 					}
 				}
 				var got bytes.Buffer
-				if err := a.Build(ctx, d.SHA256, &got); err != nil {
+				built := &scratchCounter{Store: st}
+				if err := reassemble.New(built, reg).Build(ctx, d.SHA256, &got); err != nil {
 					t.Fatal(err)
 				}
 				if !bytes.Equal(got.Bytes(), tt.data) {
 					t.Fatal("rebuild differs from the original")
+				}
+				if n := built.n.Load(); n != int64(tt.buildScratch) {
+					t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
 				}
 				if _, err := a.Verify(ctx, d.SHA256, true); err != nil {
 					t.Fatal(err)

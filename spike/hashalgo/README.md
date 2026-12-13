@@ -98,6 +98,20 @@ and leaves the read pass if deferred. Verify's hashing drops to a few percent.
 - CRC-32 (IEEE, as zip, gzip and PNG record it) joins the aliases, so a zip member can be
   found by its header's CRC without inflating it. At 32 bits it collides: `crc32:` lookups
   take the size too, as the headers carry both, and may still return several objects.
+- The alias kinds, all taken by the alias step from one read of each object:
+  - published by other systems: SHA-256 (in a BLAKE3 store), SHA-1, MD5, SHA-512, git blob
+    ids (SHA-1 and SHA-256 of `blob <size>\0` and the bytes), S3 multipart ETags for 8 and
+    16 MiB parts, Dropbox's content hash (SHA-256 of 4 MiB blocks' SHA-256s);
+  - recorded by formats beside compressed data, so that data is found without decompressing
+    it: CRC-32 (zip, gzip, 7z, PNG), Adler-32 (zlib), XXH64 (zstd frames), XXH32 (LZ4
+    frames), CRC-64/ECMA (xz), CRC-32/BZIP2 (bzip2).
+
+  About 20 CPU-seconds a GB on the trial server, a few seconds a GB of wall time on one
+  object (its slowest hash, each on its own goroutine) and objects taken side by side; about
+  14 rows an object, roughly 1.5 GB of index a million objects. The set is a store setting,
+  all by default: a kind dropped is not taken, a kind added is filled in by the next alias
+  run. Similarity hashes (TLSH, ssdeep) are not aliases: they need a nearest-match index of
+  their own, and would pick delta bases better than paths do.
 - Aliases are computed from the bytes, never copied from a header. A value a container
   declares (a zip's CRC and sizes, which may be zero, disagree between its headers, or be
   false) is only ever a lookup key: a wrong one misses, it cannot match the wrong object,

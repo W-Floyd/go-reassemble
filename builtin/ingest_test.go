@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	iofs "io/fs"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -412,7 +413,8 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				ctx := context.Background()
 				// ingest ingests the row into a's store, returning the bytes read of data, and
-				// written to scratch space meanwhile.
+				// written to scratch space meanwhile; writes are what an fsstore wrote to disk.
+				var writes func() (written, dropped, stored int64)
 				ingest := func(st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) (*reassemble.Archive, reassemble.Digests, int64, int64) {
 					cs := &scratchCounter{Store: st}
 					a := reassemble.New(cs, reg, opts...)
@@ -425,6 +427,7 @@ func TestIngestRebuild(t *testing.T) {
 					}
 					r := &countingReader{Reader: bytes.NewReader(tt.data)}
 					cs.n.Store(0)
+					writes = diskWrites(t, st)
 					d, err := a.Ingest(ctx, r, hint)
 					if err != nil {
 						t.Fatal(err)
@@ -440,6 +443,11 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				if tt.before != nil && scratch != int64(tt.scratch) {
 					t.Errorf("wrote %d bytes to scratch space, want %d", scratch, tt.scratch)
+				}
+				// Every byte written to disk is a blob's as stored, or scratch dropped: a blob
+				// is written once, in its stored form.
+				if w, dropped, stored := writes(); w-dropped != stored {
+					t.Errorf("wrote %d bytes to disk, %d of them dropped, for %d bytes of blobs", w, dropped, stored)
 				}
 				checkHeads(t, a, st)
 				if fs, ok := st.(interface{ TempDir() string }); ok {
@@ -555,6 +563,31 @@ func btoi(b bool) int {
 	return 0
 }
 
+// diskWrites returns what st, if an fsstore, writes to disk from now until it is called: all
+// of it, what was dropped from scratch space, and the growth of its blob files.
+func diskWrites(t *testing.T, st reassemble.Store) func() (written, dropped, stored int64) {
+	fs, ok := st.(*fsstore.Store)
+	if !ok {
+		return func() (int64, int64, int64) { return 0, 0, 0 }
+	}
+	blobBytes := func() (n int64) {
+		err := filepath.WalkDir(filepath.Join(fs.Dir(), "blobs"), func(_ string, e iofs.DirEntry, err error) error {
+			if err != nil || e.IsDir() {
+				return err
+			}
+			fi, err := e.Info()
+			n += fi.Size()
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	w, d, b := fs.Written(), fs.Dropped(), blobBytes()
+	return func() (int64, int64, int64) { return fs.Written() - w, fs.Dropped() - d, blobBytes() - b }
+}
+
 // scratchCounter counts the bytes written to its store's scratch space.
 type scratchCounter struct {
 	reassemble.Store
@@ -574,6 +607,11 @@ func (t countedTemp) Write(p []byte) (int, error) {
 
 func (s *scratchCounter) CreateTemp() (reassemble.TempFile, error) {
 	f, err := s.Store.CreateTemp()
+	return countedTemp{f, &s.n}, err
+}
+
+func (s *scratchCounter) CreateBlobTemp() (reassemble.TempFile, error) {
+	f, err := s.Store.CreateBlobTemp()
 	return countedTemp{f, &s.n}, err
 }
 

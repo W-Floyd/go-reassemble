@@ -105,7 +105,9 @@ decomposition, a delta, adoption from scratch). Once a member's head has passed:
 
 - **no match:** certainly new. It is copied to scratch from its start (the head is buffered
   until then), and after the pass adopted, or analyzed further from the copy (a gzip, an ext4
-  image) by the current path, concurrently as now.
+  image) by the current path, concurrently as now. The copy is written as the store keeps
+  blobs (`Store.CreateBlobTemp`): in fsstore, seekable zstd frames, compressed off the pass
+  goroutine and written in order, so adopting it is a rename (section 5).
 - **a match:** probably stored. It is hashed, not copied, and referenced by hash if it is
   stored. If not (same head and size, another body), it is re-read once.
 
@@ -133,8 +135,32 @@ tests and for paranoia.
 ### 5. Concurrency and memory
 
 The pass is sequential, one container at a time. What follows it per new member (adopting,
-compressing at rest, nested analysis from scratch) runs on the existing slots
-(`WithConcurrency`). Memory is digest state, the container's own bytes (headers: small),
+nested analysis from scratch) runs on the existing slots (`WithConcurrency`).
+
+New members are compressed during the pass, on cores it leaves idle: a raw scratch copy was
+read back and written again compressed after it, so on the trial server the pass wrote every
+new byte raw at ~950 MB/s and then compressed and wrote it again on 25 to 34 cores. A blob
+temp compresses its first 16 frames (the frames `worthCompressing` would compress whole) and
+judges from them: if they save 5%, the rest is compressed too; if not, the rest is written raw
+and not compressed. A blob of up to 16 frames is judged as before; past that, a guess wrong for
+the whole falls back to what a plain temp file gets (compressed after all, or unpacked), at
+the cost of the second pass. Reads of a compressed temp, by analysis of a member that turns
+out to be a container, go through a frame cache shared by every seekable reader open (twice
+GOMAXPROCS frames), so members hashed concurrently from one copy decode each frame about once.
+
+Measured with `scratch/ingestbench` on an M4 (16 cores, files in the page cache):
+
+| ingest of | before: wall, CPU, written | after |
+|---|---|---|
+| a tar of 8 new 256 MiB map-like members (half noise, half pattern in 4 KiB blocks) | 2.0 s, 5.6 s, 3093 MiB | 1.1 s, 4.2 s, 1045 MiB (the blobs) |
+| a tar of 4 new tars of 4 such 64 MiB files, decomposed | 1.7 s, 7.2 s, 2571 MiB | 1.0 s, 5.6 s, 1045 MiB |
+| a tar of 96 gzip members, 118 MiB (preflate-bound) | 5.1 s, 61 s, 664 MiB | 5.2 s, 62 s, 259 MiB |
+
+A member decomposed rather than stored was compressed for nothing: 1.0 to 1.4 CPU-seconds
+per GiB of map-like data to compress it and decode it again, against 0.3 for writing and
+reading it raw, and its in-place members are decoded twice (hashed, then copied when adopted).
+It still writes half the bytes, and its members are written once instead of twice, so the
+nested tar above is faster overall. Incompressible members (a gzip) cost 16 frames' compression. Memory is digest state, the container's own bytes (headers: small),
 and one span record per member. A million-member tar is about 100 MB of records.
 
 ## What changes

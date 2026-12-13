@@ -14,6 +14,10 @@ type Store interface {
 	// CreateTemp returns scratch space for bytes on their way in, or built on the way to
 	// something else. Its contents can become a blob without being copied.
 	CreateTemp() (TempFile, error)
+	// CreateBlobTemp is CreateTemp for bytes that will probably become a blob: the store may
+	// keep them in their stored form as they are written, so that AdoptBlob needs no second
+	// pass over them. Reading them back can cost what reading a blob does.
+	CreateBlobTemp() (TempFile, error)
 	// AdoptBlob makes f, whose identity hash and size are d, a blob. f is gone afterwards, whether or not
 	// the store already had it.
 	AdoptBlob(f TempFile, d Digests) error

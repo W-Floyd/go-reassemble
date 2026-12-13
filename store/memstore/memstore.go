@@ -136,6 +136,8 @@ func (f *tempFile) Discard() error { f.b = nil; return nil }
 
 func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{}, nil }
 
+func (s *Store) CreateBlobTemp() (reassemble.TempFile, error) { return s.CreateTemp() }
+
 func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	f, ok := tf.(*tempFile)
 	if !ok {

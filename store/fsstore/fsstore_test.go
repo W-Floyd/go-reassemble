@@ -25,111 +25,171 @@ func stream(seed byte, n int) []byte {
 	return b[:n]
 }
 
+// TestBlobs adopts each row's bytes from a plain temp file and from a blob temp, which
+// compresses as it is written: both store them the same, and a blob temp writes them once
+// unless its guess from the first frames is wrong for the whole (twice).
 func TestBlobs(t *testing.T) {
 	text := func(n int) []byte { return bytes.Repeat([]byte("firmware block "), n/15+1)[:n] }
+	// tenth saves a tenth of each frame: enough in the window, not over many random frames.
+	tenth := func(frames int) []byte {
+		var b []byte
+		for i := range frames {
+			b = append(b, text(chunkSize/10)...)
+			b = append(b, stream(byte(20+i), chunkSize-chunkSize/10)...)
+		}
+		return b
+	}
 	tests := []struct {
 		name       string
 		data       []byte
 		compressed bool
+		twice      bool
 	}{
-		{"empty", nil, false},
-		{"one byte", []byte{7}, false},
-		{"small text", text(LargeBlob - 1), true},
-		{"small random", stream(3, LargeBlob-1), false},
-		{"large text", text(LargeBlob), true},
-		{"text under a frame", text(chunkSize - 1), true},
-		{"text one frame", text(chunkSize), true},
-		{"text frames and a tail", text(2*chunkSize + chunkSize/2), true},
-		{"random", stream(1, chunkSize+100), false},
-		{"half random", append(stream(2, chunkSize), text(chunkSize)...), true},
+		{"empty", nil, false, false},
+		{"one byte", []byte{7}, false, false},
+		{"small text", text(LargeBlob - 1), true, false},
+		{"small random", stream(3, LargeBlob-1), false, false},
+		{"large text", text(LargeBlob), true, false},
+		{"text under a frame", text(chunkSize - 1), true, false},
+		{"text one frame", text(chunkSize), true, false},
+		{"text frames and a tail", text(2*chunkSize + chunkSize/2), true, false},
+		{"random", stream(1, chunkSize+100), false, false},
+		{"half random", append(stream(2, chunkSize), text(chunkSize)...), true, false},
 		// Past 2*sampleFrames frames: judged from samples before compressing.
-		{"large random", stream(4, 20*chunkSize), false},
-		{"large text", text(20 * chunkSize), true},
+		{"large random", stream(4, 20*chunkSize), false, false},
+		{"large text", text(20 * chunkSize), true, false},
+		// A blob temp's window is random, the whole compresses.
+		{"random window, then text", append(stream(5, windowFrames*chunkSize), text(20*chunkSize)...), true, true},
+		// Its window saves enough, the whole does not.
+		{"compressible window, then random", append(tenth(windowFrames), stream(6, 20*chunkSize)...), false, true},
 	}
-	dir := t.TempDir()
-	s, err := Init(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sizes := map[reassemble.Hash]int64{}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tf, err := s.CreateTemp()
+	for _, kind := range []string{"temp", "blob temp"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := Init(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			dg := reassemble.NewDigester(reassemble.DefaultHash)
-			// In pieces, so a blob over LargeBlob moves from memory to a file partway.
-			for p := tt.data; len(p) > 0; p = p[min(len(p), 1000):] {
-				if _, err := io.MultiWriter(tf, dg).Write(p[:min(len(p), 1000)]); err != nil {
+			sizes := map[reassemble.Hash]int64{}
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					create := s.CreateTemp
+					if kind == "blob temp" {
+						create = s.CreateBlobTemp
+					}
+					tf, err := create()
+					if err != nil {
+						t.Fatal(err)
+					}
+					written := s.Written()
+					dg := reassemble.NewDigester(reassemble.DefaultHash)
+					// In pieces, so a blob over LargeBlob moves from memory to a file partway.
+					for p := tt.data; len(p) > 0; p = p[min(len(p), 1000):] {
+						if _, err := io.MultiWriter(tf, dg).Write(p[:min(len(p), 1000)]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					d := dg.Sum()
+					checkRead(t, tf, tt.data)
+					if err := s.AdoptBlob(tf, d); err != nil {
+						t.Fatal(err)
+					}
+					sizes[d.ID] = d.Size
+					if got := compressed(t, s, d.ID); got != tt.compressed {
+						t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
+					}
+					fi, err := os.Stat(s.blobPath(d.ID) + map[bool]string{true: zstSuffix}[tt.compressed])
+					if (err == nil) != (len(tt.data) >= LargeBlob) {
+						t.Errorf("stored as a file: %v, want %v", err == nil, len(tt.data) >= LargeBlob)
+					}
+					var onDisk int64
+					if err == nil {
+						onDisk = fi.Size()
+					}
+					if n := s.Written() - written; kind == "blob temp" && (n == onDisk) == tt.twice {
+						t.Errorf("wrote %d bytes for a blob of %d on disk, twice: %v", n, onDisk, tt.twice)
+					}
+					b, err := s.OpenBlob(d.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer b.Close()
+					if b.Size() != int64(len(tt.data)) {
+						t.Fatalf("size %d, want %d", b.Size(), len(tt.data))
+					}
+					all, err := io.ReadAll(b)
+					if err != nil || !bytes.Equal(all, tt.data) {
+						t.Fatalf("sequential read differs (%v)", err)
+					}
+					checkRead(t, b, tt.data)
+					if tt.compressed && len(tt.data) >= LargeBlob {
+						if _, err := exec.LookPath("zstd"); err == nil {
+							out, err := exec.Command("zstd", "-d", "-c", s.blobPath(d.ID)+zstSuffix).Output()
+							if err != nil || !bytes.Equal(out, tt.data) {
+								t.Errorf("zstd -d does not read the blob back (%v)", err)
+							}
+						}
+					}
+				})
+			}
+			if left, _ := filepath.Glob(filepath.Join(s.TempDir(), "*")); len(left) != 0 {
+				t.Errorf("temporary files left behind: %v", left)
+			}
+			checkSizes(t, s, sizes)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if s, err = Open(dir); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			checkSizes(t, s, sizes)
+			for h := range sizes {
+				if err := s.DeleteBlob(h); err != nil {
 					t.Fatal(err)
 				}
-			}
-			d := dg.Sum()
-			if err := s.AdoptBlob(tf, d); err != nil {
-				t.Fatal(err)
-			}
-			sizes[d.ID] = d.Size
-			if got := compressed(t, s, d.ID); got != tt.compressed {
-				t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
-			}
-			if _, err := os.Stat(s.blobPath(d.ID) + map[bool]string{true: zstSuffix}[tt.compressed]); (err == nil) != (len(tt.data) >= LargeBlob) {
-				t.Errorf("stored as a file: %v, want %v", err == nil, len(tt.data) >= LargeBlob)
-			}
-			b, err := s.OpenBlob(d.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer b.Close()
-			if b.Size() != int64(len(tt.data)) {
-				t.Fatalf("size %d, want %d", b.Size(), len(tt.data))
-			}
-			all, err := io.ReadAll(b)
-			if err != nil || !bytes.Equal(all, tt.data) {
-				t.Fatalf("sequential read differs (%v)", err)
-			}
-			// Reads that start, end and straddle frame boundaries.
-			for _, off := range []int64{0, 1, chunkSize - 3, chunkSize, chunkSize + 7, int64(len(tt.data)) - 2} {
-				if off < 0 || off >= int64(len(tt.data)) {
-					continue
-				}
-				p := make([]byte, 10)
-				n, err := b.ReadAt(p, off)
-				want := tt.data[off:min(off+10, int64(len(tt.data)))]
-				if !bytes.Equal(p[:n], want) || (n < len(p) && err != io.EOF) {
-					t.Errorf("ReadAt(%d) = %d bytes, %v", off, n, err)
-				}
-			}
-			if tt.compressed && len(tt.data) >= LargeBlob {
-				if _, err := exec.LookPath("zstd"); err == nil {
-					out, err := exec.Command("zstd", "-d", "-c", s.blobPath(d.ID)+zstSuffix).Output()
-					if err != nil || !bytes.Equal(out, tt.data) {
-						t.Errorf("zstd -d does not read the blob back (%v)", err)
-					}
+				delete(sizes, h)
+				checkSizes(t, s, sizes)
+				if _, err := s.BlobSize(h); !errors.Is(err, reassemble.ErrNotFound) {
+					t.Errorf("deleted blob's size: %v", err)
 				}
 			}
 		})
 	}
-	if left, _ := filepath.Glob(filepath.Join(s.TempDir(), "*")); len(left) != 0 {
-		t.Errorf("temporary files left behind: %v", left)
-	}
-	checkSizes(t, s, sizes)
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if s, err = Open(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	checkSizes(t, s, sizes)
-	for h := range sizes {
-		if err := s.DeleteBlob(h); err != nil {
-			t.Fatal(err)
+}
+
+// checkRead reads ra at offsets that start, end and straddle frame boundaries, and all of it
+// from several goroutines at once, each its own part in small reads, as a container's
+// members are hashed concurrently from its scratch copy.
+func checkRead(t *testing.T, ra io.ReaderAt, data []byte) {
+	t.Helper()
+	for _, off := range []int64{0, 1, chunkSize - 3, chunkSize, chunkSize + 7, int64(len(data)) - 2} {
+		if off < 0 || off >= int64(len(data)) {
+			continue
 		}
-		delete(sizes, h)
-		checkSizes(t, s, sizes)
-		if _, err := s.BlobSize(h); !errors.Is(err, reassemble.ErrNotFound) {
-			t.Errorf("deleted blob's size: %v", err)
+		p := make([]byte, 10)
+		n, err := ra.ReadAt(p, off)
+		want := data[off:min(off+10, int64(len(data)))]
+		if !bytes.Equal(p[:n], want) || (n < len(p) && err != io.EOF) {
+			t.Errorf("ReadAt(%d) = %d bytes, %v", off, n, err)
+		}
+	}
+	const readers = 4
+	part := (len(data) + readers - 1) / readers
+	errs := make(chan error, readers)
+	for i := range readers {
+		go func() {
+			lo, hi := min(i*part, len(data)), min((i+1)*part, len(data))
+			got, err := io.ReadAll(io.NewSectionReader(ra, int64(lo), int64(hi-lo)))
+			if err == nil && !bytes.Equal(got, data[lo:hi]) {
+				err = fmt.Errorf("bytes [%d, %d) differ", lo, hi)
+			}
+			errs <- err
+		}()
+	}
+	for range readers {
+		if err := <-errs; err != nil {
+			t.Error(err)
 		}
 	}
 }

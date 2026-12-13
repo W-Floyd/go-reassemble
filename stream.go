@@ -292,7 +292,7 @@ func (p *pass) decide(m *passMember) error {
 		return err
 	}
 	if len(hs) == 0 && p.scratch < maxScratch {
-		if m.tmp, err = p.a.store.CreateTemp(); err != nil {
+		if m.tmp, err = p.a.store.CreateBlobTemp(); err != nil {
 			return err
 		}
 		p.scratch++
@@ -454,7 +454,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 
 // reread copies member m from src to scratch space, checking it is what the pass hashed.
 func (a *Archive) reread(src *source, m *passMember) (TempFile, error) {
-	f, err := a.store.CreateTemp()
+	f, err := a.store.CreateBlobTemp()
 	if err != nil {
 		return nil, err
 	}

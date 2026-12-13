@@ -1,6 +1,7 @@
 package fsstore
 
 import (
+	"container/list"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -72,28 +74,38 @@ func compress(dst io.Writer, src io.ReaderAt, size int64) (int64, error) {
 			bufs[i] = bufs[i][:cap(bufs[i])]
 		}
 	}
-	var hdr []byte
-	hdr = binary.LittleEndian.AppendUint32(hdr, skippableMagic)
-	hdr = binary.LittleEndian.AppendUint32(hdr, uint32(len(table)+footerLen))
-	table = binary.LittleEndian.AppendUint32(table, frames)
-	table = append(table, 0) // descriptor: no checksums; the identity hash checks whole blobs
-	table = binary.LittleEndian.AppendUint32(table, seekableMagic)
-	if _, err := dst.Write(append(hdr, table...)); err != nil {
+	st := seekTable(table, frames)
+	if _, err := dst.Write(st); err != nil {
 		return 0, err
 	}
-	return written + int64(len(hdr)+len(table)), nil
+	return written + int64(len(st)), nil
+}
+
+// seekTable is the skippable frame that ends a seekable blob of frames whose sizes are
+// entries.
+func seekTable(entries []byte, frames uint32) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, skippableMagic)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(entries)+footerLen))
+	b = append(b, entries...)
+	b = binary.LittleEndian.AppendUint32(b, frames)
+	b = append(b, 0) // descriptor: no checksums; the identity hash checks whole blobs
+	return binary.LittleEndian.AppendUint32(b, seekableMagic)
 }
 
 // seekableBlob reads a blob in the seekable format.
 type seekableBlob struct {
 	f       *os.File
+	id      uint64  // its frames' key in frames
 	offsets []int64 // compressed start of each frame, then the table's start
 	starts  []int64 // decompressed start of each frame, then the total size
 	pos     int64
+}
 
-	mu     sync.Mutex
-	cached int // index of the frame in chunk, or -1
-	chunk  []byte
+var seekableIDs atomic.Uint64
+
+func newSeekable(f *os.File, offsets, starts []int64) *seekableBlob {
+	return &seekableBlob{f: f, id: seekableIDs.Add(1), offsets: offsets, starts: starts}
 }
 
 func openSeekable(path string) (*seekableBlob, error) {
@@ -137,7 +149,7 @@ func readSeekTable(f *os.File) (*seekableBlob, error) {
 	if binary.LittleEndian.Uint32(table) != skippableMagic {
 		return nil, errors.New("bad seek table frame")
 	}
-	b := &seekableBlob{f: f, offsets: make([]int64, n+1), starts: make([]int64, n+1), cached: -1}
+	b := newSeekable(f, make([]int64, n+1), make([]int64, n+1))
 	for i := int64(0); i < n; i++ {
 		e := table[8+8*i:]
 		b.offsets[i+1] = b.offsets[i] + int64(binary.LittleEndian.Uint32(e))
@@ -149,8 +161,12 @@ func readSeekTable(f *os.File) (*seekableBlob, error) {
 	return b, nil
 }
 
-func (b *seekableBlob) Size() int64  { return b.starts[len(b.starts)-1] }
-func (b *seekableBlob) Close() error { return b.f.Close() }
+func (b *seekableBlob) Size() int64 { return b.starts[len(b.starts)-1] }
+
+func (b *seekableBlob) Close() error {
+	frames.drop(b.id)
+	return b.f.Close()
+}
 
 func (b *seekableBlob) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
@@ -162,16 +178,11 @@ func (b *seekableBlob) ReadAt(p []byte, off int64) (int, error) {
 			return n, io.EOF
 		}
 		i := sort.Search(len(b.starts)-1, func(i int) bool { return b.starts[i+1] > off })
-		b.mu.Lock()
-		chunk, err := b.frame(i)
-		k := 0
-		if err == nil {
-			k = copy(p[n:], chunk[off-b.starts[i]:])
-		}
-		b.mu.Unlock()
+		chunk, err := frames.get(frameKey{b.id, i}, func() ([]byte, error) { return b.decode(i) })
 		if err != nil {
 			return n, err
 		}
+		k := copy(p[n:], chunk[off-b.starts[i]:])
 		n += k
 		off += int64(k)
 	}
@@ -187,22 +198,89 @@ func (b *seekableBlob) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// frame decodes frame i, keeping the last one decoded for the next read. b.mu is held.
-func (b *seekableBlob) frame(i int) ([]byte, error) {
-	if b.cached == i {
-		return b.chunk, nil
-	}
+// decode decodes frame i.
+func (b *seekableBlob) decode(i int) ([]byte, error) {
 	z := make([]byte, b.offsets[i+1]-b.offsets[i])
 	if _, err := b.f.ReadAt(z, b.offsets[i]); err != nil {
 		return nil, err
 	}
-	chunk, err := blobDec.DecodeAll(z, b.chunk[:0])
+	chunk, err := blobDec.DecodeAll(z, make([]byte, 0, b.starts[i+1]-b.starts[i]))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(chunk)) != b.starts[i+1]-b.starts[i] {
 		return nil, fmt.Errorf("frame %d decoded to %d bytes, table says %d", i, len(chunk), b.starts[i+1]-b.starts[i])
 	}
-	b.cached, b.chunk = i, chunk
 	return chunk, nil
+}
+
+// frames are the frames last decoded, of every seekable blob open, shared so that memory is
+// bounded however many are open. A blob read by several goroutines at once, as a member's
+// scratch copy is while its own members are hashed concurrently, needs a frame per reader:
+// with one, each 32 KiB read decoded a whole frame.
+var frames = &frameCache{max: max(16, 2*runtime.GOMAXPROCS(0)), m: map[frameKey]*list.Element{}}
+
+type frameKey struct {
+	blob uint64
+	i    int
+}
+
+type cachedFrame struct {
+	key   frameKey
+	ready chan struct{} // closed once b and err are set
+	b     []byte        // never written once ready, so readers copy from it unlocked
+	err   error
+}
+
+type frameCache struct {
+	mu  sync.Mutex
+	max int
+	m   map[frameKey]*list.Element
+	lru list.List // front: most recent
+}
+
+// get returns frame k, decoding it if it is not cached; readers of a frame being decoded
+// wait for it rather than decoding it again.
+func (c *frameCache) get(k frameKey, decode func() ([]byte, error)) ([]byte, error) {
+	c.mu.Lock()
+	if e, ok := c.m[k]; ok {
+		c.lru.MoveToFront(e)
+		c.mu.Unlock()
+		f := e.Value.(*cachedFrame)
+		<-f.ready
+		return f.b, f.err
+	}
+	f := &cachedFrame{key: k, ready: make(chan struct{})}
+	c.m[k] = c.lru.PushFront(f)
+	for c.lru.Len() > c.max {
+		old := c.lru.Back()
+		c.lru.Remove(old)
+		delete(c.m, old.Value.(*cachedFrame).key)
+	}
+	c.mu.Unlock()
+	f.b, f.err = decode()
+	close(f.ready)
+	if f.err != nil {
+		c.mu.Lock()
+		if e, ok := c.m[k]; ok && e.Value == f {
+			c.lru.Remove(e)
+			delete(c.m, k)
+		}
+		c.mu.Unlock()
+	}
+	return f.b, f.err
+}
+
+// drop forgets a closed blob's frames.
+func (c *frameCache) drop(blob uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for e := c.lru.Front(); e != nil; {
+		next := e.Next()
+		if k := e.Value.(*cachedFrame).key; k.blob == blob {
+			c.lru.Remove(e)
+			delete(c.m, k)
+		}
+		e = next
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -42,9 +43,31 @@ const LargeBlob = 64 << 10
 var ctx = context.Background()
 
 type Store struct {
-	dir string
-	db  *db
-	id  reassemble.HashAlgo
+	dir     string
+	db      *db
+	id      reassemble.HashAlgo
+	written atomic.Int64
+	dropped atomic.Int64
+}
+
+// Written is how many bytes the store has written to files of blobs and scratch space since
+// it was opened; store.db's writes are not counted.
+func (s *Store) Written() int64 { return s.written.Load() }
+
+// Dropped is how many of those were written to scratch files discarded without being
+// adopted: copies of objects decomposed rather than stored, inputs built for ops.
+func (s *Store) Dropped() int64 { return s.dropped.Load() }
+
+// countWriter counts what it passes on to the store's Written.
+type countWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (c countWriter) Write(p []byte) (int, error) {
+	k, err := c.w.Write(p)
+	c.n.Add(int64(k))
+	return k, err
 }
 
 // Settings choose how a new store works.
@@ -255,10 +278,12 @@ func (s *Store) AllRecipes(fn func(*reassemble.Recipe) error) error {
 // becomes a file: most ingested objects are small, and a file each cost a create, writes,
 // reads and an unlink (a third of ingest's syscall time on three portable-ruby releases).
 type tempFile struct {
-	s    *Store
-	buf  []byte
-	f    *os.File
-	done bool
+	s       *Store
+	buf     []byte
+	f       *os.File
+	n       int64 // written to f
+	adopted bool
+	done    bool
 }
 
 func (t *tempFile) Write(p []byte) (int, error) {
@@ -275,12 +300,21 @@ func (t *tempFile) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		t.f = f
-		if _, err := f.Write(t.buf); err != nil {
+		k, err := f.Write(t.buf)
+		t.wrote(k)
+		if err != nil {
 			return 0, err
 		}
 		t.buf = nil
 	}
-	return t.f.Write(p)
+	k, err := t.f.Write(p)
+	t.wrote(k)
+	return k, err
+}
+
+func (t *tempFile) wrote(k int) {
+	t.n += int64(k)
+	t.s.written.Add(int64(k))
 }
 
 func (t *tempFile) ReadAt(p []byte, off int64) (int, error) {
@@ -304,6 +338,9 @@ func (t *tempFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (t *tempFile) Discard() error {
+	if !t.done && !t.adopted {
+		t.s.dropped.Add(t.n)
+	}
 	t.done, t.buf = true, nil
 	if t.f == nil {
 		return nil
@@ -320,18 +357,28 @@ func (t *tempFile) Discard() error {
 func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{s: s}, nil }
 
 func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
-	t, ok := tf.(*tempFile)
-	if !ok {
-		return fmt.Errorf("fsstore: %T is not this store's temporary file", tf)
-	}
-	defer t.Discard()
-	size := int64(len(t.buf))
-	if t.f != nil {
-		fi, err := t.f.Stat()
-		if err != nil {
+	var size int64
+	switch t := tf.(type) {
+	case *tempFile:
+		t.adopted = true
+		defer t.Discard()
+		size = int64(len(t.buf))
+		if t.f != nil {
+			fi, err := t.f.Stat()
+			if err != nil {
+				return err
+			}
+			size = fi.Size()
+		}
+	case *blobTemp:
+		t.adopted = true
+		defer t.Discard()
+		if err := t.seal(); err != nil {
 			return err
 		}
-		size = fi.Size()
+		size = t.n
+	default:
+		return fmt.Errorf("fsstore: %T is not this store's temporary file", tf)
 	}
 	if size != d.Size {
 		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.ID, size, d.Size)
@@ -340,6 +387,10 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 		return nil
 	}
 	s.db.cancelRemove(d.ID)
+	if t, ok := tf.(*blobTemp); ok {
+		return s.adoptBlobTemp(t, d)
+	}
+	t := tf.(*tempFile)
 	if t.f == nil {
 		return s.adoptSmall(t.buf, d)
 	}
@@ -347,16 +398,28 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if err := t.f.Close(); err != nil {
 		return err
 	}
-	dst := s.blobPath(d.ID)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
+	return s.adoptRaw(path, d)
+}
+
+// adoptRaw makes the raw file at path the blob d, compressed if that pays.
+func (s *Store) adoptRaw(path string, d reassemble.Digests) error {
 	src, z, err := s.maybeCompress(path, d.Size)
 	if err != nil {
 		return err
 	}
 	if z {
 		defer os.Remove(src)
+	}
+	return s.place(src, z, d)
+}
+
+// place renames the file at src into place as the blob d, compressed or not, and records it.
+func (s *Store) place(src string, z bool, d reassemble.Digests) error {
+	dst := s.blobPath(d.ID)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if z {
 		dst += zstSuffix
 	}
 	if err := os.Chmod(src, 0o444); err != nil {
@@ -430,7 +493,7 @@ func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	w := bufio.NewWriterSize(out, 1<<20)
+	w := bufio.NewWriterSize(countWriter{out, &s.written}, 1<<20)
 	n, err := compress(w, in, size)
 	if err == nil {
 		err = w.Flush()

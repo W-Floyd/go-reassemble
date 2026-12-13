@@ -31,7 +31,8 @@ putting the container back together lets that content be shared. The design is i
 
 A deflate stream is decomposed into its content and preflate's corrections when those are
 under a quarter of the stream; otherwise it is kept as it is. Blobs are compressed at rest
-in zstd's seekable format, so they can still be read at random, and `zstd -d` reads them.
+in zstd's seekable format, so they can still be read at random, and `zstd -d` reads them;
+ingest writes a new object in that form as it reads it, so storing it costs one write.
 
 ## Build
 

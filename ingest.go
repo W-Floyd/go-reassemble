@@ -406,7 +406,7 @@ func (a *Archive) adopt(src *source, d Digests) error {
 	if src.tmp != nil {
 		return a.store.AdoptBlob(src.tmp, d)
 	}
-	f, err := a.store.CreateTemp()
+	f, err := a.store.CreateBlobTemp()
 	if err != nil {
 		return err
 	}
@@ -424,7 +424,7 @@ func (a *Archive) adopt(src *source, d Digests) error {
 
 // spool copies r to the store's scratch space, naming it on the way.
 func (a *Archive) spool(r io.Reader) (TempFile, Digests, Hash, error) {
-	f, err := a.store.CreateTemp()
+	f, err := a.store.CreateBlobTemp()
 	if err != nil {
 		return nil, Digests{}, Hash{}, err
 	}

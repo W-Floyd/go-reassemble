@@ -71,11 +71,13 @@ void initVec(vecOut *o, std::vector<unsigned char> *v) {
 	o->v = v;
 }
 
-TCompressPlugin_zstd zstdPlugin(int level, int dictBits) {
+// threads above 1 runs zstd's workers, whose output differs from one thread's: patches are
+// checked by rebuilding, not by their bytes.
+TCompressPlugin_zstd zstdPlugin(int level, int dictBits, int threads) {
 	TCompressPlugin_zstd p = zstdCompressPlugin;
 	p.compress_level = level;
 	p.dict_bits = dictBits;
-	p.thread_num = 1;
+	p.thread_num = threads;
 	return p;
 }
 
@@ -98,7 +100,7 @@ extern "C" int hdp_diff_mem(unsigned char *newp, size_t newn, unsigned char *old
 		v = new std::vector<unsigned char>();
 		vecOut o;
 		initVec(&o, v);
-		TCompressPlugin_zstd z = zstdPlugin(level, dict_bits);
+		TCompressPlugin_zstd z = zstdPlugin(level, dict_bits, threads);
 		create_single_compressed_diff_block(newp, newp + newn, oldp, oldp + oldn, &o.base, &z.base,
 				kDefaultPatchStepMemSize, block, match_score, false, (size_t)threads);
 		give(v, out);
@@ -124,7 +126,7 @@ extern "C" int hdp_diff_stream(uintptr_t newh, uint64_t newn, uintptr_t oldh, ui
 		initIn(&o, oldh, oldn);
 		vecOut w;
 		initVec(&w, v);
-		TCompressPlugin_zstd z = zstdPlugin(level, dict_bits);
+		TCompressPlugin_zstd z = zstdPlugin(level, dict_bits, 1);
 		create_single_compressed_diff_stream(&n.base, &o.base, &w.base, &z.base,
 				kDefaultPatchStepMemSize, block, 0);
 		*size = w.size;

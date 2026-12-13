@@ -132,6 +132,7 @@ func (Differ) EncodeMemory(base, target int64) int64 {
 // CMemory is how much of what this differ holds is outside the Go heap right now.
 func (Differ) CMemory() int64 { return hdiffpatch.Live() }
 
-// threads is how many threads one diff searches with: deltas run a few at a time, and the
-// suffix sort of a large base is the longest step of a pack.
-func threads() int { return min(runtime.GOMAXPROCS(0), 4) }
+// threads is how many threads one diff searches and compresses with: deltas run a few at
+// a time. A 120 MB pair took 21s on 1, 8.2s on 4, 5.8s on 8 and 5.3s on 16, the rest
+// mostly the suffix sort's serial phases.
+func threads() int { return min(runtime.GOMAXPROCS(0), 8) }

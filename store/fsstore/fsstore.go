@@ -198,6 +198,22 @@ func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 	return smallBlob{bytes.NewReader(data)}, nil
 }
 
+// BlobFile is the file holding blob h, and whether it is zstd-compressed; path is "" for a
+// blob held in store.db. The file is read-only: it is the store's only copy.
+func (s *Store) BlobFile(h reassemble.Hash) (path string, zstd bool, err error) {
+	var file bool
+	err = s.db.row(`SELECT zstd, data IS NULL FROM blobs WHERE id = ?`, []any{h[:]}, &zstd, &file)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+	case err != nil || !file:
+		return "", zstd, err
+	case zstd:
+		return s.blobPath(h) + zstSuffix, true, nil
+	}
+	return s.blobPath(h), false, nil
+}
+
 func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 	p := s.blobPath(h)
 	if z {

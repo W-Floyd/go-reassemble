@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,8 +27,12 @@ func TestCLI(t *testing.T) {
 	store := filepath.Join(dir, "store")
 	var tb bytes.Buffer
 	tw := tar.NewWriter(&tb)
-	for _, name := range []string{"a", "b"} {
-		data := bytes.Repeat([]byte(name), 3000)
+	// Small members live in store.db; "noise" is a blob file, "zeros" a compressed one.
+	members := map[string][]byte{"a": bytes.Repeat([]byte("a"), 3000), "b": bytes.Repeat([]byte("b"), 3000),
+		"noise": make([]byte, 100<<10), "zeros": make([]byte, 100<<10)}
+	rand.NewChaCha8([32]byte{1}).Read(members["noise"])
+	for _, name := range []string{"a", "b", "noise", "zeros"} {
+		data := members[name]
 		tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg})
 		tw.Write(data)
 	}
@@ -85,6 +90,7 @@ func TestCLI(t *testing.T) {
 		log     string // in stderr
 		wantErr string
 		file    string // compare this file with the archive afterwards
+		tree    string // a tree under dir: each member of the archive is in it, under x.tar in locked
 	}{
 		{args: []string{"ingest", "-no-ref", archive}, wantErr: "no store"},
 		{args: []string{"-store", store, "init"}},
@@ -111,6 +117,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"-store", store, "-secrets", secrets, "rescan"}, want: "0 blobs tried"},
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree")}, want: "6 linked, 6 copied", tree: "tree"},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, want: "0 linked, 0 copied from store.db (0 bytes), 0 without a file (deltas), 4 name clashes"},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "nope"}, wantErr: "not found"},
 		{args: []string{"-store", store, "gc"}, want: "0 unreferenced objects"},
 		{args: []string{"-store", store, "ingest", "-no-ref", "-no-aliases", loose}, want: "loose.bin"},
 		{args: []string{"-store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
@@ -161,6 +170,19 @@ func TestCLI(t *testing.T) {
 				t.Errorf("%s: %s differs from the archive (%v)", name, s.file, err)
 			}
 			os.Remove(s.file)
+		}
+		for _, root := range map[bool][]string{true: {"rel/1", "rel/2", "locked/x.tar"}}[s.tree != ""] {
+			for m, data := range members {
+				p := filepath.Join(dir, s.tree, root, m)
+				if m == "zeros" {
+					p += ".zst"
+					data = nil // its compressed bytes; that it is there is enough
+				}
+				got, err := os.ReadFile(p)
+				if err != nil || data != nil && !bytes.Equal(got, data) {
+					t.Errorf("%s: %s: %v, or wrong bytes", name, p, err)
+				}
+			}
 		}
 	}
 }

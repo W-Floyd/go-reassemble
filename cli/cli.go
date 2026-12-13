@@ -89,6 +89,11 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   views OBJECT                  list what analyzers decoded from an object without a way
                                 back: identity hash, size, name and analyzer of each view
   ref [NAME [OBJECT]]           list refs, show one, or set one
+  tree DIR [REF...]             lay refs (all by default) out under DIR for browsing:
+                                a container as a directory, a file the store keeps as a
+                                hard link to its blob (".zst" if compressed; DIR must be
+                                on the store's filesystem); small blobs are copied, deltas
+                                left out. Read-only links: never chmod and edit them
   ops                           list registered ops and analyzers
   debug blockmap map IMAGE FILESDIR OUT.json
   debug blockmap build MAP.json FILESDIR OUT
@@ -214,6 +219,8 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return c.views(args)
 	case "ref":
 		return c.ref(args)
+	case "tree":
+		return c.tree(args)
 	case "ops":
 		return c.ops(args)
 	case "debug":

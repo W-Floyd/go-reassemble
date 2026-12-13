@@ -28,6 +28,11 @@ import (
 	_ "github.com/W-Floyd/go-reassemble/internal/libzstd"
 )
 
+// linkedOmp puts libomp's and libsais's hash in this package's object code: Go's build cache
+// keys a link on its packages' contents, not on the archives LDFLAGS names, and an unused
+// const compiles to nothing.
+var linkedOmp = ompSum
+
 func init() { C.hdp_omp_init() }
 
 const (

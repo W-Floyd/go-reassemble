@@ -22,6 +22,11 @@ import (
 
 //go:generate ./build.sh
 
+// linkedLib puts the archive's hash in this package's object code: Go's build cache keys a
+// link on its packages' contents, not on the archives LDFLAGS names, and an unused const
+// compiles to nothing.
+var linkedLib = libSum
+
 // PlainLimit caps how far a stream may inflate, against deflate bombs.
 const PlainLimit = 1 << 30
 

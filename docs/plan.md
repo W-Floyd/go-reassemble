@@ -310,6 +310,19 @@ table: (kind, digest, size) -> object.
   goroutine for a large object. A blob is read from the store; anything else is built,
   streamed. The identity hash is taken from the same read, and aliases are recorded only
   if it matches. Until the step has run, lookups by an object's aliases miss.
+- Next (not built): aliases taken where the bytes already flow, so the alias step rarely
+  reads or builds anything. On the trial packages it read 164 GB, 1.8x the input, most of
+  it nested objects rebuilt from their recipes.
+  - A streamed container's pass feeds each member's bytes to its alias hashers beside its
+    identity hash, and the container's own from the same read.
+  - A container read at random (ext4, a nested tar) is read once more in order, once its
+    layout is known, each range routed to the hashers of the child that owns it; pieces
+    that come out of order are held as `CopySegments` holds them for a build.
+  - A child produced as a stream (inflated deflate output) is hashed as it is produced.
+  - The hashers run on workers behind a bounded buffer, so the pass never waits on
+    SHA-256 (240 MB/s a stream on the trial server, against a 900 MB/s pass); many small
+    streams at once suit multi-buffer SIMD hashing. A child too large to keep up is hashed
+    later from its scratch copy by the alias workers, while it is still in the page cache.
 - Which kinds are taken is a store setting, all by default: a kind dropped is not taken, a
   kind added is filled in by the next run.
 - They are never identity. Short checksums (32 and 64 bits) collide by chance, and MD5

@@ -8,6 +8,7 @@ require (
 	github.com/glaslos/ssdeep v1.2.0
 	github.com/glaslos/tlsh v0.4.0
 	github.com/klauspost/compress v1.20.5
+	github.com/minio/md5-simd v1.1.2
 	github.com/zeebo/blake3 v0.3.0
 	go.etcd.io/bbolt v1.5.1
 	golang.org/x/sync v0.24.0

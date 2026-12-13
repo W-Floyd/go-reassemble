@@ -108,6 +108,14 @@ func (w *treeWalk) place(h reassemble.Hash, path string) error {
 		}
 		for _, e := range container.Meta.Entries {
 			in := container.Inputs[e.Input].Ref
+			if strings.HasSuffix(e.Path, "/") { // a zip's directory entry
+				if err := w.fs.mkdirAll(filepath.Join(path, memberName(e.Path))); err != nil {
+					if err := w.clash(err); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			if in == nil {
 				continue
 			}

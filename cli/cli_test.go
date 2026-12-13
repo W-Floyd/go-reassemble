@@ -80,6 +80,20 @@ func TestCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A jar: a directory entry, then a file in it.
+	var jb bytes.Buffer
+	jw := zip.NewWriter(&jb)
+	// As jar tools write it: deflated, so an empty deflate stream.
+	dw, _ := jw.CreateRaw(&zip.FileHeader{Name: "META-INF/", Method: zip.Deflate, CompressedSize64: 2})
+	dw.Write([]byte{3, 0})
+	mf, _ := jw.CreateHeader(&zip.FileHeader{Name: "META-INF/MANIFEST.MF", Method: zip.Store})
+	mf.Write([]byte("Manifest-Version: 1.0\n"))
+	jw.Close()
+	jar := filepath.Join(dir, "x.jar")
+	if err := os.WriteFile(jar, jb.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// "plumless" and "buckeroo" share a CRC-32.
 	plum, buck := filepath.Join(dir, "plum"), filepath.Join(dir, "buck")
 	if err := errors.Join(os.WriteFile(plum, []byte("plumless"), 0o644), os.WriteFile(buck, []byte("buckeroo"), 0o644)); err != nil {
@@ -128,7 +142,10 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree")}, want: "10 linked, 2 copied (6000 bytes)", tree: "tree"},
 		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, want: "0 linked, 0 copied (0 bytes), 0 rebuilt from deltas (0 bytes), 4 name clashes", log: "clash: "},
-		{args: []string{"-store", store, "tree", "-n", filepath.Join(dir, "dry")}, want: "10 linked, 2 copied (0 bytes)"},
+		{args: []string{"-store", store, "ingest", "-ref", "jar", jar}},
+		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "jar"}, want: "0 name clashes",
+			has: map[string][]byte{"tree/jar/META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\n")}},
+		{args: []string{"-store", store, "tree", "-n", filepath.Join(dir, "dry")}, want: "10 linked, 3 copied (0 bytes)"},
 		{args: []string{"-store", store, "tree", filepath.Join(dir, "tree"), "nope"}, wantErr: "not found"},
 		{args: []string{"-store", store, "gc"}, want: "0 unreferenced objects"},
 		{args: []string{"-store", store, "ingest", "-no-ref", "-no-aliases", loose}, want: "loose.bin"},

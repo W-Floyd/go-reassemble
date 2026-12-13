@@ -95,6 +95,9 @@ and leaves the read pass if deferred. Verify's hashing drops to a few percent.
   hash alone; the step fills in what objects lack, many at once.
 - New stores default to BLAKE3; `init -hash sha256` remains for hardware where SHA-256 is as
   fast.
+- CRC-32 (IEEE, as zip, gzip and PNG record it) joins the aliases, so a zip member can be
+  found by its header's CRC without inflating it. At 32 bits it collides: `crc32:` lookups
+  take the size too, as the headers carry both, and may still return several objects.
 
 ## Open questions
 

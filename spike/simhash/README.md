@@ -96,3 +96,33 @@ over today's 256 MiB delta limit, would delta too.
 - Windows other than 64 bytes; the gear hash fixes 64 unless it changes.
 - Similarity of compressed members (zip, gzip): a MinHash of the stored bytes, after
   decomposition, is what deltas are made of, so it is the right input.
+
+## Ground truth with HDiffPatch
+
+Later measurements used HDiffPatch's in-memory diff (`hdiffz -m`, patch compressed with zstd
+level 9), which beat every zstd delta on real map files, as the truth. Twelve pairs: nine
+at one path in both releases, three of different files. Delta and screen are a share of
+the target compressed alone with zstd -9; the screen is `hdiffz -s-64 -c-zstd-3`.
+
+| Pair | `-m` delta | `-s-64` screen | MinHash, 64-byte windows | 32-byte windows |
+|---|---|---|---|---|
+| `VIT_NA.hafls` | 7.5% | 17% | 0.711 | 0.828 |
+| `VIT_NA_SYMBOL_48.hafmma` | 3.6% | 8.5% | 0.781 | 0.977 |
+| `NA_MPDADD.mpd` | 12.7% | 16% | 0.844 | 0.961 |
+| `VIT_NA.haftlt` | 16.2% | 27% | 0.625 | 0.656 |
+| `NA_POI_MATCHINFO.mpd` | 34% | 87% | 0.055 | 0.164 |
+| `ParkingDetailInfo.db` (SQLite) | 31% | 118% | 0.016 | 0.047 |
+| `VIT_NA_SIGN.hafaip` | 40% | 116% | 0.008 | 0.000 |
+| `NA_MIDCLASS_POI_12.mpd` | 55% | 108% | 0.055 | 0.062 |
+| `NA_MIDCLASS_POI_42.mpd` | 54% | 108% | 0.047 | 0.102 |
+| different files | 100% | 110% | 0.000 | 0.000 |
+| different files, same kind | 103% | 129% | 0.000 | 0.000 |
+| different files, other kind | 100% | 116% | 0.000 | 0.000 |
+
+- Every same-path pair is related, including some that share no windows at all (the sign
+  file changes approximately everywhere): a same-path candidate is worth a full diff
+  whatever its MinHash.
+- The cheap streaming screen rejects exactly those approximate pairs, so it is no gate.
+- Every pair of different files scored 0.000 at both window sizes, and every related pair
+  but one more than 0: for candidates found at other paths, MinHash above about 0.02 at
+  either size is the gate.

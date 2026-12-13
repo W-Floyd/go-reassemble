@@ -88,10 +88,15 @@ About 29 GB of it is already stored and now read at about 195 MB/s: about 150 s 
 would bring near 20 s. The 16 GB of new data takes at least 66 s at SHA-256's rate inline,
 and leaves the read pass if deferred. Verify's hashing drops to a few percent.
 
+## Decided
+
+- Every hash but the identity hash is taken by an alias step, never on the read pass:
+  SHA-256 (in a BLAKE3 store), SHA-1, MD5, and any added later. Ingest takes the identity
+  hash alone; the step fills in what objects lack, many at once.
+- New stores default to BLAKE3; `init -hash sha256` remains for hardware where SHA-256 is as
+  fast.
+
 ## Open questions
 
-- Deferred aliases: is it acceptable for `sha256:`, `sha1:` and `md5:` lookups to miss
-  objects ingested since the last alias step? (The archive's use is lookup by the hashes
-  vendors publish, which tolerates a short delay.)
-- Whether to pick the hash at `init` by measurement or require it explicitly.
+- When the alias step runs by default: at the end of each ingest, or only on demand.
 - `lukechampine` against `zeebo` inside the real pass, where many objects are hashed at once.

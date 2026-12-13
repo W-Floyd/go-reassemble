@@ -681,7 +681,7 @@ func (pk *packer) run(ctx context.Context) error {
 		found = slices.DeleteFunc(found, func(x Hash) bool { return x == h })
 		pk.similar[h] = found[:min(len(found), deltaCandidates)]
 	}
-	return pk.schedule(ctx, blobs)
+	return pk.schedule(ctx, blobs, sizes)
 }
 
 // sign stores a signature for each of blobs large enough to be screened that has none,
@@ -702,6 +702,13 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	type signed struct {
 		h   Hash
 		sig minhash.Sigs
+	}
+	if len(todo) > 0 {
+		var n int64
+		for _, h := range todo {
+			n += sizes[h]
+		}
+		a.logf("signing %d blobs, %s", len(todo), mb(n))
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	in, out := make(chan Hash), make(chan signed)
@@ -783,10 +790,12 @@ func (pk *packer) peers(h Hash) []Hash {
 // schedule packs blobs, each once every older blob it may be a base of or have as one is
 // done: those at its paths, and those it or they found by content. The edges all run from
 // older to newer, so the order has no cycle.
-func (pk *packer) schedule(ctx context.Context, blobs []Hash) error {
+func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int64) error {
 	if len(blobs) == 0 {
 		return nil
 	}
+	prog := newPackProgress(pk.a, blobs, sizes)
+	defer prog.stop()
 	idx := make(map[Hash]int, len(blobs))
 	for i, h := range blobs {
 		idx[h] = i
@@ -845,7 +854,10 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash) error {
 				if !ok {
 					return nil
 				}
-				if err := pk.blob(gctx, blobs[i]); err != nil {
+				prog.begin(blobs[i])
+				err := pk.blob(gctx, blobs[i])
+				prog.end(blobs[i])
+				if err != nil {
 					return err
 				}
 				mu.Lock()
@@ -1030,3 +1042,86 @@ func (pk *packer) flush() error {
 	pk.tried = nil
 	return nil
 }
+
+// packProgress logs how far pack's searches have got, at the start and every
+// packProgressEvery, so a long pack can be watched and its end estimated.
+type packProgress struct {
+	a          *Archive
+	sizes      map[Hash]int64
+	start      time.Time
+	n, bytes   int64 // in all
+	mu         sync.Mutex
+	doneN      int64
+	doneBytes  int64
+	inFlight   map[Hash]time.Time
+	quit, gone chan struct{}
+}
+
+const packProgressEvery = 30 * time.Second
+
+func newPackProgress(a *Archive, blobs []Hash, sizes map[Hash]int64) *packProgress {
+	p := &packProgress{a: a, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, quit: make(chan struct{}), gone: make(chan struct{})}
+	for _, h := range blobs {
+		p.bytes += sizes[h]
+	}
+	a.logf("packing %d blobs, %s", p.n, mb(p.bytes))
+	go func() {
+		defer close(p.gone)
+		t := time.NewTicker(packProgressEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				p.log()
+			case <-p.quit:
+				return
+			}
+		}
+	}()
+	return p
+}
+
+func (p *packProgress) begin(h Hash) {
+	p.mu.Lock()
+	p.inFlight[h] = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *packProgress) end(h Hash) {
+	p.mu.Lock()
+	delete(p.inFlight, h)
+	p.doneN++
+	p.doneBytes += p.sizes[h]
+	p.mu.Unlock()
+}
+
+func (p *packProgress) stop() {
+	close(p.quit)
+	<-p.gone
+	p.log()
+}
+
+// log estimates the end by bytes: a diff's time grows with its input. Blobs already
+// tried are skipped quickly, so the estimate is rough.
+func (p *packProgress) log() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	elapsed := time.Since(p.start)
+	line := fmt.Sprintf("progress: %d/%d blobs, %s/%s, %s elapsed", p.doneN, p.n, mb(p.doneBytes), mb(p.bytes), elapsed.Round(time.Second))
+	if len(p.inFlight) > 0 {
+		var big Hash
+		for h := range p.inFlight {
+			if p.sizes[h] > p.sizes[big] {
+				big = h
+			}
+		}
+		line += fmt.Sprintf(", %d in flight (largest %s, %s so far)", len(p.inFlight), mb(p.sizes[big]), time.Since(p.inFlight[big]).Round(time.Second))
+	}
+	if p.doneBytes > 0 && p.doneBytes < p.bytes {
+		eta := time.Duration(float64(elapsed) * float64(p.bytes-p.doneBytes) / float64(p.doneBytes))
+		line += fmt.Sprintf(", eta ~%s", eta.Round(time.Second))
+	}
+	p.a.logf("%s", line)
+}
+
+func mb(n int64) string { return fmt.Sprintf("%.1f MB", float64(n)/1e6) }

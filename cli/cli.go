@@ -77,10 +77,11 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
                                 rebuild and check the identity hash and size; -aliases:
                                 the aliases recorded too; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
-  pack [-v] [-mem SIZE]         store blobs as deltas of other releases' files; -mem bounds
-                                the memory diffs hold at once (default 4G): more runs more
-                                large pairs side by side, -j at
-                                once; a blob is searched again only once its bases change
+  pack [-v] [-mem SIZE]         store blobs as deltas of other releases' files, -j at
+                                once; a blob is searched again only once its bases change;
+                                -mem bounds the memory diffs hold at once (default 4G):
+                                more runs more large pairs side by side; -v logs each pair
+                                and, every 30s, progress with an estimated end
   gc [-prune-recipes] [-dry-run] [-v]
                                 remove objects no ref reaches; -prune-recipes
                                 first drops recipes a cheaper one makes redundant
@@ -601,7 +602,10 @@ func (c *command) pack(args []string) error {
 		opts = append(opts, reassemble.WithDeltaMemory(n))
 	}
 	if *verbose {
-		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+		// Timed, so a long pack's log shows its pace.
+		opts = append(opts, reassemble.WithLog(func(format string, a ...any) {
+			fmt.Fprintf(c.stderr, "%s "+format+"\n", append([]any{time.Now().Format(time.TimeOnly)}, a...)...)
+		}))
 	}
 	// Pack's heap is mostly large buffers without pointers, cheap to collect often: at the
 	// default GOGC it grew to twice the delta memory budget (7.5 GB against 4 GiB, live

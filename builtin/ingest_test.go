@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -91,6 +92,31 @@ func makeZip(files []file, method uint16) []byte {
 	return b.Bytes()
 }
 
+// dirOffset is where the central directory of b, which has no comment, starts.
+func dirOffset(b []byte) int {
+	return int(binary.LittleEndian.Uint32(b[len(b)-6:]))
+}
+
+// withComment gives b, which has no comment, the archive comment c.
+func withComment(b []byte, c string) []byte {
+	b = slices.Clone(b)
+	binary.LittleEndian.PutUint16(b[len(b)-2:], uint16(len(c)))
+	return append(b, c...)
+}
+
+// withSigningBlock puts a block between b's members and its central directory, where an APK
+// keeps its signatures.
+func withSigningBlock(b []byte) []byte {
+	block := binary.LittleEndian.AppendUint64(nil, 24+40)
+	block = append(append(block, bytes.Repeat([]byte{0x5a}, 40)...), 0, 0, 0, 0, 0, 0, 0, 0)
+	binary.LittleEndian.PutUint64(block[len(block)-8:], 24+40)
+	block = append(block, "APK Sig Block 42"...)
+	at := dirOffset(b)
+	out := append(append(slices.Clone(b[:at]), block...), b[at:]...)
+	binary.LittleEndian.PutUint32(out[len(out)-6:], uint32(at+len(block)))
+	return out
+}
+
 // makeCryptZip writes files encrypted with zip's traditional cipher under password.
 func makeCryptZip(files []file, password string, method uint16) []byte {
 	var b bytes.Buffer
@@ -119,7 +145,10 @@ func makeCryptZip(files []file, password string, method uint16) []byte {
 // data descriptors, and so the DOS time as the header's check byte.
 func infoZip(tb testing.TB, files []file, password string, stored, stream bool) []byte {
 	dir := tb.TempDir()
-	args := []string{"-q", "-P", password}
+	args := []string{"-q"}
+	if password != "" {
+		args = append(args, "-P", password)
+	}
 	if stored {
 		args = append(args, "-0")
 	}
@@ -147,6 +176,28 @@ func infoZip(tb testing.TB, files []file, password string, stored, stream bool) 
 	b, err := os.ReadFile(filepath.Join(dir, "out.zip"))
 	if err != nil {
 		tb.Fatal(err)
+	}
+	return b
+}
+
+// infoZipStdin is data zipped by Info-ZIP from stdin, which writes zip64 headers: to a pipe
+// when pipe, which writes zip64 data descriptors too.
+func infoZipStdin(tb testing.TB, data []byte, pipe bool) []byte {
+	dir := tb.TempDir()
+	out := filepath.Join(dir, "out.zip")
+	cmd := exec.Command("zip", "-q", out, "-")
+	if pipe {
+		cmd = exec.Command("zip", "-q", "-", "-")
+	}
+	cmd.Stdin = bytes.NewReader(data)
+	b, err := cmd.Output()
+	if err != nil {
+		tb.Fatalf("zip: %v", err)
+	}
+	if !pipe {
+		if b, err = os.ReadFile(out); err != nil {
+			tb.Fatal(err)
+		}
 	}
 	return b
 }
@@ -242,7 +293,8 @@ type ingestCase struct {
 	wantOp  string // the recipe ingest must find for the top-level object; "" for none
 	members int    // how many of files must be stored, decomposed out of it
 	// streamed: data is read once, start to end, but for reread bytes of members whose head
-	// and size were stored but whose bodies were not.
+	// and size were stored but whose bodies were not. Otherwise it is read more than once: not
+	// streamed, or its stream failed and it was analyzed in place.
 	streamed   bool
 	reread     int
 	scratch    int  // with before: bytes written to scratch space ingesting data
@@ -264,6 +316,9 @@ func TestIngestRebuild(t *testing.T) {
 		return file{path, b}
 	}
 	tool, lib := files[1], files[3]
+	renamedLocal := makeZip(files, zip.Store)
+	renamedLocal[30] = 'E' // the first local header's name
+	omitted := makeZip(files[1:2], zip.Store)
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true},
@@ -280,20 +335,27 @@ func TestIngestRebuild(t *testing.T) {
 		// Analyzed from its copy in scratch space.
 		{name: "tar.gz in tar", data: makeTar([]file{{"payload.tar.gz", makeGzip(makeTar(files))}, {"readme", []byte("hello")}}), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "tar, stream fails", data: makeTar(files), wantOp: "splice@1", members: 3, failStream: true},
-		{name: "zip stored", data: makeZip(files, zip.Store), wantOp: "splice@1", members: 3},
+		{name: "zip stored", data: makeZip(files, zip.Store), wantOp: "splice@1", members: 3, streamed: true},
 		// Deflated members decompose through preflate, except streams too small to be worth it.
-		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 2},
+		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 2, streamed: true},
 		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
 		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3},
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
 		{name: "large tar.gz by gzip -9", data: sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), wantOp: "splice@1", members: 3},
-		{name: "tar in zip", data: nested, wantOp: "splice@1", members: 3},
+		{name: "tar in zip", data: nested, wantOp: "splice@1", members: 3, streamed: true},
+		{name: "zip with a directory and a comment", data: withComment(makeZip(append([]file{{"etc/", nil}}, files...), zip.Store), "built by hand"),
+			wantOp: "splice@1", members: 3, streamed: true},
+		{name: "zip with a signing block before its directory", data: withSigningBlock(makeZip(files, zip.Store)), wantOp: "splice@1", members: 3, streamed: true},
+		// Analyze reads names from the central directory: a stream that disagrees falls back.
+		{name: "zip with a local name not its directory's", data: renamedLocal, wantOp: "splice@1", members: 3},
+		// A member left behind its directory, as by an in-place delete, is the residue's.
+		{name: "zip with a member its directory omits", data: append(slices.Clone(omitted[:dirOffset(omitted)]), nested...), wantOp: "splice@1", members: 3},
 		// a vendor's package: locked.zip's one member locked with the build date.
 		{name: "zip encrypted with the date", data: makeZip([]file{
 			{"UpdateFiles/fwinfo.ini", []byte("CPU.timestamp = 202601071722\n")},
 			{"UpdateFiles/locked.zip", makeCryptZip([]file{{"inner.zip", makeZip(files, zip.Store)}}, "260107", zip.Deflate)},
-		}, zip.Store), wantOp: "splice@1", members: 3},
-		{name: "zip encrypted with no known password", data: makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), wantOp: "splice@1"},
+		}, zip.Store), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "zip encrypted with no known password", data: makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), wantOp: "splice@1", streamed: true},
 		{name: "not an archive", data: []byte("just some bytes")},
 		{name: "empty"},
 		// Its stream fails as Analyze does.
@@ -301,8 +363,11 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	if _, err := exec.LookPath("zip"); err == nil {
 		tests = append(tests,
-			ingestCase{name: "zip encrypted, stored, by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), wantOp: "splice@1", members: 3},
-			ingestCase{name: "zip encrypted, streamed by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), wantOp: "splice@1", members: 3},
+			ingestCase{name: "zip encrypted, stored, by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), wantOp: "splice@1", members: 3, streamed: true},
+			ingestCase{name: "zip encrypted, streamed by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), wantOp: "splice@1", members: 3, streamed: true},
+			ingestCase{name: "zip by Info-ZIP", data: infoZip(t, files, "", false, false), wantOp: "splice@1", members: 2, streamed: true},
+			ingestCase{name: "zip64 by Info-ZIP", data: infoZipStdin(t, makeTar(files), false), wantOp: "splice@1", members: 3, streamed: true},
+			ingestCase{name: "zip64 piped by Info-ZIP", data: infoZipStdin(t, makeTar(files), true), wantOp: "splice@1", members: 3, streamed: true},
 		)
 	} else {
 		t.Log("no zip: Info-ZIP rows skipped")
@@ -363,6 +428,8 @@ func TestIngestRebuild(t *testing.T) {
 				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(t.Logf))
 				if want := int64(len(tt.data) + tt.reread); tt.streamed && read != want {
 					t.Errorf("read %d bytes of the original, want %d", read, want)
+				} else if !tt.streamed && len(tt.data) > 0 && read <= want {
+					t.Errorf("read %d bytes of the original, want more than once", read)
 				}
 				if tt.before != nil && scratch != int64(tt.scratch) {
 					t.Errorf("wrote %d bytes to scratch space, want %d", scratch, tt.scratch)

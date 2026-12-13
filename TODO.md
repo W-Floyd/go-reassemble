@@ -13,8 +13,11 @@
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.
-- Streaming ingest covers tar and cpio at depth 0. Zip needs a way to amend entries after
-  its spans: a member's mode and the entry list are in the central directory, at the end.
+- A streamed zip member with a data descriptor is read ahead until its descriptor, and falls
+  back to random access past 64 MiB (`maxDescribed`, and the pass's `maxPending`), or if the
+  descriptor has no signature. Go's `zip.Writer` describes every member it compresses itself:
+  large members of such zips are read three times. Inflating a deflated member as it passes
+  would find its end without holding it; stored ones still need the descriptor.
 - Streaming ingest's overflow paths are untested: past 1,024 held scratch copies, members are
   re-read after the pass, and the 64 MiB limit on bytes pending a head decision.
 - Children not readable at offsets are still spooled before hashing, stored or not: ext4's

@@ -87,23 +87,10 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	type member struct {
-		f        *zip.File
-		off, len int64
+	ms, err := members(z, obj.Size())
+	if err != nil {
+		return nil, err
 	}
-	var ms []member
-	for _, f := range z.File {
-		off, err := f.DataOffset()
-		if err != nil {
-			return nil, err
-		}
-		n := int64(f.CompressedSize64)
-		if n <= 0 || n > obj.Size()-off {
-			continue
-		}
-		ms = append(ms, member{f, off, n})
-	}
-	slices.SortFunc(ms, func(a, b member) int { return cmp.Compare(a.off, b.off) })
 
 	var b splice.Builder
 	var done int64
@@ -116,28 +103,55 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		done = end
 		return nil
 	}
-	members := 0
 	for _, m := range ms {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if m.off < done { // overlapping members: leave the overlap to the residue
-			continue
-		}
 		if err := literal(m.off); err != nil {
 			return nil, err
 		}
-		hint := reassemble.Hint{Path: m.f.Name, Kind: Kind(m.f)}
-		in := emit.ChildAsync(io.NewSectionReader(obj, m.off, m.len), hint)
-		b.Entry(b.Pending(in, m.len), reassemble.Entry{Path: hint.Path, Kind: hint.Kind, Mode: strconv.FormatUint(uint64(m.f.Mode()), 8)})
+		in := emit.ChildAsync(io.NewSectionReader(obj, m.off, m.len), reassemble.Hint{Path: m.entry.Path, Kind: m.entry.Kind})
+		b.Entry(b.Pending(in, m.len), m.entry)
 		done = m.off + m.len
-		members++
-	}
-	if members == 0 {
-		return nil, errors.New("no members with data")
 	}
 	if err := literal(obj.Size()); err != nil {
 		return nil, err
 	}
 	return b.Finish(emit)
+}
+
+type member struct {
+	f        *zip.File
+	off, len int64
+	entry    reassemble.Entry
+}
+
+// members lists the members with data that the central directory places in the archive, in
+// order. Of overlapping members the first is kept; the overlap is left to the residue.
+func members(z *zip.Reader, size int64) ([]member, error) {
+	var ms []member
+	for _, f := range z.File {
+		off, err := f.DataOffset()
+		if err != nil {
+			return nil, err
+		}
+		n := int64(f.CompressedSize64)
+		if n <= 0 || n > size-off {
+			continue
+		}
+		ms = append(ms, member{f, off, n, reassemble.Entry{Path: f.Name, Kind: Kind(f), Mode: strconv.FormatUint(uint64(f.Mode()), 8)}})
+	}
+	slices.SortFunc(ms, func(a, b member) int { return cmp.Compare(a.off, b.off) })
+	kept := ms[:0]
+	var done int64
+	for _, m := range ms {
+		if m.off >= done {
+			kept = append(kept, m)
+			done = m.off + m.len
+		}
+	}
+	if ms = kept; len(ms) == 0 {
+		return nil, errors.New("no members with data")
+	}
+	return ms, nil
 }

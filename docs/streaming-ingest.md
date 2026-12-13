@@ -1,8 +1,9 @@
 # Single-pass ingest of stream containers
 
-Status: built (59439ac's design, with prediction by head hash, section 3): at depth 0, for tar
-and cpio. Not yet zip: an entry's mode, and the entry list itself, are in the central
-directory, after the members, so a zip streamer needs a way to amend entries after its spans.
+Status: built (59439ac's design, with prediction by head hash, section 3): at depth 0, for tar,
+cpio and zip. A zip's entries (name, mode, kind) are in the central directory, after the
+members: its streamer fills in the entries it reported once it has read the directory, which
+ingest reads when Stream returns.
 Measured with `scratch/readamp`: a new tar, the same tar again, and a tar with one member
 changed are each read once; a change past a member's first 64 KiB costs one re-read of it.
 
@@ -80,8 +81,13 @@ checks.
   members stay container bytes, as now.
 - **cpio:** newc/odc headers inline.
 - **zip:** local headers inline. A member whose sizes are only in a data descriptor
-  (flag bit 3) cannot be delimited while streaming without inflating, so the streamer fails
-  and ingest falls back.
+  (flag bit 3) ends where a descriptor with its signature and that length begins: the
+  streamer reads ahead to find it, up to 64 MiB, and fails past that. Everything after the
+  last local header is container bytes, read whole; archive/zip then reads the central
+  directory from the bytes kept (headers, descriptors, that tail, and the last 65 KiB, where
+  it looks for the directory's end), as Analyze does, failing where it would read member
+  data. Its members must be exactly those streamed, names, sizes and CRCs agreeing with the
+  local headers, or the streamer fails.
 
 ### 3. Members: copy or not
 

@@ -173,7 +173,7 @@ type run struct {
 
 type passMember struct {
 	off, len int64
-	entry    Entry
+	entry    *Entry // the streamer's, which it may fill in until Stream returns
 	h        Hash
 	d        Digests // every digest, if taken as it was copied
 	head     Hash
@@ -203,10 +203,6 @@ func (p *pass) Read(b []byte) (int, error) {
 func (p *pass) span(s Span) error {
 	if s.Off != p.end || s.Len <= 0 || s.Len > p.size-s.Off {
 		return fmt.Errorf("reassemble: span [%d, +%d) does not follow %d in %d bytes", s.Off, s.Len, p.end, p.size)
-	}
-	if s.Member != nil {
-		e := *s.Member
-		s.Member = &e
 	}
 	p.end += s.Len
 	p.queue = append(p.queue, s)
@@ -266,7 +262,7 @@ func (p *pass) deliver(s Span, b []byte) error {
 		return nil
 	}
 	if p.cur == nil {
-		p.cur = &passMember{off: s.Off, len: s.Len, entry: *s.Member, headBuf: make([]byte, 0, min(s.Len, headSize))}
+		p.cur = &passMember{off: s.Off, len: s.Len, entry: s.Member, headBuf: make([]byte, 0, min(s.Len, headSize))}
 		p.mh.Reset()
 	}
 	m := p.cur
@@ -415,7 +411,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 			cancel()
 		}
 		m := p.members[i]
-		ins[i] = spanInput{m.off, m.len, in, m.entry}
+		ins[i] = spanInput{m.off, m.len, in, *m.entry}
 	}
 	if err != nil {
 		return nil, err

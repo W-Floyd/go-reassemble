@@ -115,9 +115,11 @@ type Analyzer interface {
 // At depth 0, when the analyzer ingest would try first is a Streamer, ingest reads the
 // object once through Stream and assembles a splice@1 of the spans itself: members become
 // inputs, the rest residue. The member spans must be what Analyze would emit, in order and
-// with the same entries, so that the recipe is the same either way. A member's span must be
-// reported before its bytes are read from r; the container's own bytes may be read before
-// theirs. Stream may leave the end of r unread once its spans reach size. If it fails,
+// with the same entries, so that the recipe is the same either way. Ingest reads a member's
+// entry when Stream returns: until then the streamer may fill it in, as zip does from the
+// central directory at the end. A member's span should be reported before its bytes are read
+// from r; bytes read before their span, a member's or the container's own, are held, up to
+// 64 MiB. Stream may leave the end of r unread once its spans reach size. If it fails,
 // ingest analyzes the object with Analyze instead.
 type Streamer interface {
 	Stream(ctx context.Context, r io.Reader, size int64, span func(Span) error) error

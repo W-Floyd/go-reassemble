@@ -717,8 +717,8 @@ func TestRescan(t *testing.T) {
 	}
 }
 
-// TestDeltas ingests two releases whose bin/tool differs, and checks when the second is
-// stored as a delta of the first.
+// TestDeltas ingests two releases whose bin/tool differs, and checks when one is stored as
+// a delta of the other: at ingest, by pack, or (by default) not at all.
 func TestDeltas(t *testing.T) {
 	small := corpus(1)[1].data // 70 KB of random bytes: compression alone saves nothing
 	edited := slices.Concat(small[:30_000], []byte("a small edit"), small[30_100:])
@@ -736,35 +736,72 @@ func TestDeltas(t *testing.T) {
 	for i := 0; i < len(largeScattered); i += 6 << 10 {
 		largeScattered[i] ^= 0xff
 	}
-	release := func(version string, tool []byte) []byte {
-		return makeTar([]file{{"app/" + version + "/bin/tool", tool}, {"app/" + version + "/README", []byte("hello")}})
-	}
 	tests := []struct {
 		name     string
 		v1, v2   []byte
-		atIngest bool // deltas at ingest (the new release becomes a delta), or by Pack (the old)
-		delta    int  // which release's tool must end up a delta, without a blob: 1, 2, or 0
-		together bool // both releases in one ingest, whose objects are not bases for each other
+		how      string // "ingest": deltas at ingest (the new release becomes a delta); "pack": by Pack (the old); "": neither
+		delta    int    // which release's tools must end up deltas, without blobs: 1, 2, or 0
+		together bool   // both releases in one ingest, whose objects are not bases for each other
+		paths    int    // tools at this many paths a release, each its own bytes (default 1)
+		same     bool   // the same bytes at every path
+		jobs     int    // concurrency (default 1)
+		onDisk   bool   // fsstore, whose batches are SQLite transactions
 	}{
-		{"edited, at ingest", small, edited, true, 2, false},
-		{"edited, by pack", small, edited, false, 1, false},
-		{"unrelated", small, unrelated, true, 0, false},
-		{"edited, in the same ingest", small, edited, true, 0, true},
-		{"large, edited", large, largeEdited, true, 2, false},
-		{"large, edited, by pack", large, largeEdited, false, 1, false},
-		{"large, a third shared", large, largeHalf, true, 0, false},
-		{"large, scattered edits", large, largeScattered, true, 2, false},
-		{"large, unrelated", large, largeOther, true, 0, false},
+		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
+		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1},
+		{name: "edited, by default none", v1: small, v2: edited},
+		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
+		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack"},
+		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
+		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
+		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1},
+		{name: "large, a third shared", v1: large, v2: largeHalf, how: "ingest"},
+		{name: "large, scattered edits", v1: large, v2: largeScattered, how: "ingest", delta: 2},
+		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest"},
+		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true},
+		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true},
+		// Every group holds the same two objects: packed once, whichever group is first.
+		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true},
+		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st := memstore.New()
-			a := reassemble.New(st, Registry(), reassemble.WithDeltas(tt.atIngest), reassemble.WithLog(t.Logf))
+			var st reassemble.Store = memstore.New()
+			if tt.onDisk {
+				fst, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer fst.Close()
+				st = fst
+			}
+			opts := []reassemble.Option{reassemble.WithLog(t.Logf), reassemble.WithConcurrency(max(tt.jobs, 1))}
+			if tt.how == "ingest" {
+				opts = append(opts, reassemble.WithDeltas(true))
+			}
+			a := reassemble.New(st, Registry(), opts...)
 			ctx := context.Background()
+			// tools[v][i] is release v+1's tool at path i.
+			var tools [2][][]byte
+			for i := range max(tt.paths, 1) {
+				for v, tool := range [][]byte{tt.v1, tt.v2} {
+					if !tt.same && i > 0 {
+						tool = slices.Concat([]byte(fmt.Sprintf("path %d\n", i)), tool)
+					}
+					tools[v] = append(tools[v], tool)
+				}
+			}
+			release := func(v int, version string) []file {
+				fs := []file{{"app/" + version + "/README", []byte("hello")}}
+				for i, tool := range tools[v] {
+					fs = append(fs, file{fmt.Sprintf("app/%s/bin/%c/tool", version, 'a'+i), tool})
+				}
+				return fs
+			}
 			var refs []reassemble.Digests
-			ingests := [][]byte{release("1.0", tt.v1), release("1.1", tt.v2)}
+			ingests := [][]byte{makeTar(release(0, "1.0")), makeTar(release(1, "1.1"))}
 			if tt.together {
-				ingests = [][]byte{makeTar([]file{{"app/1.0/bin/tool", tt.v1}, {"app/1.1/bin/tool", tt.v2}})}
+				ingests = [][]byte{makeTar(slices.Concat(release(0, "1.0"), release(1, "1.1")))}
 			}
 			for i, r := range ingests {
 				d, err := a.Ingest(ctx, bytes.NewReader(r), reassemble.Hint{Path: fmt.Sprintf("r%d.tar", i)})
@@ -773,23 +810,40 @@ func TestDeltas(t *testing.T) {
 				}
 				refs = append(refs, d)
 			}
-			if !tt.atIngest {
+			if tt.how == "pack" {
 				rep, err := a.Pack(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				t.Logf("pack: %+v", rep)
+				deltas := 0
+				if tt.delta != 0 {
+					deltas = len(tools[0])
+					if tt.same {
+						deltas = 1
+					}
+				}
+				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Freed) {
+					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
+				}
+				// Nothing new: what was searched in vain is not searched again.
+				again, err := a.Pack(ctx)
+				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Skipped != rep.Tried-rep.Deltas {
+					t.Errorf("pack again: %+v, %v; want nothing tried, %d skipped", again, err, rep.Tried-rep.Deltas)
+				}
 			}
-			for i, tool := range [][]byte{tt.v1, tt.v2} {
-				h := ref(tool).Ref.SHA256
-				rs, _ := st.Recipes(h)
-				_, blobErr := st.BlobSize(h)
-				want := tt.delta == i+1
-				switch {
-				case want && (len(rs) != 1 || rs[0].Op != "zstd-patch@1" || blobErr == nil):
-					t.Errorf("release %d's tool: want one delta recipe and no blob, got %d recipes, blob %v", i+1, len(rs), blobErr == nil)
-				case !want && (len(rs) != 0 || blobErr != nil):
-					t.Errorf("release %d's tool: want a blob and no recipe, got %d recipes, blob %v", i+1, len(rs), blobErr == nil)
+			for v := range tools {
+				for i, tool := range tools[v] {
+					h := ref(tool).Ref.SHA256
+					rs, _ := st.Recipes(h)
+					_, blobErr := st.BlobSize(h)
+					want := tt.delta == v+1
+					switch {
+					case want && (len(rs) != 1 || rs[0].Op != "zstd-patch@1" || blobErr == nil):
+						t.Errorf("release %d's tool %d: want one delta recipe and no blob, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)
+					case !want && (len(rs) != 0 || blobErr != nil):
+						t.Errorf("release %d's tool %d: want a blob and no recipe, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)
+					}
 				}
 			}
 			checkHeads(t, a, st)

@@ -27,7 +27,7 @@ The changed tar, which is what every new release of a package is:
 | 1.00x | naming the tar (all three digests: depth 0) |
 | 1.00x | naming each member in place (SHA-256) |
 | 1.00x | verifying the tar's splice by rebuilding it: stored members are held in place, so the rebuild reads the source |
-| 0.77x + 0.77x | the changed member: delta search, then its other digests |
+| 0.77x + 0.77x | the changed member: delta search, then its other digests (deltas at ingest are opt-in now; `pack` makes them) |
 
 On the trial server the source is a full spinning-disk pool that streams about 280 MB/s, and
 the page cache does not keep repeats of multi-GB files. Ingest of the 2022 releases ran

@@ -56,6 +56,10 @@ type db struct {
 	*sql.DB
 	batchMu sync.Mutex
 	tx      atomic.Pointer[sql.Tx]
+	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
+	// statement from another goroutine runs wholly inside a batch or wholly outside it,
+	// never on a transaction ended under it (database/sql cancels such a statement's rows).
+	stmtMu sync.RWMutex
 
 	// Large blobs' bytes are files, outside the transaction; their rows are in it. A batch
 	// syncs the files it wrote before committing, so no row (nor recipe) outlives its file
@@ -67,22 +71,24 @@ type db struct {
 	toRemove  map[reassemble.Hash]bool
 }
 
+// deferSync and deferRemove check for a batch under pendingMu, which the batch's end holds
+// as it ends: what they add is either in its lists or done at once.
 func (d *db) deferSync(p string) bool {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
 	if d.tx.Load() == nil {
 		return false
 	}
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
 	d.toSync = append(d.toSync, p)
 	return true
 }
 
 func (d *db) deferRemove(h reassemble.Hash) bool {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
 	if d.tx.Load() == nil {
 		return false
 	}
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
 	if d.toRemove == nil {
 		d.toRemove = map[reassemble.Hash]bool{}
 	}
@@ -96,9 +102,11 @@ func (d *db) cancelRemove(h reassemble.Hash) {
 	delete(d.toRemove, h)
 }
 
-func (d *db) takePending() ([]string, map[reassemble.Hash]bool) {
+// endBatch ends the open batch for statements, and takes what it deferred.
+func (d *db) endBatch() ([]string, map[reassemble.Hash]bool) {
 	d.pendingMu.Lock()
 	defer d.pendingMu.Unlock()
+	d.tx.Store(nil)
 	sync, remove := d.toSync, d.toRemove
 	d.toSync, d.toRemove = nil, nil
 	return sync, remove
@@ -139,7 +147,8 @@ func (d *db) init(create bool) error {
 	return nil
 }
 
-// q is the open batch, if any, so writes inside it are visible to reads inside it.
+// q is the open batch, if any, so writes inside it are visible to reads inside it. Callers
+// hold stmtMu shared.
 func (d *db) q() querier {
 	if tx := d.tx.Load(); tx != nil {
 		return tx
@@ -147,28 +156,67 @@ func (d *db) q() querier {
 	return d.DB
 }
 
+func (d *db) exec(q string, args ...any) error {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	_, err := d.q().ExecContext(ctx, q, args...)
+	return err
+}
+
+// row scans the one row q selects into dest.
+func (d *db) row(q string, args []any, dest ...any) error {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	return d.q().QueryRowContext(ctx, q, args...).Scan(dest...)
+}
+
+// rows calls fn with each row q selects, to scan.
+func (d *db) rows(q string, args []any, fn func(*sql.Rows) error) error {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	rows, err := d.q().QueryContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := fn(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // Batch commits fn's writes together, or none if it fails. Writes from other goroutines
-// while it runs join it.
+// while it runs join it; their reads see its writes.
 func (s *Store) Batch(fn func() error) error {
 	d := s.db
 	d.batchMu.Lock()
 	defer d.batchMu.Unlock()
+	d.stmtMu.Lock()
 	tx, err := d.Begin()
+	if err == nil {
+		d.tx.Store(tx)
+	}
+	d.stmtMu.Unlock()
 	if err != nil {
 		return err
 	}
-	d.tx.Store(tx)
 	err = fn()
-	d.tx.Store(nil)
-	toSync, toRemove := d.takePending()
+	// Held through the commit: a statement outside the batch would wait for the one
+	// connection, which the commit would wait for.
+	d.stmtMu.Lock()
+	toSync, toRemove := d.endBatch()
 	if err == nil {
 		err = syncPaths(toSync)
 	}
 	if err != nil {
 		tx.Rollback()
-		return err
+	} else {
+		err = tx.Commit()
 	}
-	if err := tx.Commit(); err != nil {
+	d.stmtMu.Unlock()
+	if err != nil {
 		return err
 	}
 	return s.removeDurable(toRemove)
@@ -183,7 +231,7 @@ func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 	// yet durable. One another process's reader holds back is not complete, and the files
 	// stay, rowless: they only waste space.
 	var busy, logged, done int
-	if err := s.db.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logged, &done); err != nil {
+	if err := s.db.row(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done); err != nil {
 		return err
 	}
 	if busy != 0 || done < logged {
@@ -197,30 +245,20 @@ func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 	return nil
 }
 
-func (s *Store) exec(q string, args ...any) error {
-	_, err := s.db.q().ExecContext(ctx, q, args...)
-	return err
-}
+func (s *Store) exec(q string, args ...any) error { return s.db.exec(q, args...) }
 
 func (s *Store) hashes(q string, args ...any) ([]reassemble.Hash, error) {
-	rows, err := s.db.q().QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []reassemble.Hash
-	for rows.Next() {
+	err := s.db.rows(q, args, func(rows *sql.Rows) error {
 		var b []byte
 		if err := rows.Scan(&b); err != nil {
-			return nil, err
+			return err
 		}
 		h, err := hashOf(b)
-		if err != nil {
-			return nil, err
-		}
 		out = append(out, h)
-	}
-	return out, rows.Err()
+		return err
+	})
+	return out, err
 }
 
 func hashOf(b []byte) (reassemble.Hash, error) {
@@ -251,22 +289,16 @@ func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
 // PathGroups reads every group first: with one connection, fn could not write while the
 // rows were open.
 func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
-	rows, err := s.db.q().QueryContext(ctx, `SELECT key, sha256 FROM paths ORDER BY key, seq`)
-	if err != nil {
-		return err
-	}
 	var groups [][]reassemble.Hash
 	last := ""
-	for rows.Next() {
+	err := s.db.rows(`SELECT key, sha256 FROM paths ORDER BY key, seq`, nil, func(rows *sql.Rows) error {
 		var key string
 		var b []byte
 		if err := rows.Scan(&key, &b); err != nil {
-			rows.Close()
 			return err
 		}
 		h, err := hashOf(b)
 		if err != nil {
-			rows.Close()
 			return err
 		}
 		if len(groups) == 0 || key != last {
@@ -274,9 +306,9 @@ func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
 			last = key
 		}
 		groups[len(groups)-1] = append(groups[len(groups)-1], h)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	for _, g := range groups {
@@ -298,7 +330,7 @@ func (s *Store) Heads(head reassemble.Hash, size int64) ([]reassemble.Hash, erro
 // tried is a newline-separated, sorted set: one row per opaque object, not per analyzer.
 func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {
 	var tried string
-	err := s.db.q().QueryRowContext(ctx, `SELECT tried FROM analyzed WHERE sha256 = ? AND kind = ?`, h[:], kind).Scan(&tried)
+	err := s.db.row(`SELECT tried FROM analyzed WHERE sha256 = ? AND kind = ?`, []any{h[:], kind}, &tried)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -320,20 +352,14 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 }
 
 func (s *Store) Note(ns string) ([]string, error) {
-	rows, err := s.db.q().QueryContext(ctx, `SELECT val FROM notes WHERE ns = ?`, ns)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []string
-	for rows.Next() {
+	err := s.db.rows(`SELECT val FROM notes WHERE ns = ?`, []any{ns}, func(rows *sql.Rows) error {
 		var v string
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
-		}
+		err := rows.Scan(&v)
 		out = append(out, v)
-	}
-	return out, rows.Err()
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) AddNote(ns string, values []string) error {

@@ -25,7 +25,7 @@ putting the container back together lets that content be shared. The design is i
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | other block-aligned filesystem images | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
-| deltas between similar files | `zstd-patch@1`, against the same path in other releases | working; content-similarity search planned |
+| deltas between similar files | `zstd-patch@1`, against the same path in other releases, made by `pack` | working; content-similarity search planned |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `-secrets` directory | working (CBC, ECB, IV in front) |
 | zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `-secrets` password list, a vendor's date scheme, or an opt-in `-search` | working (stored, deflated); WinZip AES not yet |
 
@@ -72,6 +72,7 @@ reassemble -store DIR get md5:7e1a…          # any object, by SHA-256, SHA-1 o
 reassemble -store DIR verify -all
 reassemble -store DIR rescan                  # decompose what older versions stored whole
 reassemble -store DIR pack                    # delta blobs against other releases' files
+                                              # (ingest makes none, unless -deltas)
 reassemble -store DIR gc -dry-run             # what no ref reaches, and would be removed
 reassemble -store DIR gc -prune-recipes       # remove it, after dropping redundant recipes
 reassemble -store DIR recipe releases/v1

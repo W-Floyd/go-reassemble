@@ -34,9 +34,23 @@ func TestShared(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := float64(Split(tt.target).Shared(base)) / float64(max(len(tt.target), 1))
+			tc := Split(tt.target)
+			shared := tc.Shared(base)
+			got := float64(shared) / float64(max(len(tt.target), 1))
 			if got < tt.min || got > tt.max {
 				t.Errorf("shared %.3f, want %.2f to %.2f", got, tt.min, tt.max)
+			}
+			// A base written in pieces of any size is cut as it is whole.
+			for _, piece := range []int{1, 1000, 32 << 10, 100 << 10, 3 << 20} {
+				s := NewSet()
+				for b := base; len(b) > 0; {
+					n := min(piece, len(b))
+					s.Write(b[:n])
+					b = b[n:]
+				}
+				if got := tc.In(s); got != shared {
+					t.Errorf("written %d bytes at a time: %d shared, want %d", piece, got, shared)
+				}
 			}
 		})
 	}

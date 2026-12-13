@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -53,14 +54,16 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
 (4). Off by default; a deflated member is held to a short length and 1 MiB.
 
   init                          create a store
-  ingest (-ref NAME | -no-ref) [-keep-blobs] [-no-deltas] [-v] FILE...
-                                store and decompose files; prints each one's SHA-256
+  ingest (-ref NAME | -no-ref) [-keep-blobs] [-deltas] [-v] FILE...
+                                store and decompose files; prints each one's SHA-256;
+                                -deltas: also make deltas, which pack makes otherwise
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
   verify [-all] [-aliases] [OBJECT...]
                                 rebuild and check SHA-256 and size; -aliases: SHA-1 and MD5
                                 too; -all: every ref
   rescan [-v]                   decompose stored blobs with the current analyzers
-  pack [-v]                     store blobs as deltas of other releases' files
+  pack [-v]                     store blobs as deltas of other releases' files, -j at
+                                once; a blob is searched again only once its bases change
   gc [-prune-recipes] [-dry-run] [-v]
                                 remove objects no ref reaches; -prune-recipes
                                 first drops recipes a cheaper one makes redundant
@@ -275,7 +278,7 @@ func (c *command) ingest(args []string) error {
 	ref := fs.String("ref", "", "")
 	noRef := fs.Bool("no-ref", false, "")
 	keep := fs.Bool("keep-blobs", false, "")
-	noDeltas := fs.Bool("no-deltas", false, "")
+	deltas := fs.Bool("deltas", false, "")
 	verbose := fs.Bool("v", false, "")
 	if err := c.parse(fs, args); err != nil {
 		return err
@@ -287,7 +290,7 @@ func (c *command) ingest(args []string) error {
 	if (*ref != "") == *noRef {
 		return usageError{"ingest needs -ref NAME, or -no-ref to store it unreferenced"}
 	}
-	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(!*noDeltas)}
+	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(*deltas)}
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
@@ -444,14 +447,19 @@ func (c *command) pack(args []string) error {
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
+	// Pack's heap is mostly large buffers without pointers, cheap to collect often: at the
+	// default GOGC it grew to twice the delta memory budget (7.5 GB against 4 GiB, live
+	// under 4), at 10 to as much as the budget, in the same time.
+	if os.Getenv("GOGC") == "" {
+		defer debug.SetGCPercent(debug.SetGCPercent(10))
+	}
 	_, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
-	start := time.Now()
 	rep, err := a.Pack(c.ctx)
-	fmt.Fprintf(c.stdout, "%d blobs tried, %d stored as deltas, %d bytes freed, %s\n",
-		rep.Tried, rep.Deltas, rep.Freed, time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d stored as deltas, %d bytes freed for %d bytes of deltas, %s\n",
+		rep.Tried, rep.Skipped, rep.Deltas, rep.Freed, rep.Added, rep.Elapsed.Round(time.Millisecond))
 	return err
 }
 

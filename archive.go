@@ -22,7 +22,7 @@ type Archive struct {
 	reg        *Registry
 	maxDepth   int
 	keepBlobs  bool
-	noDeltas   bool
+	deltas     bool
 	rebuildAll bool
 	tool       string
 	now        func() time.Time

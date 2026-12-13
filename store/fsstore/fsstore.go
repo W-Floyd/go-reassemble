@@ -97,7 +97,7 @@ const minSaving = 0.05
 
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
 	var size int64
-	err := s.db.q().QueryRowContext(ctx, `SELECT size FROM blobs WHERE sha256 = ?`, h[:]).Scan(&size)
+	err := s.db.row(`SELECT size FROM blobs WHERE sha256 = ?`, []any{h[:]}, &size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
 	}
@@ -118,7 +118,7 @@ func (b blob) Size() int64 { return b.size }
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 	var data []byte
 	var z, file bool
-	err := s.db.q().QueryRowContext(ctx, `SELECT zstd, data IS NULL, data FROM blobs WHERE sha256 = ?`, h[:]).Scan(&z, &file, &data)
+	err := s.db.row(`SELECT zstd, data IS NULL, data FROM blobs WHERE sha256 = ?`, []any{h[:]}, &z, &file, &data)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
@@ -176,24 +176,17 @@ func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 		size int64
 	}
 	var all []blob // read first: fn may write
-	rows, err := s.db.q().QueryContext(ctx, `SELECT sha256, size FROM blobs`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
+	err := s.db.rows(`SELECT sha256, size FROM blobs`, nil, func(rows *sql.Rows) error {
 		var b []byte
 		var bl blob
-		if err = rows.Scan(&b, &bl.size); err == nil {
+		err := rows.Scan(&b, &bl.size)
+		if err == nil {
 			bl.h, err = hashOf(b)
 		}
-		if err != nil {
-			rows.Close()
-			return err
-		}
 		all = append(all, bl)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	for _, b := range all {
@@ -450,24 +443,17 @@ func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 }
 
 func (s *Store) recipes(q string, args ...any) ([]*reassemble.Recipe, error) {
-	rows, err := s.db.q().QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []*reassemble.Recipe
-	for rows.Next() {
+	err := s.db.rows(q, args, func(rows *sql.Rows) error {
 		var target, id, z []byte
 		if err := rows.Scan(&target, &id, &z); err != nil {
-			return nil, err
+			return err
 		}
 		r, err := decodeRecipe(target, id, z)
-		if err != nil {
-			return nil, err
-		}
 		out = append(out, r)
-	}
-	return out, rows.Err()
+		return err
+	})
+	return out, err
 }
 
 func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
@@ -566,7 +552,7 @@ func (s *Store) SetRef(name string, h reassemble.Hash) error {
 
 func (s *Store) Ref(name string) (reassemble.Hash, error) {
 	var b []byte
-	err := s.db.q().QueryRowContext(ctx, `SELECT sha256 FROM refs WHERE name = ?`, name).Scan(&b)
+	err := s.db.row(`SELECT sha256 FROM refs WHERE name = ?`, []any{name}, &b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return reassemble.Hash{}, fmt.Errorf("%w: ref %s", reassemble.ErrNotFound, name)
 	}
@@ -577,21 +563,15 @@ func (s *Store) Ref(name string) (reassemble.Hash, error) {
 }
 
 func (s *Store) Refs() (map[string]reassemble.Hash, error) {
-	rows, err := s.db.q().QueryContext(ctx, `SELECT name, sha256 FROM refs`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	out := map[string]reassemble.Hash{}
-	for rows.Next() {
+	err := s.db.rows(`SELECT name, sha256 FROM refs`, nil, func(rows *sql.Rows) error {
 		var name string
 		var b []byte
-		if err := rows.Scan(&name, &b); err != nil {
-			return nil, err
+		err := rows.Scan(&name, &b)
+		if err == nil {
+			out[name], err = hashOf(b)
 		}
-		if out[name], err = hashOf(b); err != nil {
-			return nil, err
-		}
-	}
-	return out, rows.Err()
+		return err
+	})
+	return out, err
 }

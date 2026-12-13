@@ -216,7 +216,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, full
 	if err != nil {
 		return Digests{}, nil, err
 	}
-	if !ok && !a.noDeltas && hint.Path != "" {
+	if !ok && a.deltas && hint.Path != "" {
 		cands, err := a.store.Paths(hintKey(hint))
 		if err != nil {
 			return Digests{}, nil, err

@@ -25,9 +25,16 @@
 - fsstore leaves a large blob's file behind when its adoption never commits, or a busy
   checkpoint defers removing a deleted one: rowless garbage until the same content returns.
   Sweep it, ruling out another process's uncommitted adoption first.
-- `Pack` plans each candidate base with a fresh planner to rule out cycles; slow on large
-  path groups. Memoize per blob.
-- Delta search builds each candidate base fully in memory (up to 256 MiB each); stream it.
+- Delta search holds the base it encodes against whole: klauspost takes a dictionary only
+  as bytes. Screening streams the rest.
+- klauspost's best level with a raw dictionary misses most matches in large pairs: a 128 MiB
+  text file with one edit made a 3.9 MB delta against its predecessor, `zstd -19 --long=28
+  --patch-from` 60 KB; a 128 MiB random file with one edit made none worth storing. Encode
+  large pairs with the zstd CLI (same frame format, zstd-patch@1 decodes it).
+- Delta memory counts only zstd-patch chains in building a base (`buildMemory`); a base
+  built through other ops is assumed to stream.
+- Pack records a blob searched in vain under a key of its bases, one more key each time they
+  change; nothing prunes the old keys short of gc forgetting the object.
 - Low priority, no ext2/3 archive seen yet: go-ext4 refuses images without extents (ext2/3) in `NewSuperblockWithReader`, though it
   can read block-mapped files. Relax that gate so `analyze/ext4` covers them; add rows to
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).

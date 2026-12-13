@@ -615,9 +615,13 @@ cache. Which way the chain runs is an open question below.
 decoder's output. The encoder that chose the delta can change freely, and so can the
 base-selection logic, since neither runs at build time.
 
-**When it runs.** On ingest, only the same-path search, since it is cheap. `reassemble
-pack` runs the full search over the store, like `git gc`, and can re-delta objects
-against newly ingested bases.
+**When it runs.** In `reassemble pack`, a pass of its own run whenever there is time, like
+`git gc`; ingest makes none unless asked (`ingest -deltas`). Same-path search was meant
+to be cheap enough for ingest, but on a 40-core server without SHA instructions it was
+most of a 4 GB archive tar's ingest (154 s, against ~25 s for the others), and peaked at
+7 GB of memory, to save 0.3 GB of a 40 GB store. `pack` searches path groups in parallel
+under the delta memory budget, and records each blob searched in vain with its bases, so
+a second pack with nothing new searches nothing.
 
 ### Executables: transform, then delta (from Courgette)
 
@@ -830,12 +834,12 @@ hold their own ops to the same rules.
    - Rescan targets blobs and, since, decomposed objects whose recipe came from an older
      version of an analyzer now registered newer: it builds the object from what it has and
      offers it to those newer versions.
-3. **Deltas** (same-path search built): same-path base search on ingest, sketches, `pack`.
+3. **Deltas** (same-path search built): same-path base search in `pack`, sketches.
    Content-agnostic, and it pays off on every leaf the later phases expose. Built: a path
    index (the `paths` table, keyed by `PathKey`, which turns any directory with a digit into
-   `#` and runs of digits in file names into `#`), deltas at ingest for files no analyzer
-   decomposes, and `pack` for blobs already stored, which goes oldest first so the newest
-   release stays whole. Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
+   `#` and runs of digits in file names into `#`), and `pack` for blobs stored whole, which
+   goes oldest first so the newest release stays whole (deltas at ingest, for files no
+   analyzer decomposes, are opt-in). Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
    stored to 14.8 MB; releases 2 and 3 add 1.2 MB and 0.7 MB. Not built yet: sketches,
    deltas of decomposed objects (whole uncompressed containers), and re-deltaing to better
    bases.
@@ -918,7 +922,7 @@ Its history shows what the analyzers here will hit:
 - **Delta direction.** Forward (each release a delta of the last) is simplest at ingest
   but makes the newest release the most expensive to build. Reverse (newest whole, older
   ones re-delta'd against it by `pack`) favours the usual read, at the cost of rewriting
-  recipes as releases arrive. Proposed: forward on ingest, reverse in `pack`.
+  recipes as releases arrive. Built: reverse, in `pack`; forward only with `ingest -deltas`.
 - **Anchor choice.** The greedy pass is a heuristic. Measure it against a few real
   release series before trusting it, and check whether `pack` re-anchoring churns as
   releases arrive.

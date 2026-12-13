@@ -122,7 +122,7 @@ func Encode(base, target []byte) ([]byte, Params, error) {
 		if err != nil {
 			return nil, Params{}, err
 		}
-		return e.EncodeAll(target, nil), Params{WindowLog: wl}, nil
+		return encodeAll(e, target), Params{WindowLog: wl}, nil
 	}
 	// A base is an encoder's dictionary, fixed when it is made: one encoder a delta.
 	opts := []zstd.EOption{zstd.WithEncoderLevel(levelFor(need)), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(1 << wl)}
@@ -134,7 +134,18 @@ func Encode(base, target []byte) ([]byte, Params, error) {
 		return nil, Params{}, err
 	}
 	defer e.Close()
-	return e.EncodeAll(target, nil), Params{WindowLog: wl}, nil
+	return encodeAll(e, target), Params{WindowLog: wl}, nil
+}
+
+// encodeAll encodes into room for target stored raw: appending a large output in steps
+// left a trail of copies, up to twice EncodeMemory's measure. One much smaller than its
+// room is copied out, so as not to hold it.
+func encodeAll(e *zstd.Encoder, target []byte) []byte {
+	out := e.EncodeAll(target, make([]byte, 0, len(target)+len(target)>>7+1<<10))
+	if len(out) < cap(out)/2 {
+		out = bytes.Clone(out)
+	}
+	return out
 }
 
 // smallInput is the size under which base and target are encoded a level down: the best
@@ -179,3 +190,20 @@ func (Differ) Diff(base, target []byte) ([]byte, any, error) {
 	delta, p, err := Encode(base, target)
 	return delta, p, err
 }
+
+// EncodeMemory is about what Diff holds beyond base and target, fitted to the peak live
+// heap of whole delta searches (0.25 to 256 MiB, text and random): a history of two windows
+// (one its own copy of the base), match tables, the output, and as much again in buffers
+// just freed and not yet swept.
+func (Differ) EncodeMemory(base, target int64) int64 {
+	need := max(base+target, zstd.MinWindowSize)
+	tables := int64(104 << 20)
+	if need < smallInput {
+		tables = 12 << 20
+	}
+	return 2<<bits.Len64(uint64(need-1)) + tables + 2*target
+}
+
+// DecodeMemory is about what Build holds: the base read whole, a history as long as the
+// output, and buffers.
+func (Differ) DecodeMemory(base, target int64) int64 { return base + target + 4<<20 }

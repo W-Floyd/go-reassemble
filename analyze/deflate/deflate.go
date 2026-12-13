@@ -13,7 +13,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 2}
+var ID = reassemble.OpID{Name: "deflate", Version: 3}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"

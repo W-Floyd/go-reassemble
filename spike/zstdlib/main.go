@@ -252,6 +252,8 @@ func main() {
 				}
 			}
 		}
+	case len(os.Args) == 4 && os.Args[1] == "levels":
+		err = levels(os.Args[2], os.Args[3])
 	case len(os.Args) == 2 && os.Args[1] == "synthetic":
 		fmt.Printf("%s/%s, %d CPUs, %s\n", runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version())
 		err = synthetic()
@@ -269,4 +271,33 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// levels sweeps libzstd's levels for one pair, in process, against klauspost's best.
+func levels(basePath, targetPath string) error {
+	base, err := os.ReadFile(basePath)
+	if err != nil {
+		return err
+	}
+	target, err := os.ReadFile(targetPath)
+	if err != nil {
+		return err
+	}
+	alone := len(mustEncodeAlone(target))
+	fmt.Printf("== %s: %d against %d, alone %d\n", filepath.Base(targetPath), len(target), len(base), alone)
+	row := func(name string, f func() ([]byte, error)) {
+		t0 := time.Now()
+		d, err := f()
+		el := time.Since(t0).Seconds()
+		if err != nil {
+			fmt.Printf("  %-22s %v\n", name, err)
+			return
+		}
+		fmt.Printf("  %-22s %10d bytes %6.2f%% of alone %6.2f s %7.1f MB/s\n", name, len(d), 100*float64(len(d))/float64(alone), el, float64(len(target))/el/1e6)
+	}
+	row("go (klauspost, best)", func() ([]byte, error) { d, _, err := zstdpatch.Encode(base, target); return d, err })
+	for _, l := range []int{1, 3, 5, 7, 9, 11, 13, 15, 16, 17, 18, 19} {
+		row(fmt.Sprintf("libzstd -%d, long", l), func() ([]byte, error) { d, _, err := libzstd.Delta(base, target, l, 0); return d, err })
+	}
+	return nil
 }

@@ -19,8 +19,8 @@
 // positions up ahead in batches, which TSuffixString::lower_bounds runs 32 at a time with
 // prefetches to overlap their misses, and from 64 MiB of old a 64 MiB table over 3 leading
 // bytes narrows each search before its first probe. A 2 GB target against a 940 MB base
-// searched in 44s instead of 83s on 8 threads. Go's build cache does not see edits to the
-// included sources: rebuild with -a.
+// searched in 44s instead of 83s on 8 threads. Go's build cache does not hash the included
+// sources: vendorsum.go does, and TestVendorSum fails until it is updated after an edit.
 //
 // zstd is internal/libzstd's (1.5.7), linked from there rather than vendored twice: Go
 // links externally once a package leaves C symbols for another to define.

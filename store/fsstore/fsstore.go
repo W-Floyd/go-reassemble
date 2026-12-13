@@ -507,7 +507,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
-	for _, t := range []string{"md5", "sha1", "paths", "heads", "analyzed"} {
+	for _, t := range []string{"md5", "sha1", "paths", "signatures", "bands", "heads", "analyzed"} {
 		if err := s.exec(`DELETE FROM ` + t + ` WHERE sha256 IN (SELECT sha256 FROM gone)`); err != nil {
 			return err
 		}

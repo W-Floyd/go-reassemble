@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS md5 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIM
 CREATE TABLE IF NOT EXISTS sha1 (digest BLOB NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (digest, sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, sha256 BLOB NOT NULL, UNIQUE (key, sha256));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
+CREATE TABLE IF NOT EXISTS signatures (sha256 BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bands (band INTEGER NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (band, sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, sha256 BLOB NOT NULL, PRIMARY KEY (head, size, sha256)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, sha256 BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS analyzed (sha256 BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (sha256, kind)) WITHOUT ROWID;
@@ -286,37 +288,67 @@ func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
 	return s.hashes(`SELECT sha256 FROM paths WHERE key = ? ORDER BY seq`, key)
 }
 
-// PathGroups reads every group first: with one connection, fn could not write while the
-// rows were open.
-func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
-	var groups [][]reassemble.Hash
-	last := ""
-	err := s.db.rows(`SELECT key, sha256 FROM paths ORDER BY key, seq`, nil, func(rows *sql.Rows) error {
-		var key string
+// PathRows reads every row first: with one connection, fn could not write while the rows
+// were open.
+func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
+	type row struct {
+		key string
+		h   reassemble.Hash
+	}
+	var all []row
+	err := s.db.rows(`SELECT key, sha256 FROM paths ORDER BY seq`, nil, func(rows *sql.Rows) error {
+		var r row
 		var b []byte
-		if err := rows.Scan(&key, &b); err != nil {
-			return err
+		err := rows.Scan(&r.key, &b)
+		if err == nil {
+			r.h, err = hashOf(b)
 		}
-		h, err := hashOf(b)
-		if err != nil {
-			return err
-		}
-		if len(groups) == 0 || key != last {
-			groups = append(groups, nil)
-			last = key
-		}
-		groups[len(groups)-1] = append(groups[len(groups)-1], h)
-		return nil
+		all = append(all, r)
+		return err
 	})
 	if err != nil {
 		return err
 	}
-	for _, g := range groups {
-		if err := fn(g); err != nil {
+	for _, r := range all {
+		if err := fn(r.key, r.h); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) error {
+	if err := s.exec(`INSERT INTO signatures VALUES (?, ?) ON CONFLICT DO NOTHING`, h[:], sig); err != nil {
+		return err
+	}
+	for _, b := range bands {
+		if err := s.exec(`INSERT INTO bands VALUES (?, ?) ON CONFLICT DO NOTHING`, int64(b), h[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
+	var sig []byte
+	err := s.db.row(`SELECT sig FROM signatures WHERE sha256 = ?`, []any{h[:]}, &sig)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return sig, err
+}
+
+func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
+	if len(bands) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(bands)+1)
+	for _, b := range bands {
+		args = append(args, int64(b))
+	}
+	args = append(args, limit)
+	return s.hashes(`SELECT sha256 FROM bands WHERE band IN (?`+strings.Repeat(`, ?`, len(bands)-1)+
+		`) GROUP BY sha256 ORDER BY COUNT(*) DESC, sha256 LIMIT ?`, args...)
 }
 
 func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {

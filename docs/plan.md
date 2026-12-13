@@ -600,11 +600,15 @@ come from two places, in order:
 1. Same path: an object whose `meta.entries` path matches, under an earlier ref of the same
    name family (`releases/v1.2.2` for `releases/v1.2.3`). Cheap, and right most of the
    time.
-2. Similar content: a sketch per blob (MinHash over its content-defined chunk hashes, a few
-   hundred bytes each) kept in `state/sketches.db`, queried for the nearest few.
+2. Similar content: a signature per object of 64 KiB or more (`internal/minhash`: 128
+   minima over sampled 64-byte windows, 1 KiB) in the store's `signatures` table, and its
+   64 band keys (bands of 2) in `bands`, an exact-match index: objects sharing a band key
+   are candidates, the 3 sharing most.
 
-Each candidate is tried; the smallest delta is kept if it saves more than a threshold
-(proposed: the delta is under half the blob's compressed size).
+Candidates are ranked by estimated similarity; a target of 64 KiB or more is encoded only
+against the most similar, and against none under 0.1 (a delta is worth storing from about
+0.28, half shared; spike/simhash). The delta is kept if it is under half the blob's
+compressed size.
 
 **Bounding rebuild cost.** A delta's base may itself be a delta. Chains are capped (proposed:
 depth 8, as git caps pack deltas), and the resolver's cost model already charges for every
@@ -839,8 +843,10 @@ hold their own ops to the same rules.
    index (the `paths` table, keyed by `PathKey`, which turns any directory with a digit into
    `#` and runs of digits in file names into `#`), and `pack` for blobs stored whole, which
    goes oldest first so the newest release stays whole (deltas at ingest, for files no
-   analyzer decomposes, are opt-in). Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
-   stored to 14.8 MB; releases 2 and 3 add 1.2 MB and 0.7 MB. Not built yet: sketches,
+   analyzer decomposes, are opt-in). Content sketches: pack signs each blob once, and finds
+   bases beyond the same path through a band index, so a renamed file finds its earlier
+   release. Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
+   stored to 14.8 MB; releases 2 and 3 add 1.2 MB and 0.7 MB. Not built yet:
    deltas of decomposed objects (whole uncompressed containers), and re-deltaing to better
    bases.
 4. **Filesystems and disk images** (ext4 built): ext4, read in process with

@@ -32,7 +32,7 @@ type Store interface {
 	// Lookup returns every object with digest d, stored as a blob or a recipe.
 	Lookup(d Digest) ([]Hash, error)
 	// Forget removes what the store records about objects beyond their bytes and recipes (the
-	// digest index, paths, analyses), once the caller has deleted those.
+	// digest index, paths, signatures, analyses), once the caller has deleted those.
 	Forget(hs []Hash) error
 
 	// AddPath records that h was found at a container path whose normalized form is key,
@@ -40,8 +40,18 @@ type Store interface {
 	AddPath(key string, h Hash) error
 	// Paths returns the objects recorded under key, oldest first.
 	Paths(key string) ([]Hash, error)
-	// PathGroups calls fn with each key's objects, oldest first.
-	PathGroups(fn func(hs []Hash) error) error
+	// PathRows calls fn with every pair AddPath recorded, oldest first.
+	PathRows(fn func(key string, h Hash) error) error
+
+	// AddSignature records h's content signature, opaque to the store, and the band keys an
+	// object with a similar one shares. A signature is a function of h's bytes: adding one
+	// again is harmless, and keeps the first.
+	AddSignature(h Hash, sig []byte, bands []uint64) error
+	// Signature returns what AddSignature recorded for h, nil if nothing.
+	Signature(h Hash) ([]byte, error)
+	// Similar returns up to limit objects recorded with any of bands, those with the most
+	// first, ties by hash.
+	Similar(bands []uint64, limit int) ([]Hash, error)
 
 	// AddHead records that h, of size bytes, begins with bytes whose SHA-256 is head: its
 	// first 64 KiB, or all of it if shorter. Adding the same row twice is harmless.

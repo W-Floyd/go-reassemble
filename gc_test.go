@@ -226,6 +226,7 @@ func TestGC(t *testing.T) {
 		if err := errors.Join(st.SetRef("keep", kept.Target.SHA256),
 			st.AddPath("b.bin", b.SHA256), st.AddPath("b.bin", a.SHA256),
 			st.AddHead(headB, b.Size, b.SHA256), st.AddHead(headB, b.Size, a.SHA256),
+			st.AddSignature(b.SHA256, []byte("b"), []uint64{1, 2}), st.AddSignature(a.SHA256, []byte("a"), []uint64{2}),
 			st.AddTried(b.SHA256, "", []string{"x@1"})); err != nil {
 			t.Fatal(err)
 		}
@@ -287,9 +288,13 @@ func TestGC(t *testing.T) {
 				paths, _ := s.st.Paths("b.bin")
 				heads, _ := s.st.Heads(headB, 12)
 				tried, _ := s.st.Tried(s.b, "")
+				sig, _ := s.st.Signature(s.b)
+				similar, _ := s.st.Similar([]uint64{1, 2}, 10)
 				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) ||
-					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone {
-					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v", hs, paths, heads, tried)
+					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone ||
+					(sig == nil) != bGone || slices.Contains(similar, s.b) == bGone || !slices.Contains(similar, s.a) ||
+					!bGone && similar[0] != s.b { // most band keys shared first
+					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, similar %v", hs, paths, heads, tried, sig, similar)
 				}
 				var got bytes.Buffer
 				if err := a.Build(ctx, s.kept, &got); err != nil || got.String() != "Haaaaaaaa" {

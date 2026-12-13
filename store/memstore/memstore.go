@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sync"
 
@@ -18,10 +19,17 @@ type Store struct {
 	recipes map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe
 	index   map[reassemble.Digest][]reassemble.Hash
 	refs    map[string]reassemble.Hash
-	paths   map[string][]reassemble.Hash
+	paths   []pathRow
+	sigs    map[reassemble.Hash][]byte
+	bands   map[uint64][]reassemble.Hash
 	heads   map[headKey][]reassemble.Hash
 	tried   map[triedKey][]string
 	notes   map[string][]string
+}
+
+type pathRow struct {
+	key string
+	h   reassemble.Hash
 }
 
 type headKey struct {
@@ -41,7 +49,8 @@ func New() *Store {
 		recipes: map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe{},
 		index:   map[reassemble.Digest][]reassemble.Hash{},
 		refs:    map[string]reassemble.Hash{},
-		paths:   map[string][]reassemble.Hash{},
+		sigs:    map[reassemble.Hash][]byte{},
+		bands:   map[uint64][]reassemble.Hash{},
 		heads:   map[headKey][]reassemble.Hash{},
 		tried:   map[triedKey][]string{},
 		notes:   map[string][]string{},
@@ -237,9 +246,13 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			delete(s.index, k)
 		}
 	}
-	for k, l := range s.paths {
-		if s.paths[k] = drop(l); len(s.paths[k]) == 0 {
-			delete(s.paths, k)
+	s.paths = slices.DeleteFunc(s.paths, func(r pathRow) bool { return gone[r.h] })
+	for h := range gone {
+		delete(s.sigs, h)
+	}
+	for k, l := range s.bands {
+		if s.bands[k] = drop(l); len(s.bands[k]) == 0 {
+			delete(s.bands, k)
 		}
 	}
 	for k, l := range s.heads {
@@ -274,8 +287,8 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 func (s *Store) AddPath(key string, h reassemble.Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !slices.Contains(s.paths[key], h) {
-		s.paths[key] = append(s.paths[key], h)
+	if !slices.Contains(s.paths, pathRow{key, h}) {
+		s.paths = append(s.paths, pathRow{key, h})
 	}
 	return nil
 }
@@ -283,22 +296,65 @@ func (s *Store) AddPath(key string, h reassemble.Hash) error {
 func (s *Store) Paths(key string) ([]reassemble.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.paths[key]), nil
+	var out []reassemble.Hash
+	for _, r := range s.paths {
+		if r.key == key {
+			out = append(out, r.h)
+		}
+	}
+	return out, nil
 }
 
-func (s *Store) PathGroups(fn func([]reassemble.Hash) error) error {
+func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
 	s.mu.Lock()
-	var groups [][]reassemble.Hash
-	for _, hs := range s.paths {
-		groups = append(groups, slices.Clone(hs))
-	}
+	rows := slices.Clone(s.paths)
 	s.mu.Unlock()
-	for _, g := range groups {
-		if err := fn(g); err != nil {
+	for _, r := range rows {
+		if err := fn(r.key, r.h); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sigs[h]; ok {
+		return nil
+	}
+	s.sigs[h] = bytes.Clone(sig)
+	for _, b := range bands {
+		if !slices.Contains(s.bands[b], h) {
+			s.bands[b] = append(s.bands[b], h)
+		}
+	}
+	return nil
+}
+
+func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.sigs[h]), nil
+}
+
+func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := map[reassemble.Hash]int{}
+	for _, b := range bands {
+		for _, h := range s.bands[b] {
+			count[h]++
+		}
+	}
+	out := slices.Collect(maps.Keys(count))
+	slices.SortFunc(out, func(x, y reassemble.Hash) int {
+		if c := count[y] - count[x]; c != 0 {
+			return c
+		}
+		return bytes.Compare(x[:], y[:])
+	})
+	return out[:min(len(out), max(limit, 0))], nil
 }
 
 func (s *Store) SetRef(name string, h reassemble.Hash) error {

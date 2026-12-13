@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
-	"github.com/W-Floyd/go-reassemble/internal/chunks"
+	"github.com/W-Floyd/go-reassemble/internal/minhash"
 )
 
 const (
@@ -25,18 +25,20 @@ const (
 	maxDeltaChain = 8
 	// maxDeltaInput bounds base and target, which a delta holds in memory together.
 	maxDeltaInput = 256 << 20
-	// deltaCandidates is how many of the most recent same-path objects are tried as bases.
+	// deltaCandidates is how many of the most recent same-path objects are tried as bases,
+	// and how many found by content.
 	deltaCandidates = 3
 	// deltaWorth is how small a delta must be against the target compressed on its own.
 	deltaWorth = 0.5
-	// screenMin is the size from which a target is screened by chunks before any encode;
-	// a smaller one is cheap to encode, and too few chunks to judge by.
-	screenMin = 1 << 20
-	// screenShared is how much of a target a base must share by chunks to be encoded
-	// against. Near zero: scattered edits spoil most chunks of a file that still deltas
-	// well (a 16 MB map file shared under 30% and made a delta an eighth its size); what
-	// shares nothing (other maps, ciphertext) is skipped.
-	screenShared = 0.02
+	// screenMin is the size from which a target is screened by similarity before any encode,
+	// and an object signed and indexed by content: a smaller one is cheap to encode, and has
+	// too few features (one per 256 bytes) to judge by.
+	screenMin = 64 << 10
+	// screenSimilar is the least estimated similarity of a base to encode a target against.
+	// A delta is worth storing from about 0.28 (half shared); 0.1 is about a fifth shared,
+	// whose delta is 0.8 of the target alone, and real pairs that made no delta scored 0.06 at
+	// most (spike/simhash).
+	screenSimilar = 0.1
 )
 
 // WithDeltaMemory bounds the memory delta searches hold at once, across concurrent ingests
@@ -135,11 +137,11 @@ func PathKey(path string) string {
 // tryDelta stores a recipe building obj as a delta against one of candidates, if one makes
 // a delta small enough to be worth it. It reports whether it did.
 func (a *Archive) tryDelta(ctx context.Context, obj Object, candidates []Hash) (bool, error) {
-	f, _, err := a.searchDelta(ctx, obj, candidates, a.planner())
-	if err != nil || f == nil {
+	r, err := a.searchDelta(ctx, obj, candidates, a.planner())
+	if err != nil || r.found == nil {
 		return false, err
 	}
-	return true, a.storeDelta(ctx, f)
+	return true, a.storeDelta(ctx, r.found)
 }
 
 // deltaFound is a delta worth storing, and the recipe building its target from it.
@@ -148,20 +150,57 @@ type deltaFound struct {
 	delta []byte
 }
 
+type searchResult struct {
+	found *deltaFound
+	// conclusive is false if a base could not be built, so that another search might find
+	// more.
+	conclusive bool
+	screened   bool // every base was too dissimilar to encode against
+	signed     int  // signatures computed
+}
+
+// signature returns h's stored signature, nil if none.
+func (a *Archive) signature(h Hash) (*minhash.Sig, error) {
+	b, err := a.store.Signature(h)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	s := new(minhash.Sig)
+	return s, s.UnmarshalBinary(b)
+}
+
+func (a *Archive) putSignature(h Hash, s *minhash.Sig) error {
+	b, err := s.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return a.store.AddSignature(h, b, s.BandKeys())
+}
+
+// screen picks the base most similar to the target, and none if even it is too dissimilar.
+func screen(target *minhash.Sig, bases []*node, sigs map[Hash]*minhash.Sig) (best *node, sim float64) {
+	sim = -1
+	for _, n := range bases {
+		if s := target.Similarity(sigs[n.hash]); s > sim {
+			best, sim = n, s
+		}
+	}
+	return best, sim
+}
+
 // searchDelta finds the smallest delta of obj against candidates, if it is small enough to
-// be worth storing, and checks it builds obj. It writes nothing. p plans the bases and the
-// check: pack's plans as if obj's blob were gone. conclusive is false if a base could not
-// be built, so that another search might find more.
-func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash, p *planner) (f *deltaFound, conclusive bool, err error) {
+// be worth storing, and checks it builds obj. It writes nothing but the signatures it
+// computes. p plans the bases and the check: pack's plans as if obj's blob were gone.
+func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := named(obj) // every digest only once a delta is worth storing: most objects have none
+	r.conclusive = true
 	if differ == nil || d.Size == 0 || d.Size > maxDeltaInput || len(candidates) == 0 {
-		return nil, true, nil
+		return r, nil
 	}
 	if _, ok := a.reg.Op(differ.Op()); !ok {
-		return nil, false, fmt.Errorf("reassemble: differ op %s is not registered", differ.Op())
+		return searchResult{}, fmt.Errorf("reassemble: differ op %s is not registered", differ.Op())
 	}
-	conclusive = true
 	var bases []*node
 	for _, c := range candidates {
 		if c == d.SHA256 || a.deltaDepth(c) >= maxDeltaChain {
@@ -170,7 +209,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		n, err := p.plan(c)
 		if err != nil {
 			a.logf("%s: delta base %s: %v", d.SHA256, c, err)
-			conclusive = false
+			r.conclusive = false
 			continue
 		}
 		if n.size <= maxDeltaInput {
@@ -178,44 +217,91 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		}
 	}
 	if len(bases) == 0 {
-		return nil, conclusive, nil
+		return r, nil
+	}
+	// A large target is encoded against its most similar base only, and none if no base is
+	// similar enough: encoding is what costs, and most candidates share little. With every
+	// signature stored, as pack's usually are, that is decided before reading anything.
+	screened := func(sim float64) searchResult {
+		a.logf("%s %s: no delta: bases too dissimilar (at most %.2f)", d.SHA256, obj.Hint().Path, sim)
+		r.screened = true
+		return r
+	}
+	var tsig *minhash.Sig
+	sigs := map[Hash]*minhash.Sig{}
+	ranked := d.Size < screenMin
+	if !ranked {
+		if tsig, err = a.signature(d.SHA256); err != nil {
+			return searchResult{}, err
+		}
+		for _, n := range bases {
+			s, err := a.signature(n.hash)
+			if err != nil {
+				return searchResult{}, err
+			}
+			if s != nil {
+				sigs[n.hash] = s
+			}
+		}
+		if tsig != nil && !tsig.Empty() && len(sigs) == len(bases) {
+			best, sim := screen(tsig, bases, sigs)
+			if sim < screenSimilar {
+				return screened(sim), nil
+			}
+			bases, ranked = []*node{best}, true
+		}
 	}
 	weight := min(a.searchMemory(d.Size, bases), a.deltaBudget)
 	if err := a.deltaMem.Acquire(ctx, weight); err != nil {
-		return nil, false, err
+		return searchResult{}, err
 	}
 	defer a.deltaMem.Release(weight)
 
 	target := make([]byte, d.Size)
 	if _, err := obj.ReadAt(target, 0); err != nil && err != io.EOF {
-		return nil, false, err
+		return searchResult{}, err
 	}
-	// A large target is encoded against its most similar base only, and none if no base
-	// shares enough of it: encoding is what costs, and most same-path objects share little.
-	// Bases are measured as they are built; only the one chosen is built again, to hold.
-	if d.Size >= screenMin {
-		chunked := chunks.Split(target)
-		var most *node
-		var mostShared int64
-		for _, n := range bases {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			set := chunks.NewSet()
-			if _, err := a.run(ctx, n, set); err != nil {
-				a.logf("%s: delta base %s: %v", d.SHA256, n.hash, err)
-				conclusive = false
-				continue
-			}
-			if shared := chunked.In(set); shared > mostShared {
-				most, mostShared = n, shared
+	if !ranked {
+		if tsig == nil {
+			s := minhash.Sum(target)
+			tsig = &s
+			r.signed++
+			if err := a.putSignature(d.SHA256, tsig); err != nil {
+				return searchResult{}, err
 			}
 		}
-		if most == nil || float64(mostShared) < screenShared*float64(d.Size) {
-			a.logf("%s %s: no delta: bases share at most %.1f%% of it", d.SHA256, obj.Hint().Path, 100*float64(mostShared)/float64(d.Size))
-			return nil, conclusive, nil
+		if !tsig.Empty() {
+			// Bases are signed as they are built; only the one chosen is built again, to hold.
+			var signed []*node
+			for _, n := range bases {
+				if err := ctx.Err(); err != nil {
+					return searchResult{}, err
+				}
+				if sigs[n.hash] == nil {
+					h := minhash.New()
+					if _, err := a.run(ctx, n, h); err != nil {
+						a.logf("%s: delta base %s: %v", d.SHA256, n.hash, err)
+						r.conclusive = false
+						continue
+					}
+					s := h.Sum()
+					sigs[n.hash] = &s
+					r.signed++
+					if err := a.putSignature(n.hash, &s); err != nil {
+						return searchResult{}, err
+					}
+				}
+				signed = append(signed, n)
+			}
+			best, sim := screen(tsig, signed, sigs)
+			if best == nil {
+				return r, nil
+			}
+			if sim < screenSimilar {
+				return screened(sim), nil
+			}
+			bases = []*node{best}
 		}
-		bases = []*node{most}
 	}
 	var best struct {
 		base   *node
@@ -224,13 +310,13 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 	}
 	for _, n := range bases {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return searchResult{}, err
 		}
 		var base bytes.Buffer
 		base.Grow(int(n.size))
 		if _, err := a.run(ctx, n, &base); err != nil {
 			a.logf("%s: delta base %s: %v", d.SHA256, n.hash, err)
-			conclusive = false
+			r.conclusive = false
 			continue
 		}
 		delta, params, err := differ.Diff(base.Bytes(), target)
@@ -243,31 +329,31 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 		}
 	}
 	if best.delta == nil {
-		return nil, conclusive, nil
+		return r, nil
 	}
 	// Measured only now: most objects have no usable base, and this compresses the whole
 	// object.
 	alone, _, err := differ.Diff(nil, target)
 	if err != nil {
-		return nil, false, err
+		return searchResult{}, err
 	}
 	if float64(len(best.delta)) > deltaWorth*float64(len(alone)) {
 		a.logf("%s %s: no delta: %d bytes against %s, alone %d", d.SHA256, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
-		return nil, conclusive, nil
+		return r, nil
 	}
 	if o, ok := obj.(*blobObject); ok && o.d.SHA1 == (SHA1{}) {
 		dg := NewDigester()
 		dg.Write(target)
 		d = dg.Sum()
 	} else if d, err = fullDigests(obj); err != nil {
-		return nil, false, err
+		return searchResult{}, err
 	}
 	params, err := json.Marshal(best.params)
 	if err != nil {
-		return nil, false, err
+		return searchResult{}, err
 	}
 	if params, err = Canonical(params); err != nil {
-		return nil, false, err
+		return searchResult{}, err
 	}
 	deltaRef := RefTo(sha256.Sum256(best.delta), int64(len(best.delta)))
 	rec := &Recipe{
@@ -293,10 +379,11 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, candidates []Hash
 	}
 	if err != nil {
 		a.logf("%s: delta against %s does not rebuild it: %v", d.SHA256, best.base.hash, err)
-		return nil, conclusive, nil
+		return r, nil
 	}
 	a.logf("%s %s: delta of %d bytes against %s (alone %d)", d.SHA256, obj.Hint().Path, len(best.delta), best.base.hash, len(alone))
-	return &deltaFound{rec, best.delta}, conclusive, nil
+	r.found = &deltaFound{rec, best.delta}
+	return r, nil
 }
 
 // storeDelta stores f's delta and recipe.
@@ -351,65 +438,37 @@ func (a *Archive) recordPath(hint Hint, h Hash) error {
 
 // PackReport says what Pack changed.
 type PackReport struct {
-	Tried   int   // blobs searched for a delta
-	Skipped int   // blobs searched before, against the same bases
-	Deltas  int   // blobs stored as deltas
-	Freed   int64 // bytes of the blobs deltas replaced
-	Added   int64 // bytes of the deltas
-	Elapsed time.Duration
+	Signed   int   // objects signed by content, for finding bases
+	Tried    int   // blobs searched for a delta
+	Skipped  int   // blobs searched before, against the same bases
+	Screened int   // blobs whose bases were all too dissimilar to encode against
+	Deltas   int   // blobs stored as deltas
+	Freed    int64 // bytes of the blobs deltas replaced
+	Added    int64 // bytes of the deltas
+	Elapsed  time.Duration
 }
 
 // triedDelta is the hint kind pack records searched blobs under, which no analyzer's is.
 const triedDelta = "#delta"
 
-// Pack makes deltas for stored blobs against other objects found at the same path, and
-// deletes each blob a delta replaces once its object is checked to build without it. It
-// goes oldest first, so of two releases stored whole the older becomes a delta of the
-// newer: the newest, the likeliest read, stays cheapest.
+// Pack makes deltas for stored blobs against other objects found at the same path, or with
+// similar content, and deletes each blob a delta replaces once its object is checked to
+// build without it. It goes oldest first, so of two releases stored whole the older becomes
+// a delta of the newer: the newest, the likeliest read, stays cheapest.
 //
-// Path groups are packed in parallel, up to the archive's concurrency and delta memory,
-// each in order. Searches write nothing; each delta found is stored in a batch of its own,
-// one at a time. A blob searched in vain is recorded with its bases, and not searched
-// again until they change.
+// Blobs are first signed by content (once: signatures are stored), and found by it through
+// a band index. A blob is packed only after the older blobs at its paths, and those it or
+// they found by content; the rest run in parallel, up to the archive's concurrency and delta
+// memory. Searches write nothing but signatures; each delta found is stored in a batch of
+// its own, one at a time. A blob searched in vain is recorded with its bases, and not
+// searched again until they change.
 func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 	start := time.Now()
-	pk := &packer{a: a}
+	pk := &packer{a: a, age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}}
 	if a.reg.Differ() == nil {
 		return pk.rep, nil
 	}
-	var groups [][]Hash
-	if err := a.store.PathGroups(func(hs []Hash) error {
-		if len(hs) > 1 {
-			groups = append(groups, hs)
-		}
-		return nil
-	}); err != nil {
-		return pk.rep, err
-	}
-	g, gctx := errgroup.WithContext(ctx)
-	ch := make(chan []Hash)
-	g.Go(func() error {
-		defer close(ch)
-		for _, hs := range groups {
-			select {
-			case ch <- hs:
-			case <-gctx.Done():
-				return gctx.Err()
-			}
-		}
-		return nil
-	})
-	for range cap(a.slots) + 1 {
-		g.Go(func() error {
-			for hs := range ch {
-				if err := pk.group(gctx, hs); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
-	err := g.Wait()
+	err := pk.run(ctx)
 	pk.mu.Lock()
 	defer pk.mu.Unlock()
 	if ferr := a.batch(pk.flush); err == nil {
@@ -425,35 +484,249 @@ type packer struct {
 	mu    sync.Mutex
 	rep   PackReport
 	tried []triedBlob // searched in vain, not yet recorded
-	// busy are the blobs being packed: the same bytes at several paths are in several
-	// groups, and are searched one group at a time, so that once one stores a delta the
-	// rest see it.
-	busy map[Hash]chan struct{}
+
+	// Read before any search, and only read during them.
+	age     map[Hash]int // order first recorded at a path
+	keys    map[Hash][]string
+	byKey   map[string][]Hash
+	similar map[Hash][]Hash // found by content, most band keys shared first
 }
 
-// claim waits until no other group is packing h, and then claims it until release.
-func (pk *packer) claim(h Hash) {
-	for {
-		pk.mu.Lock()
-		ch, ok := pk.busy[h]
-		if !ok {
-			if pk.busy == nil {
-				pk.busy = map[Hash]chan struct{}{}
+func (pk *packer) run(ctx context.Context) error {
+	a := pk.a
+	var objs []Hash // by age
+	if err := a.store.PathRows(func(key string, h Hash) error {
+		if _, ok := pk.age[h]; !ok {
+			pk.age[h] = len(objs)
+			objs = append(objs, h)
+		}
+		pk.keys[h] = append(pk.keys[h], key)
+		pk.byKey[key] = append(pk.byKey[key], h)
+		return nil
+	}); err != nil {
+		return err
+	}
+	sizes := map[Hash]int64{}
+	if err := a.store.Blobs(func(h Hash, size int64) error {
+		if _, ok := pk.age[h]; ok && size > 0 && size <= maxDeltaInput {
+			sizes[h] = size
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var blobs []Hash // what may become deltas, by age
+	for _, h := range objs {
+		if _, ok := sizes[h]; !ok {
+			continue
+		}
+		if rs, err := a.store.Recipes(h); err != nil || len(rs) > 0 {
+			if err != nil {
+				return err
 			}
-			pk.busy[h] = make(chan struct{})
-			pk.mu.Unlock()
+			continue
+		}
+		blobs = append(blobs, h)
+	}
+	if err := pk.sign(ctx, blobs, sizes); err != nil {
+		return err
+	}
+	for _, h := range blobs {
+		if sizes[h] < screenMin {
+			continue
+		}
+		s, err := a.signature(h)
+		if err != nil || s == nil {
+			return err
+		}
+		found, err := a.store.Similar(s.BandKeys(), deltaCandidates+1)
+		if err != nil {
+			return err
+		}
+		found = slices.DeleteFunc(found, func(x Hash) bool { return x == h })
+		pk.similar[h] = found[:min(len(found), deltaCandidates)]
+	}
+	return pk.schedule(ctx, blobs)
+}
+
+// sign stores a signature for each of blobs large enough to be screened that has none,
+// reading them in parallel.
+func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) error {
+	a := pk.a
+	var todo []Hash
+	for _, h := range blobs {
+		if sizes[h] < screenMin {
+			continue
+		}
+		if b, err := a.store.Signature(h); err != nil {
+			return err
+		} else if b == nil {
+			todo = append(todo, h)
+		}
+	}
+	type signed struct {
+		h   Hash
+		sig minhash.Sig
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	in, out := make(chan Hash), make(chan signed)
+	g.Go(func() error {
+		defer close(in)
+		for _, h := range todo {
+			select {
+			case in <- h:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+		}
+		return nil
+	})
+	var workers sync.WaitGroup
+	for range cap(a.slots) + 1 {
+		workers.Add(1)
+		g.Go(func() error {
+			defer workers.Done()
+			for h := range in {
+				bl, err := a.store.OpenBlob(h)
+				if err != nil {
+					return err
+				}
+				m := minhash.New()
+				_, err = io.Copy(m, bl)
+				bl.Close()
+				if err != nil {
+					return err
+				}
+				select {
+				case out <- signed{h, m.Sum()}:
+				case <-gctx.Done():
+					return gctx.Err()
+				}
+			}
+			return nil
+		})
+	}
+	go func() { workers.Wait(); close(out) }()
+	g.Go(func() error {
+		var batch []signed
+		put := func() error {
+			err := a.batch(func() error {
+				for _, s := range batch {
+					if err := a.putSignature(s.h, &s.sig); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			pk.rep.Signed += len(batch)
+			batch = batch[:0]
+			return err
+		}
+		for s := range out {
+			if batch = append(batch, s); len(batch) == 256 {
+				if err := put(); err != nil {
+					return err
+				}
+			}
+		}
+		return put()
+	})
+	return g.Wait()
+}
+
+// peers are the other objects at h's paths, newest first.
+func (pk *packer) peers(h Hash) []Hash {
+	var out []Hash
+	for _, k := range pk.keys[h] {
+		out = append(out, pk.byKey[k]...)
+	}
+	slices.SortFunc(out, func(x, y Hash) int { return pk.age[y] - pk.age[x] })
+	out = slices.Compact(out)
+	return slices.DeleteFunc(out, func(x Hash) bool { return x == h })
+}
+
+// schedule packs blobs, each once every older blob it may be a base of or have as one is
+// done: those at its paths, and those it or they found by content. The edges all run from
+// older to newer, so the order has no cycle.
+func (pk *packer) schedule(ctx context.Context, blobs []Hash) error {
+	if len(blobs) == 0 {
+		return nil
+	}
+	idx := make(map[Hash]int, len(blobs))
+	for i, h := range blobs {
+		idx[h] = i
+	}
+	next := make([][]int, len(blobs))
+	waits := make([]int, len(blobs))
+	edge := func(x, y Hash) {
+		i, ok1 := idx[x]
+		j, ok2 := idx[y]
+		if !ok1 || !ok2 || i == j {
 			return
 		}
-		pk.mu.Unlock()
-		<-ch
+		if i > j {
+			i, j = j, i
+		}
+		next[i] = append(next[i], j)
+		waits[j]++
 	}
-}
+	for _, hs := range pk.byKey {
+		var prev *Hash
+		for _, h := range slices.SortedFunc(slices.Values(hs), func(x, y Hash) int { return pk.age[x] - pk.age[y] }) {
+			if _, ok := idx[h]; !ok {
+				continue
+			}
+			if prev != nil {
+				edge(*prev, h)
+			}
+			prev = &h
+		}
+	}
+	for h, found := range pk.similar {
+		for _, x := range found {
+			edge(h, x)
+		}
+	}
 
-func (pk *packer) release(h Hash) {
-	pk.mu.Lock()
-	defer pk.mu.Unlock()
-	close(pk.busy[h])
-	delete(pk.busy, h)
+	var mu sync.Mutex
+	left := len(blobs)
+	ready := make(chan int, len(blobs))
+	for i, w := range waits {
+		if w == 0 {
+			ready <- i
+		}
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	for range cap(pk.a.slots) + 1 {
+		g.Go(func() error {
+			for {
+				var i int
+				var ok bool
+				select {
+				case i, ok = <-ready:
+				case <-gctx.Done():
+					return gctx.Err()
+				}
+				if !ok {
+					return nil
+				}
+				if err := pk.blob(gctx, blobs[i]); err != nil {
+					return err
+				}
+				mu.Lock()
+				for _, j := range next[i] {
+					if waits[j]--; waits[j] == 0 {
+						ready <- j
+					}
+				}
+				if left--; left == 0 {
+					close(ready)
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	return g.Wait()
 }
 
 type triedBlob struct {
@@ -461,24 +734,8 @@ type triedBlob struct {
 	key string
 }
 
-// group packs hs's blobs in order.
-func (pk *packer) group(ctx context.Context, hs []Hash) error {
-	for _, h := range hs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		pk.claim(h)
-		err := pk.blob(ctx, h, hs)
-		pk.release(h)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// blob packs h, of group hs.
-func (pk *packer) blob(ctx context.Context, h Hash, hs []Hash) error {
+// blob packs h.
+func (pk *packer) blob(ctx context.Context, h Hash) error {
 	a := pk.a
 	size, err := a.store.BlobSize(h)
 	if err != nil || size == 0 || size > maxDeltaInput {
@@ -489,7 +746,9 @@ func (pk *packer) blob(ctx context.Context, h Hash, hs []Hash) error {
 	}
 	p := a.planner()
 	p.without = &h
-	cands := a.packCandidates(p, h, hs)
+	cands := slices.Concat(a.packCandidates(p, h, pk.peers(h), deltaCandidates), a.packCandidates(p, h, pk.similar[h], len(pk.similar[h])))
+	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
+	cands = slices.Compact(cands)
 	if len(cands) == 0 {
 		return nil
 	}
@@ -513,26 +772,34 @@ func (pk *packer) blob(ctx context.Context, h Hash, hs []Hash) error {
 	if err != nil {
 		return err
 	}
-	f, conclusive, err := a.searchDelta(ctx, &blobObject{bl, Digests{SHA256: h, Size: size}, Hint{}}, cands, p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{SHA256: h, Size: size}, Hint{}}, cands, p)
 	bl.Close()
+	pk.mu.Lock()
+	pk.rep.Signed += r.signed
+	if r.screened {
+		pk.rep.Screened++
+	}
+	pk.mu.Unlock()
 	switch {
 	case err != nil:
 		return err
-	case f != nil:
-		return pk.commit(ctx, h, size, f)
-	case conclusive:
+	case r.found != nil:
+		return pk.commit(ctx, h, size, r.found)
+	case r.conclusive:
 		return pk.addTried(h, key)
 	}
 	return nil
 }
 
-// packCandidates are the newest of hs that h may be a delta of: not too deep, and not
-// needing h's blob, since a base that needs it could never let it go, and would only add a
-// cycle. p plans without h's blob; its plans are reused by the search.
-func (a *Archive) packCandidates(p *planner, h Hash, hs []Hash) []Hash {
+// packCandidates are up to n of hs, in order, that h may be a delta of: not too deep, and
+// not needing h's blob, since a base that needs it could never let it go, and would only add
+// a cycle. p plans without h's blob; its plans are reused by the search.
+func (a *Archive) packCandidates(p *planner, h Hash, hs []Hash, n int) []Hash {
 	var out []Hash
-	for i := len(hs) - 1; i >= 0 && len(out) < deltaCandidates; i-- {
-		x := hs[i]
+	for _, x := range hs {
+		if len(out) == n {
+			break
+		}
 		if x == h {
 			continue
 		}
@@ -541,7 +808,6 @@ func (a *Archive) packCandidates(p *planner, h Hash, hs []Hash) []Hash {
 		}
 		out = append(out, x)
 	}
-	slices.Reverse(out)
 	return out
 }
 

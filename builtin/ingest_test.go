@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -736,6 +737,11 @@ func TestDeltas(t *testing.T) {
 	for i := 0; i < len(largeScattered); i += 6 << 10 {
 		largeScattered[i] ^= 0xff
 	}
+	// Every chunk spoiled: chunk screening turned this away.
+	largeDense := slices.Clone(large)
+	for i := 0; i < len(largeDense); i += 2 << 10 {
+		largeDense[i] ^= 0xff
+	}
 	tests := []struct {
 		name     string
 		v1, v2   []byte
@@ -744,25 +750,32 @@ func TestDeltas(t *testing.T) {
 		together bool   // both releases in one ingest, whose objects are not bases for each other
 		paths    int    // tools at this many paths a release, each its own bytes (default 1)
 		same     bool   // the same bytes at every path
+		renamed  bool   // release 2's tools at other paths: found by content alone
+		screened int    // searches turned away as too dissimilar to encode against
 		jobs     int    // concurrency (default 1)
 		onDisk   bool   // fsstore, whose batches are SQLite transactions
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1},
 		{name: "edited, by default none", v1: small, v2: edited},
-		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
-		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack"},
+		{name: "unrelated", v1: small, v2: unrelated, how: "ingest", screened: 1},
+		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", screened: 2},
 		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
 		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
 		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1},
 		{name: "large, a third shared", v1: large, v2: largeHalf, how: "ingest"},
 		{name: "large, scattered edits", v1: large, v2: largeScattered, how: "ingest", delta: 2},
-		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest"},
+		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1},
+		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest", screened: 1},
+		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack", screened: 2},
+		{name: "edited, renamed, by pack", v1: small, v2: edited, how: "pack", delta: 1, renamed: true},
+		{name: "large, edited, renamed, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, renamed: true, paths: 4, jobs: 4, onDisk: true},
+		{name: "unrelated, renamed, by pack", v1: small, v2: unrelated, how: "pack", renamed: true},
 		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true},
 		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true},
 		// Every group holds the same two objects: packed once, whichever group is first.
 		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true},
-		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true},
+		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", screened: 16, paths: 8, jobs: 4, onDisk: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -775,7 +788,17 @@ func TestDeltas(t *testing.T) {
 				defer fst.Close()
 				st = fst
 			}
-			opts := []reassemble.Option{reassemble.WithLog(t.Logf), reassemble.WithConcurrency(max(tt.jobs, 1))}
+			var mu sync.Mutex
+			screened := 0
+			logf := func(format string, args ...any) {
+				if strings.Contains(format, "too dissimilar") {
+					mu.Lock()
+					screened++
+					mu.Unlock()
+				}
+				t.Logf(format, args...)
+			}
+			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithConcurrency(max(tt.jobs, 1))}
 			if tt.how == "ingest" {
 				opts = append(opts, reassemble.WithDeltas(true))
 			}
@@ -784,9 +807,15 @@ func TestDeltas(t *testing.T) {
 			// tools[v][i] is release v+1's tool at path i.
 			var tools [2][][]byte
 			for i := range max(tt.paths, 1) {
+				// Each path's bytes through a permutation of its own: the releases at one path
+				// are as alike as v1 and v2, and nothing like another path's.
+				perm := rand.New(rand.NewPCG(uint64(i), 7)).Perm(256)
 				for v, tool := range [][]byte{tt.v1, tt.v2} {
 					if !tt.same && i > 0 {
-						tool = slices.Concat([]byte(fmt.Sprintf("path %d\n", i)), tool)
+						tool = slices.Clone(tool)
+						for j, c := range tool {
+							tool[j] = byte(perm[c])
+						}
 					}
 					tools[v] = append(tools[v], tool)
 				}
@@ -794,7 +823,11 @@ func TestDeltas(t *testing.T) {
 			release := func(v int, version string) []file {
 				fs := []file{{"app/" + version + "/README", []byte("hello")}}
 				for i, tool := range tools[v] {
-					fs = append(fs, file{fmt.Sprintf("app/%s/bin/%c/tool", version, 'a'+i), tool})
+					name := fmt.Sprintf("app/%s/bin/%c/tool", version, 'a'+i)
+					if tt.renamed && v == 1 {
+						name = fmt.Sprintf("app/%s/lib/%c/renamed", version, 'a'+i)
+					}
+					fs = append(fs, file{name, tool})
 				}
 				return fs
 			}
@@ -823,12 +856,15 @@ func TestDeltas(t *testing.T) {
 						deltas = 1
 					}
 				}
+				if rep.Screened != tt.screened {
+					t.Errorf("pack screened out %d, want %d", rep.Screened, tt.screened)
+				}
 				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Freed) {
 					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
 				}
 				// Nothing new: what was searched in vain is not searched again.
 				again, err := a.Pack(ctx)
-				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Skipped != rep.Tried-rep.Deltas {
+				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Signed != 0 || again.Skipped != rep.Tried-rep.Deltas {
 					t.Errorf("pack again: %+v, %v; want nothing tried, %d skipped", again, err, rep.Tried-rep.Deltas)
 				}
 			}
@@ -845,6 +881,9 @@ func TestDeltas(t *testing.T) {
 						t.Errorf("release %d's tool %d: want a blob and no recipe, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)
 					}
 				}
+			}
+			if screened != tt.screened {
+				t.Errorf("%d searches screened out, want %d", screened, tt.screened)
 			}
 			checkHeads(t, a, st)
 			for i, d := range refs {
@@ -1125,6 +1164,7 @@ func storeShape(t *testing.T, st reassemble.Store) []string {
 	t.Helper()
 	var out []string
 	objs, kinds := map[reassemble.Hash]bool{}, map[string]bool{"": true}
+	groups := map[string][]string{}
 	err := errors.Join(st.AllRecipes(func(r *reassemble.Recipe) error {
 		id, err := r.ID()
 		meta := []byte("{}")
@@ -1148,17 +1188,16 @@ func storeShape(t *testing.T, st reassemble.Store) []string {
 		out = append(out, "blob "+h.String())
 		objs[h] = true
 		return nil
-	}), st.PathGroups(func(hs []reassemble.Hash) error {
-		g := make([]string, len(hs))
-		for i, h := range hs {
-			g[i] = h.String()
-		}
-		slices.Sort(g)
-		out = append(out, "paths "+strings.Join(g, " "))
+	}), st.PathRows(func(key string, h reassemble.Hash) error {
+		groups[key] = append(groups[key], h.String())
 		return nil
 	}))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, g := range groups {
+		slices.Sort(g)
+		out = append(out, "paths "+strings.Join(g, " "))
 	}
 	for h := range objs {
 		for k := range kinds {

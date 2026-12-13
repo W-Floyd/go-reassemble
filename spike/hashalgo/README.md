@@ -98,6 +98,11 @@ and leaves the read pass if deferred. Verify's hashing drops to a few percent.
 - CRC-32 (IEEE, as zip, gzip and PNG record it) joins the aliases, so a zip member can be
   found by its header's CRC without inflating it. At 32 bits it collides: `crc32:` lookups
   take the size too, as the headers carry both, and may still return several objects.
+- Aliases are computed from the bytes, never copied from a header. A value a container
+  declares (a zip's CRC and sizes, which may be zero, disagree between its headers, or be
+  false) is only ever a lookup key: a wrong one misses, it cannot match the wrong object,
+  and a 32-bit match is a candidate, confirmed by the identity hash of what was read before
+  anything relies on it.
 
 ## Open questions
 

@@ -6,9 +6,9 @@ Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
 the next map package (`PROFILE='navi_*'`) before 3-6: their order is an estimate.
 
-1. Aliases of a large streamed child (the map tar's 41 GB of plain text) are taken after
-   its ingest, by reading it again or rebuilding it, not as it streams past: hash it in
-   passing.
+1. Aliases of a large streamed child are taken after its ingest, from its scratch copy
+   (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
+   it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
 2. Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
    a release's databases recompress only what changed. 97% of UFI_NETWORK blobs are
    unchanged between releases, UFI_MD's mostly change. Tens of millions of entries a

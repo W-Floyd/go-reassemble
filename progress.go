@@ -17,7 +17,7 @@ type progress struct {
 	// estimate from bytes done
 	estimate   func() (time.Duration, []slog.Attr)
 	mix        *mixEstimator // a rescan's, which the pass reports outcomes to
-	id         uint64        // in a.ops
+	task       *Task
 	sizes      map[Hash]int64
 	start      time.Time
 	n, bytes   int64 // in all
@@ -36,11 +36,14 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 	for _, h := range blobs {
 		p.bytes += sizes[h]
 	}
-	p.id = a.ops.add(&opEntry{op: verb, total: p.bytes, started: p.start, done: func() int64 {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.doneBytes
-	}})
+	p.task = a.startTask(0, verb, "", p.bytes)
+	p.task.eta = func() (time.Duration, bool) {
+		if p.estimate != nil {
+			d, _ := p.estimate()
+			return d, true
+		}
+		return 0, false
+	}
 	a.logf("%s %d blobs, %s", verb, p.n, mb(p.bytes))
 	a.observe(Phase{Op: verb, Total: p.bytes, Time: p.start})
 	go func() {
@@ -71,7 +74,9 @@ func (p *progress) end(h Hash) {
 	delete(p.reached, h)
 	p.doneN++
 	p.doneBytes += p.sizes[h]
+	done := p.doneBytes
 	p.mu.Unlock()
+	p.task.Set(done, 0)
 }
 
 // readerAt reports the reads of r, blob h's bytes, as how far into h the work has got. A nil
@@ -102,8 +107,8 @@ func (r *progressReader) ReadAt(b []byte, off int64) (int, error) {
 func (p *progress) stop() {
 	close(p.quit)
 	<-p.gone
-	p.a.ops.remove(p.id)
 	p.log()
+	p.task.End()
 }
 
 // log estimates the end by bytes: work grows with its input. Blobs skipped quickly make the

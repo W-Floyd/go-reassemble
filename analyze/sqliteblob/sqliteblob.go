@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
@@ -60,6 +61,7 @@ type db struct {
 	obj   io.ReaderAt
 	ps, u int
 	pages int64
+	read  atomic.Int64 // bytes of pages read, for the task's progress
 }
 
 func (d *db) page(p uint32, b []byte) error {
@@ -67,6 +69,7 @@ func (d *db) page(p uint32, b []byte) error {
 		return fmt.Errorf("page %d of %d", p, d.pages)
 	}
 	_, err := d.obj.ReadAt(b[:d.ps], int64(p-1)*int64(d.ps))
+	d.read.Add(int64(d.ps))
 	return err
 }
 
@@ -435,6 +438,8 @@ func (d *db) blobs(ctx context.Context, p sop.Params, w io.Writer) (pass, error)
 		if err != nil {
 			return pass{}, err
 		}
+		size := d.pages * int64(d.ps)
+		reassemble.Report(ctx, min(d.read.Load(), size), size) // the walk's pages read
 		for i, b := range r.plain {
 			if b == nil {
 				ps.raw = append(ps.raw, [2]uint32{j.items[i].c.Page, uint32(j.items[i].c.Slot)})

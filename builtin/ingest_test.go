@@ -970,10 +970,42 @@ func TestObserver(t *testing.T) {
 			var evs []reassemble.Event
 			var a *reassemble.Archive
 			sawOp := map[string]bool{}
+			lineage := false // a stored member's task chains up to the ingest
+			started, ended := map[uint64]bool{}, map[uint64]bool{}
 			obs := func(e reassemble.Event) {
 				mu.Lock()
 				evs = append(evs, e)
 				mu.Unlock()
+				switch e := e.(type) {
+				case reassemble.TaskStarted:
+					mu.Lock()
+					started[e.Status.ID] = true
+					mu.Unlock()
+				case reassemble.TaskEnded:
+					mu.Lock()
+					ended[e.Status.ID] = true
+					mu.Unlock()
+				case reassemble.Stored:
+					byID := map[uint64]reassemble.TaskStatus{}
+					var obj *reassemble.TaskStatus
+					for _, ts := range a.Tasks() {
+						byID[ts.ID] = ts
+						if ts.Kind == "object" && ts.Name == e.Path && e.Path != "" {
+							obj = &ts
+						}
+					}
+					if obj != nil {
+						kinds := []string{}
+						for c, ok := *obj, true; ok; c, ok = byID[c.Parent] {
+							kinds = append(kinds, c.Kind)
+						}
+						if len(kinds) >= 3 && kinds[1] == "analyze" && kinds[len(kinds)-1] == "ingest" {
+							mu.Lock()
+							lineage = true
+							mu.Unlock()
+						}
+					}
+				}
 				if p, ok := e.(reassemble.Phase); ok {
 					for _, o := range a.Status().Ops {
 						if o.Op == p.Op {
@@ -1009,6 +1041,17 @@ func TestObserver(t *testing.T) {
 			}
 			if ops := a.Status().Ops; len(ops) != 0 {
 				t.Errorf("ops in flight after: %+v", ops)
+			}
+			if ts := a.Tasks(); len(ts) != 0 {
+				t.Errorf("tasks in flight after: %+v", ts)
+			}
+			if !lineage {
+				t.Error("no stored member's task chained up through an analysis to its ingest")
+			}
+			for id := range started {
+				if !ended[id] {
+					t.Errorf("task %d started, never ended", id)
+				}
 			}
 			phases, finished := map[string]bool{}, map[string]bool{}
 			stored := map[reassemble.Hash]string{}

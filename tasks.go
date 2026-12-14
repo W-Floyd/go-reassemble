@@ -1,0 +1,270 @@
+package reassemble
+
+import (
+	"cmp"
+	"context"
+	"io"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Task is a unit of work in flight: an ingest of an object and, under it, its analyses,
+// children and builds; a pack and its blobs' diffs; a verify. Tasks nest as the work does,
+// so a status page can draw the file structure being worked on with a bar for each. Code
+// handed a context under a task reports through it (Report) or starts subtasks
+// (StartTask); everything else about tasks is the archive's.
+type Task struct {
+	a      *Archive
+	id     uint64
+	parent uint64
+	kind   string
+	name   string
+	unit   string // what Done and Total count: "bytes" unless set
+	start  time.Time
+
+	mu       sync.Mutex
+	done     int64
+	total    int64
+	expected time.Duration                // how long it should take, if known (an opaque diff)
+	eta      func() (time.Duration, bool) // set by passes with an estimator of their own
+	ended    bool
+	children int // subtasks started: what is known so far of its shape
+	finished int // of them, ended
+}
+
+// TaskStatus is a snapshot of a Task, as Archive.Tasks gives it.
+type TaskStatus struct {
+	ID, Parent  uint64 // Parent 0: a top task
+	Kind, Name  string
+	Unit        string
+	Done, Total int64 // Total 0: unknown
+	Started     time.Time
+	Elapsed     time.Duration
+	Expected    time.Duration // 0: unknown
+	ETA         time.Duration // 0: unknown
+	// Children are the subtasks started so far, Finished of them ended: a container's
+	// members are found as it is read, so Children grows until the task ends.
+	Children, Finished int
+}
+
+type taskKey struct{}
+
+// tasks are an archive's tasks in flight.
+type tasks struct {
+	mu   sync.Mutex
+	next uint64
+	m    map[uint64]*Task
+}
+
+// TaskOf is the task ctx carries, or nil.
+func TaskOf(ctx context.Context) *Task {
+	t, _ := ctx.Value(taskKey{}).(*Task)
+	return t
+}
+
+// StartTask starts a task of kind over name, total units of work (0: unknown), under the
+// task ctx carries, and returns a context carrying it. End it when done. Outside any
+// archive's task it returns ctx and nil, and the nil task's methods do nothing: code that
+// reports needs no check.
+func StartTask(ctx context.Context, kind, name string, total int64) (context.Context, *Task) {
+	parent := TaskOf(ctx)
+	if parent == nil {
+		return ctx, nil
+	}
+	t := parent.a.startTask(parent.id, kind, name, total)
+	return context.WithValue(ctx, taskKey{}, t), t
+}
+
+// Report sets how far the task ctx carries has got: done of total units (total 0 keeps the
+// total it has). Cheap: call it as often as is natural.
+func Report(ctx context.Context, done, total int64) {
+	TaskOf(ctx).Set(done, total)
+}
+
+func (a *Archive) startTask(parent uint64, kind, name string, total int64) *Task {
+	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: "bytes", total: total, start: time.Now()}
+	a.tasks.mu.Lock()
+	if a.tasks.m == nil {
+		a.tasks.m = map[uint64]*Task{}
+	}
+	a.tasks.next++
+	t.id = a.tasks.next
+	a.tasks.m[t.id] = t
+	p := a.tasks.m[parent]
+	a.tasks.mu.Unlock()
+	if p != nil {
+		p.mu.Lock()
+		p.children++
+		p.mu.Unlock()
+	}
+	if total >= a.progressMin {
+		a.observe(TaskStarted{Status: t.status(time.Now())})
+	}
+	return t
+}
+
+// withTask is ctx carrying a new top task, or a subtask of the one it carries.
+func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) (context.Context, *Task) {
+	var parent uint64
+	if p := TaskOf(ctx); p != nil && p.a == a {
+		parent = p.id
+	}
+	t := a.startTask(parent, kind, name, total)
+	return context.WithValue(ctx, taskKey{}, t), t
+}
+
+// Set sets done of total (total 0 keeps the total).
+func (t *Task) Set(done, total int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.done = done
+	if total > 0 {
+		t.total = total
+	}
+	t.mu.Unlock()
+}
+
+// Add counts n more units done.
+func (t *Task) Add(n int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.done += n
+	t.mu.Unlock()
+}
+
+// SetUnit names what the task counts, if not bytes ("pages", "cells", "blobs").
+func (t *Task) SetUnit(unit string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.unit = unit
+	t.mu.Unlock()
+}
+
+// Expect says how long the task should take, for one whose progress cannot be seen.
+func (t *Task) Expect(d time.Duration) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.expected = d
+	t.mu.Unlock()
+}
+
+// End ends the task.
+func (t *Task) End() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.ended {
+		t.mu.Unlock()
+		return
+	}
+	t.ended = true
+	t.mu.Unlock()
+	t.a.tasks.mu.Lock()
+	delete(t.a.tasks.m, t.id)
+	p := t.a.tasks.m[t.parent]
+	t.a.tasks.mu.Unlock()
+	if p != nil {
+		p.mu.Lock()
+		p.finished++
+		p.mu.Unlock()
+	}
+	if t.total >= t.a.progressMin {
+		t.a.observe(TaskEnded{Status: t.status(time.Now())})
+	}
+}
+
+func (t *Task) status(now time.Time) TaskStatus {
+	t.mu.Lock()
+	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
+		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished}
+	eta := t.eta
+	t.mu.Unlock()
+	switch {
+	case eta != nil:
+		s.ETA, _ = eta()
+	case s.Total > 0 && s.Done > 0 && s.Done < s.Total:
+		s.ETA = time.Duration(float64(s.Elapsed) * float64(s.Total-s.Done) / float64(s.Done))
+	case s.Expected > s.Elapsed:
+		s.ETA = s.Expected - s.Elapsed
+	}
+	return s
+}
+
+// Tasks reports every task in flight, parents before their children, for a status page to
+// draw as a tree. Safe to call at any time, from any goroutine.
+func (a *Archive) Tasks() []TaskStatus {
+	a.tasks.mu.Lock()
+	ts := make([]*Task, 0, len(a.tasks.m))
+	for _, t := range a.tasks.m {
+		ts = append(ts, t)
+	}
+	a.tasks.mu.Unlock()
+	now := time.Now()
+	out := make([]TaskStatus, len(ts))
+	for i, t := range ts {
+		out[i] = t.status(now)
+	}
+	slices.SortFunc(out, func(x, y TaskStatus) int { return cmp.Compare(x.ID, y.ID) }) // a parent starts first
+	return out
+}
+
+// TaskStarted and TaskEnded are a task of WithProgressMin's size or more starting and
+// ending, for observers drawing tasks as they come and go.
+type TaskStarted struct{ Status TaskStatus }
+type TaskEnded struct{ Status TaskStatus }
+
+func (TaskStarted) event() {}
+func (TaskEnded) event()   {}
+
+// taskWriter counts what passes through it as its task's progress.
+type taskWriter struct {
+	w io.Writer
+	t *Task
+}
+
+func (w *taskWriter) Write(b []byte) (int, error) {
+	n, err := w.w.Write(b)
+	w.t.Add(int64(n))
+	return n, err
+}
+
+// ReportReads is r reporting to the task ctx carries how far into its total bytes reads have
+// got from the start without a gap: a pass over a large object (preflate's over a deflate
+// stream) shows its progress so. Reads ahead of that point (a peek at the end) do not count.
+func ReportReads(ctx context.Context, r io.ReaderAt, total int64) io.ReaderAt {
+	t := TaskOf(ctx)
+	if t == nil {
+		return r
+	}
+	return &reportingReader{r: r, t: t, total: total}
+}
+
+type reportingReader struct {
+	r        io.ReaderAt
+	t        *Task
+	total    int64
+	mu       sync.Mutex
+	frontier int64
+}
+
+func (r *reportingReader) ReadAt(b []byte, off int64) (int, error) {
+	n, err := r.r.ReadAt(b, off)
+	r.mu.Lock()
+	if off <= r.frontier {
+		r.frontier = max(r.frontier, off+int64(n))
+	}
+	f := r.frontier
+	r.mu.Unlock()
+	r.t.Set(min(f, r.total), r.total)
+	return n, err
+}

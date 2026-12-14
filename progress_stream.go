@@ -24,7 +24,7 @@ type streamProgress struct {
 	frontier int64
 	armedAt  time.Time // zero until armed
 	start    time.Time
-	id       uint64 // in a.ops
+	task     *Task
 
 	quit, gone chan struct{}
 }
@@ -38,12 +38,13 @@ func WithProgressMin(n int64) Option { return func(a *Archive) { a.progressMin =
 
 // startStream starts reporting a pass over an object of total bytes, or returns nil (which
 // reports nothing) if it is smaller than WithProgressMin's.
-func (a *Archive) startStream(cmd, name string, total int64, objects *atomic.Int64) *streamProgress {
+func (a *Archive) startStream(ctx context.Context, cmd, name string, total int64, objects *atomic.Int64) (*streamProgress, context.Context) {
 	if total < a.progressMin {
-		return nil
+		return nil, ctx
 	}
 	p := &streamProgress{a: a, cmd: cmd, name: name, total: total, objects: objects, start: time.Now(), quit: make(chan struct{}), gone: make(chan struct{})}
-	p.id = a.ops.add(&opEntry{op: cmd, object: name, total: total, started: p.start, done: p.done})
+	ctx, p.task = a.withTask(ctx, cmd, name, total)
+	p.task.eta = func() (time.Duration, bool) { return p.eta(), true }
 	a.log.Info("phase", "cmd", cmd, "object", name, "total", total)
 	a.observe(Phase{Op: cmd, Object: name, Total: total, Time: p.start})
 	go func() {
@@ -59,7 +60,7 @@ func (a *Archive) startStream(cmd, name string, total int64, objects *atomic.Int
 			}
 		}
 	}()
-	return p
+	return p, ctx
 }
 
 // arm starts counting from offset 0, and the pace the end is estimated from; again, it
@@ -82,7 +83,11 @@ func (p *streamProgress) reached(off, n int64) {
 	if !p.armedAt.IsZero() && off <= p.frontier {
 		p.frontier = max(p.frontier, off+n)
 	}
+	f := p.frontier
 	p.mu.Unlock()
+	if p.task != nil {
+		p.task.Set(min(f, p.total), 0)
+	}
 }
 
 func (p *streamProgress) stop() {
@@ -91,8 +96,19 @@ func (p *streamProgress) stop() {
 	}
 	close(p.quit)
 	<-p.gone
-	p.a.ops.remove(p.id)
 	p.log()
+	p.task.End()
+}
+
+// eta is the time left, from the pace since armed.
+func (p *streamProgress) eta() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	done := min(p.frontier, p.total)
+	if p.armedAt.IsZero() || done == 0 || done >= p.total {
+		return 0
+	}
+	return time.Duration(float64(time.Since(p.armedAt)) * float64(p.total-done) / float64(done))
 }
 
 func (p *streamProgress) done() int64 {

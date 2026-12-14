@@ -993,6 +993,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 	settle(blobs, class, diffBytes, bases)
 	est := newPackEstimator(workers, class, diffBytes, next)
 	prog.estimate = est.estimate
+	ctx = context.WithValue(ctx, taskKey{}, prog.task) // blobs' tasks under the pack's
 	pk.a.logf("estimated pack's work in %s", time.Since(start).Round(time.Millisecond))
 
 	var mu sync.Mutex
@@ -1019,7 +1020,10 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 				}
 				prog.begin(blobs[i])
 				est.begin(i)
-				err := pk.blob(gctx, blobs[i])
+				bctx, bt := pk.a.withTask(gctx, "pack", blobs[i].String(), sizes[blobs[i]])
+				bt.Expect(est.expected(i)) // a diff's progress cannot be seen
+				err := pk.blob(bctx, blobs[i])
+				bt.End()
 				est.end(i)
 				prog.end(blobs[i])
 				if err != nil {

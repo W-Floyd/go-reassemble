@@ -50,14 +50,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if obj.Size() > splitAbove {
 		run = split
 	}
-	p, corr, err := run(obj, emit, 0)
+	p, corr, err := run(ctx, obj, emit, 0)
 	if errors.Is(err, errInflate) {
-		p, corr, err = stream(obj, emit, 0)
+		p, corr, err = stream(ctx, obj, emit, 0)
 	}
 	if errors.Is(err, preflate.ErrBlockTooBig) {
 		// One block holds more plain text than a frame: the stream goes whole into one frame,
 		// held in memory as before streaming, up to preflate.PlainLimit.
-		p, corr, err = stream(obj, emit, preflate.PlainLimit)
+		p, corr, err = stream(ctx, obj, emit, preflate.PlainLimit)
 	}
 	if err != nil {
 		return nil, err
@@ -80,7 +80,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 // memory. Corrections past the share allowed stop it early. A failure stores no child: its
 // pipe closes with it. Members a streamed child had stored by then are left, unreferenced
 // until a GC.
-func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
+func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
 	pr, pw := io.Pipe()
 	var corr []byte
 	var n int64
@@ -88,7 +88,7 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		corr, n, aerr = preflate.StreamVerified(obj, obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
+		corr, n, aerr = preflate.StreamVerified(reassemble.ReportReads(ctx, obj, obj.Size()), obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
@@ -150,7 +150,7 @@ var errInflate = errors.New("deflate: inflating")
 // corrections from the same stream; the two plain texts must hash the same. Unlike stream, a
 // failure may leave the child stored, unreferenced until a GC: worth it only for a stream
 // whose child is large enough to take long itself.
-func split(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
+func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
 	size := obj.Size()
 	pr, pw := io.Pipe()
 	var inflated []byte
@@ -178,7 +178,7 @@ func split(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassembl
 	pdone := make(chan struct{})
 	go func() {
 		defer close(pdone)
-		corr, n, aerr = preflate.StreamVerified(obj, size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
+		corr, n, aerr = preflate.StreamVerified(reassemble.ReportReads(ctx, obj, size), size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
 		if aerr != nil {
 			pr.CloseWithError(aerr) // fails the child too, if it is still reading
 		}

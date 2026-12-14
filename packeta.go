@@ -232,3 +232,10 @@ func (e *packEstimator) estimate() (time.Duration, []slog.Attr) {
 		slog.Float64("parallel", float64(int(parallel*10))/10),
 	}
 }
+
+// expected is blob i's expected time, for its task.
+func (e *packEstimator) expected(i int) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cost(i)
+}

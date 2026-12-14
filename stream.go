@@ -33,7 +33,17 @@ var spliceID = OpID{Name: "splice", Version: 1}
 // analyzer that would be tried first is a Streamer, and otherwise named, then analyzed.
 func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, err error) {
 	var src *source
-	if sec, ok := inPlace(r); ok {
+	sec, inplace := inPlace(r)
+	if depth > 0 { // the top object's task is its ingest's
+		var size int64
+		if inplace {
+			size = sec.Size()
+		}
+		var t *Task
+		ctx, t = a.withTask(ctx, "object", hint.Path, size)
+		defer t.End()
+	}
+	if inplace {
 		src, r = &source{ReaderAt: sec, size: sec.Size()}, sec
 	} else {
 		f, err := a.store.CreateBlobTemp()
@@ -153,6 +163,8 @@ func (a *Archive) streamerFor(head []byte, size int64, hint Hint, depth int, s *
 func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key string, src *source, br *bufio.Reader, head []byte, hint Hint, depth int, s *session, anc *ancestors) (Digests, bool, error) {
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	actx, at := a.withTask(actx, "analyze", an.ID().String(), max(src.size, 0)) // members under it, as on the other path
+	defer at.End()
 	// Its hash is unknown until the pass ends; a member, shorter, cannot be it.
 	em := &emitter{a: a, ctx: actx, depth: depth + 1, s: s, anc: &ancestors{up: anc, src: src}, noHold: !a.rebuildAll}
 	defer em.release() // before cancel: members ingested meanwhile are as good on any path
@@ -425,7 +437,9 @@ func (p *pass) ingest(m *passMember) {
 	m.tmp = nil
 	md := Digests{m.h, m.len}
 	m.wait = em.async(func() (InputSpec, error) {
-		d, kept, err := p.a.ingestSource(em.ctx, msrc, md, hint, em.depth, em.s, em.anc)
+		ctx, t := p.a.withTask(em.ctx, "object", hint.Path, m.len) // as ingestOnce's
+		defer t.End()
+		d, kept, err := p.a.ingestSource(ctx, msrc, md, hint, em.depth, em.s, em.anc)
 		return em.settle(d, kept, err)
 	})
 }

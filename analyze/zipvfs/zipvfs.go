@@ -363,11 +363,13 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 	defer cancel()
 	zeros := make([]byte, h.PageSize)
 	var raw []int64
+	var written int64 // of the plain database, for the task's progress
 	for j := range window {
 		if j.n == 0 {
 			if _, err := w.Write(zeros); err != nil {
 				return nil, err
 			}
+			written += int64(h.PageSize)
 			continue
 		}
 		out, r, err := <-j.out, <-j.raw, <-j.err
@@ -380,6 +382,8 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 				return nil, err
 			}
 		}
+		written += int64(len(out) * h.PageSize)
+		reassemble.Report(ctx, written, h.Size)
 	}
 	return raw, ctx.Err()
 }

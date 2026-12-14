@@ -87,18 +87,24 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		}
 		s := a.newSession(a.analyzers())
 		s.aliases = pool
+		ictx := ctx
 		if sec, ok := inPlace(r); ok {
 			r = sec // inPlace leaves r at its end
 			if err := pool.early(sec); err != nil {
 				return err
 			}
-			if s.top = a.startStream("ingest", hint.Path, sec.Size(), &s.stored); s.top != nil {
+			if s.top, ictx = a.startStream(ctx, "ingest", hint.Path, sec.Size(), &s.stored); s.top != nil {
 				defer s.top.stop()
 				r = io.NewSectionReader(progressAt{sec, s.top}, 0, sec.Size())
 			}
 		}
+		if TaskOf(ictx) == nil { // a pipe, or too small to report: a task all the same, for the tree
+			var t *Task
+			ictx, t = a.withTask(ctx, "ingest", hint.Path, 0)
+			defer t.End()
+		}
 		stop := a.checkpoints()
-		d, src, err = a.ingest(ctx, r, hint, 0, s, nil)
+		d, src, err = a.ingest(ictx, r, hint, 0, s, nil)
 		if cerr := stop(); err == nil {
 			err = cerr
 		}
@@ -412,7 +418,9 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		if !an.Sniff(head, d.Size, hint) {
 			continue
 		}
-		rec, err := a.propose(ctx, an, obj, em)
+		actx, at := a.withTask(ctx, "analyze", an.ID().String(), d.Size)
+		rec, err := a.propose(actx, an, obj, em)
+		at.End()
 		if err != nil {
 			a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
 			a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
@@ -490,7 +498,9 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 			}
 		}
 	}
-	got, err := a.BuildRecipe(ctx, rec, io.Discard)
+	bctx, bt := a.withTask(ctx, "check", rec.Op, rec.Target.Size)
+	got, err := a.BuildRecipe(bctx, rec, &taskWriter{w: io.Discard, t: bt})
+	bt.End()
 	if err != nil {
 		return nil, err
 	}

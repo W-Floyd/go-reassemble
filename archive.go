@@ -32,7 +32,7 @@ type Archive struct {
 	log         *slog.Logger
 	observer    func(Event) // WithObserver
 	progressMin int64       // WithProgressMin
-	ops         ops         // long passes in flight, for Status
+	tasks       tasks       // work in flight, for Tasks and Status
 
 	ingestAliases bool
 
@@ -275,7 +275,7 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	p := a.startStream("build", h.String(), n.size, nil)
+	p, ctx := a.startStream(ctx, "build", h.String(), n.size, nil)
 	p.arm()
 	defer p.stop()
 	_, err = a.run(ctx, n, &progressWriter{w: w, p: p})
@@ -354,9 +354,9 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 		kinds[i] = r.Kind
 	}
 	ah := newAliasHasher(a.id, kinds, n.size, 0)
-	p := a.startStream("verify", h.String(), n.size, nil)
+	p, vctx := a.startStream(ctx, "verify", h.String(), n.size, nil)
 	p.arm()
-	_, err = a.exec(ctx, n, &progressWriter{w: ah, p: p}, digestNone)
+	_, err = a.exec(vctx, n, &progressWriter{w: ah, p: p}, digestNone)
 	p.stop()
 	d, got := ah.Sum()
 	if err == nil {

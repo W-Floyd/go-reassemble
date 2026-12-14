@@ -8,7 +8,23 @@ typedef struct PfRecreator pf_recreator;
 // Functions returning int return 0 on success; otherwise *err holds a message. Free every
 // returned buffer with pf_free.
 
-pf_analyzer *pf_analyzer_new(size_t chunk_plain);
+// verify: each chunk is recompressed as recreation would and compared with the stream.
+pf_analyzer *pf_analyzer_new(size_t chunk_plain, int verify);
+// An analyzer at a block boundary mid-stream, with the parameters first's first chunk
+// estimated (NULL if it has analyzed none): dict is the plain text before (its last 32 KiB
+// matter), position bytes into the stream's, and the data fed next starts with the byte
+// holding the boundary, skip_bits (0-7) into it. Warm it before its first feed.
+pf_analyzer *pf_analyzer_resume(const pf_analyzer *first, size_t chunk_plain, int verify,
+                                const uint8_t *dict, size_t dict_len, uint64_t position,
+                                uint32_t skip_bits);
+// Parses data, the blocks from the resume point to the boundary the first chunk fed
+// starts at (data ends with the byte holding it), and fills the predictor from them; they
+// must inflate to at least 33 KiB unless they start the stream. *consumed is where the
+// chunk starts, pf_analyzer_skip_bits into the byte.
+int pf_analyzer_warm(pf_analyzer *a, const uint8_t *data, size_t len, size_t *consumed,
+                     pf_buf *err);
+// How far into the byte after the last chunk's compressed data the stream has been read.
+uint32_t pf_analyzer_skip_bits(const pf_analyzer *a);
 // Returns 2, setting nothing, when data holds no whole deflate block: pass more; 3 when one
 // block holds more plain text than a chunk.
 // *plain is lent: valid until the next call on a.

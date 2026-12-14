@@ -48,20 +48,66 @@ pub struct PfAnalyzer {
     lent: bool,
 }
 
-/// A stream analyzer whose chunks hold at most chunk_plain bytes of plain text each.
-#[unsafe(no_mangle)]
-pub extern "C" fn pf_analyzer_new(chunk_plain: usize) -> *mut PfAnalyzer {
-    // Ingest rebuilds every proposal and checks its SHA-256, so preflate's own
-    // recompress-and-compare would only run the same work twice. The effort limit's
-    // default refuses zlib -9 streams over about 4 MB of plain text; the caller bounds the
-    // work instead.
-    let config = PreflateConfig {
+/// The analyzer's configuration: chunks of at most chunk_plain bytes of plain text, each
+/// recompressed and compared if verify (the caller otherwise checks a rebuild itself). The
+/// effort limit's default refuses zlib -9 streams over about 4 MB of plain text; the caller
+/// bounds the work instead.
+fn analyzer_config(chunk_plain: usize, verify: i32) -> PreflateConfig {
+    PreflateConfig {
         plain_text_limit: chunk_plain,
-        verify_compression: false,
+        verify_compression: verify != 0,
         compression_effort_limit: None,
         ..PreflateConfig::default()
-    };
+    }
+}
+
+/// A stream analyzer whose chunks hold at most chunk_plain bytes of plain text each.
+#[unsafe(no_mangle)]
+pub extern "C" fn pf_analyzer_new(chunk_plain: usize, verify: i32) -> *mut PfAnalyzer {
+    let config = analyzer_config(chunk_plain, verify);
     Box::into_raw(Box::new(PfAnalyzer { p: PreflateStreamProcessor::new(&config), lent: false }))
+}
+
+/// An analyzer at a block boundary mid-stream, predicting with the parameters first's first
+/// chunk estimated; null if first has analyzed no chunk.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_resume(
+    first: *const PfAnalyzer,
+    chunk_plain: usize,
+    verify: i32,
+    dict: *const u8,
+    dict_len: usize,
+    position: u64,
+    skip_bits: u32,
+) -> *mut PfAnalyzer {
+    let Some(params) = (unsafe { &*first }).p.parameters() else { return std::ptr::null_mut() };
+    let config = analyzer_config(chunk_plain, verify);
+    let dict = unsafe { input(dict, dict_len) };
+    let p = PreflateStreamProcessor::resume(&config, params, dict, position, skip_bits);
+    Box::into_raw(Box::new(PfAnalyzer { p, lent: false }))
+}
+
+/// Parses the blocks before the first chunk of a resumed analyzer and fills its predictor
+/// from them; *consumed is the bytes of data they took.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_warm(
+    a: *mut PfAnalyzer,
+    data: *const u8,
+    len: usize,
+    consumed: *mut usize,
+    err: *mut PfBuf,
+) -> i32 {
+    let a = unsafe { &mut *a };
+    guard(err, || {
+        let n = a.p.warm(unsafe { input(data, len) }).map_err(|e| format!("{e:?}"))?;
+        unsafe { *consumed = n };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_skip_bits(a: *const PfAnalyzer) -> u32 {
+    unsafe { &*a }.p.next_skip_bits()
 }
 
 /// Analyzes as many whole deflate blocks of data, the stream from where the last chunk

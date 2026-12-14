@@ -11,8 +11,11 @@ import (
 // progress logs how far a long pass over blobs has got, at the start and every
 // progressEvery, so it can be watched and its end estimated.
 type progress struct {
-	a          *Archive
-	verb       string
+	a    *Archive
+	verb string
+	// estimate, if set, gives the time left and fields saying why, in place of the
+	// estimate from bytes done
+	estimate   func() (time.Duration, []slog.Attr)
 	id         uint64 // in a.ops
 	sizes      map[Hash]int64
 	start      time.Time
@@ -109,7 +112,11 @@ func (p *progress) log() {
 	defer p.mu.Unlock()
 	elapsed := time.Since(p.start)
 	ev := Progress{Op: p.verb, Done: p.doneBytes, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Elapsed: elapsed, Time: time.Now()}
-	if p.doneBytes > 0 && p.doneBytes < p.bytes {
+	var why []slog.Attr
+	switch {
+	case p.estimate != nil && p.doneN < p.n:
+		ev.ETA, why = p.estimate()
+	case p.estimate == nil && p.doneBytes > 0 && p.doneBytes < p.bytes:
 		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-p.doneBytes) / float64(p.doneBytes))
 	}
 	p.a.observe(ev)
@@ -138,8 +145,9 @@ func (p *progress) log() {
 	if rss := peakRSS(); rss > 0 {
 		attrs = append(attrs, slog.Int64("peak_rss", rss))
 	}
-	if p.doneBytes > 0 && p.doneBytes < p.bytes {
-		attrs = append(attrs, slog.Int64("eta_s", int64(elapsed.Seconds()*float64(p.bytes-p.doneBytes)/float64(p.doneBytes))))
+	if ev.ETA > 0 {
+		attrs = append(attrs, slog.Int64("eta_s", int64(ev.ETA.Seconds())))
 	}
+	attrs = append(attrs, why...)
 	p.a.log.LogAttrs(context.Background(), slog.LevelInfo, "progress", attrs...)
 }

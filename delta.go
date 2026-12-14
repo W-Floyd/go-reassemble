@@ -803,12 +803,10 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 		h   Hash
 		sig minhash.Sigs
 	}
+	var prog *progress
 	if len(todo) > 0 {
-		var n int64
-		for _, h := range todo {
-			n += sizes[h]
-		}
-		a.logf("signing %d blobs, %s", len(todo), mb(n))
+		prog = newProgress(a, "signing", todo, sizes)
+		defer prog.stop()
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	in, out := make(chan Hash), make(chan signed)
@@ -833,9 +831,11 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 				if err != nil {
 					return err
 				}
+				prog.begin(h)
 				m := minhash.New()
 				_, err = io.Copy(m, bl)
 				bl.Close()
+				prog.end(h)
 				if err != nil {
 					return err
 				}
@@ -950,6 +950,17 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 		}
 	}
 
+	workers := cap(pk.a.slots) + 1
+	start := time.Now()
+	class, diffBytes, bases := make([]packClass, len(blobs)), make([]int64, len(blobs)), make([][]Hash, len(blobs))
+	for i, h := range blobs {
+		class[i], diffBytes[i], bases[i] = pk.predict(h, sizes[h])
+	}
+	settle(blobs, class, diffBytes, bases)
+	est := newPackEstimator(workers, class, diffBytes, next)
+	prog.estimate = est.estimate
+	pk.a.logf("estimated pack's work in %s", time.Since(start).Round(time.Millisecond))
+
 	var mu sync.Mutex
 	left := len(blobs)
 	ready := make(chan int, len(blobs))
@@ -959,7 +970,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 		}
 	}
 	g, gctx := errgroup.WithContext(ctx)
-	for range cap(pk.a.slots) + 1 {
+	for range workers {
 		g.Go(func() error {
 			for {
 				var i int
@@ -973,7 +984,9 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 					return nil
 				}
 				prog.begin(blobs[i])
+				est.begin(i)
 				err := pk.blob(gctx, blobs[i])
+				est.end(i)
 				prog.end(blobs[i])
 				if err != nil {
 					return err

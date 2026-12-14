@@ -1336,6 +1336,10 @@ func TestDeltas(t *testing.T) {
 				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Freed) {
 					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
 				}
+				// Stats counts what pack made; with no refs, gc would sweep every object.
+				if s, err := a.Stats(ctx); err != nil || s.Deltas.Count != rep.Deltas || s.Deltas.Bytes != rep.Added || s.Refs != 0 || s.GC.Swept != s.Objects {
+					t.Errorf("stats: %d deltas of %d bytes, gc sweeps %d of %d objects (%v); want %d deltas of %d bytes, all", s.Deltas.Count, s.Deltas.Bytes, s.GC.Swept, s.Objects, err, rep.Deltas, rep.Added)
+				}
 				// Nothing new: what was searched in vain is not searched again.
 				again, err := a.Pack(ctx)
 				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Signed != 0 || again.Skipped != rep.Tried-rep.Deltas {

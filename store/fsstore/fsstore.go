@@ -273,6 +273,48 @@ func (s *Store) removeFiles(h reassemble.Hash) error {
 	return nil
 }
 
+// StoredSizes calls fn with every blob and the bytes it takes on disk: its file, compressed
+// or not, or its row's data for a small one kept in the database.
+func (s *Store) StoredSizes(fn func(h reassemble.Hash, stored int64) error) error {
+	type blob struct {
+		h      reassemble.Hash
+		zstd   bool
+		inline int64 // -1: a file
+	}
+	var all []blob
+	err := s.db.rows(`SELECT id, zstd, CASE WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs`, nil, func(rows *sql.Rows) error {
+		var b []byte
+		var bl blob
+		err := rows.Scan(&b, &bl.zstd, &bl.inline)
+		if err == nil {
+			bl.h, err = hashOf(b)
+		}
+		all = append(all, bl)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, b := range all {
+		n := b.inline
+		if n < 0 {
+			p := s.blobPath(b.h)
+			if b.zstd {
+				p += zstSuffix
+			}
+			fi, err := os.Stat(p)
+			if err != nil {
+				return err
+			}
+			n = fi.Size()
+		}
+		if err := fn(b.h, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 	type blob struct {
 		h    reassemble.Hash

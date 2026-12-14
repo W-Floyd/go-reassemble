@@ -144,6 +144,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "--log-format", "xml", "ref"}, wantErr: "want text or json"},
 		{args: []string{"--store", store, "--log", logFile, "--log-format", "json", "ref"}, want: "rel/1"},
 		{args: []string{"status", logFile}, wantErr: "no progress"},
+		{args: []string{"--store", store, "stats"}, want: "refs        1"},
+		{args: []string{"--store", store, "stats", "--json"}, want: `"Refs": 1`},
 		{args: []string{"--store", store, "--effort", "expose", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--tune", "wide-hash=1", "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"benchmark"}, wantErr: "benchmark takes a tunable"},

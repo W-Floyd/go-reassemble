@@ -2,17 +2,21 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
 // logger is where a command logs: --log's file, else stderr; JSON Lines with --log-format
@@ -168,4 +172,64 @@ func describe(r map[string]any) string {
 		}
 	}
 	return b.String()
+}
+
+func (c *command) stats() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "stats [--json]",
+		Short: "what the store holds, and what dedup, decomposition and deltas save",
+		Long: `Report from the store's index, reading no blob: what refs name against what the store
+takes on disk, recipes by op, what pack's deltas save, synthetic objects, what gc would
+sweep, and objects still lacking aliases. --json prints it as one JSON object.`,
+	}
+	asJSON := cmd.Flags().Bool("json", false, "print as JSON")
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) != 0 {
+			return usageError{"stats takes no arguments"}
+		}
+		_, a, err := c.open()
+		if err != nil {
+			return err
+		}
+		s, err := a.Stats(c.ctx)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			e := json.NewEncoder(c.stdout)
+			e.SetIndent("", "  ")
+			return e.Encode(s)
+		}
+		printStats(c.stdout, s)
+		return nil
+	})
+	return cmd
+}
+
+func printStats(w io.Writer, s reassemble.Stats) {
+	gb := func(n int64) string { return fmt.Sprintf("%.2f GB", float64(n)/1e9) }
+	fmt.Fprintf(w, "refs        %d, naming %s\n", s.Refs, gb(s.RefBytes))
+	if s.Stored >= 0 {
+		fmt.Fprintf(w, "on disk     %s for %s of blobs (%d), %.0f%% of what refs name saved\n", gb(s.Stored), gb(s.BlobBytes), s.Blobs, 100*s.Saved())
+	} else {
+		fmt.Fprintf(w, "blobs       %s (%d)\n", gb(s.BlobBytes), s.Blobs)
+	}
+	fmt.Fprintf(w, "objects     %d, %d synthetic (%d blobs, %s on disk)\n", s.Objects, s.Synthetic, s.SyntheticBlobs, gb(s.SyntheticStored))
+	d := s.Deltas
+	fmt.Fprintf(w, "deltas      %d: %s kept as %s", d.Count, gb(d.Targets), gb(d.Bytes))
+	if d.Stored > 0 {
+		fmt.Fprintf(w, " (%s on disk)", gb(d.Stored))
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "gc          would sweep %d objects, %s of blobs\n", s.GC.Swept, gb(s.GC.Freed))
+	fmt.Fprintf(w, "no aliases  %d objects\n", s.NoAliases)
+	ops := make([]string, 0, len(s.Recipes))
+	for op := range s.Recipes {
+		ops = append(ops, op)
+	}
+	slices.SortFunc(ops, func(x, y string) int { return cmp.Compare(s.Recipes[y].Bytes, s.Recipes[x].Bytes) })
+	fmt.Fprintln(w, "recipes by op (targets' bytes):")
+	for _, op := range ops {
+		fmt.Fprintf(w, "  %-18s %7d  %s\n", op, s.Recipes[op].Recipes, gb(s.Recipes[op].Bytes))
+	}
 }

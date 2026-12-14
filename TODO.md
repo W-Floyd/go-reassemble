@@ -17,7 +17,6 @@ the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate
 4. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
-5. A switch to store map databases opaque when time matters more than size.
 
 ## Do later
 

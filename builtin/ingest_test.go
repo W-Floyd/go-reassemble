@@ -1008,6 +1008,7 @@ func TestDeltas(t *testing.T) {
 		jobs     int    // concurrency (default 1)
 		onDisk   bool   // fsstore, whose batches are SQLite transactions
 		numbered bool   // the paths are the numbered parts of one file (tool01, tool02): one path key
+		tiles    bool   // numbered, no number in two releases (map tiles): bases at one path key only by guess
 		diffs    int    // if set, the diffs against a base pack runs
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
@@ -1039,6 +1040,9 @@ func TestDeltas(t *testing.T) {
 		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true, encoded: 8},
 		// Each part is tried against its counterpart only, not the other parts.
 		{name: "numbered parts, by pack", v1: part, v2: partEdited, how: "pack", delta: 1, paths: 4, numbered: true, encoded: 4, diffs: 4},
+		// Tiles' bases are guessed from a path with digits made #, and nothing alike in them
+		// by signature: no diff runs.
+		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true, screened: 4, dropped: 12},
 		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Every group holds the same two objects: packed once, whichever group is first.
 		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true, encoded: 1},
@@ -1102,6 +1106,9 @@ func TestDeltas(t *testing.T) {
 					name := fmt.Sprintf("app/%s/bin/%c/tool", version, 'a'+i)
 					if tt.numbered {
 						name = fmt.Sprintf("app/%s/bin/tool%02d", version, i)
+					}
+					if tt.tiles {
+						name = fmt.Sprintf("app/bin/tool%02d", v*len(tools[v])+i)
 					}
 					if tt.renamed && v == 1 {
 						name = fmt.Sprintf("app/%s/lib/%c/renamed", version, 'a'+i)

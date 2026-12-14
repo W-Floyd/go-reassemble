@@ -13,7 +13,7 @@ import (
 
 // Each setting's output is pinned by its hash, so an encoder that encodes differently, a
 // new zlib release say, fails here rather than in a store whose recipes name the settings;
-// and it decodes back to the input.
+// and it decodes back to the input. A Deflater, reused, writes the same.
 func TestDeflate(t *testing.T) {
 	var text bytes.Buffer
 	for i := range 20000 {
@@ -40,6 +40,17 @@ func TestDeflate(t *testing.T) {
 			sum := sha256.Sum256(out)
 			if got := hex.EncodeToString(sum[:]); got != tt.want {
 				t.Errorf("output sha256 %s, want %s", got, tt.want)
+			}
+			d, err := NewDeflater(tt.p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			if _, err := d.Deflate(nil, text.Bytes()[:5000]); err != nil {
+				t.Fatal(err)
+			}
+			if again, err := d.Deflate(out[:0:0], text.Bytes()); err != nil || !bytes.Equal(again, out) {
+				t.Errorf("a reused Deflater writes otherwise: %v", err)
 			}
 			var r io.Reader
 			if tt.p.WindowBits < 0 {

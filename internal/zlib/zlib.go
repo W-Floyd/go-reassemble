@@ -63,6 +63,20 @@ static long zs_feed(z_stream *s, const unsigned char *in, unsigned long n, unsig
 	return (long)(cap - s->avail_out);
 }
 
+// zs_once compresses all of src into dst (cap bytes) as a stream of its own, reusing s.
+static long zs_once(z_stream *s, unsigned char *dst, unsigned long cap, const unsigned char *src,
+		unsigned long n) {
+	if (deflateReset(s) != Z_OK) return Z_STREAM_ERROR;
+	s->next_in = (unsigned char *)src;
+	s->avail_in = n;
+	s->next_out = dst;
+	s->avail_out = cap;
+	int r = deflate(s, Z_FINISH);
+	return r == Z_STREAM_END ? (long)s->total_out : (r < 0 ? r : Z_BUF_ERROR);
+}
+
+static unsigned long zs_bound(z_stream *s, unsigned long n) { return deflateBound(s, n); }
+
 static unsigned long zbound(unsigned long n, int windowBits, int memLevel) {
 	z_stream s = {0};
 	if (deflateInit2(&s, 9, Z_DEFLATED, windowBits, memLevel, Z_DEFAULT_STRATEGY) != Z_OK)
@@ -77,6 +91,7 @@ import "C"
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"unsafe"
 )
 
@@ -209,6 +224,37 @@ func matches(stream, plain []byte, p Params) (bool, error) {
 	}
 	return ok && pos == len(stream), nil
 }
+
+// Deflater compresses whole inputs one after another in one stream's memory: Deflate's
+// setup, allocating and clearing about 300 KiB twice, is most of the cost of a small input.
+// Reset streams write what fresh ones do.
+type Deflater struct{ s *C.z_stream }
+
+func NewDeflater(p Params) (*Deflater, error) {
+	s := C.zs_new(C.int(p.Level), C.int(p.WindowBits), C.int(p.MemLevel), C.int(p.Strategy))
+	if s == nil {
+		return nil, fmt.Errorf("zlib: settings %+v", p)
+	}
+	return &Deflater{s: s}, nil
+}
+
+// Deflate compresses src as a stream of its own, appending to dst.
+func (d *Deflater) Deflate(dst, src []byte) ([]byte, error) {
+	bound := int(C.zs_bound(d.s, C.ulong(len(src))))
+	off := len(dst)
+	dst = slices.Grow(dst, bound)[:off+bound]
+	var in *C.uchar
+	if len(src) > 0 {
+		in = (*C.uchar)(unsafe.Pointer(&src[0]))
+	}
+	n := C.zs_once(d.s, (*C.uchar)(unsafe.Pointer(&dst[off])), C.ulong(bound), in, C.ulong(len(src)))
+	if n < 0 {
+		return dst[:off], fmt.Errorf("zlib: deflate: error %d", int(n))
+	}
+	return dst[:off+int(n)], nil
+}
+
+func (d *Deflater) Close() { C.zs_free(d.s) }
 
 // Deflate compresses src with p, appending to dst.
 func Deflate(dst, src []byte, p Params) ([]byte, error) {

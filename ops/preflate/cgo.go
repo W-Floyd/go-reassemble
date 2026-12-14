@@ -37,9 +37,8 @@ const maxRatio = 8
 // MaxPlain is the most plain text a deflate stream of size bytes may inflate to.
 func MaxPlain(size int64) int64 { return max(PlainLimit, maxRatio*size) }
 
-// ChunkPlain is the most plain text one frame of corrections covers. A stream up to it is
-// one frame, analyzed and rebuilt across cores as preflate-rs parallelizes a whole stream;
-// past it, memory stays bounded by a frame, but frames after the first run on one core.
+// ChunkPlain is the most plain text one frame of corrections covers: memory stays bounded by
+// a frame, and preflate-rs analyzes and rebuilds each frame across cores.
 const ChunkPlain = 64 << 20
 
 // ErrBlockTooBig is a stream with a block of more plain text than a chunk: frames end at

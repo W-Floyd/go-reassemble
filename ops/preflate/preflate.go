@@ -23,9 +23,8 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
-// Estimate: about 70 MB/s of stream rebuilt on 16 cores within a frame (the parallel fork;
-// 22 MB/s on one, which frames after the first get), and nothing of a frame comes out until
-// it is done.
+// Estimate: about 70 MB/s of stream rebuilt on 16 cores (the parallel fork, every frame),
+// and nothing of a frame comes out until it is done.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 60e6} }
 
 func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {

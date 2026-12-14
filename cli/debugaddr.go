@@ -25,7 +25,8 @@ func init() {
 }
 
 // serveDebug serves net/http/pprof and expvar at addr, on 127.0.0.1 if it names no host: a
-// running command's profiles, reached from elsewhere through an SSH tunnel.
+// running command's profiles, reached from elsewhere through an SSH tunnel. An address it
+// cannot listen on is a warning: diagnostics never stop the work.
 func (c *command) serveDebug(addr string) (stop func(), err error) {
 	if !strings.Contains(addr, ":") {
 		addr = ":" + addr
@@ -39,7 +40,8 @@ func (c *command) serveDebug(addr string) (stop func(), err error) {
 	}
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		return nil, fmt.Errorf("--debug-addr: %w", err)
+		fmt.Fprintf(c.stderr, "debug server not started: %v\n", err)
+		return func() {}, nil
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/pprof/", pprof.Index)

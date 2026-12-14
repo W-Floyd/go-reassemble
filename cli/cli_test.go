@@ -144,6 +144,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "--log-format", "xml", "ref"}, wantErr: "want text or json"},
 		{args: []string{"--store", store, "--debug-addr", "0", "ref"}, want: "rel/1", log: "debug server on http://127.0.0.1:"},
 		{args: []string{"--store", store, "--debug-addr", "a:b:c", "ref"}, wantErr: "--debug-addr"},
+		{args: []string{"--store", store, "--debug-addr", "192.0.2.1:0", "ref"}, want: "rel/1", log: "debug server not started"},
 		{args: []string{"--store", store, "--log", logFile, "--log-format", "json", "ref"}, want: "rel/1"},
 		{args: []string{"status", logFile}, wantErr: "no progress"},
 		{args: []string{"--store", store, "stats"}, want: "refs        1"},

@@ -178,7 +178,20 @@ func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 // output lags the frames fed.
 type recreator struct{ rc *C.pf_recreator }
 
-func newRecreator() recreator { return recreator{C.pf_recreator_new(C.size_t(PlainLimit))} }
+func newRecreator(parallel bool) recreator {
+	p := C.int(0)
+	if parallel {
+		p = 1
+	}
+	return recreator{C.pf_recreator_new(C.size_t(PlainLimit), p)}
+}
+
+// SequentialUpTo is the largest one-frame stream Rebuild recreates on the calling thread
+// rather than with a pool of a thread a core, started and joined for each stream: the
+// trial server's 40 cost 2.5 ms, more than a 1 KB stream's 0.14 ms rebuild, and the pool
+// wins only from about 1 MB (256 KB on a 16-core M4). The CLI's -tune rebuild-sequential
+// sets it.
+var SequentialUpTo = 1 << 20
 
 func (r recreator) free() { C.pf_recreator_free(r.rc) }
 
@@ -216,7 +229,7 @@ type verifier struct {
 }
 
 func newVerifier(orig io.ReaderAt) *verifier {
-	v := &verifier{rc: newRecreator(), orig: orig, frames: make(chan [2][]byte, 2), done: make(chan error, 1)}
+	v := &verifier{rc: newRecreator(true), orig: orig, frames: make(chan [2][]byte, 2), done: make(chan error, 1)}
 	go func() {
 		var err error
 		for f := range v.frames {
@@ -263,8 +276,6 @@ func (v *verifier) check(out []byte) error {
 // rebuild, and returns its length. Frames are recreated several at once where the stream
 // allows, so output lags the frames read.
 func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error) {
-	rc := newRecreator()
-	defer rc.free()
 	cr := bufio.NewReader(corrections)
 	var text, corr []byte
 	var n int64
@@ -273,6 +284,18 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		n += int64(k)
 		return err
 	}
+	// One small frame is recreated on this thread: decided once the first frame is read
+	// and nothing follows it.
+	var rc recreator
+	started := false
+	start := func(parallel bool) {
+		rc, started = newRecreator(parallel), true
+	}
+	defer func() {
+		if started {
+			rc.free()
+		}
+	}()
 	for {
 		plen, err := binary.ReadUvarint(cr)
 		if err == io.EOF {
@@ -295,9 +318,16 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		if _, err := io.ReadFull(cr, corr); err != nil {
 			return n, fmt.Errorf("preflate: corrections: %w", err)
 		}
+		if !started {
+			_, perr := cr.Peek(1)
+			start(perr != io.EOF || plen > uint64(SequentialUpTo))
+		}
 		if err := rc.feed(text, corr, write); err != nil {
 			return n, err
 		}
+	}
+	if !started { // no frames: the empty stream's recreator
+		start(false)
 	}
 	if k, _ := io.ReadFull(plain, make([]byte, 1)); k != 0 {
 		return n, errors.New("preflate: plain text left over after the last frame")

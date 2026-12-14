@@ -136,11 +136,12 @@ pub struct PfRecreator {
 /// oldest frames, so this bounds memory without leaving cores idle.
 const MAX_IN_FLIGHT: usize = 8;
 
-/// A stream recreator that accepts chunks of up to plain_limit bytes of plain text, and
-/// recreates several at once where the stream allows.
+/// A stream recreator that accepts chunks of up to plain_limit bytes of plain text, and,
+/// if parallel, recreates several at once where the stream allows; otherwise on the calling
+/// thread, which a small stream is faster on than a pool of a thread a core started for it.
 #[unsafe(no_mangle)]
-pub extern "C" fn pf_recreator_new(plain_limit: usize) -> *mut PfRecreator {
-    let config = PreflateConfig { plain_text_limit: plain_limit, ..PreflateConfig::default() };
+pub extern "C" fn pf_recreator_new(plain_limit: usize, parallel: i32) -> *mut PfRecreator {
+    let config = PreflateConfig { plain_text_limit: plain_limit, parallel: parallel != 0, ..PreflateConfig::default() };
     Box::into_raw(Box::new(PfRecreator { r: ParallelRecreateStreamProcessor::new(config, MAX_IN_FLIGHT) }))
 }
 

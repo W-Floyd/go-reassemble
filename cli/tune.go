@@ -6,13 +6,24 @@ import (
 	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/ops/preflate"
 )
 
 // A tunable is a parameter whose best value depends on the machine: set with -tune
-// NAME=VALUE (or $REASSEMBLE_TUNE), measured with benchmark NAME.
+// NAME=VALUE (or $REASSEMBLE_TUNE), measured with benchmark NAME. option gives an Archive
+// option, or nil having set a process-wide one.
 type tunable struct {
 	name, doc, def string
 	option         func(v string) (reassemble.Option, error)
+}
+
+// sizeOrZero reads a size, or 0.
+func sizeOrZero(v string) (int64, error) {
+	if v == "0" {
+		return 0, nil
+	}
+	return parseSize(v)
 }
 
 var tunables = []tunable{
@@ -23,6 +34,18 @@ var tunables = []tunable{
 			}
 			n, err := parseSize(v)
 			return reassemble.WithWideHash(n), err
+		}},
+	{"rebuild-sequential", "deflate streams of one frame up to this size are rebuilt on one thread, larger ones by a pool of a thread a core", "1M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			preflate.SequentialUpTo = int(n)
+			return nil, err
+		}},
+	{"zlib-upto", "deflate streams up to this size are tried as zlib's own, larger ones go to preflate; 0: none", "256K",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			deflate.ZlibUpTo = n
+			return nil, err
 		}},
 }
 
@@ -47,6 +70,9 @@ func parseTune(specs ...string) ([]reassemble.Option, error) {
 			o, err := tunables[i].option(v)
 			if err != nil {
 				return nil, fmt.Errorf("-tune %s: %w", name, err)
+			}
+			if o == nil {
+				continue // process-wide, set
 			}
 			if _, ok := set[name]; !ok {
 				order = append(order, name)

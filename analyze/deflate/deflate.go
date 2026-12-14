@@ -41,7 +41,7 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	if obj.Size() <= zlibUpTo {
+	if obj.Size() <= ZlibUpTo {
 		if p, err := byZlib(obj, emit); p != nil || err != nil {
 			return p, err
 		}
@@ -105,11 +105,11 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 	return p, corr, nil
 }
 
-// zlibUpTo is the largest stream tried as zlib's own: zlib analyzes and rebuilds on one
-// core, preflate across all of them, and on an M4 preflate is faster from about 1 MB of
-// plain text (scratch/smallbench: 11.5 against 9.5 ms to rebuild 1 MB; 2.8 against 3.4 ms at
-// 256 KB). Fewer, slower cores move the crossover up, more move it down.
-const zlibUpTo = 256 << 10
+// ZlibUpTo is the largest stream tried as zlib's own (0: none): zlib analyzes and rebuilds
+// on one core, preflate across all of them, and on an M4 preflate is faster from about 1 MB
+// of plain text (11.5 against 9.5 ms to rebuild 1 MB; 2.8 against 3.4 ms at 256 KB). The
+// crossover depends on the machine: the CLI's -tune zlib-upto sets it.
+var ZlibUpTo int64 = 256 << 10
 
 // byZlib proposes zlib@1 for a stream the pinned zlib reproduces exactly at one of the
 // settings it is mostly used at (internal/zlib.Likely), and nil for any other: no

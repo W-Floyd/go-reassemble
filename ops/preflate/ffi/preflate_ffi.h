@@ -17,7 +17,7 @@ int pf_analyzer_feed(pf_analyzer *a, const uint8_t *data, size_t len, pf_buf *co
                      pf_buf *err);
 void pf_analyzer_free(pf_analyzer *a);
 
-pf_recreator *pf_recreator_new(size_t plain_limit);
+pf_recreator *pf_recreator_new(size_t plain_limit, int parallel);
 // *out is the stream recreated so far and not yet returned: it lags the chunks fed.
 int pf_recreator_feed(pf_recreator *r, const uint8_t *plain, size_t plain_len,
                       const uint8_t *corr, size_t corr_len, pf_buf *out, pf_buf *err);

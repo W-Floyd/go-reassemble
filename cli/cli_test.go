@@ -122,7 +122,10 @@ func TestCLI(t *testing.T) {
 		// A file is read in place: a tar in one pass, not spooled first.
 		{args: []string{"-store", store, "-j", "1", "ingest", "-v", "-ref", "rel/1", archive}, want: "x.tar", log: "proven from one pass"},
 		{args: []string{"-store", store, "ref"}, want: "rel/1"},
-		{args: []string{"-store", store, "get", "-o", out, "rel/1"}, file: out},
+		{args: []string{"-store", store, "-tune", "nope=1", "ref"}, wantErr: "no tunable"},
+		{args: []string{"-store", store, "-tune", "wide-hash", "ref"}, wantErr: "want NAME=VALUE"},
+		{args: []string{"-store", store, "-tune", "wide-hash=lots", "ref"}, wantErr: "not a size"},
+		{args: []string{"-store", store, "-tune", "wide-hash=1", "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"-store", store, "get", "-o", out, "md5:" + hex.EncodeToString(sum[:])}, file: out},
 		{args: []string{"-store", store, "ingest", "-ref", "rel/2", archive}, want: "x.tar"},
 		// Refs to one object are each reported, though it is built once.

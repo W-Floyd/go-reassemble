@@ -57,7 +57,7 @@ func (a *Archive) ingestTop(ctx context.Context, sec *io.SectionReader, hint Hin
 			return d, src, a.record(s, hint, d.ID)
 		}
 	} else {
-		dg, hd := NewDigester(a.id), a.newHeadDigester()
+		dg, hd := a.newDigester(size), a.newHeadDigester()
 		if _, err := io.CopyBuffer(io.MultiWriter(dg, hd), br, make([]byte, passBuffer)); err != nil {
 			return Digests{}, nil, err
 		}
@@ -92,7 +92,7 @@ func (a *Archive) streamerFor(head []byte, size int64, hint Hint, s *session) (A
 // recipe: if not, src is to be ingested as it would have been without streaming. Only
 // errors that would fail that too are returned.
 func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key string, src *source, br *bufio.Reader, hint Hint, s *session) (Digests, bool, error) {
-	p := &pass{a: a, br: br, dg: NewDigester(a.id), hd: a.newHeadDigester(), size: src.size, routing: true}
+	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true}
 	defer p.discard()
 	serr := st.Stream(ctx, p, src.size, p.span)
 	if serr == nil {

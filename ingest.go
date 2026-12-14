@@ -512,7 +512,7 @@ func (s *source) revoke() {
 // open makes r a source and names it.
 func (a *Archive) open(r io.Reader) (*source, Digests, error) {
 	if sec, ok := inPlace(r); ok {
-		dg, hd := NewDigester(a.id), a.newHeadDigester()
+		dg, hd := a.newDigester(sec.Size()), a.newHeadDigester()
 		if _, err := io.Copy(io.MultiWriter(dg, hd), sec); err != nil {
 			return nil, Digests{}, err
 		}
@@ -557,7 +557,7 @@ func (a *Archive) adopt(src *source, d Digests) error {
 	if err != nil {
 		return err
 	}
-	dg := NewDigester(a.id)
+	dg := a.newDigester(src.size)
 	_, err = io.Copy(io.MultiWriter(f, dg), io.NewSectionReader(src, 0, src.size))
 	if err == nil && dg.Sum() != d {
 		err = fmt.Errorf("reassemble: %s changed during ingest", d.ID)

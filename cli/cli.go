@@ -38,11 +38,15 @@ import (
 	"github.com/W-Floyd/go-reassemble/tree"
 )
 
-const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] [-cpuprofile FILE] COMMAND [ARGS]
+const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] [-tune NAME=VALUE,...] [-cpuprofile FILE] COMMAND [ARGS]
 
 The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at once
 (default: one per CPU); a deflate stream holds a 64 MiB frame of it in memory at a time
-(all of it, up to 1 GiB, if one block is larger). -cpuprofile writes a Go CPU profile of
+(all of it, up to 1 GiB, if one block is larger). -tune, after $REASSEMBLE_TUNE, sets
+parameters whose best value depends on the machine:
+  wide-hash SIZE                objects of SIZE and more are hashed across cores, smaller
+                                ones one core each (default 1G; 0: all on one core)
+-cpuprofile writes a Go CPU profile of
 the command to FILE; time in preflate shows as its cgo calls. An OBJECT is a ref name, or
 a digest: the store's identity hash as bare hex, or KIND:HEX for KIND id, the store's hash
 (blake3 or sha256), or an alias kind (see aliases), or bare hex of 40, 32 or 128 digits
@@ -137,6 +141,7 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
 	secretsDir := g.String("secrets", os.Getenv("REASSEMBLE_SECRETS"), "")
 	jobs := g.Int("j", 0, "")
+	tune := g.String("tune", "", "")
 	cpuProfile := g.String("cpuprofile", "", "")
 	search := g.Bool("search", false, "")
 	searchMaxLen := g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "")
@@ -195,7 +200,11 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return usageError{}
 	}
 	cmd, args := args[0], args[1:]
-	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, jobs: *jobs, stdout: stdout, stderr: stderr}
+	tuned, err := parseTune(os.Getenv("REASSEMBLE_TUNE"), *tune)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, jobs: *jobs, tuned: tuned, stdout: stdout, stderr: stderr}
 	defer func() {
 		if c.st != nil {
 			c.st.Close()
@@ -243,7 +252,8 @@ type command struct {
 	ctx            context.Context
 	reg            *reassemble.Registry
 	storeDir       string
-	jobs           int // -j; 0 is the archive's default
+	jobs           int                 // -j; 0 is the archive's default
+	tuned          []reassemble.Option // -tune
 	stdout, stderr io.Writer
 	st             *fsstore.Store // opened by open, closed when the command ends
 }
@@ -277,6 +287,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 	if c.jobs > 0 {
 		opts = append(opts, reassemble.WithConcurrency(c.jobs))
 	}
+	opts = append(opts, c.tuned...)
 	return st, reassemble.New(st, c.reg, opts...), nil
 }
 

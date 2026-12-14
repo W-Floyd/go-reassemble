@@ -468,8 +468,9 @@ func TestIngestRebuild(t *testing.T) {
 					t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
 				}
 				// Ingested any other way, the store is the same: children one at a time, not
-				// streamed, streamed and built as well as proven, or with aliases taken as
-				// objects are stored, which leaves the alias step nothing to do.
+				// streamed, streamed and built as well as proven, with aliases taken as
+				// objects are stored, which leaves the alias step nothing to do, or with every
+				// object hashed across cores.
 				for _, other := range []struct {
 					name    string
 					reg     *reassemble.Registry
@@ -480,6 +481,7 @@ func TestIngestRebuild(t *testing.T) {
 					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false},
 					{"rebuilt", reg, reassemble.WithRebuildAll(true), false},
 					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true},
+					{"hashed across cores", reg, reassemble.WithWideHash(1), false},
 				} {
 					var o reassemble.Store = memstore.NewWith(st.Identity())
 					if other.aliased {

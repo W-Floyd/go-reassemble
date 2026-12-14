@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/zeebo/blake3"
+	lblake3 "lukechampine.com/blake3"
 )
 
 // Hash is an object's identity hash, its only address: the store's HashAlgo of its bytes.
@@ -102,6 +103,23 @@ type Digester struct {
 
 func NewDigester(a HashAlgo) *Digester {
 	h := a.New()
+	return &Digester{h, newMultiHash([]io.Writer{h})}
+}
+
+// DefaultWideHash is WithWideHash's default. On idle cores, BLAKE3 across cores beats one
+// core a stream at every size from 64 MiB (scratch/widebench: 2.1 against 12 GB/s for one
+// stream on a 16-core M4, 2.0 against 8 GB/s on the 40-core trial server), and ties only
+// once every core has a stream; it lost with cores busy elsewhere (see HashAlgo.New). Size
+// stands in for how many are hashed at once: few objects this large are.
+const DefaultWideHash = 1 << 30
+
+// newDigester is NewDigester for an object of size bytes (-1 if unknown): hashed across
+// cores from WithWideHash's size.
+func (a *Archive) newDigester(size int64) *Digester {
+	if a.id != HashBLAKE3 || a.wideHash <= 0 || size < a.wideHash {
+		return NewDigester(a.id)
+	}
+	h := lblake3.New(32, nil)
 	return &Digester{h, newMultiHash([]io.Writer{h})}
 }
 

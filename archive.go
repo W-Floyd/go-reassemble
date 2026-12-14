@@ -42,6 +42,8 @@ type Archive struct {
 	slots chan struct{}
 	jobs  int // WithConcurrency's
 
+	wideHash int64 // WithWideHash's
+
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *semaphore.Weighted
 	deltaBudget int64
@@ -106,6 +108,7 @@ func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
+	WithWideHash(DefaultWideHash)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
 	for _, o := range opts {
@@ -120,6 +123,11 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 func WithConcurrency(n int) Option {
 	return func(a *Archive) { a.slots, a.jobs = make(chan struct{}, max(n-1, 0)), max(n, 1) }
 }
+
+// WithWideHash hashes objects of n bytes and more across cores, and the rest one core each;
+// n <= 0 hashes every object on one core. Where the crossover lies depends on the machine
+// and what else it runs: scratch/widebench measures it.
+func WithWideHash(n int64) Option { return func(a *Archive) { a.wideHash = n } }
 
 func (a *Archive) Store() Store        { return a.store }
 func (a *Archive) Registry() *Registry { return a.reg }

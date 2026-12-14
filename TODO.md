@@ -20,6 +20,11 @@ the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate
 
 ## Do later
 
+- A pack with nothing new still took 116 s on the trial store: 53,617 blobs skipped at
+  ~2 ms each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
+- Pack chains blobs sharing a path key, each waiting for the one before (schedule): at a
+  guessed key (map tiles, all one `PREBUILT/#/UFI_*.db`) that serialized the tail of the
+  EU trial's pack, two pairs in flight. Guessed keys need no order.
 - Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
   a release's databases recompress only what changed. 97% of UFI_NETWORK blobs are
   unchanged between releases, UFI_MD's mostly change. Sized: ~100M entries a release,

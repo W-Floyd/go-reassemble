@@ -22,6 +22,7 @@ import (
 
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/spf13/cobra"
 )
 
 // A bench measures a tunable on this machine and recommends a value for it. quick cuts
@@ -43,30 +44,35 @@ func benchNames() string {
 	return strings.Join(names, ", ")
 }
 
-func (c *command) benchmark(args []string) error {
+func (c *command) benchmark() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "benchmark NAME [--quick]",
+		Short: "measure a tunable on this machine",
+		Long: `Measure a tunable (wide-hash, rebuild-sequential, zlib-upto) on this machine; prints the
+timings and the --tune setting they recommend.`,
+	}
+	quick := cmd.Flags().Bool("quick", false, "a token amount of work, for tests")
+	cmd.RunE = c.run(func(args []string) error { return c.benchTunable(args, *quick) })
+	cmd.AddCommand(c.benchIngest())
+	return cmd
+}
+
+func (c *command) benchTunable(args []string, quick bool) error {
 	if len(args) == 0 {
 		return usageError{"benchmark takes a tunable (" + benchNames() + ") or ingest FILE"}
-	}
-	if args[0] == "ingest" {
-		return c.benchIngest(args[1:])
 	}
 	b, ok := benches[args[0]]
 	if !ok {
 		return usageError{fmt.Sprintf("no benchmark %q (%s, ingest)", args[0], benchNames())}
 	}
-	fs := c.flags("benchmark")
-	quick := fs.Bool("quick", false, "")
-	if err := c.parse(fs, args[1:]); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
+	if len(args) != 1 {
 		return usageError{"benchmark " + args[0] + " takes no arguments"}
 	}
-	v, err := b(c.stdout, *quick)
+	v, err := b(c.stdout, quick)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.stdout, "-tune %s=%s\n", args[0], v)
+	fmt.Fprintf(c.stdout, "--tune %s=%s\n", args[0], v)
 	return nil
 }
 
@@ -278,24 +284,32 @@ func benchZlibUpto(w io.Writer, quick bool) (string, error) {
 }
 
 // benchIngest ingests a file into a fresh scratch store with the defaults and once per value
-// of each -try, -runs times, each in a process of its own, and reports the range of its wall
-// time, CPU and peak memory.
-func (c *command) benchIngest(args []string) error {
-	fs := c.flags("benchmark ingest")
-	var tries []string
-	fs.Func("try", "", func(v string) error { tries = append(tries, v); return nil })
-	scratch := fs.String("scratch", "", "")
-	runs := fs.Int("runs", 1, "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+// of each --try, --runs times, each in a process of its own, and reports the range of its
+// wall time, CPU and peak memory.
+func (c *command) benchIngest() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "ingest [--try NAME=V1,V2,...] [--runs N] [--scratch DIR] FILE",
+		Short: "time ingest of FILE under several settings",
+		Long: `Ingest FILE into a fresh store under DIR (the system's temp directory), each in a process
+of its own: with the defaults and each --try value, N rounds of all (1); prints the range
+of wall time, CPU and peak RSS.`,
 	}
-	if fs.NArg() != 1 {
+	// An array, not a slice: a value's own commas are its list.
+	tries := cmd.Flags().StringArray("try", nil, "NAME=V1,V2,... values of a tunable to try")
+	scratch := cmd.Flags().String("scratch", "", "where the scratch stores go")
+	runs := cmd.Flags().Int("runs", 1, "rounds of all settings")
+	cmd.RunE = c.run(func(args []string) error { return c.benchIngestFile(args, *tries, *scratch, *runs) })
+	return cmd
+}
+
+func (c *command) benchIngestFile(args, tries []string, scratch string, runs int) error {
+	if len(args) != 1 {
 		return usageError{"benchmark ingest takes one FILE"}
 	}
-	if *runs < 1 {
-		return usageError{"-runs must be at least 1"}
+	if runs < 1 {
+		return usageError{"--runs must be at least 1"}
 	}
-	file, err := filepath.Abs(fs.Arg(0))
+	file, err := filepath.Abs(args[0])
 	if err != nil {
 		return err
 	}
@@ -306,10 +320,10 @@ func (c *command) benchIngest(args []string) error {
 	for _, t := range tries {
 		name, vals, ok := strings.Cut(t, "=")
 		if !ok || vals == "" {
-			return usageError{fmt.Sprintf("-try %q: want NAME=V1,V2,...", t)}
+			return usageError{fmt.Sprintf("--try %q: want NAME=V1,V2,...", t)}
 		}
 		if !slices.ContainsFunc(tunables, func(x tunable) bool { return x.name == name }) {
-			return usageError{fmt.Sprintf("-try: no tunable %q (%s)", name, tunableNames())}
+			return usageError{fmt.Sprintf("--try: no tunable %q (%s)", name, tunableNames())}
 		}
 		for _, v := range strings.Split(vals, ",") {
 			if _, err := parseTune(name + "=" + v); err != nil {
@@ -328,15 +342,16 @@ func (c *command) benchIngest(args []string) error {
 	}
 	results := make([]result, len(settings))
 	// Round by round, every setting once a round: load that comes and goes falls on all.
-	for range *runs {
+	for range runs {
 		for i, set := range settings {
-			dir, err := os.MkdirTemp(*scratch, "reassemble-bench-*")
+			dir, err := os.MkdirTemp(scratch, "reassemble-bench-*")
 			if err != nil {
 				return err
 			}
 			run := func(args ...string) (*os.ProcessState, time.Duration, error) {
-				cmd := exec.CommandContext(c.ctx, self, append([]string{"-store", dir}, args...)...)
-				cmd.Env = append(os.Environ(), "REASSEMBLE_TUNE=")
+				cmd := exec.CommandContext(c.ctx, self, append([]string{"--store", dir}, args...)...)
+				// The child's settings are only those passed; a profile is the parent's alone.
+				cmd.Env = append(os.Environ(), "REASSEMBLE_TUNE=", "REASSEMBLE_CPUPROFILE=")
 				var errb bytes.Buffer
 				cmd.Stderr = &errb
 				t := time.Now()
@@ -350,12 +365,12 @@ func (c *command) benchIngest(args []string) error {
 			var ps *os.ProcessState
 			var wall time.Duration
 			if err == nil {
-				ingest := []string{"ingest", "-no-ref", file}
+				ingest := []string{"ingest", "--no-ref", file}
 				if c.jobs > 0 {
 					ingest = append([]string{"-j", fmt.Sprint(c.jobs)}, ingest...)
 				}
 				if set != "" {
-					ingest = append([]string{"-tune", set}, ingest...)
+					ingest = append([]string{"--tune", set}, ingest...)
 				}
 				ps, wall, err = run(ingest...)
 			}

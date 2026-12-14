@@ -14,7 +14,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,6 +29,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
@@ -38,12 +41,17 @@ import (
 	"github.com/W-Floyd/go-reassemble/tree"
 )
 
-const usage = `usage: reassemble [-store DIR] [-secrets DIR] [-j N] [-tune NAME=VALUE,...] [-cpuprofile FILE] COMMAND [ARGS]
+const rootLong = `reassemble stores files as the content they hold, once, and rebuilds each byte-exact
+on demand.
 
-The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at once
-(default: one per CPU); a deflate stream holds a 64 MiB frame of it in memory at a time
-(all of it, up to 1 GiB, if one block is larger). -tune, after $REASSEMBLE_TUNE, sets
-parameters whose best value depends on the machine:
+Every global flag may instead be set in the environment as REASSEMBLE_ and its name, upper
+case, dashes as underscores (REASSEMBLE_STORE, REASSEMBLE_JOBS, REASSEMBLE_SEARCH_MAXLEN);
+a flag given wins over its variable. --tune is applied after $REASSEMBLE_TUNE: a later
+setting of a name wins.
+
+The store is --store. -j is how many objects to work on at once (default: one per CPU); a
+deflate stream holds a 64 MiB frame of it in memory at a time (all of it, up to 1 GiB, if
+one block is larger). --tune sets parameters whose best value depends on the machine:
   wide-hash SIZE                objects of SIZE and more are hashed across cores, smaller
                                 ones one core each (default 1G; 0: all on one core)
   alias-pin SIZE                scratch space ingest keeps of decomposed objects to take
@@ -56,89 +64,33 @@ parameters whose best value depends on the machine:
   zipvfs-hold SIZE              a ZIPVFS file is made reading its built plain database in
                                 order if the images held for their slots peak at SIZE or
                                 less, else reading it at random (default 1G; 0: at random)
--cpuprofile writes a Go CPU profile of
-the command to FILE; time in preflate shows as its cgo calls. An OBJECT is a ref name, or
-a digest: the store's identity hash as bare hex, or KIND:HEX for KIND id, the store's hash
-(blake3 or sha256), or an alias kind (see aliases), or bare hex of 40, 32 or 128 digits
-for SHA-1, MD5 or SHA-512. @SIZE after it matches only objects of that size: short
-checksums (crc32, adler32, xxh32, crc32-bzip2, xxh64, crc64) collide, and an OBJECT
-matching several is an error that lists them (crc32:cbf43926@9).
+--cpuprofile writes a Go CPU profile of the command to FILE; time in preflate shows as its
+cgo calls. An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
+KIND:HEX for KIND id, the store's hash (blake3 or sha256), or an alias kind (see aliases),
+or bare hex of 40, 32 or 128 digits for SHA-1, MD5 or SHA-512. @SIZE after it matches only
+objects of that size: short checksums (crc32, adler32, xxh32, crc32-bzip2, xxh64, crc64)
+collide, and an OBJECT matching several is an error that lists them (crc32:cbf43926@9).
 
--secrets, or $REASSEMBLE_SECRETS, is a directory of AES keys and IVs to decrypt with on
-ingest and rescan: hex files, an IV's name having the word "iv" (iv.dat, v2_iv.txt).
-Files named with the word "password", "passwd" or "wordlist" list zip passwords, one a
-line. A key or password that opens an object is kept in its recipe.
+--secrets is a directory of AES keys and IVs to decrypt with on ingest and rescan: hex
+files, an IV's name having the word "iv" (iv.dat, v2_iv.txt). Files named with the word
+"password", "passwd" or "wordlist" list zip passwords, one a line. A key or password that
+opens an object is kept in its recipe.
 
--search looks through a bounded space of passwords for a zip member once the lists and
-dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-maxlen
-(4). Off by default; a deflated member is held to a short length and 1 MiB.
-
-  init [-hash blake3|sha256] [-aliases KINDS]
-                                create a store naming objects by -hash (blake3; never
-                                changed), computing the alias kinds -aliases lists (all)
-  ingest (-ref NAME | -no-ref) [-keep-blobs] [-deltas] [-no-aliases] [-v] FILE...
-                                store and decompose files; prints each one's identity hash;
-                                -deltas: also make deltas, which pack makes otherwise;
-                                computes the aliases of what it stores as it stores it,
-                                on cores ingest leaves idle, unless -no-aliases
-  aliases [-kinds KINDS] [-v]   compute the alias kinds objects lack, -j objects at once,
-                                each read once (none for objects decomposing made up, such
-                                as a database's decompressed pages); -kinds first sets the
-                                store's kinds: a comma list, "all" or "none", of sha256
-                                sha1 md5 sha512 git-sha1 git-sha256 s3-8m s3-16m dropbox
-                                crc32 adler32 xxh64 xxh32 crc64 crc32-bzip2
-  lookup DIGEST...              list every object with a digest: identity hash and size
-  get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
-  verify [-all] [-aliases] [OBJECT...]
-                                rebuild and check the identity hash and size; -aliases:
-                                the aliases recorded too; -all: every ref
-  rescan [-no-aliases] [-v]     decompose stored blobs with the current analyzers; the
-                                objects it stores get their aliases as ingest's do
-  pack [-v] [-mem SIZE]         store blobs as deltas of other releases' files, -j at
-                                once; a blob is searched again only once its bases change;
-                                -mem bounds the memory diffs hold at once (default 4G):
-                                more runs more large pairs side by side; -v logs each pair
-                                and, every 30s, progress with an estimated end
-  gc [-prune-recipes] [-dry-run] [-v]
-                                remove objects no ref reaches; -prune-recipes
-                                first drops recipes a cheaper one makes redundant
-  recipe OBJECT                 print the recipes for an object
-  views OBJECT                  list what analyzers decoded from an object without a way
-                                back: identity hash, size, name and analyzer of each view
-  ref [NAME [OBJECT]]           list refs, show one, or set one
-  tree [DIR | -rm DIR | -n DIR [REF...]]
-                                list the trees kept, or keep DIR as one: every ref laid
-                                out for browsing, a container as a directory, a blob the
-                                store keeps as a file hard-linked to it (".zst" if
-                                compressed; DIR must be on the store's filesystem), others
-                                (small blobs, deltas) written once and their repeats
-                                linked; ingest -ref, ref, pack, gc and rescan update it.
-                                -rm: stop keeping DIR (its files stay); -n: write nothing,
-                                count files and log name clashes. Files are the store's:
-                                never chmod and edit one
-  ops                           list registered ops and analyzers
-  benchmark NAME [-quick]       measure a tunable (wide-hash, rebuild-sequential, zlib-upto)
-                                on this machine; prints the timings and the -tune setting
-                                they recommend
-  benchmark ingest [-try NAME=V1,V2,...] [-runs N] [-scratch DIR] FILE
-                                ingest FILE into a fresh store under DIR (the system's temp
-                                directory), each in a process of its own: with the defaults
-                                and each -try value, N rounds of all (1); prints the range
-                                of wall time, CPU and peak RSS
-  debug blockmap map IMAGE FILESDIR OUT.json
-  debug blockmap build MAP.json FILESDIR OUT
-                                experiment with block maps on files outside a store
-`
+--search looks through a bounded space of passwords for a zip member once the lists and
+dates fail: digits to --search-numeric-maxlen (10), then alphanumeric to --search-maxlen
+(4). Off by default; a deflated member is held to a short length and 1 MiB.`
 
 // aesPriority puts decryption last: it only takes what looks like noise to the rest.
 const aesPriority = 10
 
 // Main runs the command line and exits.
 func Main(reg *reassemble.Registry) {
-	if err := Run(context.Background(), reg, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	cmd, err := run(context.Background(), reg, os.Args[1:], os.Stdout, os.Stderr)
+	if err != nil {
 		var u usageError
 		if errors.As(err, &u) {
-			fmt.Fprint(os.Stderr, usage)
+			cmd.SetOut(os.Stderr)
+			cmd.Help()
 			if u.msg != "" {
 				fmt.Fprintln(os.Stderr, "\nreassemble:", u.msg)
 			}
@@ -155,54 +107,152 @@ func (u usageError) Error() string { return "usage: " + u.msg }
 
 // Run is Main without exiting, for tests.
 func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer) error {
-	g := flag.NewFlagSet("reassemble", flag.ContinueOnError)
-	g.SetOutput(io.Discard)
-	storeDir := g.String("store", os.Getenv("REASSEMBLE_STORE"), "")
-	secretsDir := g.String("secrets", os.Getenv("REASSEMBLE_SECRETS"), "")
-	jobs := g.Int("j", 0, "")
-	tune := g.String("tune", "", "")
-	cpuProfile := g.String("cpuprofile", "", "")
-	search := g.Bool("search", false, "")
-	searchMaxLen := g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "")
-	searchNumericMaxLen := g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "")
-	if err := g.Parse(args); err != nil {
-		return usageError{err.Error()}
+	_, err := run(ctx, reg, args, stdout, stderr)
+	return err
+}
+
+// run also returns the command that ran, whose help a usage error prints.
+func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer) (*cobra.Command, error) {
+	c := &command{ctx: ctx, reg: reg, stdout: stdout, stderr: stderr}
+	root := &cobra.Command{
+		Use:   "reassemble",
+		Short: "store files as the content they hold, and rebuild them byte-exact",
+		Long:  rootLong,
+		// Without a validator, cobra would answer an unknown command itself.
+		Args: cobra.ArbitraryArgs,
+		RunE: func(_ *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return usageError{}
+			}
+			return usageError{fmt.Sprintf("unknown command %q", args[0])}
+		},
+		SilenceErrors:     true,
+		SilenceUsage:      true,
+		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
 	}
-	if *cpuProfile != "" {
-		f, err := os.Create(*cpuProfile)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		if !cmd.HasParent() {
+			return usageError{err.Error()}
+		}
+		return usageError{strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ") + ": " + err.Error()}
+	})
+	g := root.PersistentFlags()
+	c.global.store = g.String("store", "", "the store's directory")
+	c.global.secrets = g.String("secrets", "", "a directory of keys and passwords to decrypt with")
+	c.global.jobs = g.IntP("jobs", "j", 0, "objects to work on at once (default: one per CPU)")
+	c.global.tune = g.String("tune", "", "NAME=VALUE,... machine-dependent parameters")
+	c.global.cpuProfile = g.String("cpuprofile", "", "write a Go CPU profile to FILE")
+	c.global.search = g.Bool("search", false, "search for zip passwords once the lists fail")
+	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
+	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
+	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
+		c.pack(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.debug(), c.benchmark())
+	if args == nil {
+		args = []string{} // nil is cobra's cue to read os.Args
+	}
+	root.SetArgs(args)
+	return root.ExecuteContextC(ctx)
+}
+
+type command struct {
+	ctx    context.Context
+	reg    *reassemble.Registry
+	global struct {
+		store, secrets, tune, cpuProfile        *string
+		jobs, searchMaxLen, searchNumericMaxLen *int
+		search                                  *bool
+	}
+	storeDir       string
+	jobs           int                 // -j; 0 is the archive's default
+	tuned          []reassemble.Option // --tune
+	stdout, stderr io.Writer
+	st             *fsstore.Store // opened by open, closed when the command ends
+}
+
+// run makes a command's RunE: fn runs after the global flags take effect.
+func (c *command) run(fn func(args []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		stop, err := c.setup(cmd)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer stop()
+		defer func() {
+			if c.st != nil {
+				c.st.Close()
+			}
+		}()
+		return fn(args)
+	}
+}
+
+// setup applies the environment under the global flags, then what they ask for; stop ends
+// what it started.
+func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
+	env := viper.New()
+	env.SetEnvPrefix("REASSEMBLE")
+	env.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	env.AutomaticEnv()
+	cmd.Root().PersistentFlags().VisitAll(func(f *pflag.Flag) {
+		// --tune merges with its variable rather than replacing it.
+		if err != nil || f.Changed || f.Name == "tune" || !env.IsSet(f.Name) {
+			return
+		}
+		if serr := f.Value.Set(env.GetString(f.Name)); serr != nil {
+			err = usageError{fmt.Sprintf("$REASSEMBLE_%s: %v", strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_")), serr)}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	g := c.global
+	end := func() {}
+	if *g.cpuProfile != "" {
+		f, err := os.Create(*g.cpuProfile)
+		if err != nil {
+			return nil, err
+		}
 		if err := pprof.StartCPUProfile(f); err != nil {
-			return err
+			f.Close()
+			return nil, err
 		}
-		defer pprof.StopCPUProfile()
+		end = func() {
+			pprof.StopCPUProfile()
+			f.Close()
+		}
 	}
-	var passwords []string
-	if *secretsDir != "" {
-		secrets, err := aes.LoadSecrets(*secretsDir)
+	defer func() {
 		if err != nil {
-			return fmt.Errorf("secrets: %w", err)
+			end()
 		}
-		if passwords, err = zipcrypto.LoadPasswords(*secretsDir); err != nil {
-			return fmt.Errorf("secrets: %w", err)
+	}()
+	reg := c.reg
+	var passwords []string
+	if *g.secrets != "" {
+		secrets, err := aes.LoadSecrets(*g.secrets)
+		if err != nil {
+			return nil, fmt.Errorf("secrets: %w", err)
+		}
+		if passwords, err = zipcrypto.LoadPasswords(*g.secrets); err != nil {
+			return nil, fmt.Errorf("secrets: %w", err)
 		}
 		if len(secrets) == 0 && len(passwords) == 0 {
-			return fmt.Errorf("secrets: no keys or password lists in %s", *secretsDir)
+			return nil, fmt.Errorf("secrets: no keys or password lists in %s", *g.secrets)
 		}
 		if len(secrets) > 0 {
 			reg = reg.Clone()
 			if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	if len(passwords) > 0 || *search {
+	if len(passwords) > 0 || *g.search {
 		var sr *zipcrypto.Search
-		if *search {
+		if *g.search {
 			b := *zipcrypto.DefaultSearch
-			b.MaxLen, b.NumericMaxLen = *searchMaxLen, *searchNumericMaxLen
+			b.MaxLen, b.NumericMaxLen = *g.searchMaxLen, *g.searchNumericMaxLen
 			sr = &b
 		}
 		reg = reg.Clone()
@@ -210,91 +260,21 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		za.Search = sr
 		if err := reg.ReplaceAnalyzer(za); err != nil {
 			if err := reg.RegisterAnalyzer(za, aesPriority); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	args = g.Args()
-	if len(args) == 0 {
-		return usageError{}
-	}
-	cmd, args := args[0], args[1:]
-	tuned, err := parseTune(os.Getenv("REASSEMBLE_TUNE"), *tune)
+	tuned, err := parseTune(env.GetString("tune"), *g.tune)
 	if err != nil {
-		return usageError{err.Error()}
+		return nil, usageError{err.Error()}
 	}
-	c := &command{ctx: ctx, reg: reg, storeDir: *storeDir, jobs: *jobs, tuned: tuned, stdout: stdout, stderr: stderr}
-	defer func() {
-		if c.st != nil {
-			c.st.Close()
-		}
-	}()
-	switch cmd {
-	case "init":
-		return c.init(args)
-	case "ingest":
-		return c.ingest(args)
-	case "aliases":
-		return c.aliases(args)
-	case "lookup":
-		return c.lookup(args)
-	case "get":
-		return c.get(args)
-	case "verify":
-		return c.verify(args)
-	case "rescan":
-		return c.rescan(args)
-	case "pack":
-		return c.pack(args)
-	case "gc":
-		return c.gc(args)
-	case "recipe":
-		return c.recipe(args)
-	case "views":
-		return c.views(args)
-	case "ref":
-		return c.ref(args)
-	case "tree":
-		return c.tree(args)
-	case "ops":
-		return c.ops(args)
-	case "debug":
-		return c.debug(args)
-	case "benchmark":
-		return c.benchmark(args)
-	case "help", "-h", "-help", "--help":
-		fmt.Fprint(stdout, usage)
-		return nil
-	}
-	return usageError{fmt.Sprintf("unknown command %q", cmd)}
-}
-
-type command struct {
-	ctx            context.Context
-	reg            *reassemble.Registry
-	storeDir       string
-	jobs           int                 // -j; 0 is the archive's default
-	tuned          []reassemble.Option // -tune
-	stdout, stderr io.Writer
-	st             *fsstore.Store // opened by open, closed when the command ends
-}
-
-func (c *command) flags(name string) *flag.FlagSet {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	return fs
-}
-
-func (c *command) parse(fs *flag.FlagSet, args []string) error {
-	if err := fs.Parse(args); err != nil {
-		return usageError{fs.Name() + ": " + err.Error()}
-	}
-	return nil
+	c.reg, c.storeDir, c.jobs, c.tuned = reg, *g.store, *g.jobs, tuned
+	return end, nil
 }
 
 func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.Archive, error) {
 	if c.storeDir == "" {
-		return nil, nil, usageError{"no store: pass -store DIR or set REASSEMBLE_STORE"}
+		return nil, nil, usageError{"no store: pass --store DIR or set REASSEMBLE_STORE"}
 	}
 	st, err := fsstore.Open(c.storeDir)
 	if err != nil {
@@ -334,24 +314,30 @@ func (c *command) resolve(st *fsstore.Store, arg string) (reassemble.Hash, error
 	return st.Ref(arg)
 }
 
-func (c *command) init(args []string) error {
-	fs := c.flags("init")
-	hash := fs.String("hash", string(reassemble.DefaultHash), "")
-	kinds := fs.String("aliases", "all", "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) initCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "init [--hash blake3|sha256] [--aliases KINDS]",
+		Short: "create a store",
+		Long:  "Create a store naming objects by --hash (blake3; never changed), computing the alias\nkinds --aliases lists (all).",
 	}
-	if fs.NArg() != 0 {
+	hash := cmd.Flags().String("hash", string(reassemble.DefaultHash), "the identity hash: blake3 or sha256")
+	kinds := cmd.Flags().String("aliases", "all", "alias kinds to compute (see aliases)")
+	cmd.RunE = c.run(func(args []string) error { return c.init(args, *hash, *kinds) })
+	return cmd
+}
+
+func (c *command) init(args []string, hash, kinds string) error {
+	if len(args) != 0 {
 		return usageError{"init takes no arguments"}
 	}
 	if c.storeDir == "" {
-		return usageError{"no store: pass -store DIR or set REASSEMBLE_STORE"}
+		return usageError{"no store: pass --store DIR or set REASSEMBLE_STORE"}
 	}
-	h, err := reassemble.ParseHashAlgo(*hash)
+	h, err := reassemble.ParseHashAlgo(hash)
 	if err != nil {
 		return usageError{err.Error()}
 	}
-	ks, err := reassemble.ParseAliasKinds(*kinds)
+	ks, err := reassemble.ParseAliasKinds(kinds)
 	if err != nil {
 		return usageError{err.Error()}
 	}
@@ -378,26 +364,37 @@ func (c *command) rebase(st *fsstore.Store) error {
 	return err
 }
 
-func (c *command) ingest(args []string) error {
-	fs := c.flags("ingest")
-	ref := fs.String("ref", "", "")
-	noRef := fs.Bool("no-ref", false, "")
-	keep := fs.Bool("keep-blobs", false, "")
-	deltas := fs.Bool("deltas", false, "")
-	noAliases := fs.Bool("no-aliases", false, "")
-	verbose := fs.Bool("v", false, "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) ingest() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "ingest (--ref NAME | --no-ref) [--keep-blobs] [--deltas] [--no-aliases] [-v] FILE...",
+		Short: "store and decompose files",
+		Long: `Store and decompose files; prints each one's identity hash. --deltas: also make deltas,
+which pack makes otherwise. Computes the aliases of what it stores as it stores it, on
+cores ingest leaves idle, unless --no-aliases.`,
 	}
-	if fs.NArg() == 0 || (*ref != "" && fs.NArg() != 1) {
-		return usageError{"ingest takes files, and -ref only with one"}
-	}
-	// A ref is what gc keeps an object by, so ingesting without one must be deliberate.
-	if (*ref != "") == *noRef {
-		return usageError{"ingest needs -ref NAME, or -no-ref to store it unreferenced"}
-	}
-	opts := []reassemble.Option{reassemble.WithKeepBlobs(*keep), reassemble.WithDeltas(*deltas), reassemble.WithIngestAliases(!*noAliases)}
-	if *verbose {
+	f := cmd.Flags()
+	ref := f.String("ref", "", "the ref to name the file by")
+	noRef := f.Bool("no-ref", false, "store unreferenced")
+	keep := f.Bool("keep-blobs", false, "keep decomposed objects' blobs too")
+	deltas := f.Bool("deltas", false, "also make deltas")
+	noAliases := f.Bool("no-aliases", false, "leave aliases to the aliases command")
+	verbose := f.BoolP("verbose", "v", false, "log progress")
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) == 0 || (*ref != "" && len(args) != 1) {
+			return usageError{"ingest takes files, and --ref only with one"}
+		}
+		// A ref is what gc keeps an object by, so ingesting without one must be deliberate.
+		if (*ref != "") == *noRef {
+			return usageError{"ingest needs --ref NAME, or --no-ref to store it unreferenced"}
+		}
+		return c.ingestFiles(args, *ref, *keep, *deltas, *noAliases, *verbose)
+	})
+	return cmd
+}
+
+func (c *command) ingestFiles(files []string, ref string, keep, deltas, noAliases, verbose bool) error {
+	opts := []reassemble.Option{reassemble.WithKeepBlobs(keep), reassemble.WithDeltas(deltas), reassemble.WithIngestAliases(!noAliases)}
+	if verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
 	st, a, err := c.open(opts...)
@@ -418,10 +415,10 @@ func (c *command) ingest(args []string) error {
 		err := p.wait()
 		// The ingest took its new objects' aliases; this takes what it reached already stored
 		// without them.
-		if err == nil && !*noAliases {
+		if err == nil && !noAliases {
 			var rep reassemble.AliasReport
 			rep, err = a.AliasesFrom(c.ctx, []reassemble.Hash{p.d.ID}, map[reassemble.Hash]io.ReaderAt{p.d.ID: p.f})
-			if *verbose {
+			if verbose {
 				fmt.Fprintf(c.stderr, "%s: aliases of %d objects (%d bytes) in %s\n", p.path, rep.Objects, rep.Bytes, rep.Elapsed.Round(time.Millisecond))
 			}
 		}
@@ -437,15 +434,15 @@ func (c *command) ingest(args []string) error {
 			p.f.Close()
 		}
 	}()
-	for _, p := range fs.Args() {
+	for _, p := range files {
 		f, err := os.Open(p)
 		if err != nil {
 			return err
 		}
 		start := time.Now()
 		d, wait, err := a.IngestDeferred(c.ctx, f, reassemble.Hint{Path: filepath.Base(p)}) // a file as it is: read at offsets, not spooled
-		if err == nil && *ref != "" {
-			err = st.SetRef(*ref, d.ID)
+		if err == nil && ref != "" {
+			err = st.SetRef(ref, d.ID)
 		}
 		if err != nil {
 			wait()
@@ -453,7 +450,7 @@ func (c *command) ingest(args []string) error {
 			return fmt.Errorf("%s: %w", p, err)
 		}
 		fmt.Fprintf(c.stdout, "%s  %s\n", d.ID, p)
-		if *verbose {
+		if verbose {
 			fmt.Fprintf(c.stderr, "%s: %d bytes in %s\n", p, d.Size, time.Since(start).Round(time.Millisecond))
 		}
 		waits = append(waits, pending{p, f, d, wait})
@@ -465,32 +462,41 @@ func (c *command) ingest(args []string) error {
 			return err
 		}
 	}
-	if *ref == "" {
+	if ref == "" {
 		return nil
 	}
 	return c.syncTrees(st, a, tree.Refs)
 }
 
-func (c *command) aliases(args []string) error {
-	fs := c.flags("aliases")
-	kinds := fs.String("kinds", "", "")
-	verbose := fs.Bool("v", false, "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) aliases() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "aliases [--kinds KINDS] [-v]",
+		Short: "compute the alias kinds objects lack",
+		Long: `Compute the alias kinds objects lack, -j objects at once, each read once (none for
+objects decomposing made up, such as a database's decompressed pages). --kinds first sets
+the store's kinds: a comma list, "all" or "none", of sha256 sha1 md5 sha512 git-sha1
+git-sha256 s3-8m s3-16m dropbox crc32 adler32 xxh64 xxh32 crc64 crc32-bzip2.`,
 	}
-	if fs.NArg() != 0 {
+	kinds := cmd.Flags().String("kinds", "", "first set the store's alias kinds")
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
+	cmd.RunE = c.run(func(args []string) error { return c.computeAliases(args, *kinds, *verbose) })
+	return cmd
+}
+
+func (c *command) computeAliases(args []string, kinds string, verbose bool) error {
+	if len(args) != 0 {
 		return usageError{"aliases takes no arguments"}
 	}
 	var opts []reassemble.Option
-	if *verbose {
+	if verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
 	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
-	if *kinds != "" {
-		ks, err := reassemble.ParseAliasKinds(*kinds)
+	if kinds != "" {
+		ks, err := reassemble.ParseAliasKinds(kinds)
 		if err != nil {
 			return usageError{err.Error()}
 		}
@@ -504,7 +510,15 @@ func (c *command) aliases(args []string) error {
 	return err
 }
 
-func (c *command) lookup(args []string) error {
+func (c *command) lookup() *cobra.Command {
+	return &cobra.Command{
+		Use:   "lookup DIGEST...",
+		Short: "list every object with a digest: identity hash and size",
+		RunE:  c.run(c.lookupDigests),
+	}
+}
+
+func (c *command) lookupDigests(args []string) error {
 	if len(args) == 0 {
 		return usageError{"lookup takes digests"}
 	}
@@ -550,24 +564,29 @@ func (c *command) lookup(args []string) error {
 	return nil
 }
 
-func (c *command) get(args []string) error {
-	fs := c.flags("get")
-	out := fs.String("o", "", "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) get() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "get [-o OUT] OBJECT",
+		Short: "rebuild an object, verified; stdout by default",
 	}
-	if fs.NArg() != 1 {
+	out := cmd.Flags().StringP("out", "o", "", "write to OUT, once verified")
+	cmd.RunE = c.run(func(args []string) error { return c.build(args, *out) })
+	return cmd
+}
+
+func (c *command) build(args []string, out string) error {
+	if len(args) != 1 {
 		return usageError{"get takes one object"}
 	}
 	st, a, err := c.open()
 	if err != nil {
 		return err
 	}
-	h, err := c.resolve(st, fs.Arg(0))
+	h, err := c.resolve(st, args[0])
 	if err != nil {
 		return err
 	}
-	if *out == "" {
+	if out == "" {
 		w := bufio.NewWriterSize(c.stdout, 1<<20)
 		if err := a.Build(c.ctx, h, w); err != nil {
 			return err
@@ -575,7 +594,7 @@ func (c *command) get(args []string) error {
 		return w.Flush()
 	}
 	// Build into a temporary file and rename, so OUT never holds unverified bytes.
-	f, err := os.CreateTemp(filepath.Dir(*out), ".reassemble-*")
+	f, err := os.CreateTemp(filepath.Dir(out), ".reassemble-*")
 	if err != nil {
 		return err
 	}
@@ -591,30 +610,36 @@ func (c *command) get(args []string) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), *out)
+	return os.Rename(f.Name(), out)
 }
 
-func (c *command) verify(args []string) error {
-	fs := c.flags("verify")
-	all := fs.Bool("all", false, "")
-	aliases := fs.Bool("aliases", false, "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) verify() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "verify [--all] [--aliases] [OBJECT...]",
+		Short: "rebuild and check the identity hash and size",
+		Long:  "Rebuild and check the identity hash and size; --aliases: the aliases recorded too;\n--all: every ref.",
 	}
-	if *all == (fs.NArg() > 0) {
-		return usageError{"verify takes objects, or -all"}
+	all := cmd.Flags().Bool("all", false, "every ref")
+	aliases := cmd.Flags().Bool("aliases", false, "check the aliases recorded too")
+	cmd.RunE = c.run(func(args []string) error { return c.verifyObjects(args, *all, *aliases) })
+	return cmd
+}
+
+func (c *command) verifyObjects(args []string, all, aliases bool) error {
+	if all == (len(args) > 0) {
+		return usageError{"verify takes objects, or --all"}
 	}
 	st, a, err := c.open()
 	if err != nil {
 		return err
 	}
 	targets := map[string]reassemble.Hash{}
-	if *all {
+	if all {
 		if targets, err = st.Refs(); err != nil {
 			return err
 		}
 	} else {
-		for _, arg := range fs.Args() {
+		for _, arg := range args {
 			h, err := c.resolve(st, arg)
 			if err != nil {
 				return err
@@ -639,7 +664,7 @@ func (c *command) verify(args []string) error {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			_, err := a.Verify(c.ctx, h, *aliases)
+			_, err := a.Verify(c.ctx, h, aliases)
 			mu.Lock()
 			errs[h] = err
 			mu.Unlock()
@@ -662,25 +687,34 @@ func (c *command) verify(args []string) error {
 	return nil
 }
 
-func (c *command) pack(args []string) error {
-	fs := c.flags("pack")
-	verbose := fs.Bool("v", false, "")
-	mem := fs.String("mem", "", "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) pack() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "pack [-v] [--mem SIZE]",
+		Short: "store blobs as deltas of other releases' files",
+		Long: `Store blobs as deltas of other releases' files, -j at once; a blob is searched again only
+once its bases change. --mem bounds the memory diffs hold at once (default 4G): more runs
+more large pairs side by side. -v logs each pair and, every 30s, progress with an
+estimated end.`,
 	}
-	if fs.NArg() != 0 {
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log each pair, and progress")
+	mem := cmd.Flags().String("mem", "", "memory diffs hold at once (default 4G)")
+	cmd.RunE = c.run(func(args []string) error { return c.packBlobs(args, *mem, *verbose) })
+	return cmd
+}
+
+func (c *command) packBlobs(args []string, mem string, verbose bool) error {
+	if len(args) != 0 {
 		return usageError{"pack takes no arguments"}
 	}
 	var opts []reassemble.Option
-	if *mem != "" {
-		n, err := parseSize(*mem)
+	if mem != "" {
+		n, err := parseSize(mem)
 		if err != nil {
-			return usageError{"pack -mem: " + err.Error()}
+			return usageError{"pack --mem: " + err.Error()}
 		}
 		opts = append(opts, reassemble.WithDeltaMemory(n))
 	}
-	if *verbose {
+	if verbose {
 		// Timed, so a long pack's log shows its pace.
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) {
 			fmt.Fprintf(c.stderr, "%s "+format+"\n", append([]any{time.Now().Format(time.TimeOnly)}, a...)...)
@@ -707,18 +741,24 @@ func (c *command) pack(args []string) error {
 	return c.syncTrees(st, a, tree.Storage)
 }
 
-func (c *command) rescan(args []string) error {
-	fs := c.flags("rescan")
-	noAliases := fs.Bool("no-aliases", false, "")
-	verbose := fs.Bool("v", false, "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) rescan() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "rescan [--no-aliases] [-v]",
+		Short: "decompose stored blobs with the current analyzers",
+		Long:  "Decompose stored blobs with the current analyzers; the objects it stores get their\naliases as ingest's do.",
 	}
-	if fs.NArg() != 0 {
+	noAliases := cmd.Flags().Bool("no-aliases", false, "leave aliases to the aliases command")
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
+	cmd.RunE = c.run(func(args []string) error { return c.rescanBlobs(args, *noAliases, *verbose) })
+	return cmd
+}
+
+func (c *command) rescanBlobs(args []string, noAliases, verbose bool) error {
+	if len(args) != 0 {
 		return usageError{"rescan takes no arguments"}
 	}
-	opts := []reassemble.Option{reassemble.WithIngestAliases(!*noAliases)}
-	if *verbose {
+	opts := []reassemble.Option{reassemble.WithIngestAliases(!noAliases)}
+	if verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
 	st, a, err := c.open(opts...)
@@ -735,19 +775,25 @@ func (c *command) rescan(args []string) error {
 	return c.syncTrees(st, a, tree.Full)
 }
 
-func (c *command) gc(args []string) error {
-	fs := c.flags("gc")
-	prune := fs.Bool("prune-recipes", false, "")
-	dry := fs.Bool("dry-run", false, "")
-	verbose := fs.Bool("v", false, "")
-	if err := c.parse(fs, args); err != nil {
-		return err
+func (c *command) gc() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "gc [--prune-recipes] [--dry-run] [-v]",
+		Short: "remove objects no ref reaches",
+		Long:  "Remove objects no ref reaches; --prune-recipes first drops recipes a cheaper one makes\nredundant.",
 	}
-	if fs.NArg() != 0 {
+	prune := cmd.Flags().Bool("prune-recipes", false, "first drop recipes a cheaper one makes redundant")
+	dry := cmd.Flags().Bool("dry-run", false, "remove nothing, report what would be")
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
+	cmd.RunE = c.run(func(args []string) error { return c.collect(args, *prune, *dry, *verbose) })
+	return cmd
+}
+
+func (c *command) collect(args []string, prune, dry, verbose bool) error {
+	if len(args) != 0 {
 		return usageError{"gc takes no arguments"}
 	}
 	var opts []reassemble.Option
-	if *verbose {
+	if verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}
 	st, a, err := c.open(opts...)
@@ -755,23 +801,32 @@ func (c *command) gc(args []string) error {
 		return err
 	}
 	start := time.Now()
-	rep, err := a.GC(c.ctx, reassemble.GCOptions{PruneRecipes: *prune, DryRun: *dry})
+	rep, err := a.GC(c.ctx, reassemble.GCOptions{PruneRecipes: prune, DryRun: dry})
 	verb := "removed"
-	if *dry {
+	if dry {
 		verb = "would be removed"
 	}
-	if *prune {
+	if prune {
 		fmt.Fprintf(c.stdout, "%d dominated recipes of %d objects %s\n", rep.Pruned, rep.Thinned, verb)
 	}
 	fmt.Fprintf(c.stdout, "%d unreferenced objects (%d recipes, %d blob bytes) %s, %s\n",
 		rep.Swept, rep.SweptRecipes, rep.Freed, verb, time.Since(start).Round(time.Millisecond))
-	if err != nil || *dry {
+	if err != nil || dry {
 		return err
 	}
 	return c.syncTrees(st, a, tree.Storage)
 }
 
-func (c *command) views(args []string) error {
+func (c *command) views() *cobra.Command {
+	return &cobra.Command{
+		Use:   "views OBJECT",
+		Short: "list what analyzers decoded from an object without a way back",
+		Long:  "List what analyzers decoded from an object without a way back: identity hash, size,\nname and analyzer of each view.",
+		RunE:  c.run(c.listViews),
+	}
+}
+
+func (c *command) listViews(args []string) error {
 	if len(args) != 1 {
 		return usageError{"views takes one object"}
 	}
@@ -797,7 +852,15 @@ func (c *command) views(args []string) error {
 	return nil
 }
 
-func (c *command) recipe(args []string) error {
+func (c *command) recipe() *cobra.Command {
+	return &cobra.Command{
+		Use:   "recipe OBJECT",
+		Short: "print the recipes for an object",
+		RunE:  c.run(c.printRecipes),
+	}
+}
+
+func (c *command) printRecipes(args []string) error {
 	if len(args) != 1 {
 		return usageError{"recipe takes one object"}
 	}
@@ -831,7 +894,15 @@ func (c *command) recipe(args []string) error {
 	return nil
 }
 
-func (c *command) ref(args []string) error {
+func (c *command) ref() *cobra.Command {
+	return &cobra.Command{
+		Use:   "ref [NAME [OBJECT]]",
+		Short: "list refs, show one, or set one",
+		RunE:  c.run(c.refs),
+	}
+}
+
+func (c *command) refs(args []string) error {
 	st, a, err := c.open()
 	if err != nil {
 		return err
@@ -866,7 +937,15 @@ func (c *command) ref(args []string) error {
 	return usageError{"ref takes at most a name and an object"}
 }
 
-func (c *command) ops(args []string) error {
+func (c *command) ops() *cobra.Command {
+	return &cobra.Command{
+		Use:   "ops",
+		Short: "list registered ops and analyzers",
+		RunE:  c.run(c.listOps),
+	}
+}
+
+func (c *command) listOps(args []string) error {
 	if len(args) != 0 {
 		return usageError{"ops takes no arguments"}
 	}
@@ -879,7 +958,15 @@ func (c *command) ops(args []string) error {
 	return nil
 }
 
-func (c *command) debug(args []string) error {
+func (c *command) debug() *cobra.Command {
+	return &cobra.Command{
+		Use:   "debug blockmap (map IMAGE FILESDIR OUT.json | build MAP.json FILESDIR OUT)",
+		Short: "experiment with block maps on files outside a store",
+		RunE:  c.run(c.debugBlockmap),
+	}
+}
+
+func (c *command) debugBlockmap(args []string) error {
 	if len(args) == 5 && args[0] == "blockmap" && args[1] == "map" {
 		return debugMap(args[2], args[3], args[4], c.stderr)
 	}

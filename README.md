@@ -26,8 +26,8 @@ putting the container back together lets that content be shared. The design is i
 | other block-aligned filesystem images | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack`; `zstd-patch@1` still builds | working |
-| AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `-secrets` directory | working (CBC, ECB, IV in front) |
-| zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `-secrets` password list, a vendor's date scheme, or an opt-in `-search` | working (stored, deflated); WinZip AES not yet |
+| AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |
+| zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `--secrets` password list, a vendor's date scheme, or an opt-in `--search` | working (stored, deflated); WinZip AES not yet |
 
 A deflate stream is decomposed into its content and preflate's corrections when those are
 under a quarter of the stream; otherwise it is kept as it is. Blobs are compressed at rest
@@ -67,20 +67,20 @@ docker buildx build --platform linux/amd64 --target test .
 ## Use
 
 ```
-reassemble -store DIR init                    # -hash sha256 names objects by SHA-256, not BLAKE3
-reassemble -store DIR ingest -ref releases/v1 release-v1.tar
-                                              # -ref names a root; -no-ref stores one without
-reassemble -store DIR get -o out.tar releases/v1
-reassemble -store DIR get md5:7e1a…          # any object, by its hash or an alias
-reassemble -store DIR lookup crc32:cbf43926@9 # every object with a digest (and size)
-reassemble -store DIR aliases                 # take the alias kinds objects lack
-reassemble -store DIR verify -all
-reassemble -store DIR rescan                  # decompose what older versions stored whole
-reassemble -store DIR pack                    # delta blobs against other releases' files
-                                              # (ingest makes none, unless -deltas)
-reassemble -store DIR gc -dry-run             # what no ref reaches, and would be removed
-reassemble -store DIR gc -prune-recipes       # remove it, after dropping redundant recipes
-reassemble -store DIR recipe releases/v1
+reassemble --store DIR init                    # --hash sha256 names objects by SHA-256, not BLAKE3
+reassemble --store DIR ingest --ref releases/v1 release-v1.tar
+                                               # --ref names a root; --no-ref stores one without
+reassemble --store DIR get -o out.tar releases/v1
+reassemble --store DIR get md5:7e1a…          # any object, by its hash or an alias
+reassemble --store DIR lookup crc32:cbf43926@9 # every object with a digest (and size)
+reassemble --store DIR aliases                 # take the alias kinds objects lack
+reassemble --store DIR verify --all
+reassemble --store DIR rescan                  # decompose what older versions stored whole
+reassemble --store DIR pack                    # delta blobs against other releases' files
+                                               # (ingest makes none, unless --deltas)
+reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
+reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
+reassemble --store DIR recipe releases/v1
 ```
 
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
@@ -93,8 +93,8 @@ is kept in its recipe, so building never needs the directory; new keys, and pass
 along the way, open what was stored before with `rescan`:
 
 ```
-reassemble -store DIR -secrets KEYS ingest -ref package package.tar
-reassemble -store DIR -secrets KEYS rescan
+reassemble --store DIR --secrets KEYS ingest --ref package package.tar
+reassemble --store DIR --secrets KEYS rescan
 ```
 
 Every recipe is built, or proven from the bytes it was made from, and checked against the
@@ -104,10 +104,10 @@ A store names objects by one hash, chosen at `init` and never changed: BLAKE3 by
 which on CPUs without SHA instructions is several times SHA-256's speed, or SHA-256. Ingest
 reads each object once, for that hash alone. Every other digest is an alias, taken by alias
 workers during `ingest` on cores it leaves idle, each object as soon as it is stored (unless
-`-no-aliases`), or by `aliases`, many objects at once and each read once: SHA-256 (in a BLAKE3 store), SHA-1, MD5, SHA-512, git blob ids,
+`--no-aliases`), or by `aliases`, many objects at once and each read once: SHA-256 (in a BLAKE3 store), SHA-1, MD5, SHA-512, git blob ids,
 S3 multipart ETags for 8 and 16 MiB parts, Dropbox's content hash, and the checksums formats
 record beside compressed data (CRC-32, Adler-32, XXH64, XXH32, CRC-64/XZ, CRC-32/BZIP2). Which
-kinds a store takes is a setting (`init -aliases`, `aliases -kinds`). Aliases are computed
+kinds a store takes is a setting (`init --aliases`, `aliases --kinds`). Aliases are computed
 from bytes, never copied from a header; a lookup by a short checksum may name several
 objects, and takes `@SIZE` to narrow them.
 

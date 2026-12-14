@@ -11,7 +11,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
 )
 
-// A tunable is a parameter whose best value depends on the machine: set with -tune
+// A tunable is a parameter whose best value depends on the machine: set with --tune
 // NAME=VALUE (or $REASSEMBLE_TUNE), measured with benchmark NAME. option gives an Archive
 // option, or nil having set a process-wide one.
 type tunable struct {
@@ -73,15 +73,15 @@ func parseTune(specs ...string) ([]reassemble.Option, error) {
 			}
 			name, v, ok := strings.Cut(kv, "=")
 			if !ok {
-				return nil, fmt.Errorf("-tune %q: want NAME=VALUE", kv)
+				return nil, fmt.Errorf("--tune %q: want NAME=VALUE", kv)
 			}
 			i := slices.IndexFunc(tunables, func(t tunable) bool { return t.name == name })
 			if i < 0 {
-				return nil, fmt.Errorf("-tune: no tunable %q (%s)", name, tunableNames())
+				return nil, fmt.Errorf("--tune: no tunable %q (%s)", name, tunableNames())
 			}
 			o, err := tunables[i].option(v)
 			if err != nil {
-				return nil, fmt.Errorf("-tune %s: %w", name, err)
+				return nil, fmt.Errorf("--tune %s: %w", name, err)
 			}
 			if o == nil {
 				continue // process-wide, set

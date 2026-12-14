@@ -73,7 +73,7 @@ the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate
   copy); writing it straight into Go-allocated or C memory would save one copy.
 - Signatures are computed by `pack`. The alias step (aliases.go) reads every new object
   once, off the read pass: sign them there (`minhash.Hasher` takes the bytes as they stream).
-- Ingest's deltas (`-deltas`) still look only at the same path; the band index could
+- Ingest's deltas (`--deltas`) still look only at the same path; the band index could
   supply candidates there too.
 - Delta memory counts only delta chains in building a base (`buildMemory`); a base built
   through other ops is assumed to stream. The budget leaves out the process's own ~60 MB
@@ -112,5 +112,5 @@ the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate
   file); emit them as children with a kind, as sqliteblob's skeleton is.
 - `analyze/zipcrypto`'s password search is confirmed on synthetic and Info-ZIP archives and
   on a real vendor `update.bin` (three traditional-cipher members, none opened by
-  the wordlist on hand). Still untested: a member a `-secrets` password actually opens, and
-  `-search` against a real member whose password is short enough to recover.
+  the wordlist on hand). Still untested: a member a `--secrets` password actually opens, and
+  `--search` against a real member whose password is short enough to recover.

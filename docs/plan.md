@@ -850,10 +850,10 @@ SHA-512); `@SIZE` after it matches only objects of that size. One that matches s
 objects is an error listing them.
 
 ```
-reassemble init [-hash H] [-aliases K]    create a store naming objects by H (blake3)
+reassemble init [--hash H] [--aliases K]  create a store naming objects by H (blake3)
 reassemble ingest [--ref NAME] FILE...    store and decompose; prints each hash; the alias
-                                          step on what it stores, on idle cores (-no-aliases skips)
-reassemble aliases [-kinds K]             take the alias kinds objects lack
+                                          step on what it stores, on idle cores (--no-aliases skips)
+reassemble aliases [--kinds K]            take the alias kinds objects lack
 reassemble lookup DIGEST...               every object with a digest
 reassemble get HASH|REF [-o OUT]          rebuild, verified; stdout by default
 reassemble ls HASH|REF                    the recipe tree: op, size, entry paths, shared-with counts

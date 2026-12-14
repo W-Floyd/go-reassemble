@@ -2,32 +2,43 @@ package cli
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/spf13/cobra"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/tree"
 )
 
-func (c *command) tree(args []string) error {
-	fl := flag.NewFlagSet("tree", flag.ContinueOnError)
-	fl.SetOutput(c.stderr)
-	dry := fl.Bool("n", false, "")
-	rm := fl.Bool("rm", false, "")
-	if err := fl.Parse(args); err != nil {
-		return usageError{err.Error()}
+func (c *command) tree() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "tree [DIR | --rm DIR | -n DIR [REF...]]",
+		Short: "list the trees kept, or keep DIR as one",
+		Long: `List the trees kept, or keep DIR as one: every ref laid out for browsing, a container as
+a directory, a blob the store keeps as a file hard-linked to it (".zst" if compressed; DIR
+must be on the store's filesystem), others (small blobs, deltas) written once and their
+repeats linked; ingest --ref, ref, pack, gc and rescan update it. --rm: stop keeping DIR
+(its files stay); -n: write nothing, count files and log name clashes. Files are the
+store's: never chmod and edit one.`,
 	}
+	dry := cmd.Flags().BoolP("dry-run", "n", false, "write nothing; count files and log name clashes")
+	rm := cmd.Flags().Bool("rm", false, "stop keeping DIR (its files stay)")
+	cmd.RunE = c.run(func(args []string) error { return c.keepTree(args, *dry, *rm) })
+	return cmd
+}
+
+func (c *command) keepTree(args []string, dry, rm bool) error {
 	st, a, err := c.open()
 	if err != nil {
 		return err
 	}
-	if fl.NArg() == 0 {
-		if *dry || *rm {
-			return usageError{"tree -n and -rm take a directory"}
+	if len(args) == 0 {
+		if dry || rm {
+			return usageError{"tree -n and --rm take a directory"}
 		}
 		dirs, err := st.Trees()
 		for _, d := range dirs {
@@ -35,16 +46,16 @@ func (c *command) tree(args []string) error {
 		}
 		return err
 	}
-	dir, err := filepath.Abs(fl.Arg(0))
+	dir, err := filepath.Abs(args[0])
 	if err != nil {
 		return err
 	}
 	switch {
-	case *dry:
-		return c.dryTree(st, fl.Args()[1:])
-	case fl.NArg() > 1:
+	case dry:
+		return c.dryTree(st, args[1:])
+	case len(args) > 1:
 		return usageError{"tree keeps every ref; only -n takes refs"}
-	case *rm:
+	case rm:
 		return st.RemoveTree(dir)
 	}
 	rep, err := tree.Sync(c.ctx, st, a, dir, tree.Full, c.stderr)

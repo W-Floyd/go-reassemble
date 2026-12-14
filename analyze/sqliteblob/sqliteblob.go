@@ -11,9 +11,9 @@ package sqliteblob
 import (
 	"bufio"
 	"bytes"
-	"compress/zlib"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -106,34 +106,52 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if p.Params, err = settings(samples); err != nil {
 		return nil, err
 	}
-	raw, cells, err := d.check(ctx, p)
+	type done struct {
+		res pass
+		err error
+	}
+	dc := make(chan done, 1)
+	bpr, bpw := io.Pipe()
+	go func() {
+		res, err := d.blobs(ctx, p, bpw)
+		bpw.CloseWithError(err)
+		dc <- done{res, err}
+	}()
+	in, err := emit.ChildAsync(bpr, reassemble.Hint{Path: obj.Hint().Path, Kind: Kind})()
+	bpr.CloseWithError(errors.New("sqliteblob: blobs no longer read"))
+	r := <-dc
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > minRaw && float64(len(raw)) > maxRaw*float64(cells) {
-		return nil, fmt.Errorf("zlib %+v reproduces only %d of %d cells", p.Params, cells-len(raw), cells)
+	if r.err != nil {
+		return nil, r.err
 	}
-	p.Raw = raw
-	if cells == len(raw) {
+	if len(r.res.raw) > minRaw && float64(len(r.res.raw)) > maxRaw*float64(r.res.cells) {
+		return nil, fmt.Errorf("zlib %+v reproduces only %d of %d cells", p.Params, r.res.cells-len(r.res.raw), r.res.cells)
+	}
+	if r.res.cells == len(r.res.raw) {
 		return nil, errors.New("zlib reproduces no cell")
 	}
-
-	bpr, bpw := io.Pipe()
-	go func() { bpw.CloseWithError(d.blobs(ctx, p, bpw)) }()
-	blobs := emit.ChildAsync(bpr, reassemble.Hint{Path: obj.Hint().Path, Kind: Kind})
-	spr, spw := io.Pipe()
-	go func() { spw.CloseWithError(d.skeleton(p, spw)) }()
-	skel, err := emit.Child(spr, reassemble.Hint{Path: obj.Hint().Path, Kind: SkeletonKind})
-	spr.CloseWithError(errors.New("sqliteblob: skeleton no longer read"))
-	in, berr := blobs()
-	bpr.CloseWithError(errors.New("sqliteblob: blobs no longer read"))
+	p.Raw = r.res.raw
+	var skel bytes.Buffer
+	if err := d.skeleton(p, &skel); err != nil {
+		return nil, err
+	}
+	proved := make(chan error, 1)
+	go func() {
+		proved <- sop.Prove(ctx, p, bytes.NewReader(skel.Bytes()), int64(skel.Len()), r.res.plain, obj, size, r.res.proofs)
+	}()
+	sk, err := emit.Child(bytes.NewReader(skel.Bytes()), reassemble.Hint{Path: obj.Hint().Path, Kind: SkeletonKind})
+	if perr := <-proved; perr != nil {
+		return nil, perr
+	}
 	if err != nil {
 		return nil, err
 	}
-	if berr != nil {
-		return nil, berr
-	}
-	return &reassemble.Proposal{Op: sop.ID, Params: p, Inputs: []reassemble.InputSpec{in, skel}}, nil
+	// Verified: blobs compared each made cell's stream with sop's compression of the very
+	// plain text it wrote, and Prove every other byte, and where the streams lie, with sop's
+	// layout.
+	return &reassemble.Proposal{Op: sop.ID, Params: p, Inputs: []reassemble.InputSpec{in, sk}, Verified: true}, nil
 }
 
 // walk is a walk of the file itself. It holds the leaf being walked and its overflow
@@ -197,12 +215,9 @@ func (w *walk) value(c *sop.Cell, a, b int) ([]byte, error) {
 	return out, nil
 }
 
-// inflater decompresses values, reusing its decoder: a new one's allocations cost more
-// than a typical small value's inflating.
-type inflater struct {
-	br bytes.Reader
-	zr io.ReadCloser
-}
+// inflater decompresses values with zlib's inflate, about three times Go's, set up on
+// first use and reused.
+type inflater struct{ f *izlib.Inflater }
 
 // inflate decompresses a value, size prefix and stream, which must be one zlib stream,
 // all of it, of exactly that many bytes, into buf if it has room.
@@ -214,105 +229,20 @@ func (f *inflater) inflate(v, buf []byte) ([]byte, bool) {
 	if n > 1032*int64(len(v)) { // past deflate's greatest ratio
 		return nil, false
 	}
-	f.br.Reset(v[4:])
-	var err error
-	if f.zr == nil {
-		f.zr, err = zlib.NewReader(&f.br)
-	} else {
-		err = f.zr.(zlib.Resetter).Reset(&f.br, nil)
+	if f.f == nil {
+		var err error
+		if f.f, err = izlib.NewInflater(); err != nil {
+			return nil, false
+		}
 	}
-	if err != nil {
-		return nil, false
-	}
-	plain := slices.Grow(buf[:0], int(n))[:n]
-	if _, err := io.ReadFull(f.zr, plain); err != nil {
-		return nil, false
-	}
-	var one [1]byte
-	if k, err := f.zr.Read(one[:]); k != 0 || err != io.EOF || f.br.Len() != 0 {
-		return nil, false
-	}
-	return plain, true
+	plain, ok := f.f.Inflate(buf[:0], v[4:], int(n))
+	return plain, ok && int64(len(plain)) == n
 }
 
-// check walks the tables and compresses each cell's plain text back on every core,
-// returning the cells it does not reproduce, as Params.Raw lists them, and how many cells
-// were tried.
-func (d *db) check(ctx context.Context, p sop.Params) ([][2]uint32, int, error) {
-	w := d.walker(p, nil)
-	type item struct {
-		c      *sop.Cell
-		v, sum []byte // the blob value, and the md5 value if any
+func (f *inflater) close() {
+	if f.f != nil {
+		f.f.Close()
 	}
-	batches := make(chan []item, 64)
-	var mu sync.Mutex
-	var raw [][2]uint32
-	var firstErr error
-	var wg sync.WaitGroup
-	for range runtime.GOMAXPROCS(0) {
-		wg.Go(func() {
-			z, zerr := izlib.NewDeflater(p.Params)
-			if zerr == nil {
-				defer z.Close()
-			}
-			var plain, out []byte
-			var f inflater
-			for b := range batches {
-				for _, it := range b {
-					ok, err := false, zerr
-					if err == nil {
-						ok, err = reproduces(it.v, it.sum, &f, z, &plain, &out)
-					}
-					if err != nil || !ok {
-						mu.Lock()
-						if err != nil {
-							firstErr = errors.Join(firstErr, err)
-						} else {
-							raw = append(raw, [2]uint32{it.c.Page, uint32(it.c.Slot)})
-						}
-						mu.Unlock()
-					}
-				}
-			}
-		})
-	}
-	var b []item
-	n := 0
-	w.Cell = func(c *sop.Cell) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		it := item{c: c}
-		var err error
-		if it.v, err = w.value(c, c.Blob, c.Blob+c.BlobLen); err != nil {
-			return err
-		}
-		if c.MD5 >= 0 {
-			if it.sum, err = w.value(c, c.MD5, c.MD5+md5.Size); err != nil {
-				return err
-			}
-		}
-		if b, n = append(b, it), n+len(it.v); len(b) == batch || n >= batchBytes {
-			n = 0
-			batches <- b
-			b = nil
-		}
-		return nil
-	}
-	err := w.Walk()
-	batches <- b
-	close(batches)
-	wg.Wait()
-	if err = errors.Join(err, firstErr); err != nil {
-		return nil, 0, err
-	}
-	slices.SortFunc(raw, func(a, b [2]uint32) int {
-		if a[0] != b[0] {
-			return int(a[0]) - int(b[0])
-		}
-		return int(a[1]) - int(b[1])
-	})
-	return raw, w.Cells(), nil
 }
 
 // A batch is the cells that go to a worker at once: one at a time, the handoffs cost more
@@ -322,37 +252,29 @@ const (
 	batchBytes = 1 << 20
 )
 
-// reproduces says whether z compresses a blob value's plain text to its stream, and sum,
-// if any, is md5 of the value.
-func reproduces(v, sum []byte, f *inflater, z *izlib.Deflater, plain, out *[]byte) (bool, error) {
-	var ok bool
-	*plain, ok = f.inflate(v, *plain)
-	if !ok {
-		return false, nil
-	}
-	var err error
-	if *out, err = z.Deflate((*out)[:0], *plain); err != nil {
-		return false, err
-	}
-	if !bytes.Equal(*out, v[4:]) {
-		return false, nil
-	}
-	if sum != nil {
-		if m := md5.Sum(v); !bytes.Equal(m[:], sum) {
-			return false, nil
-		}
-	}
-	return true, nil
+// pass is what blobs found.
+type pass struct {
+	raw    [][2]uint32 // cells not reproduced, as Params.Raw lists them
+	cells  int         // cells tried
+	proofs []sop.Proof // of the made cells, in walk order
+	plain  int64       // bytes written
 }
 
-// blobs writes the made cells' plain text to w in walk order, inflating on every core a
-// window ahead of the writer.
-func (d *db) blobs(ctx context.Context, p sop.Params, w io.Writer) error {
+// blobs walks the tables (none raw) and writes the plain text of each cell the zlib
+// settings reproduce to w in walk order: on every core a window ahead of the writer, each
+// cell is inflated, compressed back with sop's Compressor and compared, and its md5 checked.
+func (d *db) blobs(ctx context.Context, p sop.Params, w io.Writer) (pass, error) {
+	type item struct {
+		c      *sop.Cell
+		v, sum []byte // the blob value, and the md5 value if any
+	}
+	type res struct {
+		plain [][]byte // nil: not reproduced
+		proof []sop.Proof
+	}
 	type job struct {
-		cells []*sop.Cell
-		vs    [][]byte
-		plain int64
-		out   chan [][]byte
+		items []item
+		out   chan res
 		err   chan error
 	}
 	workers := runtime.GOMAXPROCS(0)
@@ -364,70 +286,114 @@ func (d *db) blobs(ctx context.Context, p sop.Params, w io.Writer) error {
 	for range workers {
 		wg.Go(func() {
 			var f inflater
+			defer f.close()
+			z, zerr := sop.NewCompressor(p.Params)
+			if zerr == nil {
+				defer z.Close()
+			}
+			var out []byte
 			for j := range jobs {
-				var err error
-				for i, v := range j.vs {
-					plain, ok := f.inflate(v, nil)
-					if !ok {
-						err = fmt.Errorf("sqliteblob: page %d cell %d no longer inflates", j.cells[i].Page, j.cells[i].Slot)
+				r := res{plain: make([][]byte, len(j.items)), proof: make([]sop.Proof, len(j.items))}
+				err := zerr
+				for i, it := range j.items {
+					if err != nil {
 						break
 					}
-					j.vs[i] = plain
+					plain, ok := f.inflate(it.v, nil)
+					if !ok {
+						continue
+					}
+					if out, err = z.Compress(out[:0], plain); err != nil || !bytes.Equal(out, it.v[4:]) {
+						continue
+					}
+					pr := sop.Proof{Size: uint32(len(plain)), Stream: sha256.Sum256(it.v[4:])}
+					if it.sum != nil {
+						if m := md5.Sum(it.v); !bytes.Equal(m[:], it.sum) {
+							continue
+						}
+						copy(pr.MD5[:], it.sum)
+					}
+					r.plain[i], r.proof[i] = plain, pr
 				}
-				j.out <- j.vs
+				j.out <- r
 				j.err <- err
 			}
 		})
 	}
 	walkErr := make(chan error, 1)
+	cells := 0
 	go func() {
 		defer close(jobs)
 		defer close(window)
 		wk := d.walker(p, nil)
 		j := &job{}
+		n := 0
 		send := func() error {
-			j.out, j.err = make(chan [][]byte, 1), make(chan error, 1)
+			j.out, j.err = make(chan res, 1), make(chan error, 1)
 			select {
 			case window <- j:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 			jobs <- j
-			j = &job{}
+			j, n = &job{}, 0
 			return nil
 		}
 		wk.Cell = func(c *sop.Cell) error {
-			v, err := wk.value(c, c.Blob, c.Blob+c.BlobLen)
-			if err != nil {
+			it := item{c: c}
+			var err error
+			if it.v, err = wk.value(c, c.Blob, c.Blob+c.BlobLen); err != nil {
 				return err
 			}
-			j.cells, j.vs = append(j.cells, c), append(j.vs, v)
-			j.plain += c.PlainSize()
-			if len(j.cells) == batch || j.plain >= batchBytes {
+			if c.MD5 >= 0 {
+				if it.sum, err = wk.value(c, c.MD5, c.MD5+md5.Size); err != nil {
+					return err
+				}
+			}
+			j.items = append(j.items, it)
+			if n += int(c.PlainSize()); len(j.items) == batch || n >= batchBytes {
 				return send()
 			}
 			return nil
 		}
 		err := wk.Walk()
-		if err == nil && len(j.cells) > 0 {
+		if err == nil && len(j.items) > 0 {
 			err = send()
 		}
+		cells = wk.Cells()
 		walkErr <- err
 	}()
 	defer wg.Wait()
 	defer cancel()
+	var ps pass
 	for j := range window {
-		plains, err := <-j.out, <-j.err
+		r, err := <-j.out, <-j.err
 		if err != nil {
-			return err
+			return pass{}, err
 		}
-		for _, b := range plains {
-			if _, err := w.Write(b); err != nil {
-				return err
+		for i, b := range r.plain {
+			if b == nil {
+				ps.raw = append(ps.raw, [2]uint32{j.items[i].c.Page, uint32(j.items[i].c.Slot)})
+				continue
 			}
+			if _, err := w.Write(b); err != nil {
+				return pass{}, err
+			}
+			ps.plain += int64(len(b))
+			ps.proofs = append(ps.proofs, r.proof[i])
 		}
 	}
-	return <-walkErr
+	if err := <-walkErr; err != nil {
+		return pass{}, err
+	}
+	ps.cells = cells
+	slices.SortFunc(ps.raw, func(a, b [2]uint32) int {
+		if a[0] != b[0] {
+			return int(a[0]) - int(b[0])
+		}
+		return int(a[1]) - int(b[1])
+	})
+	return ps, ctx.Err()
 }
 
 // skeleton writes the skeleton to w: the walked pages less their cuts, then the rest.

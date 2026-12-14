@@ -29,9 +29,12 @@
 package sqliteblob
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -704,6 +707,20 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	return pl.write(ctx, w, skel, inputs[1].Size(), plain)
 }
 
+// Compressor makes cells' streams as Build does: an analyzer that compares its output with
+// the streams has proved Build's.
+type Compressor struct{ d *zlib.Deflater }
+
+func NewCompressor(zp zlib.Params) (*Compressor, error) {
+	d, err := zlib.NewDeflater(zp)
+	return &Compressor{d}, err
+}
+
+// Compress appends plain's stream to dst.
+func (c *Compressor) Compress(dst, plain []byte) ([]byte, error) { return c.d.Deflate(dst, plain) }
+
+func (c *Compressor) Close() { c.d.Close() }
+
 // made is a cell's values, compressed.
 type made struct {
 	md5    [md5.Size]byte
@@ -723,6 +740,118 @@ func (m *made) bytes(c *cell, x Cut) ([]byte, error) {
 		return nil, errors.New("sqliteblob: cut outside the stream")
 	}
 	return m.stream[o : o+x.N], nil
+}
+
+// cuts reads page p's kept bytes, n of them, from skel into kept, and finds its cuts.
+func (pl *plan) cuts(p uint32, pg page, skel io.ReaderAt, skelSize int64, kept []byte) (cuts []Cut, n int, err error) {
+	n = pl.w.PageSize
+	switch pg.kind {
+	case Leaf:
+		k := min(int64(n), skelSize-pg.off)
+		if _, err := skel.ReadAt(kept[:k], pg.off); err != nil {
+			return nil, 0, err
+		}
+		if _, cuts, n, err = pl.w.Leaf(int(pg.table), p, kept[:k], int(pg.cell)); err != nil {
+			return nil, 0, err
+		}
+	case Overflow:
+		c := &pl.cells[pg.cell]
+		cuts = pl.w.OverflowCuts(c.Cell(int(pg.cell)), int(pg.seg))
+		for _, x := range cuts {
+			n -= x.N
+		}
+	}
+	if _, err := skel.ReadAt(kept[:n], pg.off); err != nil {
+		return nil, 0, err
+	}
+	return cuts, n, nil
+}
+
+// Proof is a made cell's values as an analyzer found them in the file, in walk order.
+type Proof struct {
+	Size   uint32   // its plain text's length
+	Stream [32]byte // sha256 of its zlib stream
+	MD5    [md5.Size]byte
+}
+
+// Prove checks that Build writes obj from p, skel and blobs of blobsSize whose cells' plain
+// text compresses, as Build compresses it, to the streams proofs name: it lays obj out as
+// Build does, but each cell's compression stands in by the bytes obj holds where Build
+// would write it, which must hash to the cell's proof; every other byte must be obj's.
+func Prove(ctx context.Context, p Params, skel io.ReaderAt, skelSize, blobsSize int64, obj io.ReaderAt, size int64, proofs []Proof) error {
+	pl, err := makePlan(p, skel, skelSize, size)
+	if err != nil {
+		return err
+	}
+	if pl.plain != blobsSize || len(pl.cells) != len(proofs) {
+		return fmt.Errorf("sqliteblob: %d cells of %d bytes of plain text, proved %d of %d", len(pl.cells), pl.plain, len(proofs), blobsSize)
+	}
+	ps := pl.w.PageSize
+	held := map[int32]*made{}
+	var open, closed []int32 // cells in order of first page, of last
+	for i := range pl.cells {
+		if pl.cells[i].size != proofs[i].Size {
+			return fmt.Errorf("sqliteblob: cell %d's plain text is %d bytes, proved %d", i, pl.cells[i].size, proofs[i].Size)
+		}
+		open = append(open, int32(i))
+	}
+	closed = slices.Clone(open)
+	slices.SortStableFunc(open, func(a, b int32) int { return cmp.Compare(pl.cells[a].first, pl.cells[b].first) })
+	slices.SortStableFunc(closed, func(a, b int32) int { return cmp.Compare(pl.cells[a].last, pl.cells[b].last) })
+	br := bufio.NewReaderSize(io.NewSectionReader(obj, 0, size), 1<<20)
+	kept := make([]byte, ps)
+	file := make([]byte, ps)
+	for i, pg := range pl.pages {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := uint32(i + 1)
+		for len(open) > 0 && pl.cells[open[0]].first <= p {
+			c := &pl.cells[open[0]]
+			held[open[0]] = &made{stream: make([]byte, c.blen-4)}
+			open = open[1:]
+		}
+		if _, err := io.ReadFull(br, file); err != nil {
+			return err
+		}
+		cuts, n, err := pl.cuts(p, pg, skel, skelSize, kept)
+		if err != nil {
+			return err
+		}
+		var sp, op int
+		for _, x := range cuts {
+			k := x.Off - op
+			if !bytes.Equal(file[op:op+k], kept[sp:sp+k]) {
+				return fmt.Errorf("sqliteblob: page %d laid out otherwise before %d", p, x.Off)
+			}
+			op, sp = op+k, sp+k
+			m := held[int32(x.Cell)]
+			if m == nil {
+				return fmt.Errorf("sqliteblob: page %d: cell %d not open", p, x.Cell)
+			}
+			b, err := m.bytes(&pl.cells[x.Cell], x)
+			if err != nil {
+				return err
+			}
+			op += copy(b, file[op:op+x.N])
+		}
+		if op+n-sp != ps || !bytes.Equal(file[op:], kept[sp:n]) {
+			return fmt.Errorf("sqliteblob: page %d laid out otherwise", p)
+		}
+		for len(closed) > 0 && pl.cells[closed[0]].last <= p {
+			ci := closed[0]
+			m, c := held[ci], &pl.cells[ci]
+			if sha256.Sum256(m.stream) != proofs[ci].Stream || c.md5 >= 0 && m.md5 != proofs[ci].MD5 {
+				return fmt.Errorf("sqliteblob: cell %d is not the stream proved", ci)
+			}
+			delete(held, ci)
+			closed = closed[1:]
+		}
+	}
+	if len(held) != 0 || len(open) != 0 {
+		return errors.New("sqliteblob: cells left over")
+	}
+	return nil
 }
 
 // write writes the file, page after page, compressing cells on every core in the order
@@ -757,7 +886,7 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			z, zerr := zlib.NewDeflater(zp)
+			z, zerr := NewCompressor(zp)
 			if zerr == nil {
 				defer z.Close()
 			}
@@ -773,7 +902,7 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 					if _, r.err = plain.ReadAt(buf, c.plain); r.err != nil {
 						break
 					}
-					if out, r.err = z.Deflate(out[:0], buf); r.err != nil {
+					if out, r.err = z.Compress(out[:0], buf); r.err != nil {
 						break
 					}
 					if len(out) != int(c.blen)-4 {
@@ -833,26 +962,8 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 			}
 			next += len(j.cells)
 		}
-		var cuts []Cut
-		n := ps
-		switch pg.kind {
-		case Leaf:
-			k := min(int64(ps), skelSize-pg.off)
-			if _, err := skel.ReadAt(kept[:k], pg.off); err != nil {
-				return err
-			}
-			var err error
-			if _, cuts, n, err = pl.w.Leaf(int(pg.table), p, kept[:k], int(pg.cell)); err != nil {
-				return err
-			}
-		case Overflow:
-			c := &pl.cells[pg.cell]
-			cuts = pl.w.OverflowCuts(c.Cell(int(pg.cell)), int(pg.seg))
-			for _, x := range cuts {
-				n -= x.N
-			}
-		}
-		if _, err := skel.ReadAt(kept[:n], pg.off); err != nil {
+		cuts, n, err := pl.cuts(p, pg, skel, skelSize, kept)
+		if err != nil {
 			return err
 		}
 		var sp, op int

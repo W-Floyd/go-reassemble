@@ -189,6 +189,7 @@ func (d *db) columns(root uint32) (*sop.Table, [][2][]byte, error) {
 		return nil, nil, err
 	}
 	var f inflater
+	defer f.close()
 	hits := map[int]int{}
 	plains := map[[2]int][]byte{} // (row, column)
 	for r, vs := range rows {

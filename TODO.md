@@ -19,10 +19,10 @@ the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate
    cache.
 5. sqliteblob's blobs and skeleton are tried by every analyzer (aes, cpio, deflate, ext4,
    gzip, ...), all rejecting: emit them as data not to analyze, with a path for pack.
-6. `reassemble benchmark NAME` for wide-hash, rebuild-sequential, zlib-upto and
-   zipvfs-hold (the logic of scratch/widebench, seqbench, smallbench), and `benchmark ingest
-   FILE -try NAME=V1,V2` with per-phase timings; code comments still point at the
-   gitignored scratch tools.
+6. Pack tries each map tile's blobs and skeleton against other tiles of the same release:
+   the path key turns digits into #, so every `PREBUILT/#/UFI_NETWORK.db` shares one, and
+   each try diffs 12-17 s to find nothing (sim 0.000). Skip the full diff when the sketch
+   says 0, or never take a sibling from the same ingest as a base.
 7. A switch to store map databases opaque when time matters more than size.
 
 ## Do later

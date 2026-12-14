@@ -59,6 +59,7 @@ type Archive struct {
 	notes    atomic.Int64
 	synth    synthetics
 	aliasPin int64 // WithAliasPin
+	effort   Effort
 }
 
 func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {
@@ -126,6 +127,9 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 func WithConcurrency(n int) Option {
 	return func(a *Archive) { a.slots, a.jobs = make(chan struct{}, max(n-1, 0)), max(n, 1) }
 }
+
+// WithEffort sets how far ingest and rescan decompose (EffortFull by default).
+func WithEffort(e Effort) Option { return func(a *Archive) { a.effort = e } }
 
 // WithWideHash hashes objects of n bytes and more across cores, and the rest one core each;
 // n <= 0 hashes every object on one core. Where the crossover lies depends on the machine

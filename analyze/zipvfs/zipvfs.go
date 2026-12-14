@@ -34,6 +34,9 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+// Role: its children are synthetic, a re-encoding of a file already found, for space.
+func (Analyzer) Role() reassemble.Role { return reassemble.Compact }
+
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return size >= zop.HeaderSize && bytes.HasPrefix(head, []byte("ZV-zlib\x00"))
 }

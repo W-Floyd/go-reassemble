@@ -49,6 +49,9 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+// Role: its children are synthetic, a re-encoding of a file already found, for space.
+func (Analyzer) Role() reassemble.Role { return reassemble.Compact }
+
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return size >= 512 && bytes.HasPrefix(head, []byte("SQLite format 3\x00"))
 }

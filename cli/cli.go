@@ -64,6 +64,10 @@ one block is larger). --tune sets parameters whose best value depends on the mac
   zipvfs-hold SIZE              a ZIPVFS file is made reading its built plain database in
                                 order if the images held for their slots peak at SIZE or
                                 less, else reading it at random (default 1G; 0: at random)
+--effort is how far ingest and rescan decompose: full (the default) as far as they can;
+expose finds every real file (archives' members, streams' plain text, decryptions) but
+leaves whole what only saves space when decomposed (ZIPVFS map databases); store keeps
+files as they are. compact does later what a lesser effort left.
 --cpuprofile writes a Go CPU profile of the command to FILE; time in preflate shows as its
 cgo calls. An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
 KIND:HEX for KIND id, the store's hash (blake3 or sha256), or an alias kind (see aliases),
@@ -144,11 +148,12 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.jobs = g.IntP("jobs", "j", 0, "objects to work on at once (default: one per CPU)")
 	c.global.tune = g.String("tune", "", "NAME=VALUE,... machine-dependent parameters")
 	c.global.cpuProfile = g.String("cpuprofile", "", "write a Go CPU profile to FILE")
+	c.global.effort = g.String("effort", "full", "how far ingest and rescan decompose: full, expose or store")
 	c.global.search = g.Bool("search", false, "search for zip passwords once the lists fail")
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
-		c.pack(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.debug(), c.benchmark())
+		c.pack(), c.compact(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.debug(), c.benchmark())
 	if args == nil {
 		args = []string{} // nil is cobra's cue to read os.Args
 	}
@@ -160,13 +165,14 @@ type command struct {
 	ctx    context.Context
 	reg    *reassemble.Registry
 	global struct {
-		store, secrets, tune, cpuProfile        *string
-		jobs, searchMaxLen, searchNumericMaxLen *int
-		search                                  *bool
+		store, secrets, tune, cpuProfile, effort *string
+		jobs, searchMaxLen, searchNumericMaxLen  *int
+		search                                   *bool
 	}
 	storeDir       string
 	jobs           int                 // -j; 0 is the archive's default
 	tuned          []reassemble.Option // --tune
+	effort         reassemble.Effort   // --effort
 	stdout, stderr io.Writer
 	st             *fsstore.Store // opened by open, closed when the command ends
 }
@@ -268,7 +274,11 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 	if err != nil {
 		return nil, usageError{err.Error()}
 	}
-	c.reg, c.storeDir, c.jobs, c.tuned = reg, *g.store, *g.jobs, tuned
+	effort, err := reassemble.ParseEffort(*g.effort)
+	if err != nil {
+		return nil, usageError{"--effort: " + err.Error()}
+	}
+	c.reg, c.storeDir, c.jobs, c.tuned, c.effort = reg, *g.store, *g.jobs, tuned, effort
 	return end, nil
 }
 
@@ -284,7 +294,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 	if err := c.rebase(st); err != nil {
 		return nil, nil, err
 	}
-	opts = append([]reassemble.Option{reassemble.WithTool("reassemble")}, opts...)
+	opts = append([]reassemble.Option{reassemble.WithTool("reassemble"), reassemble.WithEffort(c.effort)}, opts...)
 	if c.jobs > 0 {
 		opts = append(opts, reassemble.WithConcurrency(c.jobs))
 	}
@@ -773,6 +783,32 @@ func (c *command) rescanBlobs(args []string, noAliases, verbose bool) error {
 		return err
 	}
 	return c.syncTrees(st, a, tree.Full)
+}
+
+func (c *command) compact() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "compact [--no-aliases] [-v] [--mem SIZE]",
+		Short: "do what a lesser --effort deferred, then pack",
+		Long: `Rescan stored blobs at full effort, which decomposes what ingest at --effort expose or store
+left whole (a ZIPVFS map database into its pages and rows), then pack: what saves space,
+done when time allows. Flags as rescan's and pack's.`,
+	}
+	noAliases := cmd.Flags().Bool("no-aliases", false, "leave aliases to the aliases command")
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
+	mem := cmd.Flags().String("mem", "", "memory pack's diffs hold at once (default 4G)")
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) != 0 {
+			return usageError{"compact takes no arguments"}
+		}
+		c.effort = reassemble.EffortFull
+		if err := c.rescanBlobs(nil, *noAliases, *verbose); err != nil {
+			return err
+		}
+		c.st.Close()
+		c.st = nil
+		return c.packBlobs(nil, *mem, *verbose)
+	})
+	return cmd
 }
 
 func (c *command) gc() *cobra.Command {

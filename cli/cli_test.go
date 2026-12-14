@@ -138,6 +138,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "--tune", "wide-hash=lots", "ref"}, wantErr: "not a size"},
 		{args: []string{"--store", store, "--tune", "zlib-upto=lots", "ref"}, wantErr: "not a size"},
 		{args: []string{"--store", store, "--tune", "alias-pin=64G,rebuild-sequential=1M,zlib-upto=256K,zipvfs-hold=1G", "ref"}, want: "rel/1"},
+		{args: []string{"--store", store, "--effort", "lots", "ref"}, wantErr: "--effort"},
+		{args: []string{"--store", store, "--effort", "expose", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--tune", "wide-hash=1", "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"benchmark"}, wantErr: "benchmark takes a tunable"},
 		{args: []string{"benchmark", "alias-pin"}, wantErr: "no benchmark"},
@@ -165,6 +167,7 @@ func TestCLI(t *testing.T) {
 		// opaque leaves once (opening nothing new); the one after that is idle.
 		{args: []string{"--store", store, "--secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"--store", store, "--secrets", secrets, "rescan"}, want: "0 blobs tried"},
+		{args: []string{"--store", store, "compact"}, want: "blobs tried"},
 		{args: []string{"--store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"--store", store, "tree", filepath.Join(dir, "tree")},
 			want: "3 refs walked, 0 unchanged; 10 linked, 2 copied (6000 bytes), 0 rebuilt (0 bytes), 0 removed, 0 name clashes", tree: "tree"},

@@ -900,6 +900,53 @@ func TestIngestDedup(t *testing.T) {
 	}
 }
 
+// TestEffort ingests a tar holding a ZIPVFS database at each effort: expose finds the tar's
+// members but leaves the database whole, store keeps the tar whole; a rescan at full effort
+// then decomposes what was left, freeing its blob, and everything builds.
+func TestEffort(t *testing.T) {
+	zv, _, _ := zipvfsFixture()
+	data := makeTar([]file{{"maps/UFI_MD.db", zv}, {"README", []byte("hello")}})
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
+	dg.Write(zv)
+	db := dg.Sum().ID
+	for _, tt := range []struct {
+		effort      reassemble.Effort
+		top, dbWhole bool // stored whole after ingest: the tar, the database
+	}{
+		{reassemble.EffortFull, false, false},
+		{reassemble.EffortExpose, false, true},
+		{reassemble.EffortStore, true, true},
+	} {
+		t.Run(tt.effort.String(), func(t *testing.T) {
+			st := memstore.New()
+			ctx := context.Background()
+			d, err := reassemble.New(st, Registry(), reassemble.WithEffort(tt.effort)).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			whole := func(h reassemble.Hash) bool { _, err := st.BlobSize(h); return err == nil }
+			if whole(d.ID) != tt.top || (!tt.top && whole(db) != tt.dbWhole) {
+				t.Errorf("after ingest: tar whole %v, database whole %v; want %v, %v", whole(d.ID), whole(db), tt.top, tt.dbWhole)
+			}
+			a := reassemble.New(st, Registry())
+			rep, err := a.Rescan(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if whole(d.ID) || whole(db) {
+				t.Errorf("after rescan: tar whole %v, database whole %v (%+v)", whole(d.ID), whole(db), rep)
+			}
+			if rs, _ := st.Recipes(db); len(rs) == 0 || rs[0].Op != "zipvfs@1" {
+				t.Errorf("database's recipes: %v", rs)
+			}
+			var got bytes.Buffer
+			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+				t.Fatalf("rebuild: %v", err)
+			}
+		})
+	}
+}
+
 // TestRescan stores with only phase 1's analyzers, then rescans with all of them: the
 // gzip and its deflate stream decompose, their blobs are freed, and every ref still builds.
 // A rescan with no analyzer new to a blob does not open it.

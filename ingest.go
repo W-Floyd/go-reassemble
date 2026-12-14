@@ -228,17 +228,21 @@ type analyzers struct {
 	keys []string
 }
 
+// analyzers are those a.effort runs: an analyzer left out is not recorded as tried, so a
+// rescan at greater effort tries it.
 func (a *Archive) analyzers() analyzers {
-	list := a.reg.Analyzers()
-	keys := make([]string, len(list))
-	for i, an := range list {
+	var out analyzers
+	for _, an := range a.reg.Analyzers() {
+		if a.effort == EffortStore || a.effort == EffortExpose && RoleOf(an) != Expose {
+			continue
+		}
 		if r, ok := an.(Refresher); ok {
 			an = r.Refresh(a.store)
-			list[i] = an
 		}
-		keys[i] = analyzerKey(an)
+		out.list = append(out.list, an)
+		out.keys = append(out.keys, analyzerKey(an))
 	}
-	return analyzers{list, keys}
+	return out
 }
 
 func (a *Archive) record(s *session, hint Hint, h Hash) error {

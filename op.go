@@ -3,6 +3,7 @@ package reassemble
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"time"
 )
@@ -184,6 +185,57 @@ type Span struct {
 	// its bytes are read, while the rest of the container still streams.
 	Final bool
 }
+
+// Role is what an analyzer's decomposition is for.
+type Role int
+
+const (
+	// Expose decomposes into children at least one of which is a real file (a container's
+	// members, a stream's plain text, a decryption): what makes a package browsable, and
+	// dedups files across packages. An analyzer is Expose unless it says otherwise.
+	Expose Role = iota
+	// Compact decomposes into synthetic children only, to save space (a ZIPVFS file's plain
+	// database, a database's rows): safe to defer, as pack's deltas are.
+	Compact
+)
+
+// Roler is an Analyzer that says its Role.
+type Roler interface {
+	Role() Role
+}
+
+// RoleOf is an's Role.
+func RoleOf(an Analyzer) Role {
+	if r, ok := an.(Roler); ok {
+		return r.Role()
+	}
+	return Expose
+}
+
+// Effort is how far ingest decomposes; what it skips is left untried, for a later rescan
+// at greater effort (reassemble compact).
+type Effort int
+
+const (
+	EffortFull   Effort = iota // every analyzer, as far as it goes: the default
+	EffortExpose               // Expose analyzers only: every real file found, nothing compacted
+	EffortStore                // none: files stored as they are
+)
+
+// ParseEffort reads full, expose or store.
+func ParseEffort(s string) (Effort, error) {
+	switch s {
+	case "full", "":
+		return EffortFull, nil
+	case "expose":
+		return EffortExpose, nil
+	case "store":
+		return EffortStore, nil
+	}
+	return 0, fmt.Errorf("reassemble: effort %q: want full, expose or store", s)
+}
+
+func (e Effort) String() string { return [...]string{"full", "expose", "store"}[e] }
 
 // Fingerprinter is an Analyzer whose results depend on more than its version, such as a
 // keyring. An object it left opaque is tried again once its fingerprint changes; an object

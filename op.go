@@ -24,7 +24,7 @@ type Input interface {
 	// Open reads the input from the start, once.
 	Open() (io.ReadCloser, error)
 	// ReaderAt reads it at random. For an input that is not stored as bytes, the first call
-	// builds it to a temporary file.
+	// starts building it to a temporary file, and a read waits for the bytes it wants.
 	ReaderAt() (io.ReaderAt, error)
 	// Stored reports whether ReaderAt is cheap: the bytes are on disk or inline.
 	Stored() bool

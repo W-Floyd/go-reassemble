@@ -1,0 +1,86 @@
+package reassemble
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sync"
+)
+
+// growing is an input being built to a temporary file, read at random while it is written:
+// a read waits for the bytes it wants, or the build's end. Rebuilding a 695 MB delta before
+// a database read a page of it was a quarter of verifying the database.
+type growing struct {
+	f    TempFile
+	rw   sync.RWMutex // Write against ReadAt: a TempFile is not safe for both at once
+	size int64
+
+	mu      sync.Mutex
+	cond    *sync.Cond
+	written int64
+	done    bool
+	err     error
+	stop    context.CancelFunc
+	ended   chan struct{}
+}
+
+// startGrowing builds n into f in a goroutine.
+func (a *Archive) startGrowing(ctx context.Context, n *node, f TempFile) *growing {
+	ctx, stop := context.WithCancel(ctx)
+	g := &growing{f: f, size: n.size, stop: stop, ended: make(chan struct{})}
+	g.cond = sync.NewCond(&g.mu)
+	go func() {
+		defer close(g.ended)
+		err := a.runInner(ctx, n, (*growingWriter)(g))
+		g.mu.Lock()
+		g.done, g.err = true, err
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	}()
+	return g
+}
+
+type growingWriter growing
+
+func (w *growingWriter) Write(p []byte) (int, error) {
+	g := (*growing)(w)
+	g.rw.Lock()
+	k, err := g.f.Write(p)
+	g.rw.Unlock()
+	g.mu.Lock()
+	g.written += int64(k)
+	g.cond.Broadcast()
+	g.mu.Unlock()
+	return k, err
+}
+
+func (g *growing) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("reassemble: negative offset %d", off)
+	}
+	want := min(off+int64(len(p)), g.size)
+	g.mu.Lock()
+	for g.written < want && !g.done {
+		g.cond.Wait()
+	}
+	written, err := g.written, g.err
+	g.mu.Unlock()
+	if written < want {
+		if err == nil {
+			err = fmt.Errorf("reassemble: built %d bytes, want %d", written, g.size)
+		}
+		return 0, err
+	}
+	g.rw.RLock()
+	defer g.rw.RUnlock()
+	return g.f.ReadAt(p, off)
+}
+
+// close stops the build if it is still going, waits for it, and frees the file.
+func (g *growing) close() error {
+	g.stop()
+	<-g.ended
+	return g.f.Discard()
+}
+
+var _ io.ReaderAt = (*growing)(nil)

@@ -491,7 +491,7 @@ func (b inlineInput) Stored() bool                   { return true }
 
 // nodeInput is an input that is a stored blob, or is built on demand: streamed through a
 // pipe for Open, and for ReaderAt read through its op if Random, else built once to a
-// temporary file.
+// temporary file, read as it is written.
 type nodeInput struct {
 	a       *Archive
 	ctx     context.Context
@@ -573,6 +573,11 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 	f, err := in.a.store.CreateTemp()
 	if err != nil {
 		return nil, err
+	}
+	if !innerChecks(in.ctx) { // which checks the input whole before it is read
+		g := in.a.startGrowing(in.ctx, in.n, f)
+		in.ra, in.closers = g, append(in.closers, g.close)
+		return g, nil
 	}
 	in.closers = append(in.closers, f.Discard)
 	if err := in.a.runInner(in.ctx, in.n, f); err != nil {

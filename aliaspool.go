@@ -16,10 +16,14 @@ import (
 // failed, is left for Aliases or AliasesFrom.
 func WithIngestAliases(on bool) Option { return func(a *Archive) { a.ingestAliases = on } }
 
-// aliasPinBudget bounds the scratch copies of decomposed objects kept for the alias workers
-// to read instead of building the objects again, across every pool alive. Past it they are built (a deflate stream
-// by preflate, at about deflate's speed).
-const aliasPinBudget = 2 << 30
+// DefaultAliasPin bounds the scratch copies of decomposed objects kept for the alias
+// workers to read instead of building the objects again, across every pool alive: scratch
+// disk, not memory. Past it they are built: a map tar's 41 GB of plain text, over the
+// earlier 2 GiB, was rebuilt from every database in it, 9 minutes after its ingest.
+const DefaultAliasPin = 64 << 30
+
+// WithAliasPin sets the scratch space the alias workers may hold (DefaultAliasPin).
+func WithAliasPin(n int64) Option { return func(a *Archive) { a.aliasPin = n } }
 
 // aliasPool is one ingest's alias workers.
 type aliasPool struct {
@@ -126,7 +130,7 @@ func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
 	case known == nil:
 	case pin == nil:
 		it.known = known
-	case p.a.aliasPinned.Add(d.Size) <= aliasPinBudget && pin.pin():
+	case p.a.aliasPinned.Add(d.Size) <= p.a.aliasPin && pin.pin():
 		it.known, it.pin = known, pin
 	default:
 		p.a.aliasPinned.Add(-d.Size)

@@ -46,6 +46,9 @@ The store is -store, or $REASSEMBLE_STORE. -j is how many objects to work on at 
 parameters whose best value depends on the machine:
   wide-hash SIZE                objects of SIZE and more are hashed across cores, smaller
                                 ones one core each (default 1G; 0: all on one core)
+  alias-pin SIZE                scratch space ingest keeps of decomposed objects to take
+                                their aliases from, past which they are rebuilt for them
+                                (default 64G)
   rebuild-sequential SIZE       a deflate stream of one frame up to SIZE is rebuilt on one
                                 thread, a larger one by a thread a core (default 1M)
   zlib-upto SIZE                deflate streams up to SIZE are tried as zlib's own, which

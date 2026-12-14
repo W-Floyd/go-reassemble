@@ -56,8 +56,9 @@ type Archive struct {
 	// deltaHeld is what searches hold of deltaMem now; deltaPeak the most since Pack began.
 	deltaHeld, deltaPeak atomic.Int64
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
-	notes atomic.Int64
-	synth synthetics
+	notes    atomic.Int64
+	synth    synthetics
+	aliasPin int64 // WithAliasPin
 }
 
 func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {
@@ -110,6 +111,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	WithWideHash(DefaultWideHash)(a)
+	WithAliasPin(DefaultAliasPin)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
 	for _, o := range opts {

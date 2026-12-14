@@ -36,6 +36,11 @@ var tunables = []tunable{
 			n, err := parseSize(v)
 			return reassemble.WithWideHash(n), err
 		}},
+	{"alias-pin", "scratch space ingest keeps of decomposed objects for their aliases, past which they are rebuilt to take them", "64G",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			return reassemble.WithAliasPin(n), err
+		}},
 	{"rebuild-sequential", "deflate streams of one frame up to this size are rebuilt on one thread, larger ones by a pool of a thread a core", "1M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

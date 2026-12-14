@@ -2,11 +2,10 @@
 //! analyzed and recreated in chunks of bounded plain text, so neither side holds a whole
 //! stream in memory.
 
-use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-use preflate_rs::{ExitCode, PreflateConfig, PreflateStreamProcessor, RecreateStreamProcessor};
+use preflate_rs::{ExitCode, ParallelRecreateStreamProcessor, PreflateConfig, PreflateStreamProcessor};
 
 #[repr(C)]
 pub struct PfBuf {
@@ -16,6 +15,11 @@ pub struct PfBuf {
 
 impl PfBuf {
     fn from(v: Vec<u8>) -> Self {
+        // An empty Vec's pointer is dangling but non-null, which Go's stack copier rejects
+        // in a pointer-typed field.
+        if v.is_empty() {
+            return PfBuf { ptr: std::ptr::null_mut(), len: 0 };
+        }
         let b = v.into_boxed_slice();
         let len = b.len();
         PfBuf { ptr: Box::into_raw(b) as *mut u8, len }
@@ -124,18 +128,25 @@ pub unsafe extern "C" fn pf_analyzer_free(a: *mut PfAnalyzer) {
 }
 
 pub struct PfRecreator {
-    r: RecreateStreamProcessor,
+    r: ParallelRecreateStreamProcessor,
 }
 
-/// A stream recreator that accepts chunks of up to plain_limit bytes of plain text.
+/// Frames recreated at once: each holds its plain text and output (up to a 64 MiB chunk
+/// each), and several streams may be rebuilt side by side. Idle threads still help the
+/// oldest frames, so this bounds memory without leaving cores idle.
+const MAX_IN_FLIGHT: usize = 8;
+
+/// A stream recreator that accepts chunks of up to plain_limit bytes of plain text, and
+/// recreates several at once where the stream allows.
 #[unsafe(no_mangle)]
 pub extern "C" fn pf_recreator_new(plain_limit: usize) -> *mut PfRecreator {
     let config = PreflateConfig { plain_text_limit: plain_limit, ..PreflateConfig::default() };
-    Box::into_raw(Box::new(PfRecreator { r: RecreateStreamProcessor::with_config(config) }))
+    Box::into_raw(Box::new(PfRecreator { r: ParallelRecreateStreamProcessor::new(config, MAX_IN_FLIGHT) }))
 }
 
-/// Recreates the next chunk of the stream from its plain text and corrections, as
-/// pf_analyzer_feed gave them, into *out.
+/// Takes the next chunk's plain text and corrections, as pf_analyzer_feed gave them, and
+/// puts into *out the stream recreated so far and not yet returned: it lags the chunks fed,
+/// and may be empty.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_recreator_feed(
     r: *mut PfRecreator,
@@ -149,7 +160,18 @@ pub unsafe extern "C" fn pf_recreator_feed(
     let r = unsafe { &mut *r };
     guard(err, || {
         let (p, c) = unsafe { (input(plain, plain_len), input(corr, corr_len)) };
-        let (v, _) = r.r.recompress(&mut Cursor::new(p), c).map_err(|e| format!("{e:?}"))?;
+        let v = r.r.feed(p, c).map_err(|e| format!("{e:?}"))?;
+        unsafe { *out = PfBuf::from(v) };
+        Ok(())
+    })
+}
+
+/// Waits for every chunk fed and puts the rest of the stream into *out.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_recreator_finish(r: *mut PfRecreator, out: *mut PfBuf, err: *mut PfBuf) -> i32 {
+    let r = unsafe { &mut *r };
+    guard(err, || {
+        let v = r.r.finish().map_err(|e| format!("{e:?}"))?;
         unsafe { *out = PfBuf::from(v) };
         Ok(())
     })

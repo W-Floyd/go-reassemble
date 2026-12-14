@@ -144,7 +144,8 @@ func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 }
 
 // Rebuild writes the deflate stream that plain and the framed corrections Stream returned
-// rebuild, one frame at a time, and returns its length.
+// rebuild, and returns its length. Frames are recreated several at once where the stream
+// allows, so output lags the frames read.
 func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error) {
 	rc := C.pf_recreator_new(C.size_t(PlainLimit))
 	defer C.pf_recreator_free(rc)
@@ -177,17 +178,26 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		if C.pf_recreator_feed(rc, ptr(text), C.size_t(len(text)), ptr(corr), C.size_t(len(corr)), &out, &e) != 0 {
 			return n, errors.New("preflate: " + string(take(e)))
 		}
-		k, err := w.Write(lent(out.ptr, out.len))
-		C.pf_free(out)
-		n += int64(k)
-		if err != nil {
+		if err := emit(w, out, &n); err != nil {
 			return n, err
 		}
 	}
 	if k, _ := io.ReadFull(plain, make([]byte, 1)); k != 0 {
 		return n, errors.New("preflate: plain text left over after the last frame")
 	}
-	return n, nil
+	var out, e C.pf_buf
+	if C.pf_recreator_finish(rc, &out, &e) != 0 {
+		return n, errors.New("preflate: " + string(take(e)))
+	}
+	return n, emit(w, out, &n)
+}
+
+// emit writes and frees out, a buffer the recreator returned, adding what it wrote to *n.
+func emit(w io.Writer, out C.pf_buf, n *int64) error {
+	k, err := w.Write(lent(out.ptr, out.len))
+	C.pf_free(out)
+	*n += int64(k)
+	return err
 }
 
 func grow(b []byte, n int) []byte {

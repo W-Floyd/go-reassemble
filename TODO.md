@@ -6,24 +6,19 @@ Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
 the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate.
 
-1. Progress records for every long command (ingest, verify, compact, aliases, pack) from a
-   generalized progress.go: for ingest, how far into the top file the reading is against
-   its size, objects stored, bytes written, memory peak, ETA. Today ingest and verify
-   report nothing until they end (ieta.sh/vbeta.sh read /proc and the log instead).
-2. log/slog for all logging, `--log FILE`, `--log-format text|json` (JSON Lines): per-object
-   records, phase changes and progress in one stream, timestamped, with fields.
-3. `reassemble status LOG`: the last progress record of a run, readable.
-4. `--debug-addr` (127.0.0.1 by default, reached by an SSH tunnel): net/http/pprof and expvar,
+1. Progress records for the alias step (`aliases`, and ingest's alias tail): the one long
+   pass still silent; the rest report (aa15170).
+2. `--debug-addr` (127.0.0.1 by default, reached by an SSH tunnel): net/http/pprof and expvar,
    to profile a running process; pprof labels per analyzer and op.
-5. Aliases of a large streamed child are taken after its ingest, from its scratch copy
+3. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-6. Read a large top-level file once: today it is hashed, read by early aliases, inflated
+4. Read a large top-level file once: today it is hashed, read by early aliases, inflated
    and read by preflate, partly from disk (217 GB read in the map tar's first 5.5 min,
    much of it scratch rereads). Hash it during decomposition and check it is stored after.
-7. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-8. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

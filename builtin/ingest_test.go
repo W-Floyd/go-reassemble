@@ -1206,6 +1206,9 @@ func TestDeltas(t *testing.T) {
 		{name: "numbered parts, by pack", v1: part, v2: partEdited, how: "pack", delta: 1, paths: 4, numbered: true, encoded: 4, diffs: 4},
 		// Map tiles: one path key, a release's tiles alike in nothing by signature: no diff runs.
 		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true, screened: 4, dropped: 12},
+		// Each tile's releases alike, the tiles not: unordered but for their pairs, run 4 at
+		// once, each tile a delta of its own counterpart.
+		{name: "tiles, edited, by pack, 4 at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, tiles: true, jobs: 4, onDisk: true, screened: 4, encoded: 4, dropped: 21},
 		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Every group holds the same two objects: packed once, whichever group is first.
 		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true, encoded: 1},

@@ -905,6 +905,15 @@ func (pk *packer) peers(h Hash) []Hash {
 	return slices.DeleteFunc(out, func(x Hash) bool { return x == h })
 }
 
+// maxPairwise is the most blobs at one path key whose pairs schedule checks one by one.
+const maxPairwise = 2000
+
+// mayPair reports whether two blobs at one path may become each other's bases: unless both
+// have signatures sharing nothing, which screens each out as the other's base.
+func mayPair(x, y *minhash.Sigs) bool {
+	return x == nil || y == nil || x.Similarity(y) != 0
+}
+
 // schedule packs blobs, each once every older blob it may be a base of or have as one is
 // done: those at its paths, and those it or they found by content. The edges all run from
 // older to newer, so the order has no cycle.
@@ -932,16 +941,41 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 		next[i] = append(next[i], j)
 		waits[j]++
 	}
+	// Blobs at one path that may become each other's bases run oldest first: at once, each
+	// could become the other's delta, and neither would build. Two whose signatures share
+	// nothing never may (both screened out), so they need no order: a release's map tiles,
+	// all at one key, ran one after another for that. A key past maxPairwise is chained
+	// whole instead, checking its pairs costing more than it saves.
+	sigs := map[Hash]*minhash.Sigs{}
+	sigOf := func(h Hash) *minhash.Sigs {
+		s, ok := sigs[h]
+		if !ok {
+			if sizes[h] >= screenMin {
+				s, _ = pk.a.signature(h)
+			}
+			sigs[h] = s
+		}
+		return s
+	}
 	for k, hs := range pk.byKey {
-		var prev *Hash
+		var members []Hash
 		for _, h := range slices.SortedFunc(slices.Values(hs), func(x, y Hash) int { return pk.age[x] - pk.age[y] }) {
-			if _, ok := idx[h]; !ok || !slices.Contains(pk.pathKeys(h), k) {
-				continue
+			if _, ok := idx[h]; ok && slices.Contains(pk.pathKeys(h), k) {
+				members = append(members, h)
 			}
-			if prev != nil {
-				edge(*prev, h)
+		}
+		if len(members) > maxPairwise {
+			for i := 1; i < len(members); i++ {
+				edge(members[i-1], members[i])
 			}
-			prev = &h
+			continue
+		}
+		for i, x := range members {
+			for _, y := range members[i+1:] {
+				if mayPair(sigOf(x), sigOf(y)) {
+					edge(x, y)
+				}
+			}
 		}
 	}
 	for h, found := range pk.similar {

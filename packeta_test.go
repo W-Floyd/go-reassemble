@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/W-Floyd/go-reassemble/internal/minhash"
 )
 
 // Pack's estimate: what is left over the workers, unless a chain of blobs that must run in
@@ -68,5 +70,27 @@ func TestRescanEstimate(t *testing.T) {
 	e.seenBytes, e.rejectN, e.rejectTook = 1e12, 1000, 1000*time.Millisecond // nothing decomposed, 1 ms each
 	if got, _ := e.estimate(); got > 50*time.Millisecond {
 		t.Errorf("nothing decomposed: %v, want about a millisecond", got)
+	}
+}
+
+// Blobs at one path are ordered unless both have signatures sharing nothing.
+func TestMayPair(t *testing.T) {
+	var a, b minhash.Sigs
+	for i := range a.W64 {
+		a.W64[i], b.W64[i] = uint64(i), uint64(i+1000)
+	}
+	a.W32, b.W32 = a.W64, b.W64
+	for _, tt := range []struct {
+		name string
+		x, y *minhash.Sigs
+		want bool
+	}{
+		{"alike", &a, &a, true},
+		{"nothing shared", &a, &b, false},
+		{"one unsigned (too small to screen)", &a, nil, true},
+	} {
+		if got := mayPair(tt.x, tt.y); got != tt.want {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }

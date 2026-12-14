@@ -1337,12 +1337,13 @@ func TestDeltas(t *testing.T) {
 					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
 				}
 				// Stats counts what pack made; with no refs, gc would sweep every object.
-				if s, err := a.Stats(ctx); err != nil || s.Deltas.Count != rep.Deltas || s.Deltas.Bytes != rep.Added || s.Refs != 0 || s.GC.Swept != s.Objects {
-					t.Errorf("stats: %d deltas of %d bytes, gc sweeps %d of %d objects (%v); want %d deltas of %d bytes, all", s.Deltas.Count, s.Deltas.Bytes, s.GC.Swept, s.Objects, err, rep.Deltas, rep.Added)
+				// Every blob pack considered is marked, base or none (nothing unpacked).
+				if s, err := a.Stats(ctx); err != nil || s.Deltas.Count != rep.Deltas || s.Deltas.Bytes != rep.Added || s.Refs != 0 || s.GC.Swept != s.Objects || s.Unpacked != 0 {
+					t.Errorf("stats: %d deltas of %d bytes, gc sweeps %d of %d objects, %d unpacked (%v); want %d deltas of %d bytes, all, none", s.Deltas.Count, s.Deltas.Bytes, s.GC.Swept, s.Objects, s.Unpacked, err, rep.Deltas, rep.Added)
 				}
 				// Nothing new: what was searched in vain is not searched again.
 				again, err := a.Pack(ctx)
-				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Signed != 0 || again.Skipped != rep.Tried-rep.Deltas {
+				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Signed != 0 || again.Alone != 0 || again.Skipped != rep.Tried-rep.Deltas {
 					t.Errorf("pack again: %+v, %v; want nothing tried, %d skipped", again, err, rep.Tried-rep.Deltas)
 				}
 			}

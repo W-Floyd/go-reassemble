@@ -669,6 +669,7 @@ type PackReport struct {
 	Skipped  int   // blobs searched before, against the same bases
 	Sized    int   // blobs with no candidate within the size, ratio, chain and memory limits
 	Dropped  int   // candidates turned away by similarity: found by content, or peers of an incompressible blob
+	Alone    int   // blobs with no candidate base at all, recorded so, searched again once one appears
 	Screened int   // blobs with no candidate left after that: none at their path
 	Probed   int   // blobs whose every candidate's probe diff showed no delta worth storing
 	Encoded  int   // blobs diffed in full against a base
@@ -1015,13 +1016,22 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	cands := slices.Concat(peers, similar)
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
 	cands = slices.Compact(cands)
-	if len(cands) == 0 {
-		return nil
-	}
 	key := deltaKey(a.reg.Differ().Op(), cands)
 	tried, err := a.store.Tried(h, triedDelta)
 	if err != nil {
 		return err
+	}
+	if len(cands) == 0 {
+		// Recorded all the same, under the empty set's key, so a store can tell a blob pack
+		// has looked at from one it has not (Stats.Unpacked); a base arriving later changes
+		// the key, and it is searched then.
+		if slices.Contains(tried, key) {
+			return nil
+		}
+		pk.mu.Lock()
+		pk.rep.Alone++
+		pk.mu.Unlock()
+		return pk.addTried(h, key)
 	}
 	done := slices.Contains(tried, key)
 	pk.mu.Lock()

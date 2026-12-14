@@ -19,9 +19,10 @@ type Stats struct {
 	Synthetic, SyntheticBlobs int
 	SyntheticStored           int64
 	GC                        GCReport // what gc would sweep now (a dry run)
-	// NoAliases are objects other than synthetic ones still lacking their aliases: the
-	// alias step's backlog.
-	NoAliases int
+	// Unpacked blobs pack would consider (recorded at a path, within its size limit) have
+	// never been through it: pack's backlog. NoAliases are objects other than synthetic ones
+	// still lacking their aliases: the alias step's backlog.
+	Unpacked, NoAliases int
 }
 
 // OpStats is what recipes of one op build.
@@ -135,6 +136,28 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 			return st, err
 		} else if len(as) == 0 {
 			st.NoAliases++
+		}
+	}
+	pathed := map[Hash]bool{}
+	if err := a.store.PathRows(func(_ string, h Hash) error { pathed[h] = true; return nil }); err != nil {
+		return st, err
+	}
+	for h := range pathed {
+		size, ok := blobs[h]
+		if !ok || size == 0 || size > maxDeltaInput {
+			continue
+		}
+		if rs, err := a.store.Recipes(h); err != nil {
+			return st, err
+		} else if len(rs) > 0 {
+			continue // kept beside a recipe, never packed
+		}
+		tried, err := a.store.Tried(h, triedDelta)
+		if err != nil {
+			return st, err
+		}
+		if len(tried) == 0 {
+			st.Unpacked++
 		}
 	}
 	if st.GC, err = a.GC(ctx, GCOptions{DryRun: true}); err != nil {

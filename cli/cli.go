@@ -779,8 +779,8 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 		return err
 	}
 	rep, err := a.Pack(c.ctx)
-	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d stored as deltas, %d bytes freed for %d bytes of deltas, %s\n",
-		rep.Tried, rep.Skipped, rep.Deltas, rep.Freed, rep.Added, rep.Elapsed.Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d with no base yet, %d stored as deltas, %d bytes freed for %d bytes of deltas, %s\n",
+		rep.Tried, rep.Skipped, rep.Alone, rep.Deltas, rep.Freed, rep.Added, rep.Elapsed.Round(time.Millisecond))
 	fmt.Fprintf(c.stdout, "cascade: %d sized out, %d screened out (%d candidates dropped), %d probed out, %d encoded; at most %d MB budgeted at once\n",
 		rep.Sized, rep.Screened, rep.Dropped, rep.Probed, rep.Encoded, rep.MemoryPeak>>20)
 	if err != nil {

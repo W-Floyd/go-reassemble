@@ -766,13 +766,19 @@ func TestRescan(t *testing.T) {
 	old.RegisterAnalyzer(tarana.Analyzer{}, 1)
 	st := memstore.New()
 	ctx := context.Background()
-	data := makeGzip(makeTar(corpus(1)))
-	d, err := reassemble.New(st, old).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar.gz"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.BlobSize(d.ID); err != nil {
-		t.Fatal("without a gzip analyzer the file should be stored whole")
+	// Two, so a rescan decomposes them at once.
+	var datas [][]byte
+	var ds []reassemble.Digests
+	for seed := range uint64(2) {
+		data := makeGzip(makeTar(corpus(seed + 1)))
+		d, err := reassemble.New(st, old).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar.gz"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.BlobSize(d.ID); err != nil {
+			t.Fatal("without a gzip analyzer the file should be stored whole")
+		}
+		datas, ds = append(datas, data), append(ds, d)
 	}
 	if rep, err := reassemble.New(st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
 		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
@@ -782,19 +788,23 @@ func TestRescan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Decomposed == 0 || rep.Freed < int64(len(data)) {
+	if rep.Decomposed < 2 || rep.Freed < int64(len(datas[0])+len(datas[1])) {
 		t.Errorf("rescan: %+v", rep)
 	}
 	if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 || rep.Skipped == 0 {
 		t.Errorf("second rescan: %+v, %v", rep, err)
 	}
-	if _, err := st.BlobSize(d.ID); err == nil {
-		t.Error("the gzip's bytes are still stored")
+	for _, d := range ds {
+		if _, err := st.BlobSize(d.ID); err == nil {
+			t.Error("the gzip's bytes are still stored")
+		}
 	}
 	checkHeads(t, a, st)
-	var got bytes.Buffer
-	if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
-		t.Fatalf("rebuild after rescan: %v", err)
+	for i, d := range ds {
+		var got bytes.Buffer
+		if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), datas[i]) {
+			t.Fatalf("rebuild after rescan: %v", err)
+		}
 	}
 }
 

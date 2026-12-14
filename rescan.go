@@ -4,6 +4,9 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // RescanReport says what a rescan changed.
@@ -67,14 +70,12 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	slices.SortFunc(blobs, func(x, y blob) int { return cmp.Compare(y.size, x.size) })
 
 	var rep RescanReport
+	var todo []blob
 	for _, b := range blobs {
-		if err := ctx.Err(); err != nil {
-			return rep, err
-		}
 		if rs, err := a.store.Recipes(b.h); err != nil {
 			return rep, err
 		} else if len(rs) > 0 {
-			continue // kept on purpose beside a recipe, or decomposed earlier in this rescan
+			continue // kept on purpose beside a recipe
 		}
 		tried, err := a.store.Tried(b.h, hints[b.h].Kind)
 		if err != nil {
@@ -84,27 +85,34 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 			rep.Skipped++
 			continue
 		}
-		err = a.batch(func() error {
-			ok, err := a.rescanBlob(ctx, b.h, hints[b.h], a.newSession(ans))
-			if err != nil {
+		todo = append(todo, b)
+	}
+	var mu sync.Mutex
+	err = concurrently(ctx, a, todo, func(b blob) error {
+		if rs, err := a.store.Recipes(b.h); err != nil || len(rs) > 0 {
+			return err // decomposed earlier in this rescan, inside another
+		}
+		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], a.newSession(ans))
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		rep.Tried++
+		if !ok {
+			return nil
+		}
+		rep.Decomposed++
+		if !a.keepBlobs {
+			if err := a.store.DeleteBlob(b.h); err != nil {
 				return err
 			}
-			rep.Tried++
-			if !ok {
-				return nil
-			}
-			rep.Decomposed++
-			if !a.keepBlobs {
-				if err := a.store.DeleteBlob(b.h); err != nil {
-					return err
-				}
-				rep.Freed += b.size
-			}
-			return nil
-		})
-		if err != nil {
-			return rep, err
+			rep.Freed += b.size
 		}
+		return nil
+	})
+	if err != nil {
+		return rep, err
 	}
 	if err := a.rescanVersions(ctx, ans, prov, tgt, hints, &rep); err != nil {
 		return rep, err
@@ -129,13 +137,14 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 	}
 	slices.SortFunc(cands, func(x, y cand) int { return cmp.Compare(y.size, x.size) })
 
+	type job struct {
+		h   Hash
+		sub analyzers
+	}
+	var todo []job
 	for _, c := range cands {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		have := prov[c.h]
-		kind := hints[c.h].Kind
-		tried, err := a.store.Tried(c.h, kind)
+		tried, err := a.store.Tried(c.h, hints[c.h].Kind)
 		if err != nil {
 			return err
 		}
@@ -148,22 +157,47 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 				sub.keys = append(sub.keys, ans.keys[i])
 			}
 		}
-		if len(sub.list) == 0 {
-			continue
+		if len(sub.list) > 0 {
+			todo = append(todo, job{c.h, sub})
 		}
-		err = a.batch(func() error {
-			ok, err := a.reanalyze(ctx, c.h, tgt[c.h], hints[c.h], sub)
-			if err != nil || !ok {
-				return err
+	}
+	var mu sync.Mutex
+	return concurrently(ctx, a, todo, func(j job) error {
+		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub)
+		if err != nil || !ok {
+			return err
+		}
+		mu.Lock()
+		rep.Revised++
+		mu.Unlock()
+		return nil
+	})
+}
+
+// concurrently runs fn on items, in the order given, a.jobs at a time in one batch per
+// group: a batch holds the store to itself, so separate ones would run one after another,
+// and a commit per group keeps an interrupted rescan's work.
+func concurrently[T any](ctx context.Context, a *Archive, items []T, fn func(T) error) error {
+	for len(items) > 0 {
+		group := items[:min(a.jobs, len(items))]
+		items = items[len(group):]
+		err := a.batch(func() error {
+			g, gctx := errgroup.WithContext(ctx)
+			for _, it := range group {
+				g.Go(func() error {
+					if err := gctx.Err(); err != nil {
+						return err
+					}
+					return fn(it)
+				})
 			}
-			rep.Revised++
-			return nil
+			return g.Wait()
 		})
 		if err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any

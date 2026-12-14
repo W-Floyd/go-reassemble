@@ -68,6 +68,10 @@ one block is larger). --tune sets parameters whose best value depends on the mac
 expose finds every real file (archives' members, streams' plain text, decryptions) but
 leaves whole what only saves space when decomposed (ZIPVFS map databases); store keeps
 files as they are. compact does later what a lesser effort left.
+--log FILE appends what commands log to FILE (all of it, as -v would), and --log-format
+json makes it JSON Lines: per-object messages, a "phase" record as each long pass starts,
+and every 30s a "progress" record (done and total bytes, objects stored, peak memory, time
+left). status FILE shows a running command's last progress.
 --cpuprofile writes a Go CPU profile of the command to FILE; time in preflate shows as its
 cgo calls. An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
 KIND:HEX for KIND id, the store's hash (blake3 or sha256), or an alias kind (see aliases),
@@ -149,11 +153,13 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.tune = g.String("tune", "", "NAME=VALUE,... machine-dependent parameters")
 	c.global.cpuProfile = g.String("cpuprofile", "", "write a Go CPU profile to FILE")
 	c.global.effort = g.String("effort", "full", "how far ingest and rescan decompose: full, expose or store")
+	c.global.log = g.String("log", "", "append log records to FILE, as with -v, instead of stderr")
+	c.global.logFormat = g.String("log-format", "text", "log records as text or json (JSON Lines)")
 	c.global.search = g.Bool("search", false, "search for zip passwords once the lists fail")
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
-		c.pack(), c.compact(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.debug(), c.benchmark())
+		c.pack(), c.compact(), c.status(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.debug(), c.benchmark())
 	if args == nil {
 		args = []string{} // nil is cobra's cue to read os.Args
 	}
@@ -165,14 +171,16 @@ type command struct {
 	ctx    context.Context
 	reg    *reassemble.Registry
 	global struct {
-		store, secrets, tune, cpuProfile, effort *string
-		jobs, searchMaxLen, searchNumericMaxLen  *int
-		search                                   *bool
+		store, secrets, tune, cpuProfile, effort, log, logFormat *string
+		jobs, searchMaxLen, searchNumericMaxLen                  *int
+		search                                                   *bool
 	}
 	storeDir       string
 	jobs           int                 // -j; 0 is the archive's default
 	tuned          []reassemble.Option // --tune
 	effort         reassemble.Effort   // --effort
+	logFile        *os.File            // --log, open
+	logFormat      string              // --log-format
 	stdout, stderr io.Writer
 	st             *fsstore.Store // opened by open, closed when the command ends
 }
@@ -278,8 +286,33 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 	if err != nil {
 		return nil, usageError{"--effort: " + err.Error()}
 	}
-	c.reg, c.storeDir, c.jobs, c.tuned, c.effort = reg, *g.store, *g.jobs, tuned, effort
+	c.reg, c.storeDir, c.jobs, c.tuned, c.effort, c.logFormat = reg, *g.store, *g.jobs, tuned, effort, *g.logFormat
+	if c.logFormat != "text" && c.logFormat != "json" {
+		return nil, usageError{fmt.Sprintf("--log-format %q: want text or json", c.logFormat)}
+	}
+	if *g.log != "" {
+		f, err := os.OpenFile(*g.log, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		c.logFile = f
+		prev := end
+		end = func() {
+			f.Close()
+			prev()
+		}
+	}
 	return end, nil
+}
+
+// addLogger adds the command's logger (logger) to opts.
+func (c *command) addLogger(opts *[]reassemble.Option, verbose bool) error {
+	l, err := c.logger(verbose)
+	if err != nil {
+		return err
+	}
+	*opts = append(*opts, reassemble.WithLogger(l))
+	return nil
 }
 
 func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.Archive, error) {
@@ -404,8 +437,8 @@ cores ingest leaves idle, unless --no-aliases.`,
 
 func (c *command) ingestFiles(files []string, ref string, keep, deltas, noAliases, verbose bool) error {
 	opts := []reassemble.Option{reassemble.WithKeepBlobs(keep), reassemble.WithDeltas(deltas), reassemble.WithIngestAliases(!noAliases)}
-	if verbose {
-		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
 	}
 	st, a, err := c.open(opts...)
 	if err != nil {
@@ -498,8 +531,8 @@ func (c *command) computeAliases(args []string, kinds string, verbose bool) erro
 		return usageError{"aliases takes no arguments"}
 	}
 	var opts []reassemble.Option
-	if verbose {
-		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
 	}
 	st, a, err := c.open(opts...)
 	if err != nil {
@@ -588,7 +621,11 @@ func (c *command) build(args []string, out string) error {
 	if len(args) != 1 {
 		return usageError{"get takes one object"}
 	}
-	st, a, err := c.open()
+	var opts []reassemble.Option
+	if err := c.addLogger(&opts, false); err != nil { // records only to --log
+		return err
+	}
+	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
@@ -639,7 +676,11 @@ func (c *command) verifyObjects(args []string, all, aliases bool) error {
 	if all == (len(args) > 0) {
 		return usageError{"verify takes objects, or --all"}
 	}
-	st, a, err := c.open()
+	var opts []reassemble.Option
+	if err := c.addLogger(&opts, false); err != nil { // records only to --log
+		return err
+	}
+	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
@@ -724,11 +765,8 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 		}
 		opts = append(opts, reassemble.WithDeltaMemory(n))
 	}
-	if verbose {
-		// Timed, so a long pack's log shows its pace.
-		opts = append(opts, reassemble.WithLog(func(format string, a ...any) {
-			fmt.Fprintf(c.stderr, "%s "+format+"\n", append([]any{time.Now().Format(time.TimeOnly)}, a...)...)
-		}))
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
 	}
 	// Pack's heap is mostly large buffers without pointers, cheap to collect often: at the
 	// default GOGC it grew to twice the delta memory budget (7.5 GB against 4 GiB, live
@@ -768,8 +806,8 @@ func (c *command) rescanBlobs(args []string, noAliases, verbose bool) error {
 		return usageError{"rescan takes no arguments"}
 	}
 	opts := []reassemble.Option{reassemble.WithIngestAliases(!noAliases)}
-	if verbose {
-		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
 	}
 	st, a, err := c.open(opts...)
 	if err != nil {
@@ -829,8 +867,8 @@ func (c *command) collect(args []string, prune, dry, verbose bool) error {
 		return usageError{"gc takes no arguments"}
 	}
 	var opts []reassemble.Option
-	if verbose {
-		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
 	}
 	st, a, err := c.open(opts...)
 	if err != nil {

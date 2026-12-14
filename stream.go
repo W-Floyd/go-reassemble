@@ -64,6 +64,9 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 	}
 	var d Digests
 	if an, st, key := a.streamerFor(head, sniff, hint, depth, s); st != nil {
+		if depth == 0 {
+			s.top.arm()
+		}
 		var ok bool
 		if d, ok, err = a.stream(ctx, an, st, key, src, br, slices.Clone(head), hint, depth, s, anc); err != nil {
 			return Digests{}, nil, err
@@ -79,6 +82,9 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 		d, src.head = dg.Sum(), hd.Sum()
 		if src.size < 0 {
 			src.size = d.Size
+		}
+		if depth == 0 { // named: decomposing starts
+			s.top.arm()
 		}
 	}
 	owned = false

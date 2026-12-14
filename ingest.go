@@ -9,6 +9,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -84,14 +85,18 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		if pool, err = a.startAliases(actx); err != nil {
 			return err
 		}
+		s := a.newSession(a.analyzers())
+		s.aliases = pool
 		if sec, ok := inPlace(r); ok {
 			r = sec // inPlace leaves r at its end
 			if err := pool.early(sec); err != nil {
 				return err
 			}
+			if s.top = a.startStream("ingest", hint.Path, sec.Size(), &s.stored); s.top != nil {
+				defer s.top.stop()
+				r = io.NewSectionReader(progressAt{sec, s.top}, 0, sec.Size())
+			}
 		}
-		s := a.newSession(a.analyzers())
-		s.aliases = pool
 		stop := a.checkpoints()
 		d, src, err = a.ingest(ctx, r, hint, 0, s, nil)
 		if cerr := stop(); err == nil {
@@ -193,6 +198,9 @@ type session struct {
 	opaque   []opaqueObject // what analysis left as blobs, for retryOpaque
 
 	aliases *aliasPool // nil without WithIngestAliases
+
+	top    *streamProgress // the top object's, if its size is known
+	stored atomic.Int64    // objects recorded
 }
 
 type opaqueObject struct {
@@ -246,6 +254,7 @@ func (a *Archive) analyzers() analyzers {
 }
 
 func (a *Archive) record(s *session, hint Hint, h Hash) error {
+	s.stored.Add(1)
 	if hint.Path != "" {
 		s.mu.Lock()
 		s.recorded[h] = true

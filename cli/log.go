@@ -1,0 +1,171 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/spf13/cobra"
+)
+
+// logger is where a command logs: --log's file, else stderr; JSON Lines with --log-format
+// json, else compactText. Records are logged with -v or --log, else only warnings and errors.
+func (c *command) logger(verbose bool) (*slog.Logger, error) {
+	w := c.stderr
+	if c.logFile != nil {
+		w = c.logFile
+	}
+	level := slog.LevelWarn
+	if verbose || c.logFile != nil {
+		level = slog.LevelInfo
+	}
+	switch c.logFormat {
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), nil
+	case "text", "":
+		return slog.New(&compactText{w: w, level: level, mu: &sync.Mutex{}}), nil
+	}
+	return nil, usageError{fmt.Sprintf("--log-format %q: want text or json", c.logFormat)}
+}
+
+// compactText writes a record as "15:04:05 message key=value ...": slog's text handler
+// spells out time= level= msg=, too wide to watch.
+type compactText struct {
+	w     io.Writer
+	level slog.Level
+	attrs []slog.Attr
+	mu    *sync.Mutex
+}
+
+func (h *compactText) Enabled(_ context.Context, l slog.Level) bool { return l >= h.level }
+
+func (h *compactText) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	b.WriteString(r.Time.Format(time.TimeOnly))
+	if r.Level != slog.LevelInfo {
+		b.WriteString(" " + r.Level.String())
+	}
+	b.WriteString(" " + r.Message)
+	write := func(a slog.Attr) bool {
+		v := a.Value.String()
+		if strings.ContainsAny(v, " \t\n\"") {
+			v = fmt.Sprintf("%q", v)
+		}
+		b.WriteString(" " + a.Key + "=" + v)
+		return true
+	}
+	for _, a := range h.attrs {
+		write(a)
+	}
+	r.Attrs(write)
+	b.WriteByte('\n')
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, err := io.WriteString(h.w, b.String())
+	return err
+}
+
+func (h *compactText) WithAttrs(as []slog.Attr) slog.Handler {
+	return &compactText{h.w, h.level, append(append([]slog.Attr(nil), h.attrs...), as...), h.mu}
+}
+
+func (h *compactText) WithGroup(string) slog.Handler { return h }
+
+func (c *command) status() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "status LOG",
+		Short: "show how far a running command has got, from its --log",
+		Long: `Show the last progress record in LOG, a running (or finished) command's --log file:
+what it is working on, how far through, objects stored, peak memory and the time left.
+Reads JSON Lines (--log-format json) or text.`,
+	}
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) != 1 {
+			return usageError{"status takes one LOG"}
+		}
+		return c.showStatus(args[0])
+	})
+	return cmd
+}
+
+func (c *command) showStatus(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var last, phase string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		switch line := sc.Text(); {
+		case strings.Contains(line, `"msg":"progress"`), strings.Contains(line, " progress "):
+			last = line
+		case strings.Contains(line, `"msg":"phase"`), strings.Contains(line, " phase "):
+			phase = line
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if last == "" && phase == "" {
+		return fmt.Errorf("no progress in %s yet (is it a --log file?)", path)
+	}
+	if last == "" {
+		last = phase
+	}
+	var r map[string]any
+	if json.Unmarshal([]byte(last), &r) != nil {
+		fmt.Fprintln(c.stdout, last) // text: as it is
+		return nil
+	}
+	fmt.Fprintln(c.stdout, describe(r))
+	return nil
+}
+
+// describe reads a progress record: "ingest navi.tar.gz: 31% (12.9 of 40.8 GB), 118 objects,
+// peak 9.6 GB, 6m10s in, ~13m left (as of 15:04:05)".
+func describe(r map[string]any) string {
+	num := func(k string) (float64, bool) { v, ok := r[k].(float64); return v, ok }
+	gb := func(v float64) string { return fmt.Sprintf("%.1f", v/1e9) }
+	var b strings.Builder
+	fmt.Fprintf(&b, "%v", r["cmd"])
+	if o, ok := r["object"].(string); ok && o != "" {
+		fmt.Fprintf(&b, " %s", o)
+	}
+	b.WriteString(":")
+	if done, ok := num("done"); ok {
+		if total, ok := num("total"); ok && total > 0 {
+			fmt.Fprintf(&b, " %.0f%% (%s of %s GB)", 100*done/total, gb(done), gb(total))
+		}
+	}
+	if n, ok := num("blobs_done"); ok {
+		t, _ := num("blobs")
+		fmt.Fprintf(&b, ", %.0f of %.0f blobs", n, t)
+	}
+	if n, ok := num("objects"); ok {
+		fmt.Fprintf(&b, ", %.0f objects", n)
+	}
+	if n, ok := num("peak_rss"); ok {
+		fmt.Fprintf(&b, ", peak %s GB", gb(n))
+	}
+	if s, ok := num("elapsed_s"); ok {
+		fmt.Fprintf(&b, ", %s in", time.Duration(s)*time.Second)
+	}
+	if s, ok := num("eta_s"); ok {
+		fmt.Fprintf(&b, ", ~%s left", time.Duration(s)*time.Second)
+	}
+	if t, ok := r["time"].(string); ok {
+		if at, err := time.Parse(time.RFC3339Nano, t); err == nil {
+			fmt.Fprintf(&b, " (as of %s)", at.Format(time.TimeOnly))
+		}
+	}
+	return b.String()
+}

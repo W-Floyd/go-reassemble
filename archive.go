@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"runtime"
 	"slices"
 	"strings"
@@ -27,7 +28,8 @@ type Archive struct {
 	rebuildAll bool
 	tool       string
 	now        func() time.Time
-	logf       func(format string, args ...any)
+	logf       func(format string, args ...any) // log's Info, formatted
+	log        *slog.Logger
 
 	ingestAliases bool
 
@@ -102,14 +104,12 @@ func WithRebuildAll(on bool) Option { return func(a *Archive) { a.rebuildAll = o
 // WithTool names the program writing recipes, for their provenance.
 func WithTool(tool string) Option { return func(a *Archive) { a.tool = tool } }
 
-// WithLog receives what ingest tried and why it was rejected.
-func WithLog(logf func(format string, args ...any)) Option { return func(a *Archive) { a.logf = logf } }
-
 // WithClock sets the time recorded in recipes' provenance.
 func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = now } }
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
-	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now, logf: func(string, ...any) {}}
+	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now}
+	WithLogger(discardLog)(a)
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	WithWideHash(DefaultWideHash)(a)
 	WithAliasPin(DefaultAliasPin)(a)
@@ -271,7 +271,10 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = a.run(ctx, n, w)
+	p := a.startStream("build", h.String(), n.size, nil)
+	p.arm()
+	defer p.stop()
+	_, err = a.run(ctx, n, &progressWriter{w: w, p: p})
 	return err
 }
 
@@ -347,7 +350,10 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 		kinds[i] = r.Kind
 	}
 	ah := newAliasHasher(a.id, kinds, n.size, 0)
-	_, err = a.exec(ctx, n, ah, digestNone)
+	p := a.startStream("verify", h.String(), n.size, nil)
+	p.arm()
+	_, err = a.exec(ctx, n, &progressWriter{w: ah, p: p}, digestNone)
+	p.stop()
 	d, got := ah.Sum()
 	if err == nil {
 		err = built(n, d)

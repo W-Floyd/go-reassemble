@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -107,6 +108,7 @@ func TestCLI(t *testing.T) {
 	const xxhPlum = "e6f08bec" // XXH32 of "plumless"
 	store2 := filepath.Join(dir, "store2")
 
+	logFile := filepath.Join(dir, "run.jsonl")
 	steps := []struct {
 		args    []string
 		env     map[string]string // set for this step
@@ -139,6 +141,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "--tune", "zlib-upto=lots", "ref"}, wantErr: "not a size"},
 		{args: []string{"--store", store, "--tune", "alias-pin=64G,rebuild-sequential=1M,zlib-upto=256K,zipvfs-hold=1G", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--effort", "lots", "ref"}, wantErr: "--effort"},
+		{args: []string{"--store", store, "--log-format", "xml", "ref"}, wantErr: "want text or json"},
+		{args: []string{"--store", store, "--log", logFile, "--log-format", "json", "ref"}, want: "rel/1"},
+		{args: []string{"status", logFile}, wantErr: "no progress"},
 		{args: []string{"--store", store, "--effort", "expose", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--tune", "wide-hash=1", "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"benchmark"}, wantErr: "benchmark takes a tunable"},
@@ -266,6 +271,24 @@ func TestCLI(t *testing.T) {
 					t.Errorf("%s: %s: %v, or wrong bytes", name, p, err)
 				}
 			}
+		}
+	}
+}
+
+// describe reads a progress record as status shows it.
+func TestDescribe(t *testing.T) {
+	for _, tt := range []struct{ rec, want string }{
+		{`{"time":"2026-12-14T12:58:40Z","msg":"progress","cmd":"ingest","object":"navi.tar.gz","done":12900000000,"total":40800000000,"objects":118,"peak_rss":9600000000,"elapsed_s":370,"eta_s":800}`,
+			"ingest navi.tar.gz: 32% (12.9 of 40.8 GB), 118 objects, peak 9.6 GB, 6m10s in, ~13m20s left (as of 12:58:40)"},
+		{`{"msg":"progress","cmd":"packing","done":5e9,"total":2e10,"blobs_done":10,"blobs":40,"elapsed_s":60}`,
+			"packing: 25% (5.0 of 20.0 GB), 10 of 40 blobs, 1m0s in"},
+	} {
+		var r map[string]any
+		if err := json.Unmarshal([]byte(tt.rec), &r); err != nil {
+			t.Fatal(err)
+		}
+		if got := cli.Describe(r); got != tt.want {
+			t.Errorf("describe:\n got %s\nwant %s", got, tt.want)
 		}
 	}
 }

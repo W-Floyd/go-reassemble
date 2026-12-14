@@ -97,3 +97,31 @@ func TestProveSplice(t *testing.T) {
 		t.Errorf("the segments make %q, want %q", got, want)
 	}
 }
+
+// A stream's progress advances only by reads or writes touching its frontier: a peek at the
+// end (gzip's trailer) or a read ahead does not make it look done, nor reads before arming
+// (an ingest's hash pass).
+func TestStreamProgressFrontier(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		reads [][2]int64 // off, n; {-1, 0} arms
+		want  int64
+	}{
+		{"in order", [][2]int64{{-1, 0}, {0, 10}, {10, 10}}, 20},
+		{"a peek at the end", [][2]int64{{-1, 0}, {0, 10}, {90, 10}}, 10},
+		{"two passes, one ahead", [][2]int64{{-1, 0}, {0, 10}, {0, 30}, {10, 5}}, 30},
+		{"before arming", [][2]int64{{0, 100}, {-1, 0}, {0, 10}}, 10},
+	} {
+		p := &streamProgress{total: 100}
+		for _, r := range tt.reads {
+			if r[0] < 0 {
+				p.arm()
+				continue
+			}
+			p.reached(r[0], r[1])
+		}
+		if p.frontier != tt.want {
+			t.Errorf("%s: frontier %d, want %d", tt.name, p.frontier, tt.want)
+		}
+	}
+}

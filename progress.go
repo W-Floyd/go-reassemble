@@ -1,8 +1,9 @@
 package reassemble
 
 import (
-	"fmt"
+	"context"
 	"io"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -11,6 +12,7 @@ import (
 // progressEvery, so it can be watched and its end estimated.
 type progress struct {
 	a          *Archive
+	verb       string
 	sizes      map[Hash]int64
 	start      time.Time
 	n, bytes   int64 // in all
@@ -25,7 +27,7 @@ type progress struct {
 const progressEvery = 30 * time.Second
 
 func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *progress {
-	p := &progress{a: a, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
+	p := &progress{a: a, verb: verb, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
 	for _, h := range blobs {
 		p.bytes += sizes[h]
 	}
@@ -98,7 +100,15 @@ func (p *progress) log() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	elapsed := time.Since(p.start)
-	line := fmt.Sprintf("progress: %d/%d blobs, %s/%s, %s elapsed", p.doneN, p.n, mb(p.doneBytes), mb(p.bytes), elapsed.Round(time.Second))
+	attrs := []slog.Attr{
+		slog.String("cmd", p.verb),
+		slog.Int64("done", p.doneBytes), slog.Int64("total", p.bytes),
+		slog.Int64("blobs_done", p.doneN), slog.Int64("blobs", p.n),
+		slog.Int64("elapsed_s", int64(elapsed.Seconds())),
+	}
+	if p.bytes > 0 {
+		attrs = append(attrs, slog.Int64("pct", p.doneBytes*100/p.bytes))
+	}
 	if len(p.inFlight) > 0 {
 		var big Hash
 		for h := range p.inFlight {
@@ -106,15 +116,17 @@ func (p *progress) log() {
 				big = h
 			}
 		}
-		line += fmt.Sprintf(", %d in flight (largest %s, %s so far", len(p.inFlight), mb(p.sizes[big]), time.Since(p.inFlight[big]).Round(time.Second))
+		attrs = append(attrs, slog.Int("in_flight", len(p.inFlight)), slog.Int64("largest", p.sizes[big]),
+			slog.Int64("largest_s", int64(time.Since(p.inFlight[big]).Seconds())))
 		if r, ok := p.reached[big]; ok && p.sizes[big] > 0 {
-			line += fmt.Sprintf(", %d%% read", r*100/p.sizes[big])
+			attrs = append(attrs, slog.Int64("largest_pct", r*100/p.sizes[big]))
 		}
-		line += ")"
+	}
+	if rss := peakRSS(); rss > 0 {
+		attrs = append(attrs, slog.Int64("peak_rss", rss))
 	}
 	if p.doneBytes > 0 && p.doneBytes < p.bytes {
-		eta := time.Duration(float64(elapsed) * float64(p.bytes-p.doneBytes) / float64(p.doneBytes))
-		line += fmt.Sprintf(", eta ~%s", eta.Round(time.Second))
+		attrs = append(attrs, slog.Int64("eta_s", int64(elapsed.Seconds()*float64(p.bytes-p.doneBytes)/float64(p.doneBytes))))
 	}
-	p.a.logf("%s", line)
+	p.a.log.LogAttrs(context.Background(), slog.LevelInfo, "progress", attrs...)
 }

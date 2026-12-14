@@ -110,7 +110,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err := literal(m.off); err != nil {
 			return nil, err
 		}
-		in := emit.ChildAsync(io.NewSectionReader(obj, m.off, m.len), reassemble.Hint{Path: m.entry.Path, Kind: m.entry.Kind})
+		in := emit.ChildAsync(io.NewSectionReader(obj, m.off, m.len), reassemble.Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != ""}) // compressed: not the file
 		b.Entry(b.Pending(in, m.len), m.entry)
 		done = m.off + m.len
 	}

@@ -147,7 +147,7 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		k := zipcrypto.NewKeys([]byte(pw))
 		hdr := slices.Clone(enc)
 		k.Decrypt(hdr)
-		in, err := emit.Child(data(k), reassemble.Hint{Path: hint.Path, Kind: zipana.MethodKind(e.Method)})
+		in, err := emit.Child(data(k), reassemble.Hint{Path: hint.Path, Kind: zipana.MethodKind(e.Method), Synthetic: e.Method != 0})
 		if err != nil {
 			return nil, err
 		}

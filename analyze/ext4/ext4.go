@@ -186,7 +186,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		mp = append(mp, reassemble.Piece{Off: r.Block * bs, Len: r.Count * bs})
 	}
 	meta := reassemble.NewPieces(obj, mp)
-	hint := reassemble.Hint{Path: obj.Hint().Path + "#ext4-metadata", Kind: KindMetadata}
+	hint := reassemble.Hint{Path: obj.Hint().Path + "#ext4-metadata", Kind: KindMetadata, Synthetic: true}
 	if inputs[0], err = emit.Child(io.NewSectionReader(meta, 0, meta.Size()), hint); err != nil {
 		return nil, err
 	}

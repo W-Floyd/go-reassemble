@@ -412,7 +412,7 @@ func (p *pass) finish() error {
 // ingest ingests new member m from its copy, as Emitter.ChildAsync would.
 func (p *pass) ingest(m *passMember) {
 	em := p.em
-	hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind}
+	hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != ""}
 	msrc := &source{ReaderAt: m.tmp, size: m.len, tmp: m.tmp, head: m.head}
 	m.tmp = nil
 	md := Digests{m.h, m.len}
@@ -464,7 +464,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 	waits := make([]func() (InputSpec, error), 0, len(p.members))
 	var err error
 	for _, m := range p.members {
-		hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind}
+		hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != ""}
 		if m.h == d.ID {
 			err = errors.New("a member is the whole object")
 			break

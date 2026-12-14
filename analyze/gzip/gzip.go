@@ -163,7 +163,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			break // trailing bytes that are not another member go in the residue
 		}
 		start := off + int64(h)
-		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind}
+		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true}
 		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
 		// but the trailer and analyzed while the stream's length is found, which takes a full
 		// inflate on one core; a wrong guess is analyzed again, the first left for GC.

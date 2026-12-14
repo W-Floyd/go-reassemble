@@ -6,7 +6,6 @@ package gzip
 import (
 	"bufio"
 	"bytes"
-	"compress/flate"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -15,6 +14,8 @@ import (
 	"path"
 	"strings"
 	"sync/atomic"
+
+	"github.com/klauspost/compress/flate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"

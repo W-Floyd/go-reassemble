@@ -4,13 +4,13 @@ package deflate
 
 import (
 	"bytes"
-	"compress/flate"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"sync/atomic"
+
+	"github.com/klauspost/compress/flate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
@@ -145,9 +145,12 @@ var splitAbove int64 = preflate.ChunkPlain
 // errInflate is a stream compress/flate cannot inflate though preflate may: stream then.
 var errInflate = errors.New("deflate: inflating")
 
-// split is stream for a large stream: the child gets its plain text from compress/flate,
+// split is stream for a large stream: the child gets its plain text from klauspost's flate,
 // many times faster than preflate, so it is analyzed while preflate still works out the
-// corrections from the same stream; the two plain texts must hash the same. Unlike stream, a
+// corrections from the same stream; the two plain texts must hash the same. Each side is a
+// core's work, and the slower sets the pace: on a CPU without SHA instructions sha256 took
+// a quarter to a third of each, blake3 a fraction; klauspost's flate inflated a map gzip
+// 30% faster than compress/flate. Unlike stream, a
 // failure may leave the child stored, unreferenced until a GC: worth it only for a stream
 // whose child is large enough to take long itself.
 func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
@@ -158,7 +161,7 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 	idone := make(chan struct{})
 	go func() {
 		defer close(idone)
-		h := sha256.New()
+		h := reassemble.HashBLAKE3.New()
 		limit := preflate.MaxPlain(size)
 		n, err := io.Copy(io.MultiWriter(pw, h), io.LimitReader(flate.NewReader(io.NewSectionReader(obj, 0, size)), limit+1))
 		switch {
@@ -171,7 +174,7 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 		pw.CloseWithError(ierr)
 	}()
 	var stop atomic.Bool
-	ph := sha256.New()
+	ph := reassemble.HashBLAKE3.New()
 	var corr []byte
 	var n int64
 	var aerr error

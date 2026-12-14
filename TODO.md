@@ -6,19 +6,35 @@ Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
 the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate.
 
-1. Progress records for the alias step (`aliases`, and ingest's alias tail): the one long
+1. Library observability and steering:
+   a. Typed events through `WithObserver(func(Event))` (Phase, Progress, Stored, Rejected,
+      Delta); slog becomes one observer; a channel adapter that drops when full, counted.
+   b. `Archive.Status()`: operations in flight (kind, object, done/total, started), slots
+      and memory budgets in use.
+   c. Short batches: an ingest holds `fsstore.Batch` for a whole file (checkpoints commit
+      but keep it), so pack's commits wait behind it; background work cannot interleave.
+   d. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
+      rescan) in the context; one scheduler of CPU slots and memory, foreground first
+      (generalizing the alias pool's idleGate); `Pause`/`Resume(Background)`; background
+      stops only at safe points (between pairs, blobs, objects).
+   e. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
+      with status and pause/resume.
+2. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+   database, built from its recipe, ~25 GB a release, and a verify's time on every ref
+   set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
+3. Progress records for the alias step (`aliases`, and ingest's alias tail): the one long
    pass still silent; the rest report (aa15170).
-2. `--debug-addr` (127.0.0.1 by default, reached by an SSH tunnel): net/http/pprof and expvar,
+4. `--debug-addr` (127.0.0.1 by default, reached by an SSH tunnel): net/http/pprof and expvar,
    to profile a running process; pprof labels per analyzer and op.
-3. Aliases of a large streamed child are taken after its ingest, from its scratch copy
+5. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-4. Read a large top-level file once: today it is hashed, read by early aliases, inflated
+6. Read a large top-level file once: today it is hashed, read by early aliases, inflated
    and read by preflate, partly from disk (217 GB read in the map tar's first 5.5 min,
    much of it scratch rereads). Hash it during decomposition and check it is stored after.
-5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+7. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+8. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

@@ -5,8 +5,8 @@
 package zipvfs
 
 import (
+	"bufio"
 	"bytes"
-	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -75,14 +75,39 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if len(used) == 0 {
 		return nil, errors.New("no pages")
 	}
+	if h.Size%int64(h.PageSize) != 0 {
+		return nil, fmt.Errorf("database of %d bytes, not whole %d-byte pages", h.Size, h.PageSize)
+	}
 	zp, err := settings(obj, h, es, used)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := missed(ctx, obj, h, es, used, zp)
+	isUsed := make(map[int64]bool, len(used))
+	for _, pg := range used {
+		isUsed[pg] = true
+	}
+	type done struct {
+		raw []int64
+		err error
+	}
+	dc := make(chan done, 1)
+	pr, pw := io.Pipe()
+	go func() {
+		raw, err := pages(ctx, obj, h, es, isUsed, zp, pw)
+		pw.CloseWithError(err)
+		dc <- done{raw, err}
+	}()
+	plain := emit.ChildAsync(pr, reassemble.Hint{Path: obj.Hint().Path})
+	in, err := plain()
+	pr.CloseWithError(errors.New("zipvfs: plain database no longer read"))
+	d := <-dc
 	if err != nil {
 		return nil, err
 	}
+	if d.err != nil {
+		return nil, d.err
+	}
+	raw := d.raw
 	if len(raw) > minRaw && float64(len(raw)) > maxRaw*float64(len(used)) {
 		return nil, fmt.Errorf("zlib %+v reproduces only %d of %d pages", zp, len(used)-len(raw), len(used))
 	}
@@ -94,19 +119,17 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	pr, pw := io.Pipe()
-	go func() { pw.CloseWithError(pages(ctx, obj, h, es, pw)) }()
-	plain := emit.ChildAsync(pr, reassemble.Hint{Path: obj.Hint().Path})
+	params := zop.Params{Params: zp, Raw: raw}
+	if err := proveLayout(ctx, obj, size, es, params, residue); err != nil {
+		return nil, err
+	}
 	res, err := emit.Raw(bytes.NewReader(residue))
-	in, perr := plain()
-	pr.CloseWithError(errors.New("zipvfs: plain database no longer read"))
 	if err != nil {
 		return nil, err
 	}
-	if perr != nil {
-		return nil, perr
-	}
-	return &reassemble.Proposal{Op: zop.ID, Params: zop.Params{Params: zp, Raw: raw}, Inputs: []reassemble.InputSpec{in, res}}, nil
+	// Verified: pages compared every used page's image with zop's compression of the very
+	// page it wrote to the plain database, and proveLayout every other byte with zop's layout.
+	return &reassemble.Proposal{Op: zop.ID, Params: params, Inputs: []reassemble.InputSpec{in, res}, Verified: true}, nil
 }
 
 // image reads page pg's image.
@@ -118,25 +141,12 @@ func image(obj io.ReaderAt, es []zop.Entry, pg int64) ([]byte, error) {
 }
 
 // inflate decompresses an image, which must be one zlib stream, all of it, of one page.
-func inflate(img []byte, pageSize int, page []byte) error {
-	br := bytes.NewReader(img)
-	zr, err := zlib.NewReader(br)
-	if err != nil {
-		return err
+func inflate(f *izlib.Inflater, img []byte, pageSize int, page []byte) ([]byte, error) {
+	page, ok := f.Inflate(page[:0], img, pageSize)
+	if !ok || len(page) != pageSize {
+		return page, errors.New("not one zlib stream of a page")
 	}
-	if _, err := io.ReadFull(zr, page[:pageSize]); err != nil {
-		return fmt.Errorf("inflates short of a page: %w", err)
-	}
-	if n, _ := zr.Read(make([]byte, 1)); n != 0 {
-		return errors.New("inflates past a page")
-	}
-	if err := zr.Close(); err != nil {
-		return err
-	}
-	if br.Len() != 0 {
-		return fmt.Errorf("%d bytes after the zlib stream", br.Len())
-	}
-	return nil
+	return page, nil
 }
 
 // settings finds the zlib settings that reproduce the first pages, trying zlib's level 6,
@@ -145,13 +155,18 @@ func settings(obj io.ReaderAt, h zop.Header, es []zop.Entry, used []int64) (izli
 	sample := used[:min(len(used), 16)]
 	type pair struct{ plain, img []byte }
 	var ps []pair
+	f, err := izlib.NewInflater()
+	if err != nil {
+		return izlib.Params{}, err
+	}
+	defer f.Close()
 	for _, pg := range sample {
 		img, err := image(obj, es, pg)
 		if err != nil {
 			return izlib.Params{}, err
 		}
-		page := make([]byte, h.PageSize)
-		if err := inflate(img, h.PageSize, page); err != nil {
+		page, err := inflate(f, img, h.PageSize, nil)
+		if err != nil {
 			return izlib.Params{}, fmt.Errorf("page %d: %w", pg, err)
 		}
 		ps = append(ps, pair{page, img})
@@ -177,55 +192,6 @@ func settings(obj io.ReaderAt, h zop.Header, es []zop.Entry, used []int64) (izli
 		}
 	}
 	return izlib.Params{}, errors.New("no zlib settings reproduce its pages")
-}
-
-// missed returns the used pages zp does not reproduce, ascending, checking on every core.
-func missed(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, used []int64, zp izlib.Params) ([]int64, error) {
-	var mu sync.Mutex
-	var raw []int64
-	var firstErr error
-	next := make(chan int64)
-	var wg sync.WaitGroup
-	for range runtime.GOMAXPROCS(0) {
-		wg.Go(func() {
-			page := make([]byte, h.PageSize)
-			var out []byte
-			for pg := range next {
-				img, err := image(obj, es, pg)
-				if err == nil {
-					err = inflate(img, h.PageSize, page)
-				}
-				if err != nil {
-					mu.Lock()
-					firstErr = errors.Join(firstErr, fmt.Errorf("page %d: %w", pg, err))
-					mu.Unlock()
-					continue
-				}
-				out, _ = izlib.Deflate(out[:0], page, zp)
-				if !bytes.Equal(out, img) {
-					mu.Lock()
-					raw = append(raw, pg)
-					mu.Unlock()
-				}
-			}
-		})
-	}
-	for _, pg := range used {
-		if ctx.Err() != nil {
-			break
-		}
-		next <- pg
-	}
-	close(next)
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	slices.Sort(raw)
-	return raw, nil
 }
 
 // residueOf is the file without the images of used pages not in raw: what Walk, told which
@@ -261,29 +227,72 @@ func copyRange(w io.Writer, r io.ReaderAt, off, n int64) error {
 	return err
 }
 
+// Reads of images take runs of pages whose slots lie close together, up to runBytes: one
+// read a page cost a quarter of ingest's CPU in system calls.
+const (
+	runBytes = 1 << 20
+	runGap   = 4 << 10
+)
+
 // pages writes the plain database to w, page after page, a page with no image as zeros,
-// inflating on every core a window ahead of the writer.
-func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, w io.Writer) error {
+// inflating on every core a window ahead of the writer. Each used page is compressed with
+// zp as zop compresses it, and compared with its image: it returns the pages that differ,
+// ascending.
+func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, used map[int64]bool, zp izlib.Params, w io.Writer) ([]int64, error) {
 	type job struct {
-		pg  int64
-		out chan []byte
-		err chan error
+		first, n int64 // pages first..first+n-1; n 0: one page of zeros
+		out      chan [][]byte
+		raw      chan []int64
+		err      chan error
 	}
 	workers := runtime.GOMAXPROCS(0)
-	window := make(chan *job, 64*workers)
-	jobs := make(chan *job, 64*workers)
+	window := make(chan *job, 8*workers)
+	jobs := make(chan *job, 8*workers)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
+			f, ferr := izlib.NewInflater()
+			if ferr == nil {
+				defer f.Close()
+			}
+			z, zerr := zop.NewCompressor(zp)
+			if zerr == nil {
+				defer z.Close()
+			}
+			var buf, img []byte
 			for j := range jobs {
-				page := make([]byte, h.PageSize)
-				img, err := image(obj, es, j.pg)
+				var out [][]byte
+				var raw []int64
+				err := errors.Join(ferr, zerr)
+				lo := es[j.first-1].Off + 6
+				last := es[j.first+j.n-2]
 				if err == nil {
-					err = inflate(img, h.PageSize, page)
+					buf = slices.Grow(buf[:0], int(last.Off+6+int64(last.Size)-lo))[:last.Off+6+int64(last.Size)-lo]
+					_, err = obj.ReadAt(buf, lo)
 				}
-				j.out <- page
+				for pg := j.first; err == nil && pg < j.first+j.n; pg++ {
+					e := es[pg-1]
+					src := buf[e.Off+6-lo : e.Off+6-lo+int64(e.Size)]
+					var page []byte
+					if page, err = inflate(f, src, h.PageSize, make([]byte, 0, h.PageSize+1)); err != nil {
+						err = fmt.Errorf("page %d: %w", pg, err)
+						break
+					}
+					out = append(out, page)
+					if !used[pg] {
+						continue
+					}
+					if img, err = z.Compress(img[:0], page); err != nil {
+						break
+					}
+					if !bytes.Equal(img, src) {
+						raw = append(raw, pg)
+					}
+				}
+				j.out <- out
+				j.raw <- raw
 				j.err <- err
 			}
 		})
@@ -291,31 +300,98 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, w
 	go func() {
 		defer close(jobs)
 		defer close(window)
-		for pg := int64(1); pg <= h.Pages(); pg++ {
-			j := &job{pg: pg, out: make(chan []byte, 1), err: make(chan error, 1)}
+		for pg := int64(1); pg <= h.Pages(); {
+			j := &job{first: pg, out: make(chan [][]byte, 1), raw: make(chan []int64, 1), err: make(chan error, 1)}
+			if es[pg-1].Off != 0 {
+				lo := es[pg-1].Off
+				hi := lo + 6 + int64(es[pg-1].Size)
+				j.n = 1
+				for q := pg + 1; q <= h.Pages(); q++ {
+					e := es[q-1]
+					if e.Off == 0 || e.Off < hi || e.Off-hi > runGap || e.Off+6+int64(e.Size)-lo > runBytes {
+						break
+					}
+					hi = e.Off + 6 + int64(e.Size)
+					j.n++
+				}
+			}
 			select {
 			case window <- j:
 			case <-ctx.Done():
 				return
 			}
-			if es[pg-1].Off == 0 {
-				j.out <- make([]byte, h.PageSize)
-				j.err <- nil
+			if j.n == 0 {
+				pg++
 				continue
 			}
+			pg += j.n
 			jobs <- j
 		}
 	}()
 	defer wg.Wait()
 	defer cancel()
+	zeros := make([]byte, h.PageSize)
+	var raw []int64
 	for j := range window {
-		page, err := <-j.out, <-j.err
-		if err != nil {
-			return fmt.Errorf("page %d: %w", j.pg, err)
+		if j.n == 0 {
+			if _, err := w.Write(zeros); err != nil {
+				return nil, err
+			}
+			continue
 		}
-		if _, err := w.Write(page); err != nil {
-			return err
+		out, r, err := <-j.out, <-j.raw, <-j.err
+		if err != nil {
+			return nil, err
+		}
+		raw = append(raw, r...)
+		for _, page := range out {
+			if _, err := w.Write(page); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return ctx.Err()
+	return raw, ctx.Err()
+}
+
+// proveLayout checks that zop lays out obj from params and residue, its pages' images
+// standing in for compressing them: residue pieces match obj's bytes where they fall, and
+// each image piece falls where its page's image is.
+func proveLayout(ctx context.Context, obj io.ReaderAt, size int64, es []zop.Entry, params zop.Params, residue []byte) error {
+	_, ps, err := zop.Plan(params, residue, size)
+	if err != nil {
+		return err
+	}
+	br := bufio.NewReaderSize(io.NewSectionReader(obj, 0, size), 1<<20)
+	var x int64
+	cmp := make([]byte, 64<<10)
+	for _, p := range ps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p.Page > 0 {
+			if e := es[p.Page-1]; e.Off+6 != x || int64(e.Size) != p.Len {
+				return fmt.Errorf("page %d's image laid out at %d, not %d", p.Page, x, e.Off+6)
+			}
+			if _, err := br.Discard(int(p.Len)); err != nil {
+				return err
+			}
+			x += p.Len
+			continue
+		}
+		for done := int64(0); done < p.Len; {
+			n := min(int64(len(cmp)), p.Len-done)
+			if _, err := io.ReadFull(br, cmp[:n]); err != nil {
+				return err
+			}
+			if !bytes.Equal(cmp[:n], residue[p.From+done:p.From+done+n]) {
+				return fmt.Errorf("laid out otherwise near %d", x+done)
+			}
+			done += n
+		}
+		x += p.Len
+	}
+	if x != size {
+		return fmt.Errorf("laid out %d bytes of %d", x, size)
+	}
+	return nil
 }

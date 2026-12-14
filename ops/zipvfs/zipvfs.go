@@ -231,16 +231,33 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return err
 	}
-	h, err := ParseHeader(res)
+	h, ps, err := Plan(p, res, size)
 	if err != nil {
 		return err
 	}
+	plain, err := inputs[0].ReaderAt()
+	if err != nil {
+		return err
+	}
+	if inputs[0].Size() != h.Size {
+		return fmt.Errorf("plain database of %d bytes, the header says %d", inputs[0].Size(), h.Size)
+	}
+	return write(ctx, w, ps, res, plain, h.PageSize, p.Params)
+}
+
+// Plan lays out a file of size from p and its residue, res: what Build writes, piece by
+// piece.
+func Plan(p Params, res []byte, size int64) (Header, []Piece, error) {
+	h, err := ParseHeader(res)
+	if err != nil {
+		return h, nil, err
+	}
 	if int64(len(res)) < h.MapEnd() {
-		return fmt.Errorf("residue of %d bytes ends inside the page map", len(res))
+		return h, nil, fmt.Errorf("residue of %d bytes ends inside the page map", len(res))
 	}
 	es, err := ParseMap(h, res[HeaderSize:h.MapEnd()])
 	if err != nil {
-		return err
+		return h, nil, err
 	}
 	raw := map[int64]bool{}
 	for _, pg := range p.Raw {
@@ -254,19 +271,12 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	}
 	ps, used, err := Walk(h, es, at, func(pg int64) bool { return raw[pg] }, size)
 	if err != nil {
-		return err
+		return h, nil, err
 	}
 	if used != int64(len(res)) {
-		return fmt.Errorf("the layout uses %d of the residue's %d bytes", used, len(res))
+		return h, nil, fmt.Errorf("the layout uses %d of the residue's %d bytes", used, len(res))
 	}
-	plain, err := inputs[0].ReaderAt()
-	if err != nil {
-		return err
-	}
-	if inputs[0].Size() != h.Size {
-		return fmt.Errorf("plain database of %d bytes, the header says %d", inputs[0].Size(), h.Size)
-	}
-	return write(ctx, w, ps, res, plain, h.PageSize, p.Params)
+	return h, ps, nil
 }
 
 // write writes ps, compressing images on every core, a window of them ahead of the writer.
@@ -283,7 +293,7 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			z, zerr := zlib.NewDeflater(zp)
+			z, zerr := NewCompressor(zp)
 			if zerr == nil {
 				defer z.Close()
 			}
@@ -295,7 +305,7 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 					_, r.err = plain.ReadAt(page, (j.page-1)*int64(pageSize))
 				}
 				if r.err == nil {
-					buf, r.err = z.Deflate(buf[:0], page)
+					buf, r.err = z.Compress(buf[:0], page)
 					r.img = slices.Clone(buf)
 				}
 				j.out <- r
@@ -344,6 +354,20 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 	}
 	return nil
 }
+
+// Compressor makes pages' images as Build does: an analyzer that compares its output with
+// the images has proved Build's.
+type Compressor struct{ d *zlib.Deflater }
+
+func NewCompressor(zp zlib.Params) (*Compressor, error) {
+	d, err := zlib.NewDeflater(zp)
+	return &Compressor{d}, err
+}
+
+// Compress appends page's image to dst.
+func (c *Compressor) Compress(dst, page []byte) ([]byte, error) { return c.d.Deflate(dst, page) }
+
+func (c *Compressor) Close() { c.d.Close() }
 
 type result struct {
 	img []byte

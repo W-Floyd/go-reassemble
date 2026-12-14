@@ -197,7 +197,7 @@ func PathKey(path string) string {
 // path, newest first, if one makes a delta small enough to be worth it. It reports whether
 // it did.
 func (a *Archive) tryDelta(ctx context.Context, obj Object, peers []Hash) (bool, error) {
-	r, err := a.searchDelta(ctx, obj, peers, false, nil, a.planner())
+	r, err := a.searchDelta(ctx, obj, peers, nil, a.planner())
 	if err != nil || r.found == nil {
 		return false, err
 	}
@@ -286,16 +286,17 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 // pack's plans as if obj's blob were gone.
 //
 // Candidates pass a cascade, cheapest first. Tier 0: size, ratio, chain depth and memory.
-// Tier 1: a base found by content must score contentSimilar by signature; a peer need not,
-// since files at one path proved related even with nothing in common by signature, unless
-// the target is incompressible, or the peers are guessed (by a path with its digits made #,
-// nothing sharing the name) and score nothing: each map tile's blobs, against the other
-// tiles of its release, diffed 12-17 s each to find nothing. A
+// Tier 1: a base found by content must score contentSimilar by signature; a peer at its
+// path need only score above nothing, since files at one path proved related with little in
+// common by signature, unless the target is incompressible. Sharing no window, a pair
+// shares too little for a delta worth storing: map tiles (PREBUILT/6_30_20/UFI_NETWORK.db),
+// one path key with their digits made #, were diffed against the other tiles of their
+// release, 12-17 s each, to find nothing. A
 // target from screenMin is then encoded against its most similar base only (a peer on a
 // tie), a smaller one against all. Tier 2: a target from probeMin is probed (probe). Tier
 // 3: the full diff, stored if under deltaWorth of the target alone. (A cheap stream diff at
 // tier 2 turned related pairs away: see docs/plan.md.)
-func (a *Archive) searchDelta(ctx context.Context, obj Object, peers []Hash, guessed bool, found []Hash, p *planner) (r searchResult, err error) {
+func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := obj.Digests()
 	r.conclusive = true
@@ -368,7 +369,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers []Hash, gue
 	}
 	best := -1.0
 	cands = slices.DeleteFunc(cands, func(c cand) bool {
-		if (!c.peer || noise && c.sim >= 0 || guessed && c.sim == 0) && c.sim < contentSimilar {
+		if (!c.peer || noise && c.sim >= 0 || c.sim == 0) && c.sim < contentSimilar {
 			r.dropped++
 			best = max(best, c.sim)
 			return true
@@ -872,9 +873,8 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	return g.Wait()
 }
 
-// pathKeys are h's name keys if another object shares one, else its path keys (nameKey),
-// and whether they are the path keys: a guess at its peers.
-func (pk *packer) pathKeys(h Hash) ([]string, bool) {
+// pathKeys are h's name keys if another object shares one, else its path keys (nameKey).
+func (pk *packer) pathKeys(h Hash) []string {
 	var named, paths []string
 	shared := false
 	for _, k := range pk.keys[h] {
@@ -886,22 +886,20 @@ func (pk *packer) pathKeys(h Hash) ([]string, bool) {
 		shared = shared || len(pk.byKey[k]) > 1
 	}
 	if shared {
-		return named, false
+		return named
 	}
-	return paths, true
+	return paths
 }
 
-// peers are the other objects at h's paths, newest first, and whether they are a guess:
-// found at its path keys, digits and all made #, for want of any sharing its name.
-func (pk *packer) peers(h Hash) ([]Hash, bool) {
+// peers are the other objects at h's paths, newest first.
+func (pk *packer) peers(h Hash) []Hash {
 	var out []Hash
-	keys, guessed := pk.pathKeys(h)
-	for _, k := range keys {
+	for _, k := range pk.pathKeys(h) {
 		out = append(out, pk.byKey[k]...)
 	}
 	slices.SortFunc(out, func(x, y Hash) int { return pk.age[y] - pk.age[x] })
 	out = slices.Compact(out)
-	return slices.DeleteFunc(out, func(x Hash) bool { return x == h }), guessed
+	return slices.DeleteFunc(out, func(x Hash) bool { return x == h })
 }
 
 // schedule packs blobs, each once every older blob it may be a base of or have as one is
@@ -934,10 +932,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 	for k, hs := range pk.byKey {
 		var prev *Hash
 		for _, h := range slices.SortedFunc(slices.Values(hs), func(x, y Hash) int { return pk.age[x] - pk.age[y] }) {
-			if keys, _ := pk.pathKeys(h); !slices.Contains(keys, k) {
-				continue
-			}
-			if _, ok := idx[h]; !ok {
+			if _, ok := idx[h]; !ok || !slices.Contains(pk.pathKeys(h), k) {
 				continue
 			}
 			if prev != nil {
@@ -1013,8 +1008,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	}
 	p := a.planner()
 	p.without = &h
-	ps, guessed := pk.peers(h)
-	peers := a.packCandidates(p, h, ps, deltaCandidates)
+	peers := a.packCandidates(p, h, pk.peers(h), deltaCandidates)
 	similar := a.packCandidates(p, h, pk.similar[h], len(pk.similar[h]))
 	cands := slices.Concat(peers, similar)
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
@@ -1042,7 +1036,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	if err != nil {
 		return err
 	}
-	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, guessed, similar, p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, p)
 	bl.Close()
 	pk.mu.Lock()
 	pk.rep.Signed += r.signed

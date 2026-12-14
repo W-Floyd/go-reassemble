@@ -1069,7 +1069,7 @@ func TestDeltas(t *testing.T) {
 		jobs     int    // concurrency (default 1)
 		onDisk   bool   // fsstore, whose batches are SQLite transactions
 		numbered bool   // the paths are the numbered parts of one file (tool01, tool02): one path key
-		tiles    bool   // numbered, no number in two releases (map tiles): bases at one path key only by guess
+		tiles    bool   // a directory numbered, no number in two releases (map tiles): one path and name key
 		diffs    int    // if set, the diffs against a base pack runs
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
@@ -1079,9 +1079,9 @@ func TestDeltas(t *testing.T) {
 		// target is incompressible: random bytes here.
 		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
 		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack", screened: 2, dropped: 2},
-		{name: "unrelated, compressible, by pack", v1: text, v2: textOther, how: "pack", encoded: 2},
+		{name: "unrelated, compressible, by pack", v1: text, v2: textOther, how: "pack", screened: 2, dropped: 2},
 		// Large targets are probed before the full diff.
-		{name: "large, unrelated, compressible, probed, by pack", v1: largeText, v2: largeTextOther, how: "pack", probe: true, probed: 2},
+		{name: "large, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", probe: true, screened: 2, dropped: 2},
 		{name: "large, edited, probed, by pack", v1: large, v2: largeEdited, how: "pack", probe: true, delta: 1, encoded: 1},
 		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
 		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
@@ -1101,8 +1101,7 @@ func TestDeltas(t *testing.T) {
 		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true, encoded: 8},
 		// Each part is tried against its counterpart only, not the other parts.
 		{name: "numbered parts, by pack", v1: part, v2: partEdited, how: "pack", delta: 1, paths: 4, numbered: true, encoded: 4, diffs: 4},
-		// Tiles' bases are guessed from a path with digits made #, and nothing alike in them
-		// by signature: no diff runs.
+		// Map tiles: one path key, a release's tiles alike in nothing by signature: no diff runs.
 		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true, screened: 4, dropped: 12},
 		{name: "large, edited, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Every group holds the same two objects: packed once, whichever group is first.
@@ -1169,7 +1168,7 @@ func TestDeltas(t *testing.T) {
 						name = fmt.Sprintf("app/%s/bin/tool%02d", version, i)
 					}
 					if tt.tiles {
-						name = fmt.Sprintf("app/bin/tool%02d", v*len(tools[v])+i)
+						name = fmt.Sprintf("app/%d_%d/tool", v, i)
 					}
 					if tt.renamed && v == 1 {
 						name = fmt.Sprintf("app/%s/lib/%c/renamed", version, 'a'+i)

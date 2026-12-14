@@ -32,6 +32,7 @@ type aliasPool struct {
 	ctx   context.Context
 	kinds []DigestKind // optional ones last
 	drop  *aliasDrop
+	task  *Task // the pool's: bytes queued, and taken
 	gate  *idleGate
 	wg    sync.WaitGroup
 
@@ -74,11 +75,14 @@ func (p *aliasPool) early(sec *io.SectionReader) error {
 	p.wg.Go(func() {
 		defer close(e.done)
 		size := sec.Size()
-		ah, w, done, err := p.a.newHasher(p.ctx, p.kinds, size, p.gate, p.drop)
+		ctx, t := p.a.withTask(p.ctx, "alias", "", size) // named once ingest names it
+		defer t.End()
+		ah, w, done, err := p.a.newHasher(ctx, p.kinds, size, p.gate, p.drop)
 		if err != nil {
 			e.err = err
 			return
 		}
+		w = &taskWriter{w: w, t: t}
 		_, e.err = io.CopyBuffer(w, io.NewSectionReader(sec, 0, size), make([]byte, min(size, passBuffer)+1))
 		done()
 		e.d, e.as = ah.Sum()
@@ -94,8 +98,9 @@ type aliasItem struct {
 }
 
 // startAliases starts s's alias workers, if the archive takes aliases at ingest and the
-// store has kinds to take.
-func (a *Archive) startAliases(ctx context.Context) (*aliasPool, error) {
+// store has kinds to take. Their task, a top one named name, lasts until finish: it may
+// outlast the ingest's.
+func (a *Archive) startAliases(ctx context.Context, name string) (*aliasPool, error) {
 	if !a.ingestAliases {
 		return nil, nil
 	}
@@ -110,7 +115,8 @@ func (a *Archive) startAliases(ctx context.Context) (*aliasPool, error) {
 	for _, k := range optional {
 		drop.optional[k] = true
 	}
-	p := &aliasPool{a: a, ctx: ctx, kinds: append(kinds, optional...), drop: drop, gate: a.gateStart(), seen: map[Hash]bool{}}
+	p := &aliasPool{a: a, kinds: append(kinds, optional...), drop: drop, gate: a.gateStart(), seen: map[Hash]bool{}}
+	p.ctx, p.task = a.withTask(context.WithValue(ctx, taskKey{}, nil), "aliases", name, 0)
 	p.cond = sync.NewCond(&p.mu)
 	for range a.jobs {
 		p.wg.Go(p.work)
@@ -131,6 +137,7 @@ func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
 		return
 	}
 	p.seen[d.ID] = true
+	p.task.grow(d.Size)
 	it := aliasItem{h: d.ID, size: d.Size}
 	switch {
 	case known == nil:
@@ -188,6 +195,7 @@ func (p *aliasPool) take(it aliasItem) aliasResult {
 func (p *aliasPool) record(r aliasResult) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.task.Add(r.size)
 	switch {
 	case r.err != nil && p.ctx.Err() != nil:
 		// the ingest failed
@@ -236,6 +244,7 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 				p.mu.Lock()
 				p.seen[top.ID] = true
 				p.mu.Unlock()
+				p.task.grow(top.Size)
 				p.record(p.lacking(aliasResult{h: top.ID, size: top.Size, as: e.as, read: true}))
 			}
 		}
@@ -246,6 +255,7 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 	p.cond.Broadcast()
 	p.mu.Unlock()
 	p.wg.Wait()
+	p.task.End()
 	p.a.gateRelease()
 	p.mu.Lock()
 	p.flush()

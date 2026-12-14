@@ -211,7 +211,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 		err := a.batch(func() error {
 			actx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			pool, err := a.startAliases(actx)
+			pool, err := a.startAliases(actx, verb)
 			if err != nil {
 				return err
 			}

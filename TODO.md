@@ -4,13 +4,13 @@
 
 Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8 GB map
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
-the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimate.
+the next map package (`PROFILE='*navi_*'`) before 5-7: their order is an estimate.
 
 1. Library observability and steering:
-   a. Report from more of the work: ops at build (zipvfs,
-      sqliteblob, preflate frames), the alias step, tar and zip members; hdiffpatch's diff
-      only has its expected time: an atomic counter in its match loop, polled from Go,
-      would give it a real one.
+   a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
+      (vendored `_search_cover`, run on several threads, several diffs at once), polled
+      from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
+      report nothing.
    b. Short batches: an ingest holds `fsstore.Batch` for a whole file (checkpoints commit
       but keep it), so pack's commits wait behind it; background work cannot interleave.
    c. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
@@ -25,17 +25,15 @@ the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimat
 2. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-3. Progress records for the alias step (`aliases`, and ingest's alias tail): the one long
-   pass still silent.
-4. Aliases of a large streamed child are taken after its ingest, from its scratch copy
+3. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-5. Read a large top-level file once: today it is hashed, read by early aliases, inflated
+4. Read a large top-level file once: today it is hashed, read by early aliases, inflated
    and read by preflate, partly from disk (217 GB read in the map tar's first 5.5 min,
    much of it scratch rereads). Hash it during decomposition and check it is stored after.
-6. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-7. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

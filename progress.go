@@ -62,12 +62,18 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 }
 
 func (p *progress) begin(h Hash) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	p.inFlight[h] = time.Now()
 	p.mu.Unlock()
 }
 
 func (p *progress) end(h Hash) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	delete(p.inFlight, h)
 	delete(p.reached, h)

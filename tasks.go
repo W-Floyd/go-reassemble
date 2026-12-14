@@ -137,6 +137,16 @@ func (t *Task) Add(n int64) {
 	t.mu.Unlock()
 }
 
+// grow adds n to the total: work found as it goes, such as objects queued for aliases.
+func (t *Task) grow(n int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.total += n
+	t.mu.Unlock()
+}
+
 // SetUnit names what the task counts, if not bytes ("pages", "cells", "blobs").
 func (t *Task) SetUnit(unit string) {
 	if t == nil {
@@ -168,6 +178,7 @@ func (t *Task) End() {
 		return
 	}
 	t.ended = true
+	total := t.total
 	t.mu.Unlock()
 	t.a.tasks.mu.Lock()
 	delete(t.a.tasks.m, t.id)
@@ -178,7 +189,7 @@ func (t *Task) End() {
 		p.finished++
 		p.mu.Unlock()
 	}
-	if t.total >= t.a.progressMin {
+	if total >= t.a.progressMin {
 		t.a.observe(TaskEnded{Status: t.status(time.Now())})
 	}
 }
@@ -235,6 +246,18 @@ type taskWriter struct {
 func (w *taskWriter) Write(b []byte) (int, error) {
 	n, err := w.w.Write(b)
 	w.t.Add(int64(n))
+	return n, err
+}
+
+// taskReader counts what is read through it as its task's progress.
+type taskReader struct {
+	r io.Reader
+	t *Task
+}
+
+func (r *taskReader) Read(b []byte) (int, error) {
+	n, err := r.r.Read(b)
+	r.t.Add(int64(n))
 	return n, err
 }
 

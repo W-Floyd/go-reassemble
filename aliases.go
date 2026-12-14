@@ -112,6 +112,20 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	if len(kinds) == 0 {
 		return rep, nil
 	}
+	var prog *progress // reported if large enough to take a while
+	var total int64
+	for _, n := range sizes {
+		total += n
+	}
+	if total >= a.progressMin {
+		ids := make([]Hash, 0, len(sizes))
+		for h := range sizes {
+			ids = append(ids, h)
+		}
+		prog = newProgress(a, "aliases", ids, sizes)
+		defer prog.stop()
+		ctx = context.WithValue(ctx, taskKey{}, prog.task)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	work := make(chan Hash)
@@ -120,7 +134,9 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	for range a.jobs {
 		wg.Go(func() {
 			for h := range work {
+				prog.begin(h)
 				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h], nil, nil)
+				prog.end(h)
 			}
 		})
 	}
@@ -207,7 +223,19 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		return r
 	}
 	want := Digests{h, size}
-	hasher := func() (*aliasHasher, io.Writer, func(), error) { return a.newHasher(ctx, missing, size, gate, drop) }
+	var t *Task
+	if size >= a.progressMin { // its bytes hashed, under the alias run or pool
+		ctx, t = a.withTask(ctx, "alias", h.String(), size)
+		defer t.End()
+	}
+	hasher := func() (*aliasHasher, io.Writer, func(), error) {
+		t.Set(0, 0)
+		ah, w, done, err := a.newHasher(ctx, missing, size, gate, drop)
+		if t != nil && err == nil {
+			w = &taskWriter{w: w, t: t}
+		}
+		return ah, w, done, err
+	}
 	if known != nil {
 		ah, w, done, err := hasher()
 		if err != nil {

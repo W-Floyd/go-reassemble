@@ -953,6 +953,8 @@ func TestEffort(t *testing.T) {
 // final Progress (all done) for each long pass, its operation in Status while it runs, a
 // Stored for every object stored by a recipe, of that recipe's op, and a Delta for each
 // delta pack stores. The log's "phase" and "progress" records are those events, one each.
+// Builds inside a build, and each ingest's alias work, are tasks too, the latter done when
+// it ends.
 func TestObserver(t *testing.T) {
 	v1 := makeGzip(makeTar(corpus(1)))
 	small := corpus(1)[1].data
@@ -974,6 +976,7 @@ func TestObserver(t *testing.T) {
 			sawOp := map[string]bool{}
 			lineage := false // a stored member's task chains up to the ingest
 			started, ended := map[uint64]bool{}, map[uint64]bool{}
+			endedOf := map[string][]reassemble.TaskStatus{} // by kind
 			obs := func(e reassemble.Event) {
 				mu.Lock()
 				evs = append(evs, e)
@@ -986,6 +989,7 @@ func TestObserver(t *testing.T) {
 				case reassemble.TaskEnded:
 					mu.Lock()
 					ended[e.Status.ID] = true
+					endedOf[e.Status.Kind] = append(endedOf[e.Status.Kind], e.Status)
 					mu.Unlock()
 				case reassemble.Stored:
 					byID := map[uint64]reassemble.TaskStatus{}
@@ -1021,7 +1025,7 @@ func TestObserver(t *testing.T) {
 			var logBuf bytes.Buffer
 			var logMu sync.Mutex
 			logger := slog.New(slog.NewJSONHandler(lockedWriter{&logMu, &logBuf}, nil))
-			a = reassemble.New(st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithLogger(logger))
+			a = reassemble.New(st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithLogger(logger), reassemble.WithIngestAliases(true))
 			ctx := context.Background()
 			var refs []reassemble.Digests
 			for i, in := range tt.inputs {
@@ -1084,6 +1088,32 @@ func TestObserver(t *testing.T) {
 			}
 			if deltas != tt.deltas {
 				t.Errorf("%d Delta events, want %d", deltas, tt.deltas)
+			}
+			if pools := endedOf["aliases"]; len(pools) != len(tt.inputs) {
+				t.Errorf("%d alias pools ended, want one an ingest", len(pools))
+			}
+			for _, p := range endedOf["aliases"] {
+				if p.Total == 0 || p.Done != p.Total {
+					t.Errorf("alias pool %q ended %d of %d bytes done", p.Name, p.Done, p.Total)
+				}
+			}
+			read := false // a member's task shows how far it was read
+			for _, o := range endedOf["object"] {
+				if o.Done > o.Total && o.Total > 0 {
+					t.Errorf("member %s: %d of %d bytes read", o.Name, o.Done, o.Total)
+				}
+				read = read || o.Done > 0
+			}
+			if !read {
+				t.Error("no member's task showed it read")
+			}
+			if tt.run == "verify" && len(endedOf["build"]) == 0 {
+				t.Error("verify built no input as a task of its own")
+			}
+			for _, b := range endedOf["build"] {
+				if b.Parent == 0 || b.Done != b.Total {
+					t.Errorf("build %s: parent %d, %d of %d bytes", b.Name, b.Parent, b.Done, b.Total)
+				}
 			}
 			// Each record keyed as its event would be; what is left over either way drifted.
 			key := func(msg, cmd, object string, done, total float64) string {

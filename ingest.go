@@ -83,7 +83,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 	var src *source
 	err = a.batch(func() error {
 		var err error
-		if pool, err = a.startAliases(actx); err != nil {
+		if pool, err = a.startAliases(actx, hint.Path); err != nil {
 			return err
 		}
 		s := a.newSession(a.analyzers())

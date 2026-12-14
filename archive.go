@@ -393,6 +393,12 @@ func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error
 // runInner builds n as an input of what is being built, checking its size: its hash is
 // checked only withInnerChecks, since a wrong input makes a wrong output, which is checked.
 func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
+	if n.size >= a.progressMin { // a task under what reads it, its own inputs' under it
+		var t *Task
+		ctx, t = a.withTask(ctx, "build", n.recipe.Op, n.size)
+		defer t.End()
+		w = &taskWriter{w: w, t: t}
+	}
 	if innerChecks(ctx) {
 		_, err := a.run(ctx, n, w)
 		return err

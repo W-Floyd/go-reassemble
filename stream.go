@@ -43,6 +43,13 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 		var t *Task
 		ctx, t = a.withTask(ctx, "object", hint.Path, size)
 		defer t.End()
+		// Its progress is how far it has been read: in place, contiguously from the start
+		// (its hash pass); streamed, in all.
+		if inplace {
+			sec = io.NewSectionReader(ReportReads(ctx, sec, size), 0, size)
+		} else {
+			r = &taskReader{r: r, t: t}
+		}
 	}
 	if inplace {
 		src, r = &source{ReaderAt: sec, size: sec.Size()}, sec
@@ -441,6 +448,7 @@ func (p *pass) ingest(m *passMember) {
 	m.wait = em.async(func() (InputSpec, error) {
 		ctx, t := p.a.withTask(em.ctx, "object", hint.Path, m.len) // as ingestOnce's
 		defer t.End()
+		msrc.ReaderAt = ReportReads(ctx, msrc.ReaderAt, m.len)
 		d, kept, err := p.a.ingestSource(ctx, msrc, md, hint, em.depth, em.s, em.anc)
 		return em.settle(d, kept, err)
 	})

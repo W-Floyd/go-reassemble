@@ -59,6 +59,12 @@ one block is larger). --tune sets parameters whose best value depends on the mac
                                 (default 64G)
   rebuild-sequential SIZE       a deflate stream of one frame up to SIZE is rebuilt on one
                                 thread, a larger one by a thread a core (default 1M)
+  preflate-workers N            groups of a deflate stream of preflate-group and more
+                                analyzed at once, each from a block boundary rapidgzip
+                                finds as it inflates (default half the CPUs; 0: in order)
+  preflate-group SIZE           plain text a group spans, about (default 64M)
+  preflate-lead SIZE            plain text parsed before a group to warm its analysis
+                                (default 4M; at least 64K)
   zlib-upto SIZE                deflate streams up to SIZE are tried as zlib's own, which
                                 rebuild on one core; larger go to preflate (default 256K)
   zipvfs-hold SIZE              a ZIPVFS file is made reading its built plain database in

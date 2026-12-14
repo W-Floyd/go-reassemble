@@ -5,7 +5,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-use preflate_rs::{ExitCode, ParallelRecreateStreamProcessor, PreflateConfig, PreflateStreamProcessor};
+use preflate_rs::{
+    ExitCode, ParallelRecreateStreamProcessor, PreflateConfig, PreflateStreamProcessor, TokenPredictorParameters,
+};
 
 #[repr(C)]
 pub struct PfBuf {
@@ -52,38 +54,57 @@ pub struct PfAnalyzer {
 /// recompressed and compared if verify (the caller otherwise checks a rebuild itself). The
 /// effort limit's default refuses zlib -9 streams over about 4 MB of plain text; the caller
 /// bounds the work instead.
-fn analyzer_config(chunk_plain: usize, verify: i32) -> PreflateConfig {
+fn analyzer_config(chunk_plain: usize, verify: i32, parallel: i32) -> PreflateConfig {
     PreflateConfig {
         plain_text_limit: chunk_plain,
         verify_compression: verify != 0,
         compression_effort_limit: None,
+        parallel: parallel != 0,
         ..PreflateConfig::default()
     }
 }
 
 /// A stream analyzer whose chunks hold at most chunk_plain bytes of plain text each.
 #[unsafe(no_mangle)]
-pub extern "C" fn pf_analyzer_new(chunk_plain: usize, verify: i32) -> *mut PfAnalyzer {
-    let config = analyzer_config(chunk_plain, verify);
+pub extern "C" fn pf_analyzer_new(chunk_plain: usize, verify: i32, parallel: i32) -> *mut PfAnalyzer {
+    let config = analyzer_config(chunk_plain, verify, parallel);
     Box::into_raw(Box::new(PfAnalyzer { p: PreflateStreamProcessor::new(&config), lent: false }))
 }
 
-/// An analyzer at a block boundary mid-stream, predicting with the parameters first's first
-/// chunk estimated; null if first has analyzed no chunk.
+/// The parameters a stream's first chunk estimated, copied for analyzers resumed while the
+/// first goes on.
+pub struct PfParams(TokenPredictorParameters);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_params(a: *const PfAnalyzer) -> *mut PfParams {
+    match (unsafe { &*a }).p.parameters() {
+        Some(p) => Box::into_raw(Box::new(PfParams(p))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_params_free(p: *mut PfParams) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// An analyzer at a block boundary mid-stream, predicting with params.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_analyzer_resume(
-    first: *const PfAnalyzer,
+    params: *const PfParams,
     chunk_plain: usize,
     verify: i32,
+    parallel: i32,
     dict: *const u8,
     dict_len: usize,
     position: u64,
     skip_bits: u32,
 ) -> *mut PfAnalyzer {
-    let Some(params) = (unsafe { &*first }).p.parameters() else { return std::ptr::null_mut() };
-    let config = analyzer_config(chunk_plain, verify);
+    let config = analyzer_config(chunk_plain, verify, parallel);
     let dict = unsafe { input(dict, dict_len) };
-    let p = PreflateStreamProcessor::resume(&config, params, dict, position, skip_bits);
+    let p = PreflateStreamProcessor::resume(&config, unsafe { &*params }.0, dict, position, skip_bits);
     Box::into_raw(Box::new(PfAnalyzer { p, lent: false }))
 }
 

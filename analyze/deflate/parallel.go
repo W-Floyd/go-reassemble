@@ -1,0 +1,369 @@
+package deflate
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/rapidgzip"
+	"github.com/W-Floyd/go-reassemble/ops/preflate"
+)
+
+// Resumed analysis (parallel) cuts a large stream into groups at block boundaries and
+// analyzes them at once: both halves of split are one thread's Huffman decode, which held an
+// 18.5 GB map tar.gz to ~45 MB/s on the trial server. The CLI's -tune sets these.
+var (
+	// ParallelWorkers is how many groups are analyzed at once; 0 analyzes in order (split).
+	// Cores rather than hardware threads: on the trial server 40 workers ran no faster than
+	// 20, and each holds a group's work.
+	ParallelWorkers = max(1, runtime.NumCPU()/2)
+	// ParallelGroup is the plain text a group spans, about: groups end at the first
+	// boundary past it.
+	ParallelGroup int64 = 64 << 20
+	// ParallelLead is the least plain text a group's analysis parses first, to warm its
+	// predictor: at least preflate's warm-up window (about 33 KiB).
+	ParallelLead int64 = 4 << 20
+)
+
+// window is the plain text a group's dictionary takes from before its lead.
+const window = 32 << 10
+
+// parallelChunk is the compressed bytes rapidgzip decodes per unit of work (0: its 4 MiB),
+// about the spacing of the boundaries groups can start at.
+var parallelChunk int64
+
+// Counts, for tests: analyses that fell back to split, and the last one's groups.
+var parallelFallbacks, parallelGroups atomic.Int64
+
+// group is a part of the stream analyzed apart: from start to end (last: to the stream's
+// end), its analysis warmed from lead, after dict.
+type group struct {
+	i                int
+	lead, start, end rapidgzip.Checkpoint
+	last             bool
+	dict             []byte
+	sum              []byte // blake3 of its plain text, from the inflate side
+}
+
+// result is a group's analysis: its frames, the blake3 of the plain text they cover, and
+// where in the stream it stopped.
+type result struct {
+	frames []byte
+	sum    []byte
+	n      int64
+	err    error
+}
+
+// firstParams is the first group's answer: its first chunk's parameters, or none.
+type firstParams struct {
+	p  preflate.Params
+	ok bool
+}
+
+// parallel is split with both halves on many cores: rapidgzip inflates the stream for the
+// child, and its confirmed boundaries cut the stream into groups that resumed analyzers
+// analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
+// order; each group's plain text must hash as the child's does over the same range.
+func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, error) {
+	size := obj.Size()
+	rgz, err := rapidgzip.Open(obj, size, ParallelWorkers, parallelChunk)
+	if err != nil {
+		return reassemble.InputSpec{}, nil, fmt.Errorf("%w: %w", errInflate, err)
+	}
+	defer rgz.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	groups := make(chan *group, ParallelWorkers)
+	sums := make(chan *group, 1<<10) // every group, in order, once its plain text is hashed
+	pr, pw := io.Pipe()
+	var perr error
+	pdone := make(chan struct{})
+	go func() {
+		defer close(pdone)
+		defer close(groups)
+		defer close(sums)
+		perr = produce(ctx, rgz, pw, groups, sums)
+		pw.CloseWithError(perr)
+	}()
+
+	slots := sync.Map{} // group index -> chan result
+	slot := func(i int) chan result {
+		c, _ := slots.LoadOrStore(i, make(chan result, 1))
+		return c.(chan result)
+	}
+	first := make(chan firstParams, 1)
+	var fp firstParams
+	fready := make(chan struct{})
+	go func() {
+		select {
+		case fp = <-first:
+		case <-ctx.Done():
+		}
+		close(fready)
+	}()
+	var wg sync.WaitGroup
+	for range ParallelWorkers {
+		wg.Go(func() {
+			for g := range groups {
+				if g.i == 0 {
+					slot(0) <- analyzeFirst(ctx, obj, size, g, first)
+					continue
+				}
+				<-fready
+				if !fp.ok {
+					slot(g.i) <- result{err: fmt.Errorf("group %d: no parameters from the first", g.i)}
+					continue
+				}
+				slot(g.i) <- analyzeResumed(ctx, obj, size, g, fp.p)
+			}
+		})
+	}
+
+	// Collect in order, beside the child, checking each group's plain text against the
+	// child's: the first failure stops everything.
+	limit := max(minCorrections, int(maxCorrections*float64(size)))
+	var frames bytes.Buffer
+	var n int64
+	var aerr error
+	ended := false
+	cdone := make(chan struct{})
+	go func() {
+		defer close(cdone)
+		for g := range sums {
+			if aerr != nil || ended {
+				continue
+			}
+			var r result
+			select {
+			case r = <-slot(g.i):
+			case <-ctx.Done():
+				aerr = ctx.Err()
+				continue
+			}
+			switch {
+			case r.err != nil:
+				aerr = r.err
+			case !bytes.Equal(r.sum, g.sum):
+				aerr = fmt.Errorf("deflate: preflate's plain text in group %d differs from rapidgzip's", g.i)
+			default:
+				frames.Write(r.frames)
+				n, ended = r.n, g.last
+				parallelGroups.Store(int64(g.i + 1))
+				if frames.Len() > limit {
+					aerr = fmt.Errorf("%w: past %d bytes", preflate.ErrCorrections, limit)
+				}
+			}
+			if aerr != nil {
+				cancel()
+			}
+		}
+	}()
+
+	child, cerr := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	pr.CloseWithError(errors.New("deflate: plain text no longer read"))
+	if cerr != nil {
+		cancel()
+	}
+	<-pdone
+	<-cdone
+	cancel() // lets a worker waiting on parameters that never came give up
+	wg.Wait()
+	<-fready
+	if fp.ok {
+		fp.p.Free()
+	}
+	switch {
+	case aerr != nil && !errors.Is(aerr, context.Canceled):
+		return child, nil, aerr
+	case perr != nil && !errors.Is(perr, context.Canceled):
+		return child, nil, fmt.Errorf("%w: %w", errInflate, perr)
+	case cerr != nil:
+		return child, nil, cerr
+	case aerr != nil:
+		return child, nil, aerr
+	case !ended:
+		return child, nil, errors.New("deflate: the stream's last group was not analyzed")
+	case n != size:
+		return child, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+	}
+	return child, frames.Bytes(), nil
+}
+
+// produce copies the stream's plain text to w, cutting it into groups at the boundaries
+// rapidgzip confirms as it goes, which lag what it has read by about a chunk. It holds the
+// plain text from the last boundary hashed, or from a window before the lead a group starting
+// at the latest boundary would take, whichever is earlier: enough to hash each group and to
+// take the next one's dictionary. Each group goes to groups once its end is known, and to
+// sums, in order, with its plain text's hash.
+func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, sums chan<- *group) error {
+	send := func(ch chan<- *group, g *group) error {
+		select {
+		case ch <- g:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var cps []rapidgzip.Checkpoint
+	var held []byte   // plain text from base
+	var base uint64   // where held starts in the plain text
+	var hashed uint64 // plain text hashed so far
+	var u uint64      // plain text read
+	next := 0         // the first checkpoint not yet hashed up to
+	cur := &group{}
+	h := reassemble.HashBLAKE3.New()
+	buf := make([]byte, 1<<20)
+	for {
+		k, rerr := rgz.Read(buf)
+		if k > 0 {
+			if _, err := w.Write(buf[:k]); err != nil {
+				return err
+			}
+			held = append(held, buf[:k]...)
+			u += uint64(k)
+		}
+		eof := rerr == io.EOF
+		if rerr != nil && !eof {
+			return rerr
+		}
+		cps = rgz.Checkpoints(cps[:0])
+		for ; next < len(cps) && cps[next].Plain <= u; next++ {
+			c := cps[next]
+			if c.Plain <= hashed {
+				continue
+			}
+			h.Write(held[hashed-base : c.Plain-base])
+			hashed = c.Plain
+			if int64(c.Plain-cur.start.Plain) < ParallelGroup {
+				continue
+			}
+			cur.end, cur.sum = c, h.Sum(nil)
+			h.Reset()
+			if err := send(groups, cur); err != nil {
+				return err
+			}
+			if err := send(sums, cur); err != nil {
+				return err
+			}
+			nx := &group{i: cur.i + 1, start: c, lead: leadFor(cps[:next+1], c)}
+			from := nx.lead.Plain - min(nx.lead.Plain, window)
+			if from < base {
+				return fmt.Errorf("deflate: group %d's dictionary at %d is no longer held (from %d)", nx.i, from, base)
+			}
+			nx.dict = append([]byte(nil), held[from-base:nx.lead.Plain-base]...)
+			cur = nx
+		}
+		if eof {
+			h.Write(held[hashed-base:])
+			cur.end, cur.last, cur.sum = rapidgzip.Checkpoint{Plain: u}, true, h.Sum(nil)
+			if err := send(groups, cur); err != nil {
+				return err
+			}
+			return send(sums, cur)
+		}
+		keep := hashed
+		if next > 0 {
+			l := leadFor(cps[:next], cps[next-1])
+			keep = min(keep, l.Plain-min(l.Plain, window))
+		}
+		if keep > base+uint64(len(held))/2 && keep-base > 4<<20 {
+			held = append(held[:0:0], held[keep-base:]...)
+			base = keep
+		}
+	}
+}
+
+// leadFor is the last of cps at least ParallelLead before c, or the first.
+func leadFor(cps []rapidgzip.Checkpoint, c rapidgzip.Checkpoint) rapidgzip.Checkpoint {
+	l := cps[0]
+	for _, b := range cps {
+		if b.Plain <= c.Plain && int64(c.Plain-b.Plain) >= ParallelLead {
+			l = b
+		}
+	}
+	return l
+}
+
+// analyzeFirst analyzes the first group from the stream's start, sending first its first
+// chunk's parameters as soon as they are known, or none if it never gets that far.
+func analyzeFirst(ctx context.Context, obj reassemble.Object, size int64, g *group, first chan<- firstParams) result {
+	a := preflate.NewAnalyzer(true, false)
+	defer a.Free()
+	var frames bytes.Buffer
+	plain := &paramsWriter{h: reassemble.HashBLAKE3.New(), a: a, first: first}
+	end, skip := int64(g.end.Bit/8), uint(g.end.Bit%8)
+	if g.last {
+		end = -1
+	}
+	n, done, err := a.Range(reassemble.ReportReads(ctx, obj, size), size, 0, end, skip, &frames, plain)
+	if !plain.sent {
+		p, ok := a.Params()
+		first <- firstParams{p, ok}
+	}
+	if err == nil && g.last && !done {
+		err = errors.New("deflate: the stream did not end")
+	}
+	return result{frames: frames.Bytes(), sum: plain.h.Sum(nil), n: n, err: err}
+}
+
+// paramsWriter hashes plain text and, once the analyzer has parameters (after its first
+// chunk, whose plain text Range writes once it is analyzed), sends them on.
+type paramsWriter struct {
+	h     hash.Hash
+	a     *preflate.Analyzer
+	first chan<- firstParams
+	sent  bool
+}
+
+func (w *paramsWriter) Write(p []byte) (int, error) {
+	if !w.sent {
+		if pr, ok := w.a.Params(); ok {
+			w.first <- firstParams{pr, true}
+			w.sent = true
+		}
+	}
+	return w.h.Write(p)
+}
+
+// analyzeResumed analyzes a group after the first: warmed from its lead, then to its end.
+func analyzeResumed(ctx context.Context, obj reassemble.Object, size int64, g *group, p preflate.Params) result {
+	if err := ctx.Err(); err != nil {
+		return result{err: err}
+	}
+	a := preflate.Resume(p, true, false, g.dict, g.lead.Plain, uint(g.lead.Bit%8))
+	defer a.Free()
+	leadByte, startByte := int64(g.lead.Bit/8), int64(g.start.Bit/8)
+	lead := make([]byte, startByte+int64(min(g.start.Bit%8, 1))-leadByte)
+	if _, err := obj.ReadAt(lead, leadByte); err != nil && err != io.EOF {
+		return result{err: err}
+	}
+	k, err := a.Warm(lead)
+	if err != nil {
+		return result{err: fmt.Errorf("group %d: warming: %w", g.i, err)}
+	}
+	if leadByte+int64(k) != startByte || a.SkipBits() != uint(g.start.Bit%8) {
+		return result{err: fmt.Errorf("group %d: warming ended at byte %d bit %d, not at bit %d", g.i, leadByte+int64(k), a.SkipBits(), g.start.Bit)}
+	}
+	var frames bytes.Buffer
+	h := reassemble.HashBLAKE3.New()
+	end, skip := int64(g.end.Bit/8), uint(g.end.Bit%8)
+	if g.last {
+		end = -1
+	}
+	n, done, err := a.Range(obj, size, startByte, end, skip, &frames, h)
+	if err == nil && g.last && !done {
+		err = errors.New("deflate: the stream did not end")
+	}
+	if err != nil {
+		err = fmt.Errorf("group %d: %w", g.i, err)
+	}
+	return result{frames: frames.Bytes(), sum: h.Sum(nil), n: n, err: err}
+}

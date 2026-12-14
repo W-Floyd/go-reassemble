@@ -50,7 +50,19 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if obj.Size() > splitAbove {
 		run = split
 	}
-	p, corr, err := run(ctx, obj, emit, 0)
+	var p reassemble.InputSpec
+	var corr []byte
+	var err error
+	if ParallelWorkers > 0 && obj.Size() >= ParallelGroup {
+		// Any failure but too many corrections is analyzed again in order: at worst, as before.
+		p, corr, err = parallel(ctx, obj, emit)
+		if err != nil && !errors.Is(err, preflate.ErrCorrections) && ctx.Err() == nil {
+			parallelFallbacks.Add(1)
+			p, corr, err = run(ctx, obj, emit, 0)
+		}
+	} else {
+		p, corr, err = run(ctx, obj, emit, 0)
+	}
 	if errors.Is(err, errInflate) {
 		p, corr, err = stream(ctx, obj, emit, 0)
 	}

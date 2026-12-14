@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -51,6 +52,30 @@ var tunables = []tunable{
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			zipvfs.MaxHeld = n
+			return nil, err
+		}},
+	{"preflate-workers", "groups of a large deflate stream analyzed at once, each from a block boundary; 0: the stream in order", strconv.Itoa(deflate.ParallelWorkers),
+		func(v string) (reassemble.Option, error) {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("preflate-workers %q: want a count", v)
+			}
+			deflate.ParallelWorkers = n
+			return nil, nil
+		}},
+	{"preflate-group", "plain text a group spans, about: it ends at the first block boundary past this; streams smaller than this are analyzed in order", "64M",
+		func(v string) (reassemble.Option, error) {
+			n, err := parseSize(v)
+			deflate.ParallelGroup = n
+			return nil, err
+		}},
+	{"preflate-lead", "plain text a group's analysis parses before the group, warming up: at least preflate's 33 KiB window", "4M",
+		func(v string) (reassemble.Option, error) {
+			n, err := parseSize(v)
+			if err == nil && n < 64<<10 {
+				err = fmt.Errorf("preflate-lead %s: under 64K, short of preflate's window", v)
+			}
+			deflate.ParallelLead = n
 			return nil, err
 		}},
 	{"zlib-upto", "deflate streams up to this size are tried as zlib's own, larger ones go to preflate; 0: none", "256K",

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"math/rand/v2"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -28,11 +29,13 @@ func zlibGzip(plain []byte, p izlib.Params) []byte {
 }
 
 // Every path decomposes a gzip into the same plain text and rebuilds it: zlib's own
-// streams by zlib@1, others by preflate, large ones split.
+// streams by zlib@1, others by preflate, large ones split, or cut into groups analyzed at
+// once (parallel: never falling back to split, in several groups).
 func TestAnalyze(t *testing.T) {
 	var text bytes.Buffer
+	r := rand.New(rand.NewPCG(1, 2))
 	for i := range 20000 {
-		fmt.Fprintf(&text, "line %d of some plain text, repeated with a counter\n", i)
+		fmt.Fprintf(&text, "line %d of some plain text, repeated with a counter %x\n", i, r.Uint64()>>r.IntN(64))
 	}
 	goGzip := func(level int) []byte {
 		var gz bytes.Buffer
@@ -46,18 +49,31 @@ func TestAnalyze(t *testing.T) {
 		splitAbove int64
 		data       []byte
 		op         string // the deflate stream's recipe
+		parallel   bool
 	}{
-		{"stream", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@1"},
-		{"split", 0, goGzip(gzip.DefaultCompression), "preflate@1"},
-		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@1"},
-		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@1"},
-		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1"},
-		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1"},
-		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@1"},
-		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@1"},
+		{"stream", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@1", false},
+		{"split", 0, goGzip(gzip.DefaultCompression), "preflate@1", false},
+		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@1", false},
+		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@1", false},
+		{"parallel", 0, goGzip(gzip.DefaultCompression), "preflate@1", true},
+		{"parallel, best", 0, goGzip(gzip.BestCompression), "preflate@1", true},
+		{"parallel, fastest", 0, goGzip(gzip.BestSpeed), "preflate@1", true},
+		{"parallel, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@1", true},
+		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1", false},
+		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1", false},
+		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@1", false},
+		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@1", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetSplitAbove(tt.splitAbove)()
+			// Off, or groups of 64 KiB warmed from 40 KiB, at boundaries about every 16 KiB of
+			// stream: several groups in a stream of a few hundred KiB.
+			if tt.parallel {
+				defer deflate.SetParallel(4, 64<<10, 40<<10, 16<<10)()
+			} else {
+				defer deflate.SetParallel(0, 0, 0, 0)()
+			}
+			fallbacks, _ := deflate.ParallelStats()
 			gz := bytes.NewBuffer(tt.data)
 			st := memstore.New()
 			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
@@ -89,6 +105,9 @@ func TestAnalyze(t *testing.T) {
 			}
 			if len(ops) != 1 || ops[0] != tt.op {
 				t.Errorf("stream decomposed by %v, want %s", ops, tt.op)
+			}
+			if f, groups := deflate.ParallelStats(); tt.parallel && (f != fallbacks || groups < 3) {
+				t.Errorf("parallel: %d fallbacks, %d groups", f-fallbacks, groups)
 			}
 		})
 	}

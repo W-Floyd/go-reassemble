@@ -108,7 +108,7 @@ func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 			}
 		}()
 	}
-	a := C.pf_analyzer_new(C.size_t(chunk), 0) // checked by v, rebuilding, or by the caller
+	a := C.pf_analyzer_new(C.size_t(chunk), 0, 1) // checked by v, rebuilding, or by the caller
 	defer C.pf_analyzer_free(a)
 	var frames bytes.Buffer
 	var total int64 // plain text so far

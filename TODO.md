@@ -7,7 +7,7 @@ tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min mor
 the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimate.
 
 1. Library observability and steering:
-   a. Rebuild the CLI's slog records from events, so the two cannot drift. Report from more of the work: ops at build (zipvfs,
+   a. Report from more of the work: ops at build (zipvfs,
       sqliteblob, preflate frames), the alias step, tar and zip members; hdiffpatch's diff
       only has its expected time: an atomic counter in its match loop, polled from Go,
       would give it a real one.

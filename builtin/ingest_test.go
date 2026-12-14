@@ -18,6 +18,7 @@ import (
 	"hash/crc32"
 	"io"
 	iofs "io/fs"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -951,7 +952,7 @@ func TestEffort(t *testing.T) {
 // TestObserver checks the events an archive reports against what it did: a Phase and a
 // final Progress (all done) for each long pass, its operation in Status while it runs, a
 // Stored for every object stored by a recipe, of that recipe's op, and a Delta for each
-// delta pack stores.
+// delta pack stores. The log's "phase" and "progress" records are those events, one each.
 func TestObserver(t *testing.T) {
 	v1 := makeGzip(makeTar(corpus(1)))
 	small := corpus(1)[1].data
@@ -1017,7 +1018,10 @@ func TestObserver(t *testing.T) {
 					}
 				}
 			}
-			a = reassemble.New(st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
+			var logBuf bytes.Buffer
+			var logMu sync.Mutex
+			logger := slog.New(slog.NewJSONHandler(lockedWriter{&logMu, &logBuf}, nil))
+			a = reassemble.New(st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithLogger(logger))
 			ctx := context.Background()
 			var refs []reassemble.Digests
 			for i, in := range tt.inputs {
@@ -1080,6 +1084,49 @@ func TestObserver(t *testing.T) {
 			}
 			if deltas != tt.deltas {
 				t.Errorf("%d Delta events, want %d", deltas, tt.deltas)
+			}
+			// Each record keyed as its event would be; what is left over either way drifted.
+			key := func(msg, cmd, object string, done, total float64) string {
+				return fmt.Sprintf("%s %s %s %v/%v", msg, cmd, object, done, total)
+			}
+			want := map[string]int{}
+			for _, e := range evs {
+				switch e := e.(type) {
+				case reassemble.Phase:
+					want[key("phase", e.Op, e.Object, -1, float64(e.Total))]++
+				case reassemble.Progress:
+					want[key("progress", e.Op, e.Object, float64(e.Done), float64(e.Total))]++
+				}
+			}
+			records := 0
+			for line := range bytes.Lines(logBuf.Bytes()) {
+				var r struct {
+					Msg, Cmd, Object string
+					Done, Total      *float64
+				}
+				if err := json.Unmarshal(line, &r); err != nil {
+					t.Fatalf("%s: %v", line, err)
+				}
+				if r.Msg != "phase" && r.Msg != "progress" {
+					continue
+				}
+				records++
+				done := -1.0
+				if r.Done != nil {
+					done = *r.Done
+				}
+				if r.Total == nil {
+					t.Fatalf("%s: no total", line)
+				}
+				want[key(r.Msg, r.Cmd, r.Object, done, *r.Total)]--
+			}
+			for k, n := range want {
+				if n != 0 {
+					t.Errorf("%s: %d more events than records", k, n)
+				}
+			}
+			if records == 0 {
+				t.Error("no phase or progress records")
 			}
 			st.AllRecipes(func(r *reassemble.Recipe) error {
 				if strings.HasPrefix(r.Op, "hdiffpatch") {
@@ -2067,4 +2114,16 @@ func (c countingDiffer) Diff(base, target []byte) ([]byte, any, error) {
 		c.n.Add(1)
 	}
 	return c.Differ.Diff(base, target)
+}
+
+// lockedWriter serializes writes to w: a log written from several goroutines.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
 }

@@ -3,7 +3,6 @@ package reassemble
 import (
 	"context"
 	"io"
-	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,7 +44,6 @@ func (a *Archive) startStream(ctx context.Context, cmd, name string, total int64
 	p := &streamProgress{a: a, cmd: cmd, name: name, total: total, objects: objects, start: time.Now(), quit: make(chan struct{}), gone: make(chan struct{})}
 	ctx, p.task = a.withTask(ctx, cmd, name, total)
 	p.task.eta = func() (time.Duration, bool) { return p.eta(), true }
-	a.log.Info("phase", "cmd", cmd, "object", name, "total", total)
 	a.observe(Phase{Op: cmd, Object: name, Total: total, Time: p.start})
 	go func() {
 		defer close(p.gone)
@@ -129,24 +127,6 @@ func (p *streamProgress) log() {
 		ev.ETA = time.Duration(float64(time.Since(armedAt)) * float64(p.total-done) / float64(done))
 	}
 	p.a.observe(ev)
-	attrs := []slog.Attr{
-		slog.String("cmd", p.cmd), slog.String("object", p.name),
-		slog.Int64("done", done), slog.Int64("total", p.total),
-		slog.Int64("elapsed_s", int64(time.Since(p.start).Seconds())),
-	}
-	if p.total > 0 {
-		attrs = append(attrs, slog.Int64("pct", done*100/p.total))
-	}
-	if p.objects != nil {
-		attrs = append(attrs, slog.Int64("objects", p.objects.Load()))
-	}
-	if rss := peakRSS(); rss > 0 {
-		attrs = append(attrs, slog.Int64("peak_rss", rss))
-	}
-	if !armedAt.IsZero() && done > 0 && done < p.total {
-		attrs = append(attrs, slog.Int64("eta_s", int64(time.Since(armedAt).Seconds()*float64(p.total-done)/float64(done))))
-	}
-	p.a.log.LogAttrs(context.Background(), slog.LevelInfo, "progress", attrs...)
 }
 
 // progressAt reports r's reads to p.

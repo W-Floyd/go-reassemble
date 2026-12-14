@@ -1,7 +1,6 @@
 package reassemble
 
 import (
-	"context"
 	"io"
 	"log/slog"
 	"sync"
@@ -111,30 +110,21 @@ func (p *progress) stop() {
 	p.task.End()
 }
 
-// log estimates the end by bytes: work grows with its input. Blobs skipped quickly make the
+// log reports how far the pass has got, estimating the end by bytes without an estimator:
+// work grows with its input. Blobs skipped quickly make the
 // estimate rough.
 func (p *progress) log() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	elapsed := time.Since(p.start)
 	ev := Progress{Op: p.verb, Done: p.doneBytes, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Elapsed: elapsed, Time: time.Now()}
-	var why []slog.Attr
 	switch {
 	case p.estimate != nil && p.doneN < p.n:
-		ev.ETA, why = p.estimate()
+		ev.ETA, ev.Basis = p.estimate()
 	case p.estimate == nil && p.doneBytes > 0 && p.doneBytes < p.bytes:
 		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-p.doneBytes) / float64(p.doneBytes))
 	}
-	p.a.observe(ev)
-	attrs := []slog.Attr{
-		slog.String("cmd", p.verb),
-		slog.Int64("done", p.doneBytes), slog.Int64("total", p.bytes),
-		slog.Int64("blobs_done", p.doneN), slog.Int64("blobs", p.n),
-		slog.Int64("elapsed_s", int64(elapsed.Seconds())),
-	}
-	if p.bytes > 0 {
-		attrs = append(attrs, slog.Int64("pct", p.doneBytes*100/p.bytes))
-	}
+	ev.LargestDone = -1
 	if len(p.inFlight) > 0 {
 		var big Hash
 		for h := range p.inFlight {
@@ -142,18 +132,10 @@ func (p *progress) log() {
 				big = h
 			}
 		}
-		attrs = append(attrs, slog.Int("in_flight", len(p.inFlight)), slog.Int64("largest", p.sizes[big]),
-			slog.Int64("largest_s", int64(time.Since(p.inFlight[big]).Seconds())))
-		if r, ok := p.reached[big]; ok && p.sizes[big] > 0 {
-			attrs = append(attrs, slog.Int64("largest_pct", r*100/p.sizes[big]))
+		ev.Largest, ev.LargestElapsed = p.sizes[big], time.Since(p.inFlight[big])
+		if r, ok := p.reached[big]; ok {
+			ev.LargestDone = r
 		}
 	}
-	if rss := peakRSS(); rss > 0 {
-		attrs = append(attrs, slog.Int64("peak_rss", rss))
-	}
-	if ev.ETA > 0 {
-		attrs = append(attrs, slog.Int64("eta_s", int64(ev.ETA.Seconds())))
-	}
-	attrs = append(attrs, why...)
-	p.a.log.LogAttrs(context.Background(), slog.LevelInfo, "progress", attrs...)
+	p.a.observe(ev)
 }

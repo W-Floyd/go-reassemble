@@ -1,6 +1,8 @@
 package reassemble
 
 import (
+	"context"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -25,10 +27,15 @@ type Progress struct {
 	BlobsDone   int64 // for a pass over blobs (pack, rescan)
 	Blobs       int64
 	InFlight    int
-	PeakRSS     int64
-	Elapsed     time.Duration
-	ETA         time.Duration // 0: unknown
-	Time        time.Time
+	// Largest is the size of the largest blob in flight, worked on for LargestElapsed and
+	// read up to LargestDone (-1: not reported).
+	Largest, LargestDone int64
+	LargestElapsed       time.Duration
+	PeakRSS              int64
+	Elapsed              time.Duration
+	ETA                  time.Duration // 0: unknown
+	Basis                []slog.Attr   // what ETA was estimated from, as the estimator names it
+	Time                 time.Time
 }
 
 // Stored is an object recorded: newly stored as a blob (Recipe "") or by a recipe of op
@@ -67,8 +74,54 @@ func (Delta) event()    {}
 func WithObserver(f func(Event)) Option { return func(a *Archive) { a.observer = f } }
 
 func (a *Archive) observe(e Event) {
+	a.logEvent(e)
 	if a.observer != nil {
 		a.observer(e)
+	}
+}
+
+// logEvent writes e's record to the logger, for the events that have one ("phase",
+// "progress"): made from the event, the two cannot disagree.
+func (a *Archive) logEvent(e Event) {
+	switch e := e.(type) {
+	case Phase:
+		attrs := []slog.Attr{slog.String("cmd", e.Op)}
+		if e.Object != "" {
+			attrs = append(attrs, slog.String("object", e.Object))
+		}
+		attrs = append(attrs, slog.Int64("total", e.Total))
+		a.log.LogAttrs(context.Background(), slog.LevelInfo, "phase", attrs...)
+	case Progress:
+		attrs := []slog.Attr{slog.String("cmd", e.Op)}
+		if e.Object != "" {
+			attrs = append(attrs, slog.String("object", e.Object))
+		}
+		attrs = append(attrs, slog.Int64("done", e.Done), slog.Int64("total", e.Total))
+		if e.Blobs > 0 {
+			attrs = append(attrs, slog.Int64("blobs_done", e.BlobsDone), slog.Int64("blobs", e.Blobs))
+		}
+		attrs = append(attrs, slog.Int64("elapsed_s", int64(e.Elapsed.Seconds())))
+		if e.Total > 0 {
+			attrs = append(attrs, slog.Int64("pct", e.Done*100/e.Total))
+		}
+		if e.Objects > 0 {
+			attrs = append(attrs, slog.Int64("objects", e.Objects))
+		}
+		if e.InFlight > 0 {
+			attrs = append(attrs, slog.Int("in_flight", e.InFlight), slog.Int64("largest", e.Largest),
+				slog.Int64("largest_s", int64(e.LargestElapsed.Seconds())))
+			if e.LargestDone >= 0 && e.Largest > 0 {
+				attrs = append(attrs, slog.Int64("largest_pct", e.LargestDone*100/e.Largest))
+			}
+		}
+		if e.PeakRSS > 0 {
+			attrs = append(attrs, slog.Int64("peak_rss", e.PeakRSS))
+		}
+		if e.ETA > 0 {
+			attrs = append(attrs, slog.Int64("eta_s", int64(e.ETA.Seconds())))
+		}
+		attrs = append(attrs, e.Basis...)
+		a.log.LogAttrs(context.Background(), slog.LevelInfo, "progress", attrs...)
 	}
 }
 

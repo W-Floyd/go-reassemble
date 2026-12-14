@@ -235,14 +235,204 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return err
 	}
+	if inputs[0].Size() != h.Size {
+		return fmt.Errorf("plain database of %d bytes, the header says %d", inputs[0].Size(), h.Size)
+	}
+	if !inputs[0].Stored() {
+		if peak := held(ps); peak <= MaxHeld {
+			r, err := inputs[0].Open()
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			return stream(ctx, w, ps, res, r, h, p.Params)
+		}
+	}
 	plain, err := inputs[0].ReaderAt()
 	if err != nil {
 		return err
 	}
-	if inputs[0].Size() != h.Size {
-		return fmt.Errorf("plain database of %d bytes, the header says %d", inputs[0].Size(), h.Size)
-	}
 	return write(ctx, w, ps, res, plain, h.PageSize, p.Params)
+}
+
+var errStreamDone = errors.New("zipvfs: written")
+
+// MaxHeld bounds the images Build holds to read a plain database being built in order, not
+// at random: a file whose slots are in page order holds next to none; one whose slots are
+// shuffled, most of itself. Past it the plain database is read at random, which waits on
+// its build reaching the pages wanted.
+var MaxHeld int64 = 1 << 30
+
+// held is the most image bytes stream holds at once laying out ps: compressed in page
+// order, each kept until its slot is written.
+func held(ps []Piece) int64 {
+	size := map[int64]int64{}
+	var pages []int64
+	for _, p := range ps {
+		if p.Page > 0 {
+			size[p.Page] = p.Len
+			pages = append(pages, p.Page)
+		}
+	}
+	slices.Sort(pages)
+	var made, written, peak int64
+	k := 0 // pages[:k] compressed
+	for _, p := range ps {
+		if p.Page == 0 {
+			continue
+		}
+		for k < len(pages) && pages[k] <= p.Page {
+			made += size[pages[k]]
+			k++
+		}
+		peak = max(peak, made-written)
+		written += p.Len
+	}
+	return peak
+}
+
+// stream writes ps reading the plain database in order from r: pages are compressed on
+// every core as they come, a batch at a time, and each image is held until its slot.
+// Reading runs at most a window of pages past the furthest page a slot written so far
+// wanted, so what is held stays near held(ps).
+func stream(ctx context.Context, w io.Writer, ps []Piece, res []byte, r io.Reader, h Header, zp zlib.Params) error {
+	const batch = 64
+	workers := runtime.GOMAXPROCS(0)
+	window := int64(4 * batch * workers)
+	isImage := map[int64]bool{}
+	for _, p := range ps {
+		if p.Page > 0 {
+			isImage[p.Page] = true
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	images := map[int64][]byte{}
+	var want int64 // the furthest page a slot has waited for
+	var failed error
+	fail := func(err error) {
+		mu.Lock()
+		if failed == nil {
+			failed = err
+		}
+		cond.Broadcast()
+		mu.Unlock()
+		cancel()
+	}
+	type job struct {
+		pages []int64
+		plain []byte
+	}
+	jobs := make(chan job, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			z, err := NewCompressor(zp)
+			if err != nil {
+				fail(err)
+				for range jobs {
+				}
+				return
+			}
+			defer z.Close()
+			for j := range jobs {
+				ends := make([]int64, len(j.pages))
+				for i := range ends {
+					ends[i] = int64((i + 1) * h.PageSize)
+				}
+				img, outs, err := z.CompressEach(nil, j.plain, ends)
+				if err != nil {
+					fail(err)
+					continue
+				}
+				mu.Lock()
+				from := int64(0)
+				for i, pg := range j.pages {
+					images[pg] = img[from:outs[i]:outs[i]]
+					from = outs[i]
+				}
+				cond.Broadcast()
+				mu.Unlock()
+			}
+		})
+	}
+	go func() {
+		defer close(jobs)
+		var j job
+		buf := make([]byte, h.PageSize)
+		for pg := int64(1); pg <= h.Pages(); pg++ {
+			mu.Lock()
+			for pg > want+window && failed == nil {
+				cond.Wait()
+			}
+			stop := failed != nil
+			mu.Unlock()
+			if stop {
+				return
+			}
+			if _, err := io.ReadFull(r, buf); err != nil {
+				fail(fmt.Errorf("plain database, page %d: %w", pg, err))
+				return
+			}
+			if !isImage[pg] {
+				continue
+			}
+			j.pages, j.plain = append(j.pages, pg), append(j.plain, buf...)
+			if len(j.pages) == batch {
+				select {
+				case jobs <- j:
+				case <-ctx.Done():
+					return
+				}
+				j = job{}
+			}
+		}
+		if len(j.pages) > 0 {
+			select {
+			case jobs <- j:
+			case <-ctx.Done():
+			}
+		}
+	}()
+	defer wg.Wait()
+	defer fail(errStreamDone) // releases the reader, if waiting on the window
+	go func() {
+		<-ctx.Done()
+		fail(ctx.Err())
+	}()
+	for _, p := range ps {
+		if p.Page == 0 {
+			if _, err := w.Write(res[p.From : p.From+p.Len]); err != nil {
+				return err
+			}
+			continue
+		}
+		mu.Lock()
+		if p.Page > want {
+			want = p.Page
+			cond.Broadcast()
+		}
+		img, ok := images[p.Page]
+		for !ok && failed == nil {
+			cond.Wait()
+			img, ok = images[p.Page]
+		}
+		delete(images, p.Page)
+		err := failed
+		mu.Unlock()
+		if !ok {
+			return err
+		}
+		if int64(len(img)) != p.Len {
+			return fmt.Errorf("page %d compresses to %d bytes, its image was %d", p.Page, len(img), p.Len)
+		}
+		if _, err := w.Write(img); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Plan lays out a file of size from p and its residue, res: what Build writes, piece by

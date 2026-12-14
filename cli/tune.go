@@ -8,6 +8,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
 )
 
 // A tunable is a parameter whose best value depends on the machine: set with -tune
@@ -39,6 +40,12 @@ var tunables = []tunable{
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			preflate.SequentialUpTo = int(n)
+			return nil, err
+		}},
+	{"zipvfs-hold", "a ZIPVFS file whose plain database is built, not stored, is made reading it in order if the images it holds for their slots peak at most at this, else at random; 0: always at random", "1G",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			zipvfs.MaxHeld = n
 			return nil, err
 		}},
 	{"zlib-upto", "deflate streams up to this size are tried as zlib's own, larger ones go to preflate; 0: none", "256K",

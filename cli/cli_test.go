@@ -126,7 +126,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"-store", store, "-tune", "wide-hash", "ref"}, wantErr: "want NAME=VALUE"},
 		{args: []string{"-store", store, "-tune", "wide-hash=lots", "ref"}, wantErr: "not a size"},
 		{args: []string{"-store", store, "-tune", "zlib-upto=lots", "ref"}, wantErr: "not a size"},
-		{args: []string{"-store", store, "-tune", "rebuild-sequential=1M,zlib-upto=256K", "ref"}, want: "rel/1"},
+		{args: []string{"-store", store, "-tune", "rebuild-sequential=1M,zlib-upto=256K,zipvfs-hold=1G", "ref"}, want: "rel/1"},
 		{args: []string{"-store", store, "-tune", "wide-hash=1", "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"-store", store, "get", "-o", out, "md5:" + hex.EncodeToString(sum[:])}, file: out},
 		{args: []string{"-store", store, "ingest", "-ref", "rel/2", archive}, want: "x.tar"},

@@ -50,6 +50,9 @@ parameters whose best value depends on the machine:
                                 thread, a larger one by a thread a core (default 1M)
   zlib-upto SIZE                deflate streams up to SIZE are tried as zlib's own, which
                                 rebuild on one core; larger go to preflate (default 256K)
+  zipvfs-hold SIZE              a ZIPVFS file is made reading its built plain database in
+                                order if the images held for their slots peak at SIZE or
+                                less, else reading it at random (default 1G; 0: at random)
 -cpuprofile writes a Go CPU profile of
 the command to FILE; time in preflate shows as its cgo calls. An OBJECT is a ref name, or
 a digest: the store's identity hash as bare hex, or KIND:HEX for KIND id, the store's hash

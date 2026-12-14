@@ -342,6 +342,9 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	sqlOrder[0], sqlOrder[1] = 2, 1
 	zvSQL, _, _ := makeZipvfs(sqlPages, sqlOrder, nil)
+	back := slices.Clone(sqlOrder)
+	slices.Reverse(back)
+	zvSQLBack, _, _ := makeZipvfs(sqlPages, back, nil) // the first slot wants the last page
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
@@ -379,6 +382,7 @@ func TestIngestRebuild(t *testing.T) {
 		// The plain database, its child, is decomposed in turn, and built to scratch space
 		// for zipvfs@1 to read at random.
 		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1"},
+		{name: "zipvfs database of a sqlite database, slots last page first", data: zvSQLBack, wantOp: "zipvfs@1"},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
 		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3, passes: 1},

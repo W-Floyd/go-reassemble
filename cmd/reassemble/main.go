@@ -5,6 +5,7 @@ package main
 import (
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/cli"
+	_ "github.com/W-Floyd/go-reassemble/internal/mimalloc"
 )
 
 func main() { cli.Main(builtin.Registry()) }

@@ -73,7 +73,9 @@ json makes it JSON Lines: per-object messages, a "phase" record as each long pas
 and every 30s a "progress" record (done and total bytes, objects stored, peak memory, time
 left). status FILE shows a running command's last progress.
 --cpuprofile writes a Go CPU profile of the command to FILE; time in preflate shows as its
-cgo calls. An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
+cgo calls. --debug-addr serves a running command's profiles (/debug/pprof/, samples labeled
+by analyzer and op) and its tasks (/debug/vars) at [HOST:]PORT, host 127.0.0.1 unless given:
+reach it through an SSH tunnel. Its CPU profile fails while --cpuprofile is writing one. An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
 KIND:HEX for KIND id, the store's hash (blake3 or sha256), or an alias kind (see aliases),
 or bare hex of 40, 32 or 128 digits for SHA-1, MD5 or SHA-512. @SIZE after it matches only
 objects of that size: short checksums (crc32, adler32, xxh32, crc32-bzip2, xxh64, crc64)
@@ -152,6 +154,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.jobs = g.IntP("jobs", "j", 0, "objects to work on at once (default: one per CPU)")
 	c.global.tune = g.String("tune", "", "NAME=VALUE,... machine-dependent parameters")
 	c.global.cpuProfile = g.String("cpuprofile", "", "write a Go CPU profile to FILE")
+	c.global.debugAddr = g.String("debug-addr", "", "serve pprof and expvar at [HOST:]PORT (host 127.0.0.1)")
 	c.global.effort = g.String("effort", "full", "how far ingest and rescan decompose: full, expose or store")
 	c.global.log = g.String("log", "", "append log records to FILE, as with -v, instead of stderr")
 	c.global.logFormat = g.String("log-format", "text", "log records as text or json (JSON Lines)")
@@ -171,9 +174,9 @@ type command struct {
 	ctx    context.Context
 	reg    *reassemble.Registry
 	global struct {
-		store, secrets, tune, cpuProfile, effort, log, logFormat *string
-		jobs, searchMaxLen, searchNumericMaxLen                  *int
-		search                                                   *bool
+		store, secrets, tune, cpuProfile, debugAddr, effort, log, logFormat *string
+		jobs, searchMaxLen, searchNumericMaxLen                             *int
+		search                                                              *bool
 	}
 	storeDir       string
 	jobs           int                 // -j; 0 is the archive's default
@@ -235,6 +238,18 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 		end = func() {
 			pprof.StopCPUProfile()
 			f.Close()
+		}
+	}
+	if *g.debugAddr != "" {
+		stopDebug, err := c.serveDebug(*g.debugAddr)
+		if err != nil {
+			end()
+			return nil, err
+		}
+		endProfile := end
+		end = func() {
+			stopDebug()
+			endProfile()
 		}
 	}
 	defer func() {
@@ -332,7 +347,9 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 		opts = append(opts, reassemble.WithConcurrency(c.jobs))
 	}
 	opts = append(opts, c.tuned...)
-	return st, reassemble.New(st, c.reg, opts...), nil
+	a := reassemble.New(st, c.reg, opts...)
+	debugArchive.Store(a)
+	return st, a, nil
 }
 
 // resolve turns an OBJECT argument into one hash.

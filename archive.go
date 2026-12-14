@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"runtime"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -453,7 +454,8 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMod
 		return dg.Sum(), nil
 	}
 	inputs := a.inputsOf(ctx, n)
-	err := n.op.Build(ctx, a, n.recipe.Params, inputs, n.size, mw)
+	var err error
+	pprof.Do(ctx, pprof.Labels("op", n.recipe.Op), func(ctx context.Context) { err = n.op.Build(ctx, a, n.recipe.Params, inputs, n.size, mw) })
 	if cerr := closeInputs(inputs); err == nil {
 		err = cerr
 	}

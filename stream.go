@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/pprof"
 	"slices"
 	"sort"
 	"time"
@@ -171,7 +172,8 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	sized := src.size >= 0
 	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true, em: em, cancel: cancel}
 	defer p.discard()
-	serr := st.Stream(ctx, p, src.size, p.span)
+	var serr error
+	pprof.Do(ctx, pprof.Labels("analyzer", an.ID().String()), func(ctx context.Context) { serr = st.Stream(ctx, p, src.size, p.span) })
 	if serr == nil {
 		serr = p.complete()
 	}

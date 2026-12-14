@@ -24,17 +24,15 @@ the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimat
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
 3. Progress records for the alias step (`aliases`, and ingest's alias tail): the one long
    pass still silent.
-4. `--debug-addr` (127.0.0.1 by default, reached by an SSH tunnel): net/http/pprof and expvar,
-   to profile a running process; pprof labels per analyzer and op.
-5. Aliases of a large streamed child are taken after its ingest, from its scratch copy
+4. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-6. Read a large top-level file once: today it is hashed, read by early aliases, inflated
+5. Read a large top-level file once: today it is hashed, read by early aliases, inflated
    and read by preflate, partly from disk (217 GB read in the map tar's first 5.5 min,
    much of it scratch rereads). Hash it during decomposition and check it is stored after.
-7. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+6. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-8. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+7. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

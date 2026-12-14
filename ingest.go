@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"runtime/pprof"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -450,7 +451,10 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emitter) (*Recipe, error) {
 	actx, cancel := context.WithCancel(ctx)
 	em.ctx, em.by, em.obj = actx, an.ID().String(), obj
-	p, err := an.Analyze(actx, obj, em)
+	var p *Proposal
+	var err error
+	// Labeled for profiles: goroutines it starts, children's included, inherit the label.
+	pprof.Do(actx, pprof.Labels("analyzer", em.by), func(actx context.Context) { p, err = an.Analyze(actx, obj, em) })
 	if err != nil {
 		cancel() // children it started and no longer needs
 	}

@@ -61,6 +61,31 @@ func TestDeflate(t *testing.T) {
 			if back, err := io.ReadAll(r); err != nil || !bytes.Equal(back, text.Bytes()) {
 				t.Errorf("does not decode back: %v", err)
 			}
+			if tt.p.WindowBits < 8 || tt.p.WindowBits > 15 {
+				return
+			}
+			f, err := NewInflater()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			n := text.Len()
+			for _, c := range []struct {
+				src  []byte
+				max  int
+				want bool
+			}{
+				{out, n, true},
+				{out, n - 1, false}, // longer than max
+				{append(out[:len(out):len(out)], 0), n, false}, // bytes after it
+				{out[:len(out)-1], n, false},                   // cut short
+				{out, n, true},                                 // reused after failing
+			} {
+				back, ok := f.Inflate([]byte("x"), c.src, c.max)
+				if ok != c.want || ok && !bytes.Equal(back[1:], text.Bytes()) || string(back[:1]) != "x" {
+					t.Errorf("Inflate(%d of %d bytes, max %d): ok %v, want %v", len(c.src), len(out), c.max, ok, c.want)
+				}
+			}
 		})
 	}
 }

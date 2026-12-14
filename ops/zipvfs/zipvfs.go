@@ -283,12 +283,19 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
+			z, zerr := zlib.NewDeflater(zp)
+			if zerr == nil {
+				defer z.Close()
+			}
 			page := make([]byte, pageSize)
 			var buf []byte
 			for j := range jobs {
-				var r result
-				if _, r.err = plain.ReadAt(page, (j.page-1)*int64(pageSize)); r.err == nil {
-					buf, r.err = zlib.Deflate(buf[:0], page, zp)
+				r := result{err: zerr}
+				if r.err == nil {
+					_, r.err = plain.ReadAt(page, (j.page-1)*int64(pageSize))
+				}
+				if r.err == nil {
+					buf, r.err = z.Deflate(buf[:0], page)
 					r.img = slices.Clone(buf)
 				}
 				j.out <- r

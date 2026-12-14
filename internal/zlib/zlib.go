@@ -1,13 +1,14 @@
-// Package zlib is the reference zlib's deflate, compiled in through cgo, to recreate
+// Package zlib is the reference zlib, compiled in through cgo, to recreate
 // streams zlib made byte for byte: Go's compress/flate and klauspost's encode the same
 // plain text differently. A stream it reproduces needs no preflate corrections, which cost
 // a stream 24-38 bytes even when nothing needs correcting: a map database's 1.5 million
 // row blobs, all zlib -6, would pay about 45 MB in them.
 //
-// The sources are zlib 1.3.1's deflate side (zlib-1.3.1.tar.gz, SHA-256 9a93b2b7dfdac77c
+// The sources are zlib 1.3.1's deflate and inflate (zlib-1.3.1.tar.gz, SHA-256 9a93b2b7dfdac77c
 // eba5a558a580e74667dd6fede4585b91eefb60f03b72df23), with LICENSE: pinned, like preflate,
 // because a recipe that names its parameters is only as good as the encoder that rebuilds
-// it. Inflating needs no pinning: any correct decoder agrees.
+// it. Inflate needs no pinning (any correct decoder agrees); it is here for speed, about
+// three times Go's.
 package zlib
 
 /*
@@ -77,13 +78,36 @@ static long zs_once(z_stream *s, unsigned char *dst, unsigned long cap, const un
 
 static unsigned long zs_bound(z_stream *s, unsigned long n) { return deflateBound(s, n); }
 
-static unsigned long zbound(unsigned long n, int windowBits, int memLevel) {
-	z_stream s = {0};
-	if (deflateInit2(&s, 9, Z_DEFLATED, windowBits, memLevel, Z_DEFAULT_STRATEGY) != Z_OK)
-		return n + n / 8 + 64;
-	unsigned long b = deflateBound(&s, n);
-	deflateEnd(&s);
-	return b;
+// zi_new starts an inflate stream for zlib streams of any window, or returns NULL.
+static z_stream *zi_new(void) {
+	z_stream *s = calloc(1, sizeof(z_stream));
+	if (s == NULL) return NULL;
+	if (inflateInit2(s, 15) != Z_OK) {
+		free(s);
+		return NULL;
+	}
+	return s;
+}
+
+static void zi_free(z_stream *s) {
+	inflateEnd(s);
+	free(s);
+}
+
+// zi_once inflates src, which must be one whole zlib stream, into dst (cap bytes), reusing
+// s. It returns the length written, -1 if the stream is bad, does not end within src, or
+// holds more than cap bytes, and -2 if bytes follow it in src.
+static long zi_once(z_stream *s, unsigned char *dst, unsigned long cap, const unsigned char *src,
+		unsigned long n) {
+	if (inflateReset(s) != Z_OK) return -1;
+	s->next_in = (unsigned char *)src;
+	s->avail_in = n;
+	s->next_out = dst;
+	s->avail_out = cap;
+	int r = inflate(s, Z_FINISH);
+	if (r != Z_STREAM_END) return -1;
+	if (s->avail_in != 0) return -2;
+	return (long)s->total_out;
 }
 */
 import "C"
@@ -258,9 +282,9 @@ func (d *Deflater) Close() { C.zs_free(d.s) }
 
 // Deflate compresses src with p, appending to dst.
 func Deflate(dst, src []byte, p Params) ([]byte, error) {
-	bound := int(C.zbound(C.ulong(len(src)), C.int(p.WindowBits), C.int(p.MemLevel)))
+	bound := Bound(len(src))
 	off := len(dst)
-	dst = append(dst, make([]byte, bound)...)
+	dst = slices.Grow(dst, bound)[:off+bound]
 	var in *C.uchar
 	if len(src) > 0 {
 		in = (*C.uchar)(unsafe.Pointer(&src[0]))
@@ -272,3 +296,42 @@ func Deflate(dst, src []byte, p Params) ([]byte, error) {
 	}
 	return dst[:off+int(n)], nil
 }
+
+// Bound is the most deflateBound returns for n bytes at any settings (a gzip wrapper with
+// no header fields included), without the stream it asks: setting one up cost as much as
+// compressing a 4 KiB page.
+func Bound(n int) int {
+	fixed := n + n>>3 + n>>8 + n>>9 + 4
+	stored := n + n>>5 + n>>7 + n>>11 + 7
+	return max(fixed, stored) + 18
+}
+
+// Inflater decompresses whole zlib streams one after another in one stream's memory.
+type Inflater struct{ s *C.z_stream }
+
+func NewInflater() (*Inflater, error) {
+	s := C.zi_new()
+	if s == nil {
+		return nil, fmt.Errorf("zlib: inflate setup")
+	}
+	return &Inflater{s: s}, nil
+}
+
+// Inflate decompresses src, which must be exactly one zlib stream of at most max bytes,
+// into dst's spare room (growing it), returning dst with the plain text appended and
+// whether src was such a stream.
+func (f *Inflater) Inflate(dst, src []byte, max int) ([]byte, bool) {
+	off := len(dst)
+	dst = slices.Grow(dst, max+1)[:off+max+1] // one past max: a longer stream fails, not truncates
+	var in *C.uchar
+	if len(src) > 0 {
+		in = (*C.uchar)(unsafe.Pointer(&src[0]))
+	}
+	n := C.zi_once(f.s, (*C.uchar)(unsafe.Pointer(&dst[off])), C.ulong(max+1), in, C.ulong(len(src)))
+	if n < 0 || int(n) > max {
+		return dst[:off], false
+	}
+	return dst[:off+int(n)], true
+}
+
+func (f *Inflater) Close() { C.zi_free(f.s) }

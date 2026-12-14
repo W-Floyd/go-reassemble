@@ -1,0 +1,55 @@
+package zlib
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/zlib"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"testing"
+)
+
+// Each setting's output is pinned by its hash, so an encoder that encodes differently, a
+// new zlib release say, fails here rather than in a store whose recipes name the settings;
+// and it decodes back to the input.
+func TestDeflate(t *testing.T) {
+	var text bytes.Buffer
+	for i := range 20000 {
+		fmt.Fprintf(&text, "row %d, tile %d/%d, updated 2605151\n", i, i*7%1000, i*13%1000)
+	}
+	for _, tt := range []struct {
+		p    Params
+		want string // sha256 of the output, from zlib 1.3.1; 1.2.12 agrees but at level 0
+	}{
+		{Default, "d6d8a6a67d36f44f2af34c1f7f8de900265914a18351774504bd737940b359ca"},
+		{Params{1, 15, 8, 0}, "19bd2a6013e6a5c110ed8cb898b4cfe18254dbc22a440d4777becb2937288312"},
+		{Params{9, 15, 8, 0}, "5f53b3307276712ae777013aaf728b50a262cdc76a6db97e0803884d22333b75"},
+		{Params{6, -15, 8, 0}, "a0f673cb712eb6b38f827462930f39e02df091c212c4be2f62c31e8152bfe22d"},
+		{Params{6, 15, 9, 0}, "e8a2863918d20d88d40620feb010babe0616d5f8caa72a2476b33293119093f8"},
+		{Params{6, 15, 8, 1}, "f56f34284bb927e3fdc96d711076830bf983d3a6090ce906e8bf0cf111360e6b"},
+		// 1.2.12 stores in other blocks: 6d56672c330b3313c62c253a6fc9f01b1c5275b3217ddae652158074b19707a6.
+		{Params{0, 15, 8, 0}, "b86ae1aa6b96bae9883e15ed6fea2ead5ad0e40f3e5df98c091d41774f997684"},
+	} {
+		t.Run(fmt.Sprintf("%+v", tt.p), func(t *testing.T) {
+			out, err := Deflate(nil, text.Bytes(), tt.p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(out)
+			if got := hex.EncodeToString(sum[:]); got != tt.want {
+				t.Errorf("output sha256 %s, want %s", got, tt.want)
+			}
+			var r io.Reader
+			if tt.p.WindowBits < 0 {
+				r = flate.NewReader(bytes.NewReader(out))
+			} else if r, err = zlib.NewReader(bytes.NewReader(out)); err != nil {
+				t.Fatal(err)
+			}
+			if back, err := io.ReadAll(r); err != nil || !bytes.Equal(back, text.Bytes()) {
+				t.Errorf("does not decode back: %v", err)
+			}
+		})
+	}
+}

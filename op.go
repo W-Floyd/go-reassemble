@@ -133,15 +133,20 @@ type Analyzer interface {
 // Streamer is an Analyzer that can also take its object as a stream, read once, and report
 // how it is laid out. Spans cover the object in order, without gaps or overlaps.
 //
-// At depth 0, when the analyzer ingest would try first is a Streamer, ingest reads the
-// object once through Stream and assembles a splice@1 of the spans itself: members become
+// When the analyzer ingest would try first is a Streamer, ingest reads the object once
+// through Stream, at any depth, and assembles a splice@1 of the spans itself: members become
 // inputs, the rest residue. The member spans must be what Analyze would emit, in order and
 // with the same entries, so that the recipe is the same either way. Ingest reads a member's
-// entry when Stream returns: until then the streamer may fill it in, as zip does from the
-// central directory at the end. A member's span should be reported before its bytes are read
-// from r; bytes read before their span, a member's or the container's own, are held, up to
-// 64 MiB. Stream may leave the end of r unread once its spans reach size. If it fails,
-// ingest analyzes the object with Analyze instead.
+// entry when Stream returns, or once the member is read if its span is Final: until then the
+// streamer may fill it in, as zip does from the central directory at the end. A member's span
+// should be reported before its bytes are read from r; bytes read before their span, a
+// member's or the container's own, are held, up to 64 MiB. Stream may leave the end of r
+// unread once its spans reach size. If it fails, ingest analyzes the object with Analyze
+// instead.
+//
+// size is -1 for an object whose length is known only once r ends, such as a child read
+// from a pipe: the streamer then reads r to its end for its last span. Ingest picked the
+// streamer by a Sniff given a lower bound of the size, and checks the pick once it is known.
 type Streamer interface {
 	Stream(ctx context.Context, r io.Reader, size int64, span func(Span) error) error
 }
@@ -157,6 +162,9 @@ type Viewer interface {
 type Span struct {
 	Off, Len int64
 	Member   *Entry // nil: the container's own bytes (headers, padding, directory)
+	// Final says Member is complete as reported: ingest may analyze the member as soon as
+	// its bytes are read, while the rest of the container still streams.
+	Final bool
 }
 
 // Fingerprinter is an Analyzer whose results depend on more than its version, such as a

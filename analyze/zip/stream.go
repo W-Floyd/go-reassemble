@@ -57,7 +57,7 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 		c.consume(len(hdr))
 		l.data = c.off
 		if l.flags&flagDescribed == 0 {
-			if l.csize > uint64(size-l.data) {
+			if size >= 0 && l.csize > uint64(size-l.data) {
 				return fmt.Errorf("%s runs past the end of the archive", l.name)
 			}
 			if err := l.report(span); err != nil {
@@ -87,6 +87,12 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 	}
 
 	start := c.off
+	if size < 0 {
+		if err := c.rest(maxTail); err != nil {
+			return err
+		}
+		size = c.off + int64(len(c.buf))
+	}
 	if size-start > maxTail {
 		return fmt.Errorf("%d bytes after the last member", size-start)
 	}
@@ -242,6 +248,18 @@ func (c *cursor) fill(n int) error {
 		}
 	}
 	return nil
+}
+
+// rest reads to the end, failing past max bytes not consumed.
+func (c *cursor) rest(max int) error {
+	for len(c.buf) <= max {
+		if err := c.more(); err == io.ErrUnexpectedEOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("over %d bytes after the last member", max)
 }
 
 func (c *cursor) consume(n int) {

@@ -307,6 +307,9 @@ type ingestCase struct {
 	// buildScratch is bytes written to scratch space building data: inputs built on demand
 	// are streamed, and only what is read again behind a stream is kept aside.
 	buildScratch int
+	// passes is how many objects, at any depth, were stored by a recipe from one pass: a
+	// child read from a pipe, as a decompressor writes it, is streamed as it is spooled.
+	passes int
 }
 
 func TestIngestRebuild(t *testing.T) {
@@ -324,6 +327,7 @@ func TestIngestRebuild(t *testing.T) {
 		return file{path, b}
 	}
 	tool, lib := files[1], files[3]
+	tar2 := release2(flip(tool, "opt/tool", 100), lib)
 	renamedLocal := makeZip(files, zip.Store)
 	renamedLocal[30] = 'E' // the first local header's name
 	omitted := makeZip(files[1:2], zip.Store)
@@ -338,25 +342,34 @@ func TestIngestRebuild(t *testing.T) {
 	sqlOrder[0], sqlOrder[1] = 2, 1
 	zvSQL, _, _ := makeZipvfs(sqlPages, sqlOrder, nil)
 	tests := []ingestCase{
-		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true},
-		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true},
-		{name: "concatenated cpio", data: append(makeCpio(files[:2]), makeCpio(files[2:])...), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "concatenated cpio", data: append(makeCpio(files[:2]), makeCpio(files[2:])...), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		// Found stored by its head: hashed, not copied.
-		{name: "tar, a stored member renamed", before: makeTar(files), data: release2(file{"opt/tool", tool.data}, lib), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "tar, a stored member renamed", before: makeTar(files), data: release2(file{"opt/tool", tool.data}, lib), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		// Not copied, then read again once its SHA-256 is not stored.
 		{name: "tar, a stored head and size with another body", before: makeTar(files), data: release2(flip(tool, "opt/tool", 69_000), lib),
-			wantOp: "splice@1", members: 3, streamed: true, reread: len(tool.data), scratch: len(tool.data)},
-		{name: "tar, a new head", before: makeTar(files), data: release2(flip(tool, "opt/tool", 100), lib), wantOp: "splice@1", members: 3, streamed: true, scratch: len(tool.data)},
+			wantOp: "splice@1", members: 3, streamed: true, reread: len(tool.data), scratch: len(tool.data), passes: 1},
+		{name: "tar, a new head", before: makeTar(files), data: release2(flip(tool, "opt/tool", 100), lib), wantOp: "splice@1", members: 3, streamed: true, scratch: len(tool.data), passes: 1},
 		// Its head is all of it: a match is the same bytes.
 		{name: "tar, members under 64 KiB, one new", before: makeTar(files), data: release2(file{"opt/tool", tool.data}, flip(lib, "lib/libbar.so", 0)),
-			wantOp: "splice@1", members: 3, streamed: true, scratch: len(lib.data)},
+			wantOp: "splice@1", members: 3, streamed: true, scratch: len(lib.data), passes: 1},
 		// Analyzed from its copy in scratch space.
-		{name: "tar.gz in tar", data: makeTar([]file{{"payload.tar.gz", makeGzip(makeTar(files))}, {"readme", []byte("hello")}}), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "tar.gz in tar", data: makeTar([]file{{"payload.tar.gz", makeGzip(makeTar(files))}, {"readme", []byte("hello")}}), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
 		{name: "tar, stream fails", data: makeTar(files), wantOp: "splice@1", members: 3, failStream: true},
-		{name: "zip stored", data: makeZip(files, zip.Store), wantOp: "splice@1", members: 3, streamed: true},
+		{name: "zip stored", data: makeZip(files, zip.Store), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		// Deflated members decompose through preflate, the smallest too.
-		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true},
-		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
+		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "cpio.gz", data: makeGzip(makeCpio(files)), wantOp: "splice@1", members: 3, passes: 1},
+		// Its size is known only at the end, where its central directory is.
+		{name: "zip.gz", data: makeGzip(makeZip(files, zip.Store)), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "tar.gz, stream fails", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3, failStream: true},
+		// Spooled, and its new member copied as it passes.
+		{name: "tar.gz, a new head", before: makeGzip(makeTar(files)), data: makeGzip(tar2), wantOp: "splice@1", members: 3, passes: 1,
+			scratch: len(tar2) + len(tool.data)},
+		// Unpacked before it is named, but nothing copied: its members are found stored.
+		{name: "tar.gz of a stored tar", before: makeTar(files), data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3, scratch: len(makeTar(files))},
 		{name: "zipvfs database", data: zvFile, wantOp: "zipvfs@1"},
 		{name: "sqlite database with zlib blobs", data: sqlFile, wantOp: "sqliteblob@1"},
 		{name: "sqlite database with zlib blobs, by SQLite", data: sqliteDB(t, sizedZlib(false)), wantOp: "sqliteblob@1"},
@@ -366,25 +379,26 @@ func TestIngestRebuild(t *testing.T) {
 		// for zipvfs@1 to read at random.
 		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1", buildScratch: len(sqlFile)},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
-		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3},
-		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3},
-		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3},
+		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
+		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3, passes: 1},
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
-		{name: "large tar.gz by gzip -9", data: sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), wantOp: "splice@1", members: 3},
-		{name: "tar in zip", data: nested, wantOp: "splice@1", members: 3, streamed: true},
+		{name: "large tar.gz by gzip -9", data: sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "tar in zip", data: nested, wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "tar in a deflated zip", data: makeZip([]file{{"inner.tar", makeTar(files)}, {"readme", []byte("hello")}}, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
 		{name: "zip with a directory and a comment", data: withComment(makeZip(append([]file{{"etc/", nil}}, files...), zip.Store), "built by hand"),
-			wantOp: "splice@1", members: 3, streamed: true},
-		{name: "zip with a signing block before its directory", data: withSigningBlock(makeZip(files, zip.Store)), wantOp: "splice@1", members: 3, streamed: true},
+			wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "zip with a signing block before its directory", data: withSigningBlock(makeZip(files, zip.Store)), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		// Analyze reads names from the central directory: a stream that disagrees falls back.
 		{name: "zip with a local name not its directory's", data: renamedLocal, wantOp: "splice@1", members: 3},
 		// A member left behind its directory, as by an in-place delete, is the residue's.
-		{name: "zip with a member its directory omits", data: append(slices.Clone(omitted[:dirOffset(omitted)]), nested...), wantOp: "splice@1", members: 3},
+		{name: "zip with a member its directory omits", data: append(slices.Clone(omitted[:dirOffset(omitted)]), nested...), wantOp: "splice@1", members: 3, passes: 1},
 		// a vendor's package: locked.zip's one member locked with the build date.
 		{name: "zip encrypted with the date", data: makeZip([]file{
 			{"UpdateFiles/fwinfo.ini", []byte("CPU.timestamp = 202601071722\n")},
 			{"UpdateFiles/locked.zip", makeCryptZip([]file{{"inner.zip", makeZip(files, zip.Store)}}, "260107", zip.Deflate)},
-		}, zip.Store), wantOp: "splice@1", members: 3, streamed: true},
-		{name: "zip encrypted with no known password", data: makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), wantOp: "splice@1", streamed: true},
+		}, zip.Store), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
+		{name: "zip encrypted with no known password", data: makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), wantOp: "splice@1", streamed: true, passes: 1},
 		{name: "not an archive", data: []byte("just some bytes")},
 		{name: "empty"},
 		// Its stream fails as Analyze does.
@@ -392,11 +406,11 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	if _, err := exec.LookPath("zip"); err == nil {
 		tests = append(tests,
-			ingestCase{name: "zip encrypted, stored, by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), wantOp: "splice@1", members: 3, streamed: true},
-			ingestCase{name: "zip encrypted, streamed by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), wantOp: "splice@1", members: 3, streamed: true},
-			ingestCase{name: "zip by Info-ZIP", data: infoZip(t, files, "", false, false), wantOp: "splice@1", members: 3, streamed: true},
-			ingestCase{name: "zip64 by Info-ZIP", data: infoZipStdin(t, makeTar(files), false), wantOp: "splice@1", members: 3, streamed: true},
-			ingestCase{name: "zip64 piped by Info-ZIP", data: infoZipStdin(t, makeTar(files), true), wantOp: "splice@1", members: 3, streamed: true},
+			ingestCase{name: "zip encrypted, stored, by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "991231", true, false), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
+			ingestCase{name: "zip encrypted, streamed by Info-ZIP", data: infoZip(t, []file{{"payload.tar", makeTar(files)}}, "000101", false, true), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
+			ingestCase{name: "zip by Info-ZIP", data: infoZip(t, files, "", false, false), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+			ingestCase{name: "zip64 by Info-ZIP", data: infoZipStdin(t, makeTar(files), false), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
+			ingestCase{name: "zip64 piped by Info-ZIP", data: infoZipStdin(t, makeTar(files), true), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
 		)
 	} else {
 		t.Log("no zip: Info-ZIP rows skipped")
@@ -407,7 +421,7 @@ func TestIngestRebuild(t *testing.T) {
 			ingestCase{name: "ext4, 1 KiB blocks", data: makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			// As Android images are built: each group's inode table in its own group.
 			ingestCase{name: "ext4 without flex_bg", data: makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), wantOp: "blockmap@1", members: 3},
-			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},
+			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3, passes: 1},
 		)
 	} else {
 		t.Log("no mke2fs: ext4 rows skipped")
@@ -437,6 +451,7 @@ func TestIngestRebuild(t *testing.T) {
 				// ingest ingests the row into a's store, returning the bytes read of data, and
 				// written to scratch space meanwhile; writes are what an fsstore wrote to disk.
 				var writes func() (written, dropped, stored int64)
+				var passes atomic.Int64 // of the row's data
 				ingest := func(st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) (*reassemble.Archive, reassemble.Digests, int64, int64) {
 					cs := &scratchCounter{Store: st}
 					a := reassemble.New(cs, reg, opts...)
@@ -449,6 +464,7 @@ func TestIngestRebuild(t *testing.T) {
 					}
 					r := &countingReader{Reader: bytes.NewReader(tt.data)}
 					cs.n.Store(0)
+					passes.Store(0)
 					writes = diskWrites(t, st)
 					d, err := a.Ingest(ctx, r, hint)
 					if err != nil {
@@ -457,7 +473,16 @@ func TestIngestRebuild(t *testing.T) {
 					return a, d, r.n.Load(), cs.n.Load()
 				}
 				st := newStore(t)
-				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(t.Logf))
+				logf := func(format string, args ...any) {
+					if strings.Contains(format, "proven from one pass") {
+						passes.Add(1)
+					}
+					t.Logf(format, args...)
+				}
+				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf))
+				if n := passes.Load(); n != int64(tt.passes) {
+					t.Errorf("%d objects stored from one pass, want %d", n, tt.passes)
+				}
 				if want := int64(len(tt.data) + tt.reread); tt.streamed && read != want {
 					t.Errorf("read %d bytes of the original, want %d", read, want)
 				} else if !tt.streamed && len(tt.data) > 0 && read <= want {
@@ -738,6 +763,65 @@ func (f failingStreamer) Stream(ctx context.Context, r io.Reader, size int64, sp
 		}
 		return span(s)
 	})
+}
+
+// pickyTar is tar's analyzer, but it takes no archive whose size is a whole number of
+// blocks, as every tar is: a child of unknown size it streams, by the lower bound ingest
+// sniffs it with, is no longer its own once the size is known.
+type pickyTar struct{ tarana.Analyzer }
+
+func (p pickyTar) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
+	return size%512 != 0 && p.Analyzer.Sniff(head, size, hint)
+}
+
+// A child streamed before its size was known, by an analyzer that then turns out not to be
+// the one for it, is ingested as if it had not been streamed: the members stored meanwhile
+// are left for GC.
+func TestStreamRepicked(t *testing.T) {
+	files := corpus(1)
+	data := makeGzip(makeTar(files))
+	reg := Registry()
+	if err := reg.ReplaceAnalyzer(pickyTar{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	st := memstore.New()
+	var repicked atomic.Bool
+	a := reassemble.New(st, reg, reassemble.WithLog(func(format string, args ...any) {
+		if strings.Contains(format, "not the analyzer for") {
+			repicked.Store(true)
+		}
+		t.Logf(format, args...)
+	}))
+	d, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !repicked.Load() {
+		t.Error("the tar was not streamed, then found not to be pickyTar's")
+	}
+	inner := st.Identity().Sum(makeTar(files))
+	if rs, _ := st.Recipes(inner); len(rs) != 0 {
+		t.Errorf("the tar has %d recipes, want none", len(rs))
+	}
+	if _, err := st.BlobSize(inner); err != nil {
+		t.Errorf("the tar is not stored whole: %v", err)
+	}
+	var got bytes.Buffer
+	if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+		t.Fatalf("rebuild differs from the original (%v)", err)
+	}
+	if err := st.SetRef("data", d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if ok, _ := a.Exists(st.Identity().Sum(f.data)); ok && len(f.data) > 0 {
+			t.Errorf("%s, stored while the tar streamed, outlived GC", f.name)
+		}
+	}
 }
 
 // Two releases sharing most files store the shared ones once.

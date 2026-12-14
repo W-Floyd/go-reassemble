@@ -213,16 +213,7 @@ func (a *Archive) record(s *session, hint Hint, h Hash) error {
 
 // ingest returns r's bytes, for the caller to discard, unless they became a blob.
 func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
-	if depth == 0 {
-		if sec, ok := inPlace(r); ok {
-			return a.ingestTop(ctx, sec, hint, s)
-		}
-	}
-	src, d, err := a.open(r)
-	if err != nil {
-		return Digests{}, nil, err
-	}
-	return a.ingestSource(ctx, src, d, hint, depth, s, anc)
+	return a.ingestOnce(ctx, r, hint, depth, s, anc)
 }
 
 // lasting returns where alias workers can read src, a decomposed object, after the ingest

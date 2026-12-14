@@ -28,51 +28,95 @@ const (
 
 var spliceID = OpID{Name: "splice", Version: 1}
 
-// ingestTop ingests the caller's object, which can be read in place, reading it once from
-// start to end: streamed when the analyzer that would be tried first is a Streamer, and
-// otherwise named, then analyzed as objects below it are.
-func (a *Archive) ingestTop(ctx context.Context, sec *io.SectionReader, hint Hint, s *session) (Digests, *source, error) {
-	size := sec.Size()
-	br := bufio.NewReaderSize(sec, passBuffer)
-	head, err := br.Peek(int(min(size, headSize)))
+// ingestOnce ingests r, reading it once from start to end: in place if it can be read at
+// offsets, and otherwise copied to scratch space as it is read. It is streamed when the
+// analyzer that would be tried first is a Streamer, and otherwise named, then analyzed.
+func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, err error) {
+	var src *source
+	if sec, ok := inPlace(r); ok {
+		src, r = &source{ReaderAt: sec, size: sec.Size()}, sec
+	} else {
+		f, err := a.store.CreateBlobTemp()
+		if err != nil {
+			return Digests{}, nil, err
+		}
+		// Its size is known once r ends; nothing reads f until then.
+		src, r = &source{ReaderAt: f, size: -1, tmp: f}, io.TeeReader(r, f)
+	}
+	owned := true
+	defer func() {
+		if owned && kept == nil {
+			src.Discard()
+		}
+	}()
+	br := bufio.NewReaderSize(r, passBuffer)
+	head, err := br.Peek(headSize + 1)
 	if err != nil && err != io.EOF {
 		return Digests{}, nil, err
 	}
-	src := &source{ReaderAt: sec, size: size}
+	if src.size < 0 && len(head) <= headSize {
+		src.size = int64(len(head))
+	}
+	head = head[:min(len(head), headSize)]
+	sniff := src.size
+	if sniff < 0 {
+		sniff = headSize + 1
+	}
 	var d Digests
-	if an, st, key := a.streamerFor(head, size, hint, s); st != nil {
+	if an, st, key := a.streamerFor(head, sniff, hint, depth, s); st != nil {
 		var ok bool
-		if d, ok, err = a.stream(ctx, an, st, key, src, br, hint, s); err != nil {
+		if d, ok, err = a.stream(ctx, an, st, key, src, br, slices.Clone(head), hint, depth, s, anc); err != nil {
 			return Digests{}, nil, err
 		}
 		if ok {
-			if a.keepBlobs {
-				if err = a.adopt(src, d); err != nil {
-					return d, nil, err
-				}
-			}
-			if err := a.recordHead(src, d); err != nil {
-				return d, nil, err
-			}
-			return d, src, a.record(s, hint, d.ID)
+			return a.streamed(src, d, hint, depth, s, anc)
 		}
 	} else {
-		dg, hd := a.newDigester(size), a.newHeadDigester()
+		dg, hd := a.newDigester(src.size), a.newHeadDigester()
 		if _, err := io.CopyBuffer(io.MultiWriter(dg, hd), br, make([]byte, passBuffer)); err != nil {
 			return Digests{}, nil, err
 		}
 		d, src.head = dg.Sum(), hd.Sum()
+		if src.size < 0 {
+			src.size = d.Size
+		}
 	}
-	return a.ingestSource(ctx, src, d, hint, 0, s, nil)
+	owned = false
+	return a.ingestSource(ctx, src, d, hint, depth, s, anc)
+}
+
+// streamed records src, stored by a recipe from one pass as d, as ingestSource records an
+// object it decomposed, and returns it as ingest does.
+func (a *Archive) streamed(src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
+	if a.keepBlobs {
+		if err := a.adopt(src, d); err != nil {
+			return d, nil, err
+		}
+	}
+	if err := a.recordHead(src, d); err != nil {
+		return d, nil, err
+	}
+	if depth > 0 && s.aliases != nil { // Ingest takes the top object's last
+		if a.keepBlobs {
+			s.aliases.add(d, nil, nil)
+		} else {
+			known, pin := a.lasting(src, anc)
+			s.aliases.add(d, known, pin)
+		}
+	}
+	if a.keepBlobs && src.tmp != nil {
+		return d, nil, a.record(s, hint, d.ID) // adopted: no longer to be read
+	}
+	return d, src, a.record(s, hint, d.ID)
 }
 
 // writerOnly hides a writer's ReadFrom, so that io.CopyBuffer uses the buffer it is given.
 type writerOnly struct{ io.Writer }
 
-// streamerFor returns the analyzer decompose would try first, if it is a Streamer and its
-// recipe can be built.
-func (a *Archive) streamerFor(head []byte, size int64, hint Hint, s *session) (Analyzer, Streamer, string) {
-	if a.maxDepth <= 0 {
+// streamerFor returns the analyzer decompose would try first on an object at depth, if it
+// is a Streamer and its recipe can be built.
+func (a *Archive) streamerFor(head []byte, size int64, hint Hint, depth int, s *session) (Analyzer, Streamer, string) {
+	if depth >= a.maxDepth {
 		return nil, nil, ""
 	}
 	if _, ok := a.reg.Op(spliceID); !ok {
@@ -88,11 +132,22 @@ func (a *Archive) streamerFor(head []byte, size int64, hint Hint, s *session) (A
 }
 
 // stream reads src once through st, and stores the splice it assembles from the spans,
-// proven from them. It returns src's digests, its head set, and whether it stored a
-// recipe: if not, src is to be ingested as it would have been without streaming. Only
-// errors that would fail that too are returned.
-func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key string, src *source, br *bufio.Reader, hint Hint, s *session) (Digests, bool, error) {
-	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true}
+// proven from them. Members are ingested as they are read, unless their entries come at the
+// end: before src is named, so for a container already stored this is wasted, but cheaply,
+// its members found stored as they pass. It returns src's digests, its head set, and whether
+// it stored a recipe: if not, src is to be ingested as it would have been without
+// streaming. Only errors that would fail that too are returned.
+//
+// src's size may be unknown (-1) until the pass ends, as it is when it is being copied to
+// scratch space: st was picked from head and a lower bound, and the pick is checked then.
+func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key string, src *source, br *bufio.Reader, head []byte, hint Hint, depth int, s *session, anc *ancestors) (Digests, bool, error) {
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Its hash is unknown until the pass ends; a member, shorter, cannot be it.
+	em := &emitter{a: a, ctx: actx, depth: depth + 1, s: s, anc: &ancestors{up: anc, src: src}, noHold: !a.rebuildAll}
+	defer em.release() // before cancel: members ingested meanwhile are as good on any path
+	sized := src.size >= 0
+	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true, em: em, cancel: cancel}
 	defer p.discard()
 	serr := st.Stream(ctx, p, src.size, p.span)
 	if serr == nil {
@@ -112,7 +167,9 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	}
 	d := p.dg.Sum()
 	src.head = p.hd.Sum()
-	if d.Size != src.size {
+	if !sized {
+		src.size = d.Size
+	} else if d.Size != src.size {
 		return Digests{}, false, fmt.Errorf("reassemble: read %d bytes of %d", d.Size, src.size)
 	}
 	if serr != nil {
@@ -120,13 +177,19 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 		return d, false, nil
 	}
 	// As decompose would find: nothing new to do, or this analyzer to be skipped.
-	if ok, err := a.Exists(d.ID); err != nil || ok {
+	if ok, err := a.Exists(d.ID); err != nil || ok || anc.has(d.ID) {
 		return d, false, err
 	}
 	if tried, err := a.store.Tried(d.ID, hint.Kind); err != nil || slices.Contains(tried, key) {
 		return d, false, err
 	}
-	rec, err := a.assemble(ctx, an, p, d, src, s)
+	if !sized {
+		if _, _, k := a.streamerFor(head, d.Size, hint, depth, s); k != key {
+			a.logf("%s %s: %s streamed, but not the analyzer for %d bytes", d.ID, hint.Path, an.ID(), d.Size)
+			return d, false, nil
+		}
+	}
+	rec, err := a.assemble(ctx, an, p, d, src)
 	if err != nil {
 		a.logf("%s %s: %s streamed, rejected: %v", d.ID, hint.Path, an.ID(), err)
 		return d, false, nil
@@ -136,7 +199,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	}
 	a.logf("%s %s: %s, proven from one pass", d.ID, hint.Path, rec.Op)
 	if v, ok := an.(Viewer); ok {
-		em := &emitter{a: a, depth: 1, s: s, anc: &ancestors{h: d.ID, src: src}, noHold: true}
+		em := &emitter{a: a, depth: depth + 1, s: s, anc: &ancestors{h: d.ID, up: anc, src: src}, noHold: true}
 		defer em.release()
 		if err := a.views(ctx, an, v, &fileObject{src: src, d: d, hint: hint}, em, rec); err != nil {
 			return d, true, err
@@ -148,12 +211,16 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 // pass is the reader a Streamer reads its object through. Every byte goes to the object's
 // digesters; once a span covers it, a member's goes to its identity hash and, if the store
 // has nothing with its head and size, to scratch space, and the container's own are kept.
+// A new member whose span is Final is ingested from its copy once it is read.
 type pass struct {
-	a    *Archive
-	br   *bufio.Reader
-	dg   *Digester
-	hd   *headDigester
-	size int64
+	a      *Archive
+	br     *bufio.Reader
+	dg     *Digester
+	hd     *headDigester
+	size   int64 // -1 until r ends
+	read   int64
+	em     *emitter // members' parent
+	cancel func()   // em's children's context
 
 	routing bool
 	readErr error
@@ -183,11 +250,14 @@ type passMember struct {
 	headBuf  []byte   // its first bytes, until its head is known
 	tmp      TempFile // its bytes, copied as they were read; nil if probably stored, or too many
 	stored   bool
+	final    bool                      // its span's
+	wait     func() (InputSpec, error) // ingesting it from tmp, once read
 }
 
 func (p *pass) Read(b []byte) (int, error) {
 	n, err := p.br.Read(b)
 	if n > 0 {
+		p.read += int64(n)
 		p.dg.Write(b[:n])
 		p.hd.Write(b[:n])
 		if p.routing {
@@ -204,7 +274,7 @@ func (p *pass) Read(b []byte) (int, error) {
 }
 
 func (p *pass) span(s Span) error {
-	if s.Off != p.end || s.Len <= 0 || s.Len > p.size-s.Off {
+	if s.Off != p.end || s.Len <= 0 || p.size >= 0 && s.Len > p.size-s.Off {
 		return fmt.Errorf("reassemble: span [%d, +%d) does not follow %d in %d bytes", s.Off, s.Len, p.end, p.size)
 	}
 	p.end += s.Len
@@ -265,7 +335,7 @@ func (p *pass) deliver(s Span, b []byte) error {
 		return nil
 	}
 	if p.cur == nil {
-		p.cur = &passMember{off: s.Off, len: s.Len, entry: s.Member, headBuf: make([]byte, 0, min(s.Len, headSize))}
+		p.cur = &passMember{off: s.Off, len: s.Len, entry: s.Member, final: s.Final, headBuf: make([]byte, 0, min(s.Len, headSize))}
 		p.mh = NewDigester(p.a.id)
 	}
 	m := p.cur
@@ -328,7 +398,24 @@ func (p *pass) finish() error {
 		p.scratch--
 	}
 	m.stored = ok
+	if !ok && m.final && m.tmp != nil {
+		p.scratch--
+		p.ingest(m)
+	}
 	return nil
+}
+
+// ingest ingests new member m from its copy, as Emitter.ChildAsync would.
+func (p *pass) ingest(m *passMember) {
+	em := p.em
+	hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind}
+	msrc := &source{ReaderAt: m.tmp, size: m.len, tmp: m.tmp, head: m.head}
+	m.tmp = nil
+	md := Digests{m.h, m.len}
+	m.wait = em.async(func() (InputSpec, error) {
+		d, kept, err := p.a.ingestSource(em.ctx, msrc, md, hint, em.depth, em.s, em.anc)
+		return em.settle(d, kept, err)
+	})
 }
 
 // complete reads what the streamer left unread, and checks its spans covered every byte.
@@ -336,8 +423,12 @@ func (p *pass) complete() error {
 	if err := p.drain(); err != nil {
 		return err
 	}
-	if p.end != p.size || p.routed != p.size {
-		return fmt.Errorf("reassemble: spans cover %d bytes of %d", p.end, p.size)
+	size := p.size
+	if size < 0 {
+		size = p.read
+	}
+	if p.end != size || p.routed != size {
+		return fmt.Errorf("reassemble: spans cover %d bytes of %d", p.end, size)
 	}
 	return nil
 }
@@ -357,22 +448,27 @@ func (p *pass) discard() {
 	}
 }
 
-// assemble ingests the members a pass found, and returns the splice of them and the
-// container's own bytes, proven from the pass: built too, if WithRebuildAll. Members
-// are ingested as Emitter.ChildAsync would, from their scratch copies; one whose head
-// matched but that was not stored after all is read again from src first.
-func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests, src *source, s *session) (*Recipe, error) {
+// assemble ingests the members a pass found that it has not, and returns the splice of
+// them and the container's own bytes, proven from the pass: built too, if WithRebuildAll.
+// Members are ingested as Emitter.ChildAsync would, from their scratch copies; one whose
+// head matched but that was not stored after all is read again from src first.
+func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests, src *source) (*Recipe, error) {
 	if len(p.members) == 0 {
 		return nil, errors.New("no members")
 	}
-	actx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	em := &emitter{a: a, ctx: actx, depth: 1, s: s, anc: &ancestors{h: d.ID, src: src}, noHold: !a.rebuildAll}
-	defer em.release()
+	em, s, cancel := p.em, p.em.s, p.cancel
 	waits := make([]func() (InputSpec, error), 0, len(p.members))
 	var err error
 	for _, m := range p.members {
 		hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind}
+		if m.h == d.ID {
+			err = errors.New("a member is the whole object")
+			break
+		}
+		if m.wait != nil {
+			waits = append(waits, m.wait)
+			continue
+		}
 		if m.stored {
 			err := a.record(s, hint, m.h)
 			in := RefTo(m.h, m.len)
@@ -384,13 +480,8 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 				break
 			}
 		}
-		msrc := &source{ReaderAt: m.tmp, size: m.len, tmp: m.tmp, head: m.head}
-		m.tmp = nil
-		md := Digests{m.h, m.len}
-		waits = append(waits, em.async(func() (InputSpec, error) {
-			d, kept, err := a.ingestSource(actx, msrc, md, hint, em.depth, s, em.anc)
-			return em.settle(d, kept, err)
-		}))
+		p.ingest(m)
+		waits = append(waits, m.wait)
 	}
 	if err != nil {
 		cancel()

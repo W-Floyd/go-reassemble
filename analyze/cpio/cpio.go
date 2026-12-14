@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -132,6 +133,11 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 // Stream reports the members Analyze would emit, reading the archive once.
 func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
 	sr := &forward{r: r}
+	sized := size >= 0
+	if !sized {
+		// Read on until a header does not fit, as Analyze stops where one would not.
+		size = math.MaxInt64
+	}
 	var done int64
 	hdr := make([]byte, headerLen)
 	members := 0
@@ -140,6 +146,9 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 			return err
 		}
 		if err := sr.readAt(hdr, off); err != nil {
+			if !sized && sr.ended {
+				break
+			}
 			return err
 		}
 		if !isMagic(hdr) {
@@ -174,7 +183,7 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 			if err := span(reassemble.Span{Off: done, Len: data - done}); err != nil {
 				return err
 			}
-			if err := span(reassemble.Span{Off: data, Len: h.fileSize, Member: &reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)}}); err != nil {
+			if err := span(reassemble.Span{Off: data, Len: h.fileSize, Member: &reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)}, Final: true}); err != nil {
 				return err
 			}
 			done = data + h.fileSize
@@ -184,6 +193,13 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 	}
 	if members == 0 {
 		return errors.New("no regular files")
+	}
+	if !sized {
+		n, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, r, make([]byte, 64<<10))
+		if err != nil {
+			return err
+		}
+		size = sr.pos + n
 	}
 	if size > done {
 		return span(reassemble.Span{Off: done, Len: size - done})
@@ -195,10 +211,11 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 // read that reached past what was read before: skipZeros looks again at a header that was
 // not one.
 type forward struct {
-	r    io.Reader
-	pos  int64  // read from r
-	last []byte // the last bytes read, ending at pos
-	buf  []byte
+	r     io.Reader
+	pos   int64  // read from r
+	last  []byte // the last bytes read, ending at pos
+	buf   []byte
+	ended bool // r has
 }
 
 func (f *forward) ReadAt(p []byte, off int64) (int, error) {
@@ -226,19 +243,21 @@ func (f *forward) readAt(p []byte, off int64) error {
 		k, err := f.r.Read(f.buf[:min(int64(len(f.buf)), off-f.pos)])
 		f.pos += int64(k)
 		if err != nil {
-			return eof(err)
+			return f.eof(err)
 		}
 	}
-	if _, err := io.ReadFull(f.r, p); err != nil {
-		return eof(err)
+	k, err := io.ReadFull(f.r, p)
+	f.pos += int64(k)
+	if err != nil {
+		return f.eof(err)
 	}
-	f.pos += int64(len(p))
 	f.last = append(f.last[:0], whole...)
 	return nil
 }
 
-func eof(err error) error {
-	if err == io.EOF {
+func (f *forward) eof(err error) error {
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		f.ended = true
 		return io.ErrUnexpectedEOF
 	}
 	return err

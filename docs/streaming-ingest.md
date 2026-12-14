@@ -1,7 +1,8 @@
 # Single-pass ingest of stream containers
 
-Status: built (59439ac's design, with prediction by head hash, section 3): at depth 0, for tar,
-cpio and zip. A zip's entries (name, mode, kind) are in the central directory, after the
+Status: built (59439ac's design, with prediction by head hash, section 3): at any depth, for
+tar, cpio and zip; a child read from a pipe (a decompressor's output) is streamed as it is
+spooled (section 7). A zip's entries (name, mode, kind) are in the central directory, after the
 members: its streamer fills in the entries it reported once it has read the directory, which
 ingest reads when Stream returns.
 Measured with `scratch/readamp`: a new tar, the same tar again, and a tar with one member
@@ -47,7 +48,7 @@ once, the container's recipe proven, all from that pass. Unchanged members cost 
 
 ### 1. The pass
 
-At depth 0, ingest reads the head, and if the analyzer it would choose (the highest-priority
+Ingest reads the head, and if the analyzer it would choose (the highest-priority
 one whose Sniff accepts) also implements `Streamer`, it reads the object once, start to end,
 and tees the bytes to:
 
@@ -56,8 +57,9 @@ and tees the bytes to:
 - for each member span, a member digester (identity hash), and the member's bytes to scratch space
   unless the member is predicted to be stored already (section 3).
 
-Everything else is the current random-access path, unchanged: other analyzers, objects
-below depth 0, and any streamer that fails (it falls back, re-reading).
+Everything else is the current random-access path, unchanged: other analyzers, a pass's own
+members (named already, they are analyzed from their scratch copies), and any streamer that
+fails (it falls back, re-reading).
 
 ### 2. Streamer
 
@@ -199,10 +201,36 @@ than one core; the members are done during the pass. The CPU-bound ingest took ~
 objects during its own work, the rest once it was done, in a third of the old time: read from
 pinned copies instead of rebuilt.
 
+### 7. Nested containers, and children of unknown size
+
+A child below depth 0 is streamed as the top object is: read in place if it is a section of
+its parent, and otherwise (a pipe: deflate's plain text) copied to scratch space as the pass
+reads it, so a tar inside a 16 GB gzip is split, hashed and stored while it is inflated,
+instead of after it is spooled whole and read again.
+
+- A pipe's size is known only at its end. The streamer is picked by Sniff given a lower bound
+  (the head and one byte more), and Stream gets size -1: it reads to the end of r for its last
+  span, and the pass checks the spans against the bytes read. Once the size is known, the pick
+  is checked against Sniff with it; a different pick falls back to the random-access path.
+- Nothing reads the spool until the pass ends (fsstore seals a scratch file on its first
+  read). Members whose bytes were not copied (a head that matched, more than 1,024 held, or a
+  zip's, whose entries come at the end) are ingested after the pass, re-read from the
+  completed spool.
+- A new member whose span is `Final` (tar, cpio) is ingested from its copy as soon as it is
+  read, alongside the rest of the pass, rather than once the container is named. The
+  container's own Exists and Tried checks still come at the end: for a container stored
+  already, the speculative work is a hash of each member and a lookup, its members found
+  stored as they pass. A container that turns out to be stored, an ancestor of itself, Tried,
+  or another analyzer's, leaves the members stored meanwhile for GC, as a proposal that fails
+  verification does.
+- The spool is the fallback's source, the blob if nothing decomposes the child, and what
+  alias workers read later (`lasting`). It costs a write of the child even when the child is
+  then stored by a recipe, as spooling did before.
+
 ## What changes
 
 - `op.go`: `Streamer`, `Span`.
-- `ingest.go`: the streaming branch at depth 0; prediction; member adoption from scratch;
+- `ingest.go`: the streaming branch (`stream.go`); prediction; member adoption from scratch;
   the splice assembly and its proof. `analyze/tar`, `analyze/cpio`, `analyze/zip`: `Stream`.
 - `ops/splice`: a builder that takes spans, or the archive's own assembly using
   `splice.Builder`.

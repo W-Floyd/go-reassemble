@@ -77,8 +77,9 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 
 // stream analyzes obj in frames of chunk bytes of plain text (0: preflate.ChunkPlain), and
 // stores the plain text as a child as preflate produces it: a stream is never whole in
-// memory. Corrections past the share allowed stop it early. A failure stores nothing: the
-// child's pipe closes with it.
+// memory. Corrections past the share allowed stop it early. A failure stores no child: its
+// pipe closes with it. Members a streamed child had stored by then are left, unreferenced
+// until a GC.
 func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
 	pr, pw := io.Pipe()
 	var corr []byte

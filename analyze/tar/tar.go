@@ -142,7 +142,7 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 			continue
 		}
 		start := c.n
-		if start+h.Size > size {
+		if size >= 0 && start+h.Size > size {
 			return fmt.Errorf("%s runs past the end of the archive", h.Name)
 		}
 		if start > done {
@@ -150,7 +150,7 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 				return err
 			}
 		}
-		if err := span(reassemble.Span{Off: start, Len: h.Size, Member: &reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)}}); err != nil {
+		if err := span(reassemble.Span{Off: start, Len: h.Size, Member: &reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)}, Final: true}); err != nil {
 			return err
 		}
 		// Read through, in large pieces: archive/tar would skip it 8 KiB at a time.
@@ -162,6 +162,12 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 	}
 	if members == 0 {
 		return fmt.Errorf("no regular files")
+	}
+	if size < 0 {
+		if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, c, buf); err != nil {
+			return err
+		}
+		size = c.n
 	}
 	if size > done {
 		return span(reassemble.Span{Off: done, Len: size - done})

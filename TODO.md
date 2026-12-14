@@ -24,8 +24,10 @@
   would find its end without holding it; stored ones still need the descriptor.
 - Streaming ingest's overflow paths are untested: past 1,024 held scratch copies, members are
   re-read after the pass, and the 64 MiB limit on bytes pending a head decision.
-- Children not readable at offsets are still spooled before hashing, stored or not: ext4's
-  metadata (built by a scan) and zipcrypto's plaintext (a stream cipher).
+- Children not readable at offsets are spooled as they are hashed, stored or not: ext4's
+  metadata (built by a scan), zipcrypto's plaintext (a stream cipher), deflate's plain text.
+  A streamed one is spooled too, though it is then stored by its recipe: only the fallback
+  and the alias workers read the spool.
 - fsstore leaves a large blob's file behind when its adoption never commits, or a busy
   checkpoint defers removing a deleted one: rowless garbage until the same content returns.
   Sweep it, ruling out another process's uncommitted adoption first.

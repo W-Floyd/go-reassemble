@@ -4,10 +4,13 @@ package deflate
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -36,7 +39,14 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	p, corr, err := stream(obj, emit, 0)
+	run := stream
+	if obj.Size() > splitAbove {
+		run = split
+	}
+	p, corr, err := run(obj, emit, 0)
+	if errors.Is(err, errInflate) {
+		p, corr, err = stream(obj, emit, 0)
+	}
 	if errors.Is(err, preflate.ErrBlockTooBig) {
 		// One block holds more plain text than a frame: the stream goes whole into one frame,
 		// held in memory as before streaming, up to preflate.PlainLimit.
@@ -85,4 +95,83 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 		return p, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, obj.Size())
 	}
 	return p, corr, nil
+}
+
+// splitAbove is the stream size past which split, not stream, analyzes it.
+var splitAbove int64 = preflate.ChunkPlain
+
+// errInflate is a stream compress/flate cannot inflate though preflate may: stream then.
+var errInflate = errors.New("deflate: inflating")
+
+// split is stream for a large stream: the child gets its plain text from compress/flate,
+// many times faster than preflate, so it is analyzed while preflate still works out the
+// corrections from the same stream; the two plain texts must hash the same. Unlike stream, a
+// failure may leave the child stored, unreferenced until a GC: worth it only for a stream
+// whose child is large enough to take long itself.
+func split(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
+	size := obj.Size()
+	pr, pw := io.Pipe()
+	var inflated []byte
+	var ierr error
+	idone := make(chan struct{})
+	go func() {
+		defer close(idone)
+		h := sha256.New()
+		limit := preflate.MaxPlain(size)
+		n, err := io.Copy(io.MultiWriter(pw, h), io.LimitReader(flate.NewReader(io.NewSectionReader(obj, 0, size)), limit+1))
+		switch {
+		case err != nil && !errors.Is(err, io.ErrClosedPipe):
+			ierr = fmt.Errorf("%w: %w", errInflate, err)
+		case n > limit:
+			ierr = fmt.Errorf("deflate: plain text over %d bytes", limit)
+		}
+		inflated = h.Sum(nil)
+		pw.CloseWithError(ierr)
+	}()
+	var stop atomic.Bool
+	ph := sha256.New()
+	var corr []byte
+	var n int64
+	var aerr error
+	pdone := make(chan struct{})
+	go func() {
+		defer close(pdone)
+		corr, n, aerr = preflate.Stream(obj, size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
+		if aerr != nil {
+			pr.CloseWithError(aerr) // fails the child too, if it is still reading
+		}
+	}()
+	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	pr.CloseWithError(errors.New("deflate: plain text no longer read"))
+	if err != nil {
+		stop.Store(true)
+	}
+	<-idone
+	<-pdone
+	switch {
+	case aerr != nil:
+		return p, nil, aerr
+	case ierr != nil:
+		return p, nil, ierr
+	case err != nil:
+		return p, nil, err
+	case n != size:
+		return p, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+	case !bytes.Equal(ph.Sum(nil), inflated):
+		return p, nil, errors.New("deflate: preflate's plain text differs from compress/flate's")
+	}
+	return p, corr, nil
+}
+
+// stoppable is a writer that fails once stop is set, ending the preflate pass writing to it.
+type stoppable struct {
+	w    io.Writer
+	stop *atomic.Bool
+}
+
+func (s stoppable) Write(p []byte) (int, error) {
+	if s.stop.Load() {
+		return 0, errors.New("deflate: stopped")
+	}
+	return s.w.Write(p)
 }

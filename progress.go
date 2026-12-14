@@ -16,7 +16,8 @@ type progress struct {
 	// estimate, if set, gives the time left and fields saying why, in place of the
 	// estimate from bytes done
 	estimate   func() (time.Duration, []slog.Attr)
-	id         uint64 // in a.ops
+	mix        *mixEstimator // a rescan's, which the pass reports outcomes to
+	id         uint64        // in a.ops
 	sizes      map[Hash]int64
 	start      time.Time
 	n, bytes   int64 // in all

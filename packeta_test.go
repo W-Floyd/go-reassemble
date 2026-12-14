@@ -49,3 +49,24 @@ func TestPackSettle(t *testing.T) {
 		t.Errorf("classes %v, want %v", class, want)
 	}
 }
+
+// A rescan's estimate: groups of -j run in turn, each as long as its slowest; the mix of
+// decomposed and rejected blobs is learned from those finished.
+func TestRescanEstimate(t *testing.T) {
+	gb := func(n int64) int64 { return n * 1e9 }
+	a, b, c, d := Hash{1}, Hash{2}, Hash{3}, Hash{4}
+	sizes := map[Hash]int64{a: gb(2), b: gb(1), c: gb(1), d: 1}
+	e := newMixEstimator([]Hash{a, b, c, d}, 2, sizes)
+	// Learned: every byte so far decomposed, at 100 MB/s; rejections take nothing.
+	e.decompBytes, e.seenBytes, e.decompTook = 1e12, 1e12, 10000*time.Second
+	got, _ := e.estimate()
+	// groups {a, b}: a's 2 GB, ~20 s; {c, d}: c's 1 GB, ~10 s
+	if want := 30 * time.Second; got < want*98/100 || got > want*102/100 {
+		t.Errorf("all decomposed: %v, want %v", got, want)
+	}
+	e = newMixEstimator([]Hash{a, b, c, d}, 4, sizes)
+	e.seenBytes, e.rejectN, e.rejectTook = 1e12, 1000, 1000*time.Millisecond // nothing decomposed, 1 ms each
+	if got, _ := e.estimate(); got > 50*time.Millisecond {
+		t.Errorf("nothing decomposed: %v, want about a millisecond", got)
+	}
+}

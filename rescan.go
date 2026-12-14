@@ -103,6 +103,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		if err != nil {
 			return err
 		}
+		prog.mix.outcome(b.h, ok)
 		mu.Lock()
 		defer mu.Unlock()
 		rep.Tried++
@@ -175,6 +176,9 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 	}
 	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress, pool *aliasPool) error {
 		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog, pool)
+		if err == nil {
+			prog.mix.outcome(j.h, ok)
+		}
 		if err != nil || !ok {
 			return err
 		}
@@ -198,6 +202,8 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 		ids[i] = id(it)
 	}
 	prog := newProgress(a, verb, ids, sizes)
+	prog.mix = newMixEstimator(ids, a.jobs, sizes)
+	prog.estimate = prog.mix.estimate
 	defer prog.stop()
 	for len(items) > 0 {
 		group := items[:min(a.jobs, len(items))]
@@ -216,7 +222,9 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 						return err
 					}
 					prog.begin(id(it))
+					prog.mix.begin(id(it))
 					defer prog.end(id(it))
+					defer prog.mix.end(id(it))
 					return fn(it, prog, pool)
 				})
 			}

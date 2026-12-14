@@ -35,6 +35,7 @@ func Registry() *reassemble.Registry {
 		}
 	}
 	r.SetDiffer(hdiffpatch.Differ{})
+	r.AddRebases(Rebases...)
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int

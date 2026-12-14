@@ -1,8 +1,9 @@
 # TODO
 
 - Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
-  each behavior change so the trial store keeps working; `deflate` is at 5), and regenerate
-  ops.lock, fixtures and stores.
+  each behavior change so the trial store keeps working; `deflate` is at 5) with
+  `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and
+  fixtures.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
   it: what ingest's concurrent children rely on. Concurrent `Ingest` calls on one store
   share it too; give each its own batch.

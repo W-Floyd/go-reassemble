@@ -181,6 +181,17 @@ func (d *db) exec(q string, args ...any) error {
 	return err
 }
 
+// execCount is exec, returning how many rows q changed.
+func (d *db) execCount(q string, args ...any) (int64, error) {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	res, err := d.q().ExecContext(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // row scans the one row q selects into dest.
 func (d *db) row(q string, args []any, dest ...any) error {
 	d.stmtMu.RLock()
@@ -264,6 +275,8 @@ func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 }
 
 func (s *Store) exec(q string, args ...any) error { return s.db.exec(q, args...) }
+
+func (s *Store) execCount(q string, args ...any) (int64, error) { return s.db.execCount(q, args...) }
 
 func (s *Store) hashes(q string, args ...any) ([]reassemble.Hash, error) {
 	var out []reassemble.Hash

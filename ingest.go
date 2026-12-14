@@ -36,6 +36,41 @@ func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, 
 	return d, err
 }
 
+// checkpointEvery is how often a long ingest commits what it has stored so far: stopped, it
+// keeps that, and run again finds it stored. A 40 GB map tar is an hour's work.
+var checkpointEvery = time.Minute
+
+// checkpoints commits the open batch every checkpointEvery until stop, which returns the
+// first failure.
+func (a *Archive) checkpoints() (stop func() error) {
+	c, ok := a.store.(Checkpointer)
+	if !ok {
+		return func() error { return nil }
+	}
+	done := make(chan struct{})
+	errc := make(chan error, 1)
+	go func() {
+		t := time.NewTicker(checkpointEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				errc <- nil
+				return
+			case <-t.C:
+				if err := c.Checkpoint(); err != nil {
+					errc <- err
+					return
+				}
+			}
+		}
+	}()
+	return func() error {
+		close(done)
+		return <-errc
+	}
+}
+
 // IngestDeferred is Ingest whose alias work (WithIngestAliases) may outlast it: it returns
 // once r is stored, and wait finishes the aliases. r must stay readable until wait returns.
 // Between them the next ingest runs, so one object's slowest alias hash (a large file's
@@ -57,7 +92,11 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		}
 		s := a.newSession(a.analyzers())
 		s.aliases = pool
+		stop := a.checkpoints()
 		d, src, err = a.ingest(ctx, r, hint, 0, s, nil)
+		if cerr := stop(); err == nil {
+			err = cerr
+		}
 		if err == nil {
 			err = a.retryOpaque(ctx, s)
 		}

@@ -307,6 +307,57 @@ func TestBatch(t *testing.T) {
 	}
 }
 
+// TestCheckpoint checks that a failed batch keeps what a checkpoint committed of it, row
+// and file, and loses only what came after, also once the store is reopened.
+func TestCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := func(seed byte) reassemble.Digests {
+		data := stream(seed, LargeBlob+1)
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
+		dg.Write(data)
+		d := dg.Sum()
+		tf, _ := s.CreateTemp()
+		tf.Write(data)
+		if err := s.AdoptBlob(tf, d); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	errFail := errors.New("fail")
+	var kept, lost reassemble.Digests
+	err = s.Batch(func() error {
+		kept = blob(1)
+		if err := s.Checkpoint(); err != nil {
+			return err
+		}
+		lost = blob(2)
+		return errFail
+	})
+	if !errors.Is(err, errFail) {
+		t.Fatal(err)
+	}
+	if err := s.Checkpoint(); err != nil { // outside a batch: nothing to do
+		t.Fatal(err)
+	}
+	for range 2 {
+		checkSizes(t, s, map[reassemble.Hash]int64{kept.ID: kept.Size})
+		if _, err := s.OpenBlob(lost.ID); !errors.Is(err, reassemble.ErrNotFound) {
+			t.Errorf("blob after the checkpoint: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if s, err = Open(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+}
+
 // TestSettings checks a store keeps the hash it was created with and its alias kinds.
 func TestSettings(t *testing.T) {
 	dir := t.TempDir()

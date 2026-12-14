@@ -111,6 +111,11 @@ type Batcher interface {
 	Batch(fn func() error) error
 }
 
+// Checkpointer is a Batcher that can commit an open batch's writes so far, keeping it open.
+type Checkpointer interface {
+	Checkpoint() error
+}
+
 // TempFile is a store's scratch space: a file on disk, or a buffer in memory.
 type TempFile interface {
 	io.Writer

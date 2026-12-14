@@ -75,6 +75,7 @@ type db struct {
 	pendingMu sync.Mutex
 	toSync    []string
 	toRemove  map[reassemble.Hash]bool
+	ckErr     error // a checkpoint's failure to open the next transaction
 }
 
 // deferSync and deferRemove check for a batch under pendingMu, which the batch's end holds
@@ -216,8 +217,9 @@ func (d *db) rows(q string, args []any, fn func(*sql.Rows) error) error {
 	return rows.Err()
 }
 
-// Batch commits fn's writes together, or none if it fails. Writes from other goroutines
-// while it runs join it; their reads see its writes.
+// Batch commits fn's writes together, or none if it fails, but for those Checkpoint
+// committed meanwhile. Writes from other goroutines while it runs join it; their reads see
+// its writes.
 func (s *Store) Batch(fn func() error) error {
 	d := s.db
 	d.batchMu.Lock()
@@ -226,6 +228,7 @@ func (s *Store) Batch(fn func() error) error {
 	tx, err := d.Begin()
 	if err == nil {
 		d.tx.Store(tx)
+		d.ckErr = nil
 	}
 	d.stmtMu.Unlock()
 	if err != nil {
@@ -235,6 +238,10 @@ func (s *Store) Batch(fn func() error) error {
 	// Held through the commit: a statement outside the batch would wait for the one
 	// connection, which the commit would wait for.
 	d.stmtMu.Lock()
+	if tx = d.tx.Load(); tx == nil { // a checkpoint failed to open the next
+		d.stmtMu.Unlock()
+		return errors.Join(err, d.ckErr)
+	}
 	toSync, toRemove := d.endBatch()
 	if err == nil {
 		err = syncPaths(toSync)
@@ -252,6 +259,49 @@ func (s *Store) Batch(fn func() error) error {
 }
 
 // removeDurable removes the files of blobs whose rows a commit deleted, once it is durable.
+// Checkpoint commits the open batch's writes so far and opens another in its place, so a
+// long batch stopped keeps its work: a recipe is written after its inputs, so what one
+// commits is whole, and what the batch then never names is garbage for GC. Outside a batch
+// it does nothing.
+func (s *Store) Checkpoint() error {
+	d := s.db
+	d.stmtMu.Lock()
+	tx := d.tx.Load()
+	if tx == nil {
+		d.stmtMu.Unlock()
+		return nil
+	}
+	// Files removed stay listed for the batch's end: removing them waits on a WAL
+	// checkpoint, which cannot run inside the transaction opened next.
+	d.pendingMu.Lock()
+	toSync := d.toSync
+	d.toSync = nil
+	d.pendingMu.Unlock()
+	err := syncPaths(toSync)
+	if err != nil {
+		d.pendingMu.Lock() // not committed: the batch's end still owes them
+		d.toSync = append(toSync, d.toSync...)
+		d.pendingMu.Unlock()
+		d.stmtMu.Unlock()
+		return err
+	}
+	err = tx.Commit()
+	if err == nil {
+		var next *sql.Tx
+		if next, err = d.Begin(); err == nil {
+			d.tx.Store(next)
+		}
+	}
+	if err != nil {
+		d.ckErr = err
+		d.pendingMu.Lock()
+		d.tx.Store(nil)
+		d.pendingMu.Unlock()
+	}
+	d.stmtMu.Unlock()
+	return err
+}
+
 func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 	if len(hs) == 0 {
 		return nil

@@ -4,9 +4,22 @@
 
 Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8 GB map
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
-the next map package (`PROFILE='*navi_*'`) before 5-7: their order is an estimate.
+the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimate.
 
-1. Library observability and steering:
+1. Analyze a large deflate stream's chunks at once. Both halves of `split` are one
+   thread's Huffman decode (~80-90 MB/s plain on the trial server): the RU map tar.gz,
+   18.5 GB, took 11m25s. The preflate-rs fork's `resume`/`warm` (de48842, not pushed)
+   analyze a chunk from a block boundary with byte-identical corrections; resumed 64 MB
+   groups ran 2.6x sequential on the server (144 vs 55 MB/s, 20 workers, 1 GB head).
+   a. Push the fork; FFI for resume, warm, parameters, next_skip_bits.
+   b. `split`: chunk 0 first for its parameters, then a pool of resumed analyzers,
+      frames emitted in order (format unchanged). Tunables: `preflate-group` (plain per
+      group, 64M), `preflate-workers` (cores; 0: sequential), `preflate-lead` (least
+      lead-in, 4M, at least WARM_UP_BYTES). Boundaries first from a sequential pre-parse.
+   c. rapidgzip (C++17, cgo) for the inflate side: parallel, and its index gives block
+      bit offsets and windows every ~4 MB, which replace the pre-parse (~6x at 16 threads
+      on the map head, M4).
+2. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
@@ -22,15 +35,15 @@ the next map package (`PROFILE='*navi_*'`) before 5-7: their order is an estimat
       leaving the store as the last commit left it.
    d. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
       with status and pause/resume.
-2. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+3. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-3. Aliases of a large streamed child are taken after its ingest, from its scratch copy
+4. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-4. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-5. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

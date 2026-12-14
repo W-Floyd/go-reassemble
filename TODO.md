@@ -1,7 +1,7 @@
 # TODO
 
 - Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
-  each behavior change so the trial store keeps working; `deflate` is at 5) with
+  each behavior change so the trial store keeps working; `deflate` is at 6) with
   `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and
   fixtures.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with

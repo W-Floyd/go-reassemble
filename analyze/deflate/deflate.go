@@ -13,10 +13,12 @@ import (
 	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 5}
+var ID = reassemble.OpID{Name: "deflate", Version: 6}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"
@@ -39,6 +41,11 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	if obj.Size() <= zlibUpTo {
+		if p, err := byZlib(obj, emit); p != nil || err != nil {
+			return p, err
+		}
+	}
 	run := stream
 	if obj.Size() > splitAbove {
 		run = split
@@ -96,6 +103,37 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 		return p, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, obj.Size())
 	}
 	return p, corr, nil
+}
+
+// zlibUpTo is the largest stream tried as zlib's own: zlib rebuilds on one core, preflate
+// across all of them, which past this outruns the corrections it saves.
+const zlibUpTo = 64 << 20
+
+// byZlib proposes zlib@1 for a stream the pinned zlib reproduces exactly, at settings found
+// by racing its candidates (internal/zlib.Identify), and nil for any other: no corrections,
+// where preflate's are 24-38 bytes even for zlib's streams.
+func byZlib(obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	size := obj.Size()
+	stream := make([]byte, size)
+	if _, err := obj.ReadAt(stream, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	br := bytes.NewReader(stream) // a ByteReader: flate reads no further than the stream
+	limit := preflate.MaxPlain(size)
+	plain, err := io.ReadAll(io.LimitReader(flate.NewReader(br), limit+1))
+	if err != nil || int64(len(plain)) > limit || br.Len() != 0 {
+		return nil, nil // not one whole stream: preflate says why
+	}
+	zp, ok, err := izlib.Identify(stream, plain, izlib.Candidates(-15))
+	if err != nil || !ok {
+		return nil, err
+	}
+	in, err := emit.Child(bytes.NewReader(plain), reassemble.Hint{Path: obj.Hint().Path})
+	if err != nil {
+		return nil, err
+	}
+	// Identify compressed all of plain with the op's own encoder and compared every byte.
+	return &reassemble.Proposal{Op: zlibop.ID, Params: zp, Inputs: []reassemble.InputSpec{in}, Verified: true}, nil
 }
 
 // splitAbove is the stream size past which split, not stream, analyzes it.

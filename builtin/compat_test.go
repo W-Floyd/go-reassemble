@@ -296,6 +296,20 @@ func fixtures(t *testing.T) []fixture {
 		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
 		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
 	}
+	// zlib: want from internal/zlib.Deflate, whose output its own test pins by hash.
+	zlibCase := func(name string, p izlib.Params, plain []byte) fixture {
+		want, err := izlib.Deflate(nil, plain, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fixture{name, recipe(ID("zlib", 1), p, ref(plain)), [][]byte{plain}, want, false}
+	}
+	fs = append(fs,
+		zlibCase("raw-6", izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}, fixText),
+		zlibCase("zlib-wrapped-9", izlib.Params{Level: 9, WindowBits: 15, MemLevel: 9}, fixText),
+		zlibCase("raw-stored", izlib.Params{Level: 0, WindowBits: -15, MemLevel: 8}, fixText),
+		zlibCase("raw-empty", izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}, empty),
+	)
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
 	// AES: each want is encrypted here by crypto/cipher directly, as an independent check.

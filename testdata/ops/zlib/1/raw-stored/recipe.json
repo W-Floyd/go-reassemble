@@ -1,0 +1,20 @@
+{
+  "inputs": [
+    {
+      "id": "5fc2b0f7a217334d5c0418e50b45f14fea32450dc39c5964684bd8ddbf12fa32",
+      "size": 30000
+    }
+  ],
+  "op": "zlib@1",
+  "params": {
+    "level": 0,
+    "memLevel": 8,
+    "strategy": 0,
+    "windowBits": -15
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "96c5be29e3a7181c7a571c320f5cdabb61ff72acdbecc2d17d4492eb6ee48efc",
+    "size": 30005
+  }
+}

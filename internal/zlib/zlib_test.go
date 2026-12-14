@@ -53,3 +53,51 @@ func TestDeflate(t *testing.T) {
 		})
 	}
 }
+
+// Identify finds settings that reproduce a stream zlib made, across chunks, and none for
+// another encoder's.
+func TestIdentify(t *testing.T) {
+	var big bytes.Buffer
+	for i := range 60000 { // several chunks
+		fmt.Fprintf(&big, "row %d, tile %d/%d, updated 2605151\n", i, i*7%1000, i*13%1000)
+	}
+	small := big.Bytes()[:3000]
+	goFlate := func(b []byte, level int) []byte {
+		var out bytes.Buffer
+		w, _ := flate.NewWriter(&out, level)
+		w.Write(b)
+		w.Close()
+		return out.Bytes()
+	}
+	for _, tt := range []struct {
+		name   string
+		plain  []byte
+		stream func() []byte
+		found  bool
+	}{
+		{"zlib -6, raw", big.Bytes(), func() []byte { b, _ := Deflate(nil, big.Bytes(), Params{6, -15, 8, 0}); return b }, true},
+		{"zlib -1, raw", big.Bytes(), func() []byte { b, _ := Deflate(nil, big.Bytes(), Params{1, -15, 8, 0}); return b }, true},
+		{"zlib -9 memLevel 9, raw", big.Bytes(), func() []byte { b, _ := Deflate(nil, big.Bytes(), Params{9, -15, 9, 0}); return b }, true},
+		{"zlib -0, raw", small, func() []byte { b, _ := Deflate(nil, small, Params{0, -15, 8, 0}); return b }, true},
+		{"empty", nil, func() []byte { b, _ := Deflate(nil, nil, Params{6, -15, 8, 0}); return b }, true},
+		{"Go's flate -6", big.Bytes(), func() []byte { return goFlate(big.Bytes(), 6) }, false},
+		{"Go's flate -6, small", small, func() []byte { return goFlate(small, 6) }, false},
+		{"truncated", big.Bytes(), func() []byte { b, _ := Deflate(nil, big.Bytes(), Params{6, -15, 8, 0}); return b[:len(b)-1] }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := tt.stream()
+			p, ok, err := Identify(stream, tt.plain, Candidates(-15))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok != tt.found {
+				t.Fatalf("found %v (%+v), want %v", ok, p, tt.found)
+			}
+			if ok {
+				if out, _ := Deflate(nil, tt.plain, p); !bytes.Equal(out, stream) {
+					t.Errorf("%+v does not reproduce the stream", p)
+				}
+			}
+		})
+	}
+}

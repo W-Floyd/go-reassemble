@@ -19,12 +19,13 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
+	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 )
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer

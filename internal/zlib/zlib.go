@@ -32,6 +32,37 @@ static long zdeflate(unsigned char *dst, unsigned long cap, const unsigned char 
 	return r == Z_STREAM_END ? out : (r < 0 ? r : Z_BUF_ERROR);
 }
 
+// zs_new starts a stream, or returns NULL.
+static z_stream *zs_new(int level, int windowBits, int memLevel, int strategy) {
+	z_stream *s = calloc(1, sizeof(z_stream));
+	if (s == NULL) return NULL;
+	if (deflateInit2(s, level, Z_DEFLATED, windowBits, memLevel, strategy) != Z_OK) {
+		free(s);
+		return NULL;
+	}
+	return s;
+}
+
+static void zs_free(z_stream *s) {
+	deflateEnd(s);
+	free(s);
+}
+
+// zs_feed compresses n bytes of in (finishing the stream if finish), writing up to cap
+// bytes to out. It returns the bytes written, or a negative zlib error; with *more set,
+// output remains: call again with n 0 to take it.
+static long zs_feed(z_stream *s, const unsigned char *in, unsigned long n, unsigned char *out,
+		unsigned long cap, int finish, int *more) {
+	s->next_in = (unsigned char *)in;
+	s->avail_in = n;
+	s->next_out = out;
+	s->avail_out = cap;
+	int r = deflate(s, finish ? Z_FINISH : Z_NO_FLUSH);
+	if (r == Z_STREAM_ERROR) return r;
+	*more = s->avail_out == 0 || (finish && r != Z_STREAM_END) || s->avail_in != 0;
+	return (long)(cap - s->avail_out);
+}
+
 static unsigned long zbound(unsigned long n, int windowBits, int memLevel) {
 	z_stream s = {0};
 	if (deflateInit2(&s, 9, Z_DEFLATED, windowBits, memLevel, Z_DEFAULT_STRATEGY) != Z_OK)
@@ -44,6 +75,7 @@ static unsigned long zbound(unsigned long n, int windowBits, int memLevel) {
 import "C"
 
 import (
+	"bytes"
 	"fmt"
 	"unsafe"
 )
@@ -60,6 +92,135 @@ type Params struct {
 
 // Default is zlib's compress2 at level 6: a zlib stream, 32 KiB window, memLevel 8.
 var Default = Params{Level: 6, WindowBits: 15, MemLevel: 8, Strategy: 0}
+
+// Encoder compresses incrementally: what Identify races.
+type Encoder struct {
+	s   *C.z_stream
+	out []byte
+}
+
+func NewEncoder(p Params) (*Encoder, error) {
+	s := C.zs_new(C.int(p.Level), C.int(p.WindowBits), C.int(p.MemLevel), C.int(p.Strategy))
+	if s == nil {
+		return nil, fmt.Errorf("zlib: settings %+v", p)
+	}
+	return &Encoder{s: s, out: make([]byte, 64<<10)}, nil
+}
+
+// Write compresses p, finishing the stream if finish, and calls emit with the output it
+// gives, lent for the call; emit returning false stops it.
+func (e *Encoder) Write(p []byte, finish bool, emit func([]byte) bool) error {
+	var in *C.uchar
+	if len(p) > 0 {
+		in = (*C.uchar)(unsafe.Pointer(&p[0]))
+	}
+	n := C.ulong(len(p))
+	for {
+		var more C.int
+		k := C.zs_feed(e.s, in, n, (*C.uchar)(unsafe.Pointer(&e.out[0])), C.ulong(len(e.out)), boolInt(finish), &more)
+		if k < 0 {
+			return fmt.Errorf("zlib: deflate: error %d", int(k))
+		}
+		left := C.ulong(e.s.avail_in)
+		if consumed := n - left; consumed > 0 {
+			in = (*C.uchar)(unsafe.Add(unsafe.Pointer(in), consumed))
+		}
+		n = left
+		if k > 0 && !emit(e.out[:k]) {
+			return nil
+		}
+		if more == 0 {
+			return nil
+		}
+	}
+}
+
+func boolInt(b bool) C.int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (e *Encoder) Close() { C.zs_free(e.s) }
+
+// Candidates are the settings worth racing for a stream of window bits (negative: raw):
+// zlib's levels, its default first, at the default memLevel and the largest. Strategies
+// other than the default are rare enough to leave to preflate.
+func Candidates(window int) []Params {
+	var ps []Params
+	for _, l := range []int{6, 9, 1, 2, 3, 4, 5, 7, 8, 0} {
+		for _, m := range []int{8, 9} {
+			ps = append(ps, Params{Level: l, WindowBits: window, MemLevel: m})
+		}
+	}
+	return ps
+}
+
+// chunk is how much plain text each candidate takes at a time: a wrong one usually
+// diverges within zlib's first block, about 16 K symbols at memLevel 8.
+const chunk = 64 << 10
+
+// Identify returns the first of cands that compresses plain to exactly stream, racing them
+// a chunk of plain text at a time and dropping each at its first wrong byte, so a wrong one
+// costs only what it compressed before that. A match is a byte-for-byte proof.
+func Identify(stream, plain []byte, cands []Params) (Params, bool, error) {
+	type racer struct {
+		p   Params
+		e   *Encoder
+		pos int // bytes of stream matched
+		out bool
+	}
+	var rs []*racer
+	defer func() {
+		for _, r := range rs {
+			r.e.Close()
+		}
+	}()
+	for _, p := range cands {
+		e, err := NewEncoder(p)
+		if err != nil {
+			continue // settings this zlib rejects match nothing
+		}
+		rs = append(rs, &racer{p: p, e: e})
+	}
+	for off := 0; ; off += chunk {
+		end := min(off+chunk, len(plain))
+		finish := end == len(plain)
+		alive := rs[:0]
+		for _, r := range rs {
+			ok := true
+			err := r.e.Write(plain[off:end], finish, func(b []byte) bool {
+				if r.pos+len(b) > len(stream) || !bytes.Equal(b, stream[r.pos:r.pos+len(b)]) {
+					ok = false
+					return false
+				}
+				r.pos += len(b)
+				return true
+			})
+			if err != nil {
+				return Params{}, false, err
+			}
+			if ok {
+				alive = append(alive, r)
+			} else {
+				r.e.Close()
+			}
+		}
+		rs = alive
+		if finish || len(rs) == 0 {
+			break
+		}
+	}
+	for i, r := range rs {
+		if r.pos == len(stream) {
+			rs = append(rs[:i], rs[i+1:]...)
+			r.e.Close()
+			return r.p, true, nil
+		}
+	}
+	return Params{}, false, nil
+}
 
 // Deflate compresses src with p, appending to dst.
 func Deflate(dst, src []byte, p Params) ([]byte, error) {

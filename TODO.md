@@ -64,16 +64,24 @@
 - `analyze/ext4` accepts a PNG now and then on the 2-byte superblock magic alone; check
   more superblock fields before trying it.
 - sqliteblob skeletons (UFI_MD: 120 MB, ~25 MB zstd) delta to ~70% of themselves between
-  releases, so pack keeps them whole: each row's UpdateDate, record header (blob length)
-  and size prefix change, and the PK index (in the skeleton whole) repeats keys with new
-  rowids. Splitting columns into streams, or deriving the index from the table, would make
-  them delta.
-- Building a ZIPVFS file whose plain database is a sqliteblob@1 spools the plain database to
-  scratch space (zipvfs@1 reads pages at random): 580 MB per UFI_MD.db verified or read.
-  Slots are in page order in freshly written files; reading the plain input in order
-  where they are would avoid it.
-- sqliteblob@1 reads blobs at random (cells compressed in file order, blobs in walk order):
-  once blobs is a delta, building it spools to scratch first.
+  releases, so pack keeps them whole (UpdateDate, record headers, size prefixes and the PK
+  index change). The UFI databases rebuild byte-exact from their rows instead (spike:
+  `spike/sqlreplay` on branch worktree-agent-a4d52926a3e51448e, ca40df7): page_size 4096,
+  auto_vacuum=incremental, secure_delete=on, CREATE TABLE, every row inserted in rowid
+  order in one transaction ("A" files, change counter 2), then VACUUM INTO ("B" files);
+  only header offsets 24, 40, 92, 96 differ. modernc.org/sqlite reproduced all six samples.
+  A `sqliterows` op of inputs [blobs (sqliteblob's, so pack's blob deltas carry over),
+  rows (non-blob columns in rowid order, column-wise)] would leave 0.7-1 MB a UFI_MD file
+  instead of a 24 MB skeleton, delta 0.1-1.1 MB between releases: ~23 MB a file a release.
+  Costs: the build is one SQLite connection, 5.3-5.7 s for md1428B against 2.7 s for
+  sqliteblob@1; ingest adds a rebuild to compare, falling back to sqliteblob@1; the layout
+  rests on SQLite's b-tree code being deterministic, so the op pins the SQLite version
+  and a go.mod bump needs a golden check. sqldiff's outputs (SQL, changesets, RBU) are
+  larger than the targets and never rebuild byte-exact; row-keyed blob deltas lose to
+  hdiffpatch (109 vs 89 MB on md1428): content moves between keys.
+- Building a ZIPVFS file whose slots are shuffled (md1428A, md1725A: a page's slot can come
+  after nearly every other) from a built plain database reads it far ahead of its build:
+  a delta'd blobs input is rebuilt to scratch nearly whole before the first slot is made.
 - Pack's probe turned away UFI_MD 6_17_24 -> 6_17_25's sqliteblob blobs ("kept 1.11 of
   its slices", sim 0) though a full hdiffpatch diff of them is 39% of the target: check the
   probe on targets whose content moves far.

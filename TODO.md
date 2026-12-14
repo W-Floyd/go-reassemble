@@ -79,9 +79,6 @@
   and a go.mod bump needs a golden check. sqldiff's outputs (SQL, changesets, RBU) are
   larger than the targets and never rebuild byte-exact; row-keyed blob deltas lose to
   hdiffpatch (109 vs 89 MB on md1428): content moves between keys.
-- Building a ZIPVFS file whose slots are shuffled (md1428A, md1725A: a page's slot can come
-  after nearly every other) from a built plain database reads it far ahead of its build:
-  a delta'd blobs input is rebuilt to scratch nearly whole before the first slot is made.
 - Pack's probe turned away UFI_MD 6_17_24 -> 6_17_25's sqliteblob blobs ("kept 1.11 of
   its slices", sim 0) though a full hdiffpatch diff of them is 39% of the target: check the
   probe on targets whose content moves far.

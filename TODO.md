@@ -4,35 +4,32 @@
 
 Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8 GB map
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
-the next map package (`PROFILE='navi_*'`) before 4-7: their order is an estimate.
+the next map package (`PROFILE='navi_*'`) before 3-6: their order is an estimate.
 
-1. Commit within a file's ingest (`fsstore.Checkpoint`, every `checkpointEvery`), so a
-   cancelled hour-long ingest keeps what it stored. In progress: at 1 ms under `-race`,
-   `TestViews` fails "database table is locked".
-2. Aliases of a large streamed child (the map tar's 41 GB of plain text) are taken after
+1. Aliases of a large streamed child (the map tar's 41 GB of plain text) are taken after
    its ingest, by reading it again or rebuilding it, not as it streams past: hash it in
    passing.
-3. Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
+2. Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
    a release's databases recompress only what changed. 97% of UFI_NETWORK blobs are
    unchanged between releases, UFI_MD's mostly change. Tens of millions of entries a
    release: size the index first.
-4. Read a large top-level file once: today it is hashed, read by early aliases, inflated
+3. Read a large top-level file once: today it is hashed, read by early aliases, inflated
    and read by preflate, partly from disk (217 GB read in the map tar's first 5.5 min,
    much of it scratch rereads). Hash it during decomposition and check it is stored after.
-5. cgo and scheduler overhead in zlib-heavy paths: ~10 s of CPU a large database (larger
+4. cgo and scheduler overhead in zlib-heavy paths: ~10 s of CPU a large database (larger
    batches a C call, dedicated worker threads).
-6. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-7. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
-8. sqliteblob's blobs and skeleton are tried by every analyzer (aes, cpio, deflate, ext4,
+7. sqliteblob's blobs and skeleton are tried by every analyzer (aes, cpio, deflate, ext4,
    gzip, ...), all rejecting: emit them as data not to analyze, with a path for pack.
-9. `reassemble benchmark NAME` for wide-hash, rebuild-sequential, zlib-upto and
+8. `reassemble benchmark NAME` for wide-hash, rebuild-sequential, zlib-upto and
    zipvfs-hold (the logic of scratch/widebench, seqbench, smallbench), and `benchmark ingest
    FILE -try NAME=V1,V2` with per-phase timings; code comments still point at the
    gitignored scratch tools.
-10. A switch to store map databases opaque when time matters more than size.
+9. A switch to store map databases opaque when time matters more than size.
 
 ## Do later
 

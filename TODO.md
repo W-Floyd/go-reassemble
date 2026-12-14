@@ -106,8 +106,6 @@ the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimat
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
   ingest. Walking extents would make it proportional to extents.
-- Run pack on a real vendor pair of releases: navigation map members (200–620 MB) are now
-  within reach at the default budget; check peak RSS against `PackReport.MemoryPeak`.
 - `analyze/ext4` accepts a PNG now and then on the 2-byte superblock magic alone; check
   more superblock fields before trying it.
 - sqliteblob skeletons (UFI_MD: 120 MB, ~25 MB zstd) delta to ~70% of themselves between

@@ -84,10 +84,9 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   aliases [-kinds KINDS] [-v]   compute the alias kinds objects lack, -j objects at once,
                                 each read once (none for objects decomposing made up, such
                                 as a database's decompressed pages); -kinds first sets the
-                                store's kinds: a
-                                comma list, "all" or "none", of sha256 sha1 md5 sha512
-                                git-sha1 git-sha256 s3-8m s3-16m dropbox crc32 adler32
-                                xxh64 xxh32 crc64 crc32-bzip2
+                                store's kinds: a comma list, "all" or "none", of sha256
+                                sha1 md5 sha512 git-sha1 git-sha256 s3-8m s3-16m dropbox
+                                crc32 adler32 xxh64 xxh32 crc64 crc32-bzip2
   lookup DIGEST...              list every object with a digest: identity hash and size
   get [-o OUT] OBJECT           rebuild an object, verified; stdout by default
   verify [-all] [-aliases] [OBJECT...]
@@ -118,6 +117,14 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
                                 count files and log name clashes. Files are the store's:
                                 never chmod and edit one
   ops                           list registered ops and analyzers
+  benchmark NAME [-quick]       measure a tunable (wide-hash, rebuild-sequential, zlib-upto)
+                                on this machine; prints the timings and the -tune setting
+                                they recommend
+  benchmark ingest [-try NAME=V1,V2,...] [-runs N] [-scratch DIR] FILE
+                                ingest FILE into a fresh store under DIR (the system's temp
+                                directory), each in a process of its own: with the defaults
+                                and each -try value, N rounds of all (1); prints the range
+                                of wall time, CPU and peak RSS
   debug blockmap map IMAGE FILESDIR OUT.json
   debug blockmap build MAP.json FILESDIR OUT
                                 experiment with block maps on files outside a store
@@ -253,6 +260,8 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 		return c.ops(args)
 	case "debug":
 		return c.debug(args)
+	case "benchmark":
+		return c.benchmark(args)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil

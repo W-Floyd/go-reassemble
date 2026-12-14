@@ -107,7 +107,7 @@ func NewDigester(a HashAlgo) *Digester {
 }
 
 // DefaultWideHash is WithWideHash's default. On idle cores, BLAKE3 across cores beats one
-// core a stream at every size from 64 MiB (scratch/widebench: 2.1 against 12 GB/s for one
+// core a stream at every size from 64 MiB (benchmark wide-hash: 2.1 against 12 GB/s for one
 // stream on a 16-core M4, 2.0 against 8 GB/s on the 40-core trial server), and ties only
 // once every core has a stream; it lost with cores busy elsewhere (see HashAlgo.New). Size
 // stands in for how many are hashed at once: few objects this large are.

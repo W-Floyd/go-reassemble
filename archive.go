@@ -129,7 +129,7 @@ func WithConcurrency(n int) Option {
 
 // WithWideHash hashes objects of n bytes and more across cores, and the rest one core each;
 // n <= 0 hashes every object on one core. Where the crossover lies depends on the machine
-// and what else it runs: scratch/widebench measures it.
+// and what else it runs: reassemble benchmark wide-hash measures it.
 func WithWideHash(n int64) Option { return func(a *Archive) { a.wideHash = n } }
 
 func (a *Archive) Store() Store        { return a.store }

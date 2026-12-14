@@ -113,6 +113,11 @@ type Proposal struct {
 	Params  any // marshaled with encoding/json, then made canonical
 	Inputs  []InputSpec
 	Entries []Entry
+	// Verified says the analyzer built the object from exactly Inputs with Op's own code
+	// and compared every byte with it, so ingest need not build it again (unless
+	// WithRebuildAll): for an op as costly as preflate, checking frames as analysis makes
+	// them overlaps what a build after would add. Set it only on that proof.
+	Verified bool
 }
 
 // Analyzer proposes how an object is built from parts. Analyzers are not frozen: their

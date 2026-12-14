@@ -407,6 +407,13 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	}
 	if !a.rebuildAll {
 		if op, ok := a.reg.Op(p.Op); ok {
+			if p.Verified {
+				sizes := make([]int64, len(inputs))
+				for i, in := range inputs {
+					sizes[i] = in.Size()
+				}
+				return rec, op.Check(rec.Params, sizes, d.Size)
+			}
 			if judged, err := a.prove(ctx, rec, op, obj, em); err != nil {
 				return nil, err
 			} else if judged {

@@ -84,8 +84,29 @@ func lent(p *C.uint8_t, n C.size_t) []byte {
 // tests). It returns the framed corrections and how many bytes of r the stream took, and
 // fails once the corrections pass maxCorrections.
 func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, n int64, err error) {
+	return stream(r, size, chunk, plain, maxCorrections, false)
+}
+
+// StreamVerified is Stream that also rebuilds the stream from each frame's plain text and
+// corrections as they come, by the recreator Rebuild uses, and fails unless every byte
+// matches r: a proof that Rebuild of what it returns gives r's stream, at a fraction of
+// rebuilding after, since rebuilding keeps pace with analysis on other cores.
+func StreamVerified(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, n int64, err error) {
+	return stream(r, size, chunk, plain, maxCorrections, true)
+}
+
+func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int, verify bool) (corrections []byte, n int64, err error) {
 	if chunk <= 0 {
 		chunk = ChunkPlain
+	}
+	var v *verifier
+	if verify {
+		v = newVerifier(r)
+		defer func() {
+			if v != nil { // ended early: stop the check
+				v.finish(-1)
+			}
+		}()
 	}
 	a := C.pf_analyzer_new(C.size_t(chunk))
 	defer C.pf_analyzer_free(a)
@@ -134,24 +155,124 @@ func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 		if frames.Len() > maxCorrections {
 			return nil, n, fmt.Errorf("%w: past %d bytes", ErrCorrections, maxCorrections)
 		}
+		if v != nil {
+			v.feed(text, c)
+		}
 		if _, err := plain.Write(text); err != nil {
 			return nil, n, err
 		}
 		if done != 0 {
+			if v != nil {
+				err := v.finish(n)
+				v = nil
+				if err != nil {
+					return nil, n, err
+				}
+			}
 			return frames.Bytes(), n, nil
 		}
 	}
+}
+
+// recreator rebuilds a stream frame by frame, several at once where the stream allows: its
+// output lags the frames fed.
+type recreator struct{ rc *C.pf_recreator }
+
+func newRecreator() recreator { return recreator{C.pf_recreator_new(C.size_t(PlainLimit))} }
+
+func (r recreator) free() { C.pf_recreator_free(r.rc) }
+
+// feed takes a frame and calls fn with the stream rebuilt since the last call, lent for
+// the call.
+func (r recreator) feed(text, corr []byte, fn func([]byte) error) error {
+	var out, e C.pf_buf
+	if C.pf_recreator_feed(r.rc, ptr(text), C.size_t(len(text)), ptr(corr), C.size_t(len(corr)), &out, &e) != 0 {
+		return errors.New("preflate: " + string(take(e)))
+	}
+	defer C.pf_free(out)
+	return fn(lent(out.ptr, out.len))
+}
+
+// finish calls fn with the rest of the stream, lent for the call.
+func (r recreator) finish(fn func([]byte) error) error {
+	var out, e C.pf_buf
+	if C.pf_recreator_finish(r.rc, &out, &e) != 0 {
+		return errors.New("preflate: " + string(take(e)))
+	}
+	defer C.pf_free(out)
+	return fn(lent(out.ptr, out.len))
+}
+
+// verifier checks a recreator's output against the original stream as it comes, on a
+// goroutine of its own: fed from the analysis loop, the recreator's backpressure (frames
+// in flight) stalled analysis, and the two took turns instead of sharing the cores.
+type verifier struct {
+	rc     recreator
+	orig   io.ReaderAt
+	pos    int64
+	buf    []byte
+	frames chan [2][]byte
+	done   chan error
+}
+
+func newVerifier(orig io.ReaderAt) *verifier {
+	v := &verifier{rc: newRecreator(), orig: orig, frames: make(chan [2][]byte, 2), done: make(chan error, 1)}
+	go func() {
+		var err error
+		for f := range v.frames {
+			if err == nil {
+				err = v.rc.feed(f[0], f[1], v.check)
+			}
+		}
+		if err == nil {
+			err = v.rc.finish(v.check)
+		}
+		v.rc.free()
+		v.done <- err
+	}()
+	return v
+}
+
+// feed queues a copy of a frame: text is lent by the analyzer.
+func (v *verifier) feed(text, corr []byte) { v.frames <- [2][]byte{bytes.Clone(text), corr} }
+
+// finish waits for every frame's check, and checks the rebuilt stream is n bytes; n < 0
+// abandons the check.
+func (v *verifier) finish(n int64) error {
+	close(v.frames)
+	err := <-v.done
+	if err == nil && n >= 0 && v.pos != n {
+		err = fmt.Errorf("preflate: rebuilt %d bytes of a %d-byte stream", v.pos, n)
+	}
+	return err
+}
+
+func (v *verifier) check(out []byte) error {
+	v.buf = grow(v.buf, len(out))
+	if k, err := v.orig.ReadAt(v.buf, v.pos); k < len(out) {
+		return fmt.Errorf("preflate: rebuilt past the stream at %d: %v", v.pos+int64(k), err)
+	}
+	if !bytes.Equal(out, v.buf) {
+		return fmt.Errorf("preflate: rebuilt stream differs within %d bytes from %d", len(out), v.pos)
+	}
+	v.pos += int64(len(out))
+	return nil
 }
 
 // Rebuild writes the deflate stream that plain and the framed corrections Stream returned
 // rebuild, and returns its length. Frames are recreated several at once where the stream
 // allows, so output lags the frames read.
 func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error) {
-	rc := C.pf_recreator_new(C.size_t(PlainLimit))
-	defer C.pf_recreator_free(rc)
+	rc := newRecreator()
+	defer rc.free()
 	cr := bufio.NewReader(corrections)
 	var text, corr []byte
 	var n int64
+	write := func(b []byte) error {
+		k, err := w.Write(b)
+		n += int64(k)
+		return err
+	}
 	for {
 		plen, err := binary.ReadUvarint(cr)
 		if err == io.EOF {
@@ -174,30 +295,14 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		if _, err := io.ReadFull(cr, corr); err != nil {
 			return n, fmt.Errorf("preflate: corrections: %w", err)
 		}
-		var out, e C.pf_buf
-		if C.pf_recreator_feed(rc, ptr(text), C.size_t(len(text)), ptr(corr), C.size_t(len(corr)), &out, &e) != 0 {
-			return n, errors.New("preflate: " + string(take(e)))
-		}
-		if err := emit(w, out, &n); err != nil {
+		if err := rc.feed(text, corr, write); err != nil {
 			return n, err
 		}
 	}
 	if k, _ := io.ReadFull(plain, make([]byte, 1)); k != 0 {
 		return n, errors.New("preflate: plain text left over after the last frame")
 	}
-	var out, e C.pf_buf
-	if C.pf_recreator_finish(rc, &out, &e) != 0 {
-		return n, errors.New("preflate: " + string(take(e)))
-	}
-	return n, emit(w, out, &n)
-}
-
-// emit writes and frees out, a buffer the recreator returned, adding what it wrote to *n.
-func emit(w io.Writer, out C.pf_buf, n *int64) error {
-	k, err := w.Write(lent(out.ptr, out.len))
-	C.pf_free(out)
-	*n += int64(k)
-	return err
+	return n, rc.finish(write)
 }
 
 func grow(b []byte, n int) []byte {

@@ -64,7 +64,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	return &reassemble.Proposal{Op: preflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c}}, nil
+	// StreamVerified rebuilt the stream from these very plain text and corrections.
+	return &reassemble.Proposal{Op: preflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c}, Verified: true}, nil
 }
 
 // stream analyzes obj in frames of chunk bytes of plain text (0: preflate.ChunkPlain), and
@@ -79,7 +80,7 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		corr, n, aerr = preflate.Stream(obj, obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
+		corr, n, aerr = preflate.StreamVerified(obj, obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
@@ -136,7 +137,7 @@ func split(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassembl
 	pdone := make(chan struct{})
 	go func() {
 		defer close(pdone)
-		corr, n, aerr = preflate.Stream(obj, size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
+		corr, n, aerr = preflate.StreamVerified(obj, size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
 		if aerr != nil {
 			pr.CloseWithError(aerr) // fails the child too, if it is still reading
 		}

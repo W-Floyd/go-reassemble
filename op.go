@@ -62,6 +62,9 @@ type Random interface {
 type Hint struct {
 	Path string // its name in the container
 	Kind string // what the container says its bytes are, such as "deflate"; "" if unknown
+	// Synthetic says the child is made up by decomposing, not a file its container holds
+	// (a database's decompressed pages, its rows' plain text): it gets no aliases.
+	Synthetic bool
 }
 
 // Object is the bytes an analyzer inspects.

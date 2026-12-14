@@ -96,7 +96,11 @@ func (a *Archive) streamed(src *source, d Digests, hint Hint, depth int, s *sess
 	if err := a.recordHead(src, d); err != nil {
 		return d, nil, err
 	}
-	if depth > 0 && s.aliases != nil { // Ingest takes the top object's last
+	if hint.Synthetic {
+		if err := a.markSynthetic(d.ID); err != nil {
+			return d, nil, err
+		}
+	} else if depth > 0 && s.aliases != nil { // Ingest takes the top object's last
 		if a.keepBlobs {
 			s.aliases.add(d, nil, nil)
 		} else {

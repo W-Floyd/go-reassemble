@@ -97,7 +97,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		pw.CloseWithError(err)
 		dc <- done{raw, err}
 	}()
-	plain := emit.ChildAsync(pr, reassemble.Hint{Path: obj.Hint().Path})
+	plain := emit.ChildAsync(pr, reassemble.Hint{Path: obj.Hint().Path, Synthetic: true})
 	in, err := plain()
 	pr.CloseWithError(errors.New("zipvfs: plain database no longer read"))
 	d := <-dc

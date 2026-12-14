@@ -57,6 +57,7 @@ type Archive struct {
 	deltaHeld, deltaPeak atomic.Int64
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
 	notes atomic.Int64
+	synth synthetics
 }
 
 func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {

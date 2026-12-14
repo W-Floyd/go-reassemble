@@ -604,6 +604,25 @@ func TestIngestRebuild(t *testing.T) {
 						t.Errorf("%s has %d aliases", h, len(rows))
 					}
 				}
+				// Objects decomposing made up have none, and every other object has them all.
+				syn, _ := st.Note("reassemble:synthetic")
+				isSyn := map[reassemble.Hash]bool{}
+				for _, s := range syn {
+					h, _ := reassemble.ParseHash(s)
+					isSyn[h] = true
+				}
+				if (tt.wantOp == "zipvfs@1" || tt.wantOp == "sqliteblob@1") && len(isSyn) == 0 {
+					t.Errorf("%s stored nothing synthetic", tt.wantOp)
+				}
+				objects := map[reassemble.Hash]bool{}
+				st.Blobs(func(h reassemble.Hash, _ int64) error { objects[h] = true; return nil })
+				st.AllRecipes(func(r *reassemble.Recipe) error { objects[r.Target.ID] = true; return nil })
+				for h := range objects {
+					rows, _ := st.Aliases(h)
+					if isSyn[h] != (len(rows) == 0) {
+						t.Errorf("%s, synthetic %v, has %d aliases", h, isSyn[h], len(rows))
+					}
+				}
 			})
 		}
 	}

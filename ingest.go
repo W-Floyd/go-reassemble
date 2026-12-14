@@ -245,6 +245,12 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	}()
 	ok, err := a.Exists(d.ID)
 	if err != nil || ok {
+		if err == nil && !hint.Synthetic {
+			var was bool
+			if was, err = a.foundReal(d.ID); was && depth > 0 { // Ingest takes the top object's last
+				s.aliases.add(d, nil, nil)
+			}
+		}
 		if err == nil {
 			err = a.record(s, hint, d.ID)
 		}
@@ -258,7 +264,11 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		if err != nil {
 			return d, nil, err
 		}
-		if depth > 0 { // Ingest takes the top object's last
+		if hint.Synthetic {
+			if err := a.markSynthetic(d.ID); err != nil {
+				return d, nil, err
+			}
+		} else if depth > 0 { // Ingest takes the top object's last
 			s.aliases.add(d, nil, nil)
 		}
 		return d, nil, a.record(s, hint, d.ID)
@@ -300,7 +310,11 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	if err := a.recordHead(src, d); err != nil {
 		return d, nil, err
 	}
-	if depth > 0 && s.aliases != nil {
+	if hint.Synthetic {
+		if err := a.markSynthetic(d.ID); err != nil {
+			return d, nil, err
+		}
+	} else if depth > 0 && s.aliases != nil {
 		known, pin := a.lasting(src, anc)
 		s.aliases.add(d, known, pin)
 	}
@@ -727,8 +741,8 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if err := e.a.recordHead(src, d); err != nil {
 		return InputSpec{}, err
 	}
-	if e.s != nil {
-		e.s.aliases.add(d, nil, nil)
+	if err := e.a.markSynthetic(d.ID); err != nil { // data, not a file
+		return InputSpec{}, err
 	}
 	return RefTo(d.ID, d.Size), e.a.store.AddTried(d.ID, "", []string{rawKey})
 }

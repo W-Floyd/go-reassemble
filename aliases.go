@@ -21,7 +21,8 @@ type AliasReport struct {
 // aliasBatch is how many objects' aliases are committed at once.
 const aliasBatch = 256
 
-// Aliases computes, for every object stored, each alias kind of the store's setting
+// Aliases computes, for every object stored but synthetic ones (Hint.Synthetic, and raw
+// data), each alias kind of the store's setting
 // (AliasKinds) that it lacks. Objects are read WithConcurrency at once, each once, with all
 // its missing kinds taken from that read: a blob from the store, anything else by building
 // it, streamed. An object's identity hash is taken from the same read, and its aliases are
@@ -80,6 +81,13 @@ type aliasResult struct {
 func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[Hash]io.ReaderAt) (AliasReport, error) {
 	start := time.Now()
 	var rep AliasReport
+	syn, err := a.syntheticSet()
+	if err != nil {
+		return rep, err
+	}
+	for h := range syn {
+		delete(sizes, h)
+	}
 	kinds, err := a.store.AliasKinds()
 	if err != nil {
 		return rep, err

@@ -76,7 +76,9 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
                                 computes the aliases of what it stores as it stores it,
                                 on cores ingest leaves idle, unless -no-aliases
   aliases [-kinds KINDS] [-v]   compute the alias kinds objects lack, -j objects at once,
-                                each read once; -kinds first sets the store's kinds: a
+                                each read once (none for objects decomposing made up, such
+                                as a database's decompressed pages); -kinds first sets the
+                                store's kinds: a
                                 comma list, "all" or "none", of sha256 sha1 md5 sha512
                                 git-sha1 git-sha256 s3-8m s3-16m dropbox crc32 adler32
                                 xxh64 xxh32 crc64 crc32-bzip2

@@ -117,7 +117,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		bpw.CloseWithError(err)
 		dc <- done{res, err}
 	}()
-	in, err := emit.ChildAsync(bpr, reassemble.Hint{Path: obj.Hint().Path, Kind: Kind})()
+	in, err := emit.ChildAsync(bpr, reassemble.Hint{Path: obj.Hint().Path, Kind: Kind, Synthetic: true})()
 	bpr.CloseWithError(errors.New("sqliteblob: blobs no longer read"))
 	r := <-dc
 	if err != nil {
@@ -141,7 +141,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	go func() {
 		proved <- sop.Prove(ctx, p, bytes.NewReader(skel.Bytes()), int64(skel.Len()), r.res.plain, obj, size, r.res.proofs)
 	}()
-	sk, err := emit.Child(bytes.NewReader(skel.Bytes()), reassemble.Hint{Path: obj.Hint().Path, Kind: SkeletonKind})
+	sk, err := emit.Child(bytes.NewReader(skel.Bytes()), reassemble.Hint{Path: obj.Hint().Path, Kind: SkeletonKind, Synthetic: true})
 	if perr := <-proved; perr != nil {
 		return nil, perr
 	}

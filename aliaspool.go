@@ -59,7 +59,11 @@ type earlyRead struct {
 // early starts reading the top object, in place, as ingest does: it is read once more anyway,
 // and the largest object, its read can take longest; its rows are recorded only if it is the
 // object ingest names. Not if its head and size are stored: it is probably stored already.
-func (p *aliasPool) early(sec *io.SectionReader) error {
+//
+// With top, it reads no further than ingest has, until ingest's own work ends: just behind
+// it, what it reads is still in the page cache. Left to its own pace on idle cores, it fell
+// behind a 40 GB map tar's stream and read it all from disk again, the cache being 20 GB.
+func (p *aliasPool) early(sec *io.SectionReader, top *streamProgress) error {
 	if p == nil {
 		return nil
 	}
@@ -83,12 +87,29 @@ func (p *aliasPool) early(sec *io.SectionReader) error {
 			return
 		}
 		w = &taskWriter{w: w, t: t}
-		_, e.err = io.CopyBuffer(w, io.NewSectionReader(sec, 0, size), make([]byte, min(size, passBuffer)+1))
+		buf := make([]byte, min(size, passBuffer))
+		for off := int64(0); off < size && e.err == nil; {
+			n := min(int64(len(buf)), size-off)
+			for top != nil && top.furthest() < off+n && !p.drop.dropped.Load() && ctx.Err() == nil {
+				time.Sleep(earlyPoll)
+			}
+			if _, e.err = sec.ReadAt(buf[:n], off); e.err == nil {
+				_, e.err = w.Write(buf[:n])
+			}
+			off += n
+		}
+		if e.err == nil {
+			e.err = ctx.Err()
+		}
 		done()
 		e.d, e.as = ah.Sum()
 	})
 	return nil
 }
+
+// earlyPoll is how often early checks whether ingest has read on: a pass buffer at the
+// slowest pace worth following (map databases, ~30 MB/s) takes longer.
+const earlyPoll = 10 * time.Millisecond
 
 type aliasItem struct {
 	h     Hash

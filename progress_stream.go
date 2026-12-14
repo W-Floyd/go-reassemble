@@ -21,6 +21,7 @@ type streamProgress struct {
 
 	mu       sync.Mutex
 	frontier int64
+	far      int64     // the greatest frontier yet: arm starts frontier over, not this
 	armedAt  time.Time // zero until armed
 	start    time.Time
 	task     *Task
@@ -80,6 +81,7 @@ func (p *streamProgress) reached(off, n int64) {
 	p.mu.Lock()
 	if !p.armedAt.IsZero() && off <= p.frontier {
 		p.frontier = max(p.frontier, off+n)
+		p.far = max(p.far, p.frontier)
 	}
 	f := p.frontier
 	p.mu.Unlock()
@@ -107,6 +109,13 @@ func (p *streamProgress) eta() time.Duration {
 		return 0
 	}
 	return time.Duration(float64(time.Since(p.armedAt)) * float64(p.total-done) / float64(done))
+}
+
+// furthest is how far into the object any pass has read contiguously.
+func (p *streamProgress) furthest() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return min(p.far, p.total)
 }
 
 func (p *streamProgress) done() int64 {

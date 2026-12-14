@@ -2,9 +2,12 @@ package reassemble
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"slices"
 	"testing"
+	"time"
 )
 
 // TestProveSplice proves the splice a pass assembles from its spans, and refuses it once
@@ -100,17 +103,18 @@ func TestProveSplice(t *testing.T) {
 
 // A stream's progress advances only by reads or writes touching its frontier: a peek at the
 // end (gzip's trailer) or a read ahead does not make it look done, nor reads before arming
-// (an ingest's hash pass).
+// (an ingest's hash pass). How far it has ever reached survives arming again.
 func TestStreamProgressFrontier(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		reads [][2]int64 // off, n; {-1, 0} arms
-		want  int64
+		name      string
+		reads     [][2]int64 // off, n; {-1, 0} arms
+		want, far int64      // frontier, and furthest
 	}{
-		{"in order", [][2]int64{{-1, 0}, {0, 10}, {10, 10}}, 20},
-		{"a peek at the end", [][2]int64{{-1, 0}, {0, 10}, {90, 10}}, 10},
-		{"two passes, one ahead", [][2]int64{{-1, 0}, {0, 10}, {0, 30}, {10, 5}}, 30},
-		{"before arming", [][2]int64{{0, 100}, {-1, 0}, {0, 10}}, 10},
+		{"in order", [][2]int64{{-1, 0}, {0, 10}, {10, 10}}, 20, 20},
+		{"a peek at the end", [][2]int64{{-1, 0}, {0, 10}, {90, 10}}, 10, 10},
+		{"two passes, one ahead", [][2]int64{{-1, 0}, {0, 10}, {0, 30}, {10, 5}}, 30, 30},
+		{"before arming", [][2]int64{{0, 100}, {-1, 0}, {0, 10}}, 10, 10},
+		{"armed again: furthest stays", [][2]int64{{-1, 0}, {0, 100}, {-1, 0}, {0, 10}}, 10, 100},
 	} {
 		p := &streamProgress{total: 100}
 		for _, r := range tt.reads {
@@ -120,8 +124,67 @@ func TestStreamProgressFrontier(t *testing.T) {
 			}
 			p.reached(r[0], r[1])
 		}
-		if p.frontier != tt.want {
-			t.Errorf("%s: frontier %d, want %d", tt.name, p.frontier, tt.want)
+		if p.frontier != tt.want || p.furthest() != tt.far {
+			t.Errorf("%s: frontier %d, furthest %d; want %d, %d", tt.name, p.frontier, p.furthest(), tt.want, tt.far)
 		}
+	}
+}
+
+// earlyStore is just enough of a store for an alias pool's early read: nothing stored.
+type earlyStore struct{ Store }
+
+func (earlyStore) Identity() HashAlgo                        { return HashBLAKE3 }
+func (earlyStore) Heads(Hash, int64) ([]Hash, error)         { return nil, nil }
+func (earlyStore) AliasKinds() ([]DigestKind, error)         { return []DigestKind{KindMD5}, nil }
+func (earlyStore) OptionalAliasKinds() ([]DigestKind, error) { return nil, nil }
+
+// The early alias read of the top object reads no further than ingest has until ingest's own
+// work ends, then reads the rest; either way it hashes the whole object.
+func TestEarlyFollows(t *testing.T) {
+	data := make([]byte, 4*passBuffer+123)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	for _, tt := range []struct {
+		name  string
+		ended bool // ingest's own work ends before it reads past the first piece
+	}{
+		{"ingest reads on", false},
+		{"ingest ends first", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := New(earlyStore{}, NewRegistry(), WithIngestAliases(true), WithProgressMin(0))
+			p, err := a.startAliases(context.Background(), "x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			top := &streamProgress{total: int64(len(data))}
+			top.arm()
+			top.reached(0, passBuffer)
+			if err := p.early(io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data))), top); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * earlyPoll)
+			waiting := false
+			for _, ts := range a.Tasks() {
+				if ts.Kind == "alias" {
+					waiting = ts.Done <= passBuffer
+				}
+			}
+			if !waiting {
+				t.Errorf("the early read is not waiting where ingest has read to: %+v", a.Tasks())
+			}
+			if tt.ended {
+				p.ownWorkEnded()
+			} else {
+				top.reached(passBuffer, int64(len(data)-passBuffer))
+			}
+			<-p.top.done
+			if p.top.err != nil || p.top.d != HashBLAKE3.Digests(data) {
+				t.Errorf("hashed %+v, %v", p.top.d, p.top.err)
+			}
+			p.ownWorkEnded()
+			p.finish(nil, nil)
+		})
 	}
 }

@@ -91,12 +91,12 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		ictx := ctx
 		if sec, ok := inPlace(r); ok {
 			r = sec // inPlace leaves r at its end
-			if err := pool.early(sec); err != nil {
-				return err
-			}
 			if s.top, ictx = a.startStream(ctx, "ingest", hint.Path, sec.Size(), &s.stored); s.top != nil {
 				defer s.top.stop()
 				r = io.NewSectionReader(progressAt{sec, s.top}, 0, sec.Size())
+			}
+			if err := pool.early(sec, s.top); err != nil {
+				return err
 			}
 		}
 		if TaskOf(ictx) == nil { // a pipe, or too small to report: a task all the same, for the tree

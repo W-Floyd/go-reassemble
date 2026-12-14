@@ -6,19 +6,13 @@ Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
 the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimate.
 
-1. Analyze a large deflate stream's chunks at once. Both halves of `split` are one
-   thread's Huffman decode (~80-90 MB/s plain on the trial server): the RU map tar.gz,
-   18.5 GB, took 11m25s. The preflate-rs fork's `resume`/`warm` (de48842, not pushed)
-   analyze a chunk from a block boundary with byte-identical corrections; resumed 64 MB
-   groups ran 2.6x sequential on the server (144 vs 55 MB/s, 20 workers, 1 GB head).
-   a. Push the fork; FFI for resume, warm, parameters, next_skip_bits.
-   b. `split`: chunk 0 first for its parameters, then a pool of resumed analyzers,
-      frames emitted in order (format unchanged). Tunables: `preflate-group` (plain per
-      group, 64M), `preflate-workers` (cores; 0: sequential), `preflate-lead` (least
-      lead-in, 4M, at least WARM_UP_BYTES). Boundaries first from a sequential pre-parse.
-   c. rapidgzip (C++17, cgo) for the inflate side: parallel, and its index gives block
-      bit offsets and windows every ~4 MB, which replace the pre-parse (~6x at 16 threads
-      on the map head, M4).
+1. Large deflate streams, after the parallel analysis (c5b6daf; not yet measured on the
+   trial server, where in-order analysis was one parse thread at ~55 MB/s):
+   a. The gzip analyzer still inflates a whole stream on one core to find where it ends
+      (`streamLen`, ~15% of the map tar's CPU) beside the deflate analysis: rapidgzip's
+      pass could give it.
+   b. rapidgzip prints to stderr on a stream it cannot decode (std::cerr): route its
+      messages to the log, or silence them.
 2. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled

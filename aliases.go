@@ -22,8 +22,8 @@ type AliasReport struct {
 const aliasBatch = 256
 
 // Aliases computes, for every object stored but synthetic ones (Hint.Synthetic, and raw
-// data), each alias kind of the store's setting
-// (AliasKinds) that it lacks. Objects are read WithConcurrency at once, each once, with all
+// data), each alias kind of the store's settings (AliasKinds and OptionalAliasKinds) that
+// it lacks. Objects are read WithConcurrency at once, each once, with all
 // its missing kinds taken from that read: a blob from the store, anything else by building
 // it, streamed. An object's identity hash is taken from the same read, and its aliases are
 // recorded only if it matches: what was read is the object.
@@ -35,12 +35,13 @@ func (a *Archive) Aliases(ctx context.Context) (AliasReport, error) {
 	if err := a.store.AllRecipes(func(r *Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil }); err != nil {
 		return AliasReport{}, err
 	}
-	return a.aliases(ctx, sizes, nil)
+	return a.aliases(ctx, sizes, nil, true)
 }
 
 // AliasesFrom is Aliases for roots and every object their recipes build from: what an
-// ingest of roots stored. known holds bytes believed to be some of those objects, such as
-// the files just ingested, read instead of building them if they still match.
+// ingest of roots stored, and part of it, so of AliasKinds only. known holds bytes believed
+// to be some of those objects, such as the files just ingested, read instead of building
+// them if they still match.
 func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]io.ReaderAt) (AliasReport, error) {
 	sizes := map[Hash]int64{}
 	stack := slices.Clone(roots)
@@ -67,7 +68,7 @@ func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]
 			}
 		}
 	}
-	return a.aliases(ctx, sizes, known)
+	return a.aliases(ctx, sizes, known, false)
 }
 
 type aliasResult struct {
@@ -78,7 +79,20 @@ type aliasResult struct {
 	err  error
 }
 
-func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[Hash]io.ReaderAt) (AliasReport, error) {
+// aliasKinds is the store's kinds, and the optional ones not among them, less the identity.
+func (a *Archive) aliasKinds() (kinds, optional []DigestKind, err error) {
+	if kinds, err = a.store.AliasKinds(); err != nil {
+		return nil, nil, err
+	}
+	if optional, err = a.store.OptionalAliasKinds(); err != nil {
+		return nil, nil, err
+	}
+	kinds = aliasKindsFor(a.id, kinds)
+	optional = slices.DeleteFunc(aliasKindsFor(a.id, optional), func(k DigestKind) bool { return slices.Contains(kinds, k) })
+	return kinds, optional, nil
+}
+
+func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[Hash]io.ReaderAt, optional bool) (AliasReport, error) {
 	start := time.Now()
 	var rep AliasReport
 	syn, err := a.syntheticSet()
@@ -88,11 +102,14 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	for h := range syn {
 		delete(sizes, h)
 	}
-	kinds, err := a.store.AliasKinds()
+	kinds, opt, err := a.aliasKinds()
 	if err != nil {
 		return rep, err
 	}
-	if kinds = aliasKindsFor(a.id, kinds); len(kinds) == 0 {
+	if optional {
+		kinds = append(kinds, opt...)
+	}
+	if len(kinds) == 0 {
 		return rep, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -103,7 +120,7 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	for range a.jobs {
 		wg.Go(func() {
 			for h := range work {
-				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h], nil)
+				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h], nil, nil)
 			}
 		})
 	}
@@ -174,22 +191,23 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 }
 
 // aliasOne computes the kinds h lacks, reading it from known if that still holds h. With a
-// gate, hashing waits for cores it leaves free, and the build is paced by it.
-func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt, gate *idleGate) aliasResult {
+// gate, hashing waits for cores it leaves free, and the build is paced by it; with drop,
+// some kinds are optional.
+func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt, gate *idleGate, drop *aliasDrop) aliasResult {
 	r := aliasResult{h: h, size: size}
 	have, err := a.store.Aliases(h)
 	if err != nil {
 		r.err = err
 		return r
 	}
-	missing := slices.DeleteFunc(slices.Clone(kinds), func(k DigestKind) bool {
+	missing := slices.DeleteFunc(slices.Clone(drop.keep(kinds)), func(k DigestKind) bool {
 		return slices.ContainsFunc(have, func(x Alias) bool { return x.Kind == k })
 	})
 	if len(missing) == 0 {
 		return r
 	}
 	want := Digests{h, size}
-	hasher := func() (*aliasHasher, io.Writer, func(), error) { return a.newHasher(ctx, missing, size, gate) }
+	hasher := func() (*aliasHasher, io.Writer, func(), error) { return a.newHasher(ctx, missing, size, gate, drop) }
 	if known != nil {
 		ah, w, done, err := hasher()
 		if err != nil {
@@ -231,9 +249,9 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 // newHasher returns an alias hasher of kinds for an object of size bytes, the writer to read
 // it into, and what ends the read. Behind a gate, writes wait for cores it leaves free, and a
 // large object's hashes share as many goroutines as it grants cores.
-func (a *Archive) newHasher(ctx context.Context, kinds []DigestKind, size int64, gate *idleGate) (*aliasHasher, io.Writer, func(), error) {
+func (a *Archive) newHasher(ctx context.Context, kinds []DigestKind, size int64, gate *idleGate, drop *aliasDrop) (*aliasHasher, io.Writer, func(), error) {
 	if gate == nil {
-		ah := newAliasHasher(a.id, kinds, size, 0)
+		ah := newAliasHasher(a.id, kinds, size, 0, drop)
 		return ah, writerOnly{ah}, func() {}, nil
 	}
 	gw := &gatedWriter{ctx: ctx, g: gate, cost: 1}
@@ -244,6 +262,6 @@ func (a *Archive) newHasher(ctx context.Context, kinds []DigestKind, size int64,
 		}
 		gw.cost, gw.held = c, true
 	}
-	gw.ah = newAliasHasher(a.id, kinds, size, gw.cost)
+	gw.ah = newAliasHasher(a.id, kinds, size, gw.cost, drop)
 	return gw.ah, gw, gw.end, nil
 }

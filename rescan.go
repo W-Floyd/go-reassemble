@@ -233,6 +233,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 				cancel()
 			}
 			if pool != nil {
+				pool.ownWorkEnded()
 				a.gateIngestEnded()
 				pool.finish(nil, nil)
 			}

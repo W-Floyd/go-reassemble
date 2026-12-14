@@ -387,8 +387,13 @@ func TestSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fresh.Close()
-	if got, _ := fresh.AliasKinds(); fresh.Identity() != reassemble.DefaultHash || !slices.Equal(got, reassemble.AllAliasKinds()) {
-		t.Errorf("default store: %s, %v", fresh.Identity(), got)
+	got, _ = fresh.AliasKinds()
+	opt, _ := fresh.OptionalAliasKinds()
+	if fresh.Identity() != reassemble.DefaultHash || !slices.Equal(got, reassemble.DefaultAliasKinds()) || !slices.Equal(opt, reassemble.DefaultOptionalAliasKinds()) {
+		t.Errorf("default store: %s, %v, optional %v", fresh.Identity(), got, opt)
+	}
+	if len(got)+len(opt) != len(reassemble.AllAliasKinds()) {
+		t.Errorf("default kinds %v and optional %v are not every kind", got, opt)
 	}
 }
 

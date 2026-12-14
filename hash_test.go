@@ -135,35 +135,63 @@ func TestAliasKinds(t *testing.T) {
 		size   int
 		piece  int
 		groups int // goroutines the hashes share; 0 is one each
+		dropAt int // optional kinds are dropped before this byte is written; -1: never
 	}{
-		{"empty", 0, 1, 0},
-		{"small", 1000, 7, 0},
-		{"one chunk exactly", digestChunk, 32 << 10, 0},
-		{"just past one chunk", digestChunk + 1, 32 << 10, 0},
-		{"one write past the threshold", 3*digestChunk + 5, 3*digestChunk + 5, 0},
-		{"many chunks, odd pieces", len(data), 100_003, 0},
-		{"more chunks than in flight", len(data), 4096, 0},
-		{"many chunks, three goroutines", len(data), 100_003, 3},
-		{"many chunks, one goroutine", len(data), 100_003, 1},
+		{"empty", 0, 1, 0, -1},
+		{"small", 1000, 7, 0, -1},
+		{"one chunk exactly", digestChunk, 32 << 10, 0, -1},
+		{"just past one chunk", digestChunk + 1, 32 << 10, 0, -1},
+		{"one write past the threshold", 3*digestChunk + 5, 3*digestChunk + 5, 0, -1},
+		{"many chunks, odd pieces", len(data), 100_003, 0, -1},
+		{"more chunks than in flight", len(data), 4096, 0, -1},
+		{"many chunks, three goroutines", len(data), 100_003, 3, -1},
+		{"many chunks, one goroutine", len(data), 100_003, 1, -1},
+		{"small, optional dropped midway", 1000, 7, 0, 500},
+		{"many chunks, optional dropped midway", len(data), 100_003, 0, len(data) / 2},
+		{"three goroutines, optional dropped midway", len(data), 100_003, 3, len(data) / 2},
+		{"optional dropped after the last write, its tail still gathered", len(data), 100_003, 0, len(data)},
 	}
 	for _, id := range []HashAlgo{HashBLAKE3, HashSHA256} {
 		for _, tt := range pieces {
 			t.Run(string(id)+"/"+tt.name, func(t *testing.T) {
 				b := data[:tt.size]
 				kinds := aliasKindsFor(id, AllAliasKinds())
-				h := newAliasHasher(id, kinds, int64(len(b)), tt.groups)
+				drop := &aliasDrop{optional: map[DigestKind]bool{}}
+				for _, k := range DefaultOptionalAliasKinds() {
+					drop.optional[k] = true
+				}
+				h := newAliasHasher(id, kinds, int64(len(b)), tt.groups, drop)
+				at := 0
 				for p := b; len(p) > 0; p = p[min(len(p), tt.piece):] {
-					h.Write(p[:min(len(p), tt.piece)])
+					q := p[:min(len(p), tt.piece)]
+					if at <= tt.dropAt && tt.dropAt < at+len(q) {
+						h.Write(q[:tt.dropAt-at])
+						drop.dropped.Store(true)
+						q = q[tt.dropAt-at:]
+						at = tt.dropAt
+					}
+					h.Write(q)
+					at += len(q)
+				}
+				if tt.dropAt == len(b) {
+					drop.dropped.Store(true)
 				}
 				d, as := h.Sum()
 				if d != id.Digests(b) {
 					t.Errorf("identity %+v", d)
 				}
-				for i, k := range kinds {
+				// Every kind is summed, and right, but an optional one dropped before it took
+				// every byte: before Sum, which hands it the tail gathered.
+				got := map[DigestKind][]byte{}
+				for _, a := range as {
+					got[a.Kind] = a.Digest
+				}
+				for _, k := range kinds {
+					cut := drop.optional[k] && tt.dropAt >= 0
 					one := aliasSpecs[k].new(int64(len(b)))
 					one.Write(b)
-					if as[i].Kind != k || !bytes.Equal(as[i].Digest, one.Sum(nil)) {
-						t.Errorf("%s: %x", k, as[i].Digest)
+					if dg, ok := got[k]; ok == cut || ok && !bytes.Equal(dg, one.Sum(nil)) {
+						t.Errorf("%s: %x, summed %v", k, dg, ok)
 					}
 				}
 				if slices.Contains(kinds, DigestKind(id)) {
@@ -178,7 +206,7 @@ func BenchmarkAliases(b *testing.B) {
 	buf := make([]byte, 32<<10)
 	b.SetBytes(64 << 20)
 	for b.Loop() {
-		h := newAliasHasher(HashBLAKE3, AllAliasKinds(), 64<<20, 0)
+		h := newAliasHasher(HashBLAKE3, AllAliasKinds(), 64<<20, 0, nil)
 		for range (64 << 20) / len(buf) {
 			h.Write(buf)
 		}

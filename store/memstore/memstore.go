@@ -20,6 +20,7 @@ type Store struct {
 	blobs   map[reassemble.Hash][]byte
 	recipes map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe
 	kinds   []reassemble.DigestKind
+	opt     []reassemble.DigestKind
 	aliases map[reassemble.Hash][]reassemble.Alias
 	index   map[aliasKey][]aliasRow
 	refs    map[string]reassemble.Hash
@@ -334,6 +335,24 @@ func (s *Store) SetAliasKinds(kinds []reassemble.DigestKind) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.kinds = slices.Clone(kinds)
+	return nil
+}
+
+func (s *Store) OptionalAliasKinds() ([]reassemble.DigestKind, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.opt), nil
+}
+
+func (s *Store) SetOptionalAliasKinds(kinds []reassemble.DigestKind) error {
+	for _, k := range kinds {
+		if !reassemble.IsAliasKind(k) {
+			return fmt.Errorf("memstore: %q is not an alias kind", k)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.opt = slices.Clone(kinds)
 	return nil
 }
 

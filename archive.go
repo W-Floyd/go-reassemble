@@ -353,7 +353,7 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 	for i, r := range rows {
 		kinds[i] = r.Kind
 	}
-	ah := newAliasHasher(a.id, kinds, n.size, 0)
+	ah := newAliasHasher(a.id, kinds, n.size, 0, nil)
 	p, vctx := a.startStream(ctx, "verify", h.String(), n.size, nil)
 	p.arm()
 	_, err = a.exec(vctx, n, &progressWriter{w: ah, p: p}, digestNone)

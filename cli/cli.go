@@ -359,17 +359,28 @@ func (c *command) resolve(st *fsstore.Store, arg string) (reassemble.Hash, error
 
 func (c *command) initCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "init [--hash blake3|sha256] [--aliases KINDS]",
+		Use:   "init [--hash blake3|sha256] [--aliases KINDS] [--optional-aliases KINDS]",
 		Short: "create a store",
-		Long:  "Create a store naming objects by --hash (blake3; never changed), computing the alias\nkinds --aliases lists (all).",
+		Long: `Create a store naming objects by --hash (blake3; never changed), computing the alias
+kinds --aliases lists, and those --optional-aliases lists when there is time (see aliases).`,
 	}
 	hash := cmd.Flags().String("hash", string(reassemble.DefaultHash), "the identity hash: blake3 or sha256")
-	kinds := cmd.Flags().String("aliases", "all", "alias kinds to compute (see aliases)")
-	cmd.RunE = c.run(func(args []string) error { return c.init(args, *hash, *kinds) })
+	kinds := cmd.Flags().String("aliases", joinKinds(reassemble.DefaultAliasKinds()), "alias kinds to compute (see aliases)")
+	optional := cmd.Flags().String("optional-aliases", joinKinds(reassemble.DefaultOptionalAliasKinds()), "alias kinds to compute when there is time")
+	cmd.RunE = c.run(func(args []string) error { return c.init(args, *hash, *kinds, *optional) })
 	return cmd
 }
 
-func (c *command) init(args []string, hash, kinds string) error {
+// joinKinds spells kinds as ParseAliasKinds reads them.
+func joinKinds(kinds []reassemble.DigestKind) string {
+	ss := make([]string, len(kinds))
+	for i, k := range kinds {
+		ss[i] = string(k)
+	}
+	return strings.Join(ss, ",")
+}
+
+func (c *command) init(args []string, hash, kinds, optional string) error {
 	if len(args) != 0 {
 		return usageError{"init takes no arguments"}
 	}
@@ -384,8 +395,12 @@ func (c *command) init(args []string, hash, kinds string) error {
 	if err != nil {
 		return usageError{err.Error()}
 	}
+	opt, err := reassemble.ParseAliasKinds(optional)
+	if err != nil {
+		return usageError{err.Error()}
+	}
 	_, statErr := os.Stat(filepath.Join(c.storeDir, "store.db"))
-	st, err := fsstore.InitWith(c.storeDir, fsstore.Settings{Hash: h, Aliases: ks})
+	st, err := fsstore.InitWith(c.storeDir, fsstore.Settings{Hash: h, Aliases: ks, OptionalAliases: opt})
 	if err != nil {
 		return err
 	}
@@ -513,20 +528,25 @@ func (c *command) ingestFiles(files []string, ref string, keep, deltas, noAliase
 
 func (c *command) aliases() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "aliases [--kinds KINDS] [-v]",
+		Use:   "aliases [--kinds KINDS] [--optional KINDS] [-v]",
 		Short: "compute the alias kinds objects lack",
-		Long: `Compute the alias kinds objects lack, -j objects at once, each read once (none for
-objects decomposing made up, such as a database's decompressed pages). --kinds first sets
-the store's kinds: a comma list, "all" or "none", of sha256 sha1 md5 sha512 git-sha1
-git-sha256 s3-8m s3-16m dropbox crc32 adler32 xxh64 xxh32 crc64 crc32-bzip2.`,
+		Long: `Compute the alias kinds objects lack, optional ones included, -j objects at once, each
+read once (none for objects decomposing made up, such as a database's decompressed pages).
+Ingest waits only for the store's kinds; it hashes the optional ones while its own work
+runs, and gives them up when it ends, for this to finish.
+
+--kinds and --optional first set the store's kinds: a comma list, "all" or "none", of sha256
+sha1 md5 sha512 git-sha1 git-sha256 s3-8m s3-16m dropbox crc32 adler32 xxh64 xxh32 crc64
+crc32-bzip2. A kind in both is not optional.`,
 	}
 	kinds := cmd.Flags().String("kinds", "", "first set the store's alias kinds")
+	optional := cmd.Flags().String("optional", "", "first set the store's optional alias kinds")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
-	cmd.RunE = c.run(func(args []string) error { return c.computeAliases(args, *kinds, *verbose) })
+	cmd.RunE = c.run(func(args []string) error { return c.computeAliases(args, *kinds, *optional, *verbose) })
 	return cmd
 }
 
-func (c *command) computeAliases(args []string, kinds string, verbose bool) error {
+func (c *command) computeAliases(args []string, kinds, optional string, verbose bool) error {
 	if len(args) != 0 {
 		return usageError{"aliases takes no arguments"}
 	}
@@ -544,6 +564,15 @@ func (c *command) computeAliases(args []string, kinds string, verbose bool) erro
 			return usageError{err.Error()}
 		}
 		if err := st.SetAliasKinds(ks); err != nil {
+			return err
+		}
+	}
+	if optional != "" {
+		ks, err := reassemble.ParseAliasKinds(optional)
+		if err != nil {
+			return usageError{err.Error()}
+		}
+		if err := st.SetOptionalAliasKinds(ks); err != nil {
 			return err
 		}
 	}

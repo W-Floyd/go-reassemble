@@ -114,6 +114,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		return err
 	})
 	if pool != nil {
+		pool.ownWorkEnded()
 		a.gateIngestEnded()
 	}
 	failed := err != nil

@@ -520,7 +520,7 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				// Ingested any other way, the store is the same: children one at a time, not
 				// streamed, streamed and built as well as proven, with aliases taken as
-				// objects are stored, which leaves the alias step nothing to do, or with every
+				// objects are stored, which leaves ingest's alias step nothing to do, or with every
 				// object hashed across cores.
 				for _, other := range []struct {
 					name    string
@@ -545,7 +545,8 @@ func TestIngestRebuild(t *testing.T) {
 					if !other.aliased {
 						continue
 					}
-					if rep, err := oa.Aliases(ctx); err != nil || rep.Objects != 0 {
+					// It took every kind it waits for; optional ones, if taken, verify below.
+					if rep, err := oa.AliasesFrom(ctx, []reassemble.Hash{od.ID}, nil); err != nil || rep.Objects != 0 {
 						t.Errorf("alias step after ingest took them: %+v, %v", rep, err)
 					}
 					if _, err := oa.Verify(ctx, od.ID, true); err != nil {

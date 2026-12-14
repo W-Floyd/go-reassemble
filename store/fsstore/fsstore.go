@@ -74,9 +74,10 @@ func (c countWriter) Write(p []byte) (int, error) {
 type Settings struct {
 	// Hash names its objects, for good; "" is reassemble.DefaultHash.
 	Hash reassemble.HashAlgo
-	// Aliases are the alias kinds the alias step computes; nil is every kind. They can be
-	// changed later (SetAliasKinds).
-	Aliases []reassemble.DigestKind
+	// Aliases are the alias kinds the alias step computes, and OptionalAliases those it
+	// computes when there is time (Store.OptionalAliasKinds); nil is
+	// reassemble.DefaultAliasKinds and DefaultOptionalAliasKinds. They can be changed later.
+	Aliases, OptionalAliases []reassemble.DigestKind
 }
 
 // Init creates a store in dir with the default settings, or opens the one there.
@@ -92,7 +93,10 @@ func InitWith(dir string, set Settings) (*Store, error) {
 		return nil, err
 	}
 	if set.Aliases == nil {
-		set.Aliases = reassemble.AllAliasKinds()
+		set.Aliases = reassemble.DefaultAliasKinds()
+	}
+	if set.OptionalAliases == nil {
+		set.OptionalAliases = reassemble.DefaultOptionalAliasKinds()
 	}
 	s, err := open(dir, &set)
 	if err == nil && s.id != set.Hash {

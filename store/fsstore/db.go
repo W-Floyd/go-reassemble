@@ -154,7 +154,7 @@ func (d *db) init(create *Settings) error {
 		if _, err := tx.Exec(schema + fmt.Sprintf(`PRAGMA application_id=%d; PRAGMA user_version=%d;`, applicationID, Format)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?)`, string(create.Hash), joinKinds(create.Aliases)); err != nil {
+		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?), ('aliases-optional', ?)`, string(create.Hash), joinKinds(create.Aliases), joinKinds(create.OptionalAliases)); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -506,6 +506,28 @@ func (s *Store) SetAliasKinds(kinds []reassemble.DigestKind) error {
 		}
 	}
 	return s.exec(`INSERT OR REPLACE INTO settings VALUES ('aliases', ?)`, joinKinds(kinds))
+}
+
+// OptionalAliasKinds: a store made before the setting has none.
+func (s *Store) OptionalAliasKinds() ([]reassemble.DigestKind, error) {
+	var v string
+	err := s.db.row(`SELECT value FROM settings WHERE key = 'aliases-optional'`, nil, &v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []reassemble.DigestKind{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return reassemble.ParseAliasKinds(v)
+}
+
+func (s *Store) SetOptionalAliasKinds(kinds []reassemble.DigestKind) error {
+	for _, k := range kinds {
+		if !reassemble.IsAliasKind(k) {
+			return fmt.Errorf("fsstore: %q is not an alias kind", k)
+		}
+	}
+	return s.exec(`INSERT OR REPLACE INTO settings VALUES ('aliases-optional', ?)`, joinKinds(kinds))
 }
 
 func (s *Store) AddAliases(h reassemble.Hash, size int64, as []reassemble.Alias) error {

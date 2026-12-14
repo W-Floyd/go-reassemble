@@ -44,11 +44,18 @@ type Store interface {
 	// alias index, paths, signatures, analyses), once the caller has deleted those.
 	Forget(hs []Hash) error
 
-	// AliasKinds is the store's setting: the alias kinds the alias step computes.
+	// AliasKinds is the store's setting: the alias kinds the alias step computes, which an
+	// ingest waits for.
 	AliasKinds() ([]DigestKind, error)
 	// SetAliasKinds changes the setting. Rows of a kind dropped stay until their object is
 	// forgotten; a kind added is computed by the next alias run.
 	SetAliasKinds(kinds []DigestKind) error
+	// OptionalAliasKinds are kinds computed when there is time: by an ingest's alias workers
+	// while its own work runs, abandoned when it ends, and by an explicit Archive.Aliases. A
+	// kind in AliasKinds too is not optional.
+	OptionalAliasKinds() ([]DigestKind, error)
+	// SetOptionalAliasKinds changes them as SetAliasKinds does AliasKinds.
+	SetOptionalAliasKinds(kinds []DigestKind) error
 	// AddAliases records aliases computed from the bytes of h, of size bytes.
 	AddAliases(h Hash, size int64, as []Alias) error
 	// Aliases returns those recorded for h, in no particular order.

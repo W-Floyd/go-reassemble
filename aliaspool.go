@@ -13,7 +13,8 @@ import (
 // default): on alias workers that take an object as soon as it is stored, while its bytes are
 // likely still in the page cache, and run only on cores ingest leaves idle (idleGate). Ingest
 // waits for them before it returns. What they could not take, such as an object whose read
-// failed, is left for Aliases or AliasesFrom.
+// failed, is left for Aliases or AliasesFrom. Optional kinds (Store.OptionalAliasKinds) are
+// hashed too while the ingest's own work runs, and given up when it ends.
 func WithIngestAliases(on bool) Option { return func(a *Archive) { a.ingestAliases = on } }
 
 // DefaultAliasPin bounds the scratch copies of decomposed objects kept for the alias
@@ -29,7 +30,8 @@ func WithAliasPin(n int64) Option { return func(a *Archive) { a.aliasPin = n } }
 type aliasPool struct {
 	a     *Archive
 	ctx   context.Context
-	kinds []DigestKind
+	kinds []DigestKind // optional ones last
+	drop  *aliasDrop
 	gate  *idleGate
 	wg    sync.WaitGroup
 
@@ -72,7 +74,7 @@ func (p *aliasPool) early(sec *io.SectionReader) error {
 	p.wg.Go(func() {
 		defer close(e.done)
 		size := sec.Size()
-		ah, w, done, err := p.a.newHasher(p.ctx, p.kinds, size, p.gate)
+		ah, w, done, err := p.a.newHasher(p.ctx, p.kinds, size, p.gate, p.drop)
 		if err != nil {
 			e.err = err
 			return
@@ -97,14 +99,18 @@ func (a *Archive) startAliases(ctx context.Context) (*aliasPool, error) {
 	if !a.ingestAliases {
 		return nil, nil
 	}
-	kinds, err := a.store.AliasKinds()
+	kinds, optional, err := a.aliasKinds()
 	if err != nil {
 		return nil, err
 	}
-	if kinds = aliasKindsFor(a.id, kinds); len(kinds) == 0 {
+	if len(kinds)+len(optional) == 0 {
 		return nil, nil
 	}
-	p := &aliasPool{a: a, ctx: ctx, kinds: kinds, gate: a.gateStart(), seen: map[Hash]bool{}}
+	drop := &aliasDrop{optional: map[DigestKind]bool{}}
+	for _, k := range optional {
+		drop.optional[k] = true
+	}
+	p := &aliasPool{a: a, ctx: ctx, kinds: append(kinds, optional...), drop: drop, gate: a.gateStart(), seen: map[Hash]bool{}}
 	p.cond = sync.NewCond(&p.mu)
 	for range a.jobs {
 		p.wg.Go(p.work)
@@ -156,19 +162,27 @@ func (p *aliasPool) work() {
 	}
 }
 
+// ownWorkEnded gives up the optional kinds: what is hashing them stops, and nothing more
+// starts on them.
+func (p *aliasPool) ownWorkEnded() {
+	if p != nil {
+		p.drop.dropped.Store(true)
+	}
+}
+
 func (p *aliasPool) take(it aliasItem) aliasResult {
 	if it.pin == nil {
-		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate)
+		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
 	}
 	defer func() {
 		it.pin.unpin()
 		p.a.aliasPinned.Add(-it.size)
 	}()
 	if !it.pin.begin() {
-		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, nil, p.gate)
+		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, nil, p.gate, p.drop)
 	}
 	defer it.pin.end()
-	return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate)
+	return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
 }
 
 func (p *aliasPool) record(r aliasResult) {
@@ -211,6 +225,7 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 		return
 	}
 	end := time.Now()
+	p.ownWorkEnded()
 	p.mu.Lock()
 	p.left = len(p.queue)
 	p.mu.Unlock()

@@ -19,8 +19,8 @@ import (
 )
 
 // TestAliases runs the alias step on a store of blobs and a recipe, for each store and
-// identity hash: it takes the kinds the store's setting names, a kind added later on the next
-// run, nothing on a run with nothing missing; lookups by them find the objects, short ones
+// identity hash: it takes the kinds the store's settings name, optional ones too, a kind added
+// later on the next run, nothing on a run with nothing missing; lookups by them find the objects, short ones
 // with and without a size, colliding ones all; and Verify checks the rows recorded.
 func TestAliases(t *testing.T) {
 	// "plumless" and "buckeroo" share a CRC-32, and so, CRCs being linear, do "plumless!"
@@ -38,7 +38,7 @@ func TestAliases(t *testing.T) {
 		stores := map[string]func(t *testing.T) reassemble.Store{
 			"mem": func(*testing.T) reassemble.Store { return memstore.NewWith(id) },
 			"fs": func(t *testing.T) reassemble.Store {
-				st, err := fsstore.InitWith(t.TempDir(), fsstore.Settings{Hash: id, Aliases: []reassemble.DigestKind{reassemble.KindMD5}})
+				st, err := fsstore.InitWith(t.TempDir(), fsstore.Settings{Hash: id, Aliases: []reassemble.DigestKind{reassemble.KindMD5}, OptionalAliases: []reassemble.DigestKind{}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -73,13 +73,15 @@ func TestAliases(t *testing.T) {
 					perObject = 1
 				}
 				runs := []struct {
-					kinds   []reassemble.DigestKind // set before the run; nil leaves them
-					objects int
+					kinds, optional []reassemble.DigestKind // set before the run; nil leaves them
+					objects, each   int                     // objects read, and kinds added to each
 				}{
-					{nil, 4},
-					{nil, 0},
-					{[]reassemble.DigestKind{reassemble.KindMD5, reassemble.KindSHA256, reassemble.KindCRC32}, 4},
-					{[]reassemble.DigestKind{reassemble.KindCRC32}, 0},
+					{nil, nil, 4, perObject},
+					{nil, nil, 0, 0},
+					{[]reassemble.DigestKind{reassemble.KindMD5, reassemble.KindSHA256, reassemble.KindCRC32}, nil, 4, 1},
+					{[]reassemble.DigestKind{reassemble.KindCRC32}, nil, 0, 0},
+					// An explicit run takes optional kinds; one also a kind is no second alias.
+					{nil, []reassemble.DigestKind{reassemble.KindXXH32, reassemble.KindCRC32}, 4, 1},
 				}
 				for i, r := range runs {
 					if r.kinds != nil {
@@ -87,15 +89,16 @@ func TestAliases(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					if r.optional != nil {
+						if err := st.SetOptionalAliasKinds(r.optional); err != nil {
+							t.Fatal(err)
+						}
+					}
 					rep, err := a.Aliases(ctx)
 					if err != nil {
 						t.Fatal(err)
 					}
-					added := r.objects * perObject
-					if i == 2 {
-						added = r.objects // crc32 alone
-					}
-					if rep.Objects != r.objects || rep.Added != added || rep.Failed != 0 {
+					if added := r.objects * r.each; rep.Objects != r.objects || rep.Added != added || rep.Failed != 0 {
 						t.Errorf("run %d: %+v, want %d objects, %d added", i, rep, r.objects, added)
 					}
 				}

@@ -120,7 +120,7 @@ func TestCLI(t *testing.T) {
 		has     map[string][]byte // files under dir and their bytes
 	}{
 		{args: []string{"ingest", "--no-ref", archive}, wantErr: "no store"},
-		{args: []string{"--store", store, "init"}},
+		{args: []string{"--store", store, "init", "--aliases", "all", "--optional-aliases", "none"}},
 		{args: []string{"--store", store, "ingest", archive}, wantErr: "needs --ref"},
 		// A file is read in place: a tar in one pass, not spooled first.
 		{args: []string{"--store", store, "-j", "1", "ingest", "-v", "--ref", "rel/1", archive}, want: "x.tar", log: "proven from one pass"},
@@ -221,11 +221,12 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "get", "crc32:" + crc8 + "@8"}, wantErr: "matches 2 objects"},
 		{args: []string{"--store", store, "get", "xxh32:" + xxhPlum}, want: "plumless"},
 		{args: []string{"--store", store2, "init", "--hash", "sha512"}, wantErr: "unknown hash"},
-		{args: []string{"--store", store2, "init", "--hash", "sha256", "--aliases", "md5,crc32"}},
+		{args: []string{"--store", store2, "init", "--hash", "sha256", "--aliases", "md5,crc32", "--optional-aliases", "none"}},
 		{args: []string{"--store", store2, "ingest", "--ref", "p", plum}, want: plumSHA256},
 		{args: []string{"--store", store2, "lookup", "sha256:" + plumSHA256, "md5:" + plumMD5}, want: plumSHA256 + "  8  md5:"},
 		{args: []string{"--store", store2, "lookup", "xxh32:" + xxhPlum}, wantErr: "not found"},
-		{args: []string{"--store", store2, "aliases", "--kinds", "all"}, want: "1 objects read (8 bytes), 12 aliases added"},
+		{args: []string{"--store", store2, "aliases", "--optional", "xxh32"}, want: "1 objects read (8 bytes), 1 aliases added"},
+		{args: []string{"--store", store2, "aliases", "--kinds", "all"}, want: "1 objects read (8 bytes), 11 aliases added"},
 		{args: []string{"--store", store2, "lookup", "xxh32:" + xxhPlum}, want: plumSHA256},
 		{args: []string{"--store", store, "frobnicate"}, wantErr: "unknown command"},
 	}

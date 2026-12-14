@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -75,6 +76,15 @@ func AllAliasKinds() []DigestKind {
 		KindDropbox, KindCRC32, KindAdler32, KindXXH64, KindXXH32, KindCRC64, KindCRC32BZIP2}
 }
 
+// DefaultAliasKinds are a new store's kinds: those most often published beside a file.
+func DefaultAliasKinds() []DigestKind { return []DigestKind{KindSHA256, KindMD5} }
+
+// DefaultOptionalAliasKinds are a new store's optional kinds: every other. Together the
+// kinds took a fifth of a map release's ingest CPU, on a CPU without SHA instructions.
+func DefaultOptionalAliasKinds() []DigestKind {
+	return slices.DeleteFunc(AllAliasKinds(), func(k DigestKind) bool { return slices.Contains(DefaultAliasKinds(), k) })
+}
+
 // IsAliasKind reports whether k is an alias kind.
 func IsAliasKind(k DigestKind) bool { _, ok := aliasSpecs[k]; return ok }
 
@@ -124,6 +134,38 @@ func (a Alias) Format(size int64) string {
 	return s
 }
 
+// aliasDrop makes kinds optional: their hashes stop, unfinished and unrecorded, once dropped
+// is set, which a pool does when its ingest's own work ends, so that they never hold it up.
+type aliasDrop struct {
+	optional map[DigestKind]bool
+	dropped  atomic.Bool
+}
+
+// keep is kinds less the optional ones once they are dropped.
+func (d *aliasDrop) keep(kinds []DigestKind) []DigestKind {
+	if d == nil || !d.dropped.Load() {
+		return kinds
+	}
+	return slices.DeleteFunc(slices.Clone(kinds), func(k DigestKind) bool { return d.optional[k] })
+}
+
+// droppable is an optional kind's hash: past the drop it takes nothing more, and is not summed.
+type droppable struct {
+	hash.Hash
+	drop *atomic.Bool
+	dead bool // written only by the goroutine writing, read after its writes
+}
+
+func (d *droppable) Write(p []byte) (int, error) {
+	if !d.dead && d.drop.Load() {
+		d.dead = true
+	}
+	if !d.dead {
+		d.Hash.Write(p)
+	}
+	return len(p), nil
+}
+
 // aliasHasher computes aliases of one object of a known size, with its identity hash, from
 // one read of it: once the object is large, each hash on its own goroutine (multiHash), or
 // the hashes in groups, a goroutine each, balanced by their speed.
@@ -133,11 +175,16 @@ type aliasHasher struct {
 	m     *multiHash
 }
 
-// newAliasHasher hashes on up to groups goroutines; 0 is one per hash.
-func newAliasHasher(a HashAlgo, kinds []DigestKind, size int64, groups int) *aliasHasher {
+// newAliasHasher hashes on up to groups goroutines; 0 is one per hash. drop, if not nil,
+// makes some kinds optional.
+func newAliasHasher(a HashAlgo, kinds []DigestKind, size int64, groups int, drop *aliasDrop) *aliasHasher {
 	hs := []hash.Hash{a.New()}
 	for _, k := range kinds {
-		hs = append(hs, aliasSpecs[k].new(size))
+		h := aliasSpecs[k].new(size)
+		if drop != nil && drop.optional[k] {
+			h = &droppable{Hash: h, drop: &drop.dropped}
+		}
+		hs = append(hs, h)
 	}
 	ws := make([]io.Writer, len(hs))
 	for i, h := range hs {
@@ -202,14 +249,18 @@ func (m multiWriter) Write(p []byte) (int, error) {
 
 func (h *aliasHasher) Write(p []byte) (int, error) { return h.m.Write(p) }
 
-// Sum is the identity digests of what was written, and its aliases.
+// Sum is the identity digests of what was written, and its aliases: every kind's, but an
+// optional kind's dropped before it took everything.
 func (h *aliasHasher) Sum() (Digests, []Alias) {
 	h.m.wait()
 	d := Digests{Size: h.m.n}
 	h.hs[0].Sum(d.ID[:0])
-	as := make([]Alias, len(h.kinds))
+	as := make([]Alias, 0, len(h.kinds))
 	for i, k := range h.kinds {
-		as[i] = Alias{k, h.hs[i+1].Sum(nil)}
+		if x, ok := h.hs[i+1].(*droppable); ok && x.dead {
+			continue
+		}
+		as = append(as, Alias{k, h.hs[i+1].Sum(nil)})
 	}
 	return d, as
 }

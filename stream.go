@@ -120,7 +120,7 @@ type writerOnly struct{ io.Writer }
 // streamerFor returns the analyzer decompose would try first on an object at depth, if it
 // is a Streamer and its recipe can be built.
 func (a *Archive) streamerFor(head []byte, size int64, hint Hint, depth int, s *session) (Analyzer, Streamer, string) {
-	if depth >= a.maxDepth {
+	if depth >= a.maxDepth || hint.Data {
 		return nil, nil, ""
 	}
 	if _, ok := a.reg.Op(spliceID); !ok {

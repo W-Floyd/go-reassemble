@@ -66,6 +66,10 @@ type Hint struct {
 	// (a database's decompressed pages, its rows' plain text, a member's compressed bytes):
 	// it gets no aliases.
 	Synthetic bool
+	// Data says the child is to be stored as it is, not looked into: an op's input no
+	// analyzer could open (a database's rows' plain text, end to end), kept at Path for
+	// pack, unlike Raw.
+	Data bool
 }
 
 // Object is the bytes an analyzer inspects.

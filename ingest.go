@@ -316,6 +316,12 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	if anc.has(d.ID) || depth >= a.maxDepth {
 		return adopt()
 	}
+	if hint.Data { // and left so by rescan
+		if err := a.store.AddTried(d.ID, hint.Kind, []string{rawKey}); err != nil {
+			return d, nil, err
+		}
+		return adopt()
+	}
 
 	obj := &fileObject{src: src, d: d, hint: hint}
 	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{h: d.ID, up: anc, src: src})

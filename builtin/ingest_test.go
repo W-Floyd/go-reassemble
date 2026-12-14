@@ -627,6 +627,20 @@ func TestIngestRebuild(t *testing.T) {
 						t.Errorf("%s, synthetic %v, has %d aliases", h, isSyn[h], len(rows))
 					}
 				}
+				// sqliteblob's inputs are stored as data: no analyzer tried, rescan leaves them.
+				st.AllRecipes(func(r *reassemble.Recipe) error {
+					if !strings.HasPrefix(r.Op, "sqliteblob@") {
+						return nil
+					}
+					for i, kind := range []string{"sqlite-blobs", "sqlite-skeleton"} {
+						if in := r.Inputs[i].Ref; in != nil {
+							if tried, _ := st.Tried(in.ID, kind); !slices.Equal(tried, []string{"raw"}) {
+								t.Errorf("%s (%s) tried by %v", in.ID, kind, tried)
+							}
+						}
+					}
+					return nil
+				})
 			})
 		}
 	}

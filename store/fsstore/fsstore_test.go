@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -337,5 +338,51 @@ func TestSettings(t *testing.T) {
 	defer fresh.Close()
 	if got, _ := fresh.AliasKinds(); fresh.Identity() != reassemble.DefaultHash || !slices.Equal(got, reassemble.AllAliasKinds()) {
 		t.Errorf("default store: %s, %v", fresh.Identity(), got)
+	}
+}
+
+// Opening a store removes the temporary files no process holds, once they are old enough
+// that their creator has had time to lock them.
+func TestOrphans(t *testing.T) {
+	dir := t.TempDir()
+	s, err := InitWith(dir, Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	old := time.Now().Add(-2 * staleAfter)
+	for _, tt := range []struct {
+		name       string
+		held, aged bool
+		kept       bool
+	}{
+		{"orphan", false, true, false},
+		{"held", true, true, true},
+		{"new, not yet locked", false, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := createTemp(s.TempDir(), "blob-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tt.held {
+				f.Close() // as the death of its process would
+			} else {
+				defer f.Close()
+			}
+			if tt.aged {
+				if err := os.Chtimes(f.Name(), old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			if _, err := os.Stat(f.Name()); (err == nil) != tt.kept {
+				t.Errorf("kept %v, want %v (%v)", err == nil, tt.kept, err)
+			}
+		})
 	}
 }

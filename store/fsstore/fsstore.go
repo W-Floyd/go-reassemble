@@ -116,6 +116,9 @@ func open(dir string, create *Settings) (*Store, error) {
 			return nil, err
 		}
 	}
+	if err := removeOrphans(filepath.Join(dir, "tmp")); err != nil {
+		return nil, err
+	}
 	db, err := openDB(dir, create)
 	if err != nil {
 		return nil, err
@@ -331,7 +334,7 @@ func (t *tempFile) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	if t.f == nil {
-		f, err := os.CreateTemp(t.s.TempDir(), "temp-*")
+		f, err := createTemp(t.s.TempDir(), "temp-*")
 		if err != nil {
 			return 0, err
 		}
@@ -525,7 +528,7 @@ func (s *Store) maybeCompress(path string, size int64) (string, bool, error) {
 	if ok, err := worthCompressing(in, size); err != nil || !ok {
 		return path, false, err
 	}
-	out, err := os.CreateTemp(s.TempDir(), "zst-*")
+	out, err := createTemp(s.TempDir(), "zst-*")
 	if err != nil {
 		return "", false, err
 	}

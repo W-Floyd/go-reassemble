@@ -98,7 +98,7 @@ func (t *blobTemp) submit() error {
 	buf := t.cur
 	t.cur = nil
 	if t.f == nil {
-		f, err := os.CreateTemp(t.s.TempDir(), "blob-*")
+		f, err := createTemp(t.s.TempDir(), "blob-*")
 		if err != nil {
 			return err
 		}
@@ -328,7 +328,7 @@ func (s *Store) unpack(path string) (string, error) {
 		return "", err
 	}
 	defer b.Close()
-	out, err := os.CreateTemp(s.TempDir(), "raw-*")
+	out, err := createTemp(s.TempDir(), "raw-*")
 	if err != nil {
 		return "", err
 	}

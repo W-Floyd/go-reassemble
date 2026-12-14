@@ -28,11 +28,13 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
+	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
+	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
 	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -94,7 +96,8 @@ var (
 
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, blockmap.EncodeRuns(fixRuns)}
+	zvFile, zvPlain, zvResidue := zipvfsFixture()
+	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -293,6 +296,8 @@ func fixtures(t *testing.T) []fixture {
 		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
 		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
 	}
+	zvFile, zvPlain, zvResidue := zipvfsFixture()
+	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
 	// AES: each want is encrypted here by crypto/cipher directly, as an independent check.
 	key16, key32, iv := rnd(30, 16), rnd(31, 32), rnd(32, 16)
 	whole := fixText[:len(fixText)&^15]
@@ -406,6 +411,81 @@ func fixtures(t *testing.T) []fixture {
 }
 
 func ID(name string, v int) reassemble.OpID { return reassemble.OpID{Name: name, Version: v} }
+
+// zvPage is the fixture ZIPVFS file's page size, the format's smallest.
+const zvPage = 512
+
+// makeZipvfs lays out a ZIPVFS file of pages as the format describes, independently of
+// ops/zipvfs: slots in order's order (page numbers), a free slot of stale bytes after the
+// second, padding after some images, a trailer; each image is zlib's at izlib.Default, or at
+// other[page]. It returns the file, the plain database and the residue: the file without
+// the images other does not name.
+func makeZipvfs(pages [][]byte, order []int64, other map[int64]izlib.Params) (file, plain, residue []byte) {
+	be := binary.BigEndian
+	n := int64(len(pages))
+	mapEnd := int64(200 + 8*n)
+	dataStart := mapEnd + 13 // slack
+	var data, res bytes.Buffer
+	entries := make([]uint64, n)
+	stale := rnd(50, 1000)
+	slot := func(page int64, payload int) []byte {
+		v := uint64(page)<<17 | uint64(payload)
+		return []byte{byte(v >> 40), byte(v >> 32), byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
+	}
+	for i, pg := range order {
+		zp := izlib.Default
+		keep := false
+		if o, ok := other[pg]; ok {
+			zp, keep = o, true
+		}
+		img, err := izlib.Deflate(nil, pages[pg-1], zp)
+		if err != nil {
+			panic(err)
+		}
+		pad := stale[:i%3*5]
+		off := dataStart + int64(data.Len())
+		entries[pg-1] = uint64(off)<<24 | uint64(len(img))<<7 | uint64(len(pad))
+		hdr := slot(pg, len(img)+len(pad))
+		data.Write(hdr)
+		data.Write(img)
+		data.Write(pad)
+		res.Write(hdr)
+		if keep {
+			res.Write(img)
+		}
+		res.Write(pad)
+		if i == 1 { // a free slot, naming a page whose image is elsewhere
+			free := append(slot(order[0], 20), stale[100:120]...)
+			data.Write(free)
+			res.Write(free)
+		}
+	}
+	h := make([]byte, 200)
+	copy(h, "ZV-zlib")
+	copy(h[16:100], rnd(51, 84))
+	dataEnd := dataStart + int64(data.Len())
+	for o, v := range map[int]int64{108: dataStart, 116: dataEnd, 140: n * zvPage} {
+		be.PutUint64(h[o:], uint64(v))
+	}
+	be.PutUint32(h[172:], zvPage)
+	be.PutUint32(h[176:], 1)
+	head := bytes.Clone(h)
+	for _, e := range entries {
+		head = be.AppendUint64(head, e)
+	}
+	head = append(head, make([]byte, 13)...)
+	trailer := stale[200:237]
+	file = append(append(bytes.Clone(head), data.Bytes()...), trailer...)
+	residue = append(append(bytes.Clone(head), res.Bytes()...), trailer...)
+	return file, bytes.Join(pages, nil), residue
+}
+
+// zipvfsFixture is the fixture file: four pages, out of order, the second compressed at
+// level 1 so its image stays in the residue.
+func zipvfsFixture() (file, plain, residue []byte) {
+	pages := [][]byte{text(40, zvPage)[:zvPage], text(41, zvPage)[:zvPage], rnd(42, zvPage), text(43, zvPage)[:zvPage]}
+	return makeZipvfs(pages, []int64{3, 1, 4, 2}, map[int64]izlib.Params{2: {Level: 1, WindowBits: 15, MemLevel: 8}})
+}
 
 func TestGenerateFixtures(t *testing.T) {
 	if !*genFixtures {

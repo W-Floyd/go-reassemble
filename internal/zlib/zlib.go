@@ -52,7 +52,10 @@ import (
 // deflate, 16+ for gzip; MemLevel 1-9; Strategy 0 (default), 1 filtered, 2 Huffman only,
 // 3 RLE, 4 fixed.
 type Params struct {
-	Level, WindowBits, MemLevel, Strategy int
+	Level      int `json:"level"`
+	WindowBits int `json:"windowBits"`
+	MemLevel   int `json:"memLevel"`
+	Strategy   int `json:"strategy"`
 }
 
 // Default is zlib's compress2 at level 6: a zlib stream, 32 KiB window, memLevel 8.

@@ -1,0 +1,27 @@
+{
+  "inputs": [
+    {
+      "id": "b79226141139a0db265358c504bb9b53c60d358228dfe366e1c69ab690742d58",
+      "size": 2048
+    },
+    {
+      "id": "f346915a91c1e4d1a52a3ff7235d0dc5b7255dcc64dba2000586163ebf6b2018",
+      "size": 521
+    }
+  ],
+  "op": "zipvfs@1",
+  "params": {
+    "level": 6,
+    "memLevel": 8,
+    "raw": [
+      2
+    ],
+    "strategy": 0,
+    "windowBits": 15
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "01fb15515b58045e757541f5b59403feca3c2c7b1d3e3e4bd6c6c7425764fb62",
+    "size": 1382
+  }
+}

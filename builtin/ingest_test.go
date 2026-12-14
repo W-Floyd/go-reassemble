@@ -327,6 +327,7 @@ func TestIngestRebuild(t *testing.T) {
 	renamedLocal := makeZip(files, zip.Store)
 	renamedLocal[30] = 'E' // the first local header's name
 	omitted := makeZip(files[1:2], zip.Store)
+	zvFile, _, _ := zipvfsFixture()
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true},
@@ -347,6 +348,7 @@ func TestIngestRebuild(t *testing.T) {
 		// Deflated members decompose through preflate, the smallest too.
 		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
+		{name: "zipvfs database", data: zvFile, wantOp: "zipvfs@1"},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3},
 		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3},

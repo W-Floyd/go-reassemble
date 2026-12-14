@@ -910,7 +910,7 @@ func TestEffort(t *testing.T) {
 	dg.Write(zv)
 	db := dg.Sum().ID
 	for _, tt := range []struct {
-		effort      reassemble.Effort
+		effort       reassemble.Effort
 		top, dbWhole bool // stored whole after ingest: the tar, the database
 	}{
 		{reassemble.EffortFull, false, false},

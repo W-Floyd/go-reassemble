@@ -35,8 +35,8 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	if len(inputs) != 2 {
 		return fmt.Errorf("want inputs [plain, corrections], got %d", len(inputs))
 	}
-	if inputs[0] > PlainLimit {
-		return fmt.Errorf("plain content is %d bytes, over %d", inputs[0], PlainLimit)
+	if inputs[0] > MaxPlain(size) {
+		return fmt.Errorf("plain content is %d bytes, over %d", inputs[0], MaxPlain(size))
 	}
 	return nil
 }

@@ -27,8 +27,15 @@ import (
 // compiles to nothing.
 var linkedLib = libSum
 
-// PlainLimit caps how far a stream may inflate, against deflate bombs.
+// PlainLimit caps one frame's plain text, and a whole stream's when the stream is small.
 const PlainLimit = 1 << 30
+
+// maxRatio bounds plain text against the stream past PlainLimit: far above real data (a
+// 16 GB map archive inflates ~2x) and far below a deflate bomb (~1000x).
+const maxRatio = 8
+
+// MaxPlain is the most plain text a deflate stream of size bytes may inflate to.
+func MaxPlain(size int64) int64 { return max(PlainLimit, maxRatio*size) }
 
 // ChunkPlain is the most plain text one frame of corrections covers. A stream up to it is
 // one frame, analyzed and rebuilt across cores as preflate-rs parallelizes a whole stream;
@@ -119,8 +126,8 @@ func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 			return nil, n, errors.New("preflate: no progress")
 		}
 		n += int64(consumed)
-		if total += int64(len(text)); total > PlainLimit {
-			return nil, n, fmt.Errorf("preflate: plain text over %d bytes", PlainLimit)
+		if total += int64(len(text)); total > MaxPlain(size) {
+			return nil, n, fmt.Errorf("preflate: plain text over %d bytes", MaxPlain(size))
 		}
 		frames.Write(binary.AppendUvarint(nil, uint64(len(text))))
 		frames.Write(binary.AppendUvarint(nil, uint64(len(c))))

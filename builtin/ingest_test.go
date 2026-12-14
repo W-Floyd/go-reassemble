@@ -328,6 +328,15 @@ func TestIngestRebuild(t *testing.T) {
 	renamedLocal[30] = 'E' // the first local header's name
 	omitted := makeZip(files[1:2], zip.Store)
 	zvFile, _, _ := zipvfsFixture()
+	sqlFile, _, _, _ := sqliteFixture()
+	var sqlPages [][]byte
+	var sqlOrder []int64 // slots in page order but the first two
+	for b := sqlFile; len(b) > 0; b = b[zvPage:] {
+		sqlPages = append(sqlPages, b[:zvPage])
+		sqlOrder = append(sqlOrder, int64(len(sqlPages)))
+	}
+	sqlOrder[0], sqlOrder[1] = 2, 1
+	zvSQL, _, _ := makeZipvfs(sqlPages, sqlOrder, nil)
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true},
@@ -349,6 +358,13 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
 		{name: "zipvfs database", data: zvFile, wantOp: "zipvfs@1"},
+		{name: "sqlite database with zlib blobs", data: sqlFile, wantOp: "sqliteblob@1"},
+		{name: "sqlite database with zlib blobs, by SQLite", data: sqliteDB(t, sizedZlib(false)), wantOp: "sqliteblob@1"},
+		// Blobs zlib does not reproduce are left in the database.
+		{name: "sqlite database with Go's zlib blobs", data: sqliteDB(t, sizedZlib(true))},
+		// The plain database, its child, is decomposed in turn, and built to scratch space
+		// for zipvfs@1 to read at random.
+		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1", buildScratch: len(sqlFile)},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3},
 		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3},

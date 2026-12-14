@@ -97,7 +97,8 @@ var (
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue}
+	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
+	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -312,6 +313,10 @@ func fixtures(t *testing.T) []fixture {
 	)
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
+	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
+	sp := sqliteParams
+	sp.Raw = sqlRaw
+	fs = append(fs, fixture{"rows", recipe(ID("sqliteblob", 1), sp, ref(sqlBlobs), ref(sqlSkel)), [][]byte{sqlBlobs, sqlSkel}, sqlFile, false})
 	// AES: each want is encrypted here by crypto/cipher directly, as an independent check.
 	key16, key32, iv := rnd(30, 16), rnd(31, 32), rnd(32, 16)
 	whole := fixText[:len(fixText)&^15]
@@ -689,6 +694,8 @@ func FuzzIngest(f *testing.F) {
 		f.Add(makeExt4(f, []file{{"a", []byte("ext4 seed file\n")}, {"d/b", bytes.Repeat([]byte{7}, 3000)}},
 			"256K", "-t", "ext4", "-b", "1024", "-O", "^has_journal,^resize_inode", "-N", "16"))
 	}
+	sqlFile, _, _, _ := sqliteFixture()
+	f.Add(sqlFile)
 	// A key, so that ciphertext and near-ciphertext reach the AES analyzer.
 	fuzzKey := aesana.Secret{Name: "fuzz", Key: rnd(50, 16), IV: rnd(51, 16), Mode: "cbc"}
 	f.Add(encryptAES(fuzzKey.Key, aescbc.Params{IV: hex.EncodeToString(fuzzKey.IV), Mode: "cbc", Padding: "pkcs7"}, makeTar(corpus(1))))

@@ -1,0 +1,43 @@
+{
+  "inputs": [
+    {
+      "id": "af43af3648ac532c17bb296f908b9878982a688ad16c764aa108610fa31317d6",
+      "size": 4075
+    },
+    {
+      "id": "e052235dfe67af166af35d5487c6b189c7984cae616dde73be0763576018618e",
+      "size": 4598
+    }
+  ],
+  "op": "sqliteblob@1",
+  "params": {
+    "level": 6,
+    "memLevel": 8,
+    "pageSize": 512,
+    "raw": [
+      [
+        3,
+        2
+      ],
+      [
+        5,
+        0
+      ]
+    ],
+    "reserved": 8,
+    "strategy": 0,
+    "tables": [
+      {
+        "blob": 3,
+        "md5": 2,
+        "root": 2
+      }
+    ],
+    "windowBits": 15
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "40adc88c2c7118fd9322a37455fb959ee2263b98f24671aa55ecfe91864649ca",
+    "size": 8704
+  }
+}

@@ -61,6 +61,22 @@
   within reach at the default budget; check peak RSS against `PackReport.MemoryPeak`.
 - `analyze/ext4` accepts a PNG now and then on the 2-byte superblock magic alone; check
   more superblock fields before trying it.
+- sqliteblob skeletons (UFI_MD: 120 MB, ~25 MB zstd) delta to ~70% of themselves between
+  releases, so pack keeps them whole: each row's UpdateDate, record header (blob length)
+  and size prefix change, and the PK index (in the skeleton whole) repeats keys with new
+  rowids. Splitting columns into streams, or deriving the index from the table, would make
+  them delta.
+- Building a ZIPVFS file whose plain database is a sqliteblob@1 spools the plain database to
+  scratch space (zipvfs@1 reads pages at random): 580 MB per UFI_MD.db verified or read.
+  Slots are in page order in freshly written files; reading the plain input in order
+  where they are would avoid it.
+- sqliteblob@1 reads blobs at random (cells compressed in file order, blobs in walk order):
+  once blobs is a delta, building it spools to scratch first.
+- Pack's probe turned away UFI_MD 6_17_24 -> 6_17_25's sqliteblob blobs ("kept 1.11 of
+  its slices", sim 0) though a full hdiffpatch diff of them is 39% of the target: check the
+  probe on targets whose content moves far.
+- zipvfs residues are stored by `Raw`, with no path, so pack never deltas them (2.5 MB a
+  file); emit them as children with a kind, as sqliteblob's skeleton is.
 - `analyze/zipcrypto`'s password search is confirmed on synthetic and Info-ZIP archives and
   on a real vendor `update.bin` (three traditional-cipher members, none opened by
   the wordlist on hand). Still untested: a member a `-secrets` password actually opens, and

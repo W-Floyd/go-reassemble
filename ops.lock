@@ -52,3 +52,4 @@ cfbd28fcc9e6b644c1b471f3dc9f4f579cf39263c7ab38bd7cdb4beaa44455cd  zipvfs/1/pages
 6cb60ae27cfc3c03055e4f5c09ded6a69f63292e0dc08eaaee61b58e18511b5e  zlib/1/raw-empty/recipe.json
 3744cd0a85eb749bd82966b24895ac7773f24c8475b3a7ae9407eafae38a103d  zlib/1/raw-stored/recipe.json
 56a51a714426a57bbfa61135013ecf3f9311231172e3e17eea668176fdfa489b  zlib/1/zlib-wrapped-9/recipe.json
+b65c3d0044038912733011c312c94b7ba63627ca3478f4e52f09d10762657eac  sqliteblob/1/rows/recipe.json

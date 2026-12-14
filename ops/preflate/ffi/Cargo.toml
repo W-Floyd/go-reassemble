@@ -14,7 +14,7 @@ crate-type = ["staticlib"]
 # references its first chunk's parameters cannot reach (record format 0x82; it also changes
 # some whole-stream corrections), and accept an empty or lone 1-bit Huffman code (as zlib
 # does; Go's level 9 emits one). The golden fixtures hold preflate@1 to this output.
-preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "6a4c1f46df985635dfe25ea7f607c87de6f47800" }
+preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "06774a22b7f7d3e6f945c676cdf6a616eeb175c0" }
 
 [profile.release]
 panic = "unwind"

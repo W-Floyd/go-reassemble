@@ -15,8 +15,11 @@ the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimat
       but keep it), so pack's commits wait behind it; background work cannot interleave.
    c. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
       rescan) in the context; one scheduler of CPU slots and memory, foreground first
-      (generalizing the alias pool's idleGate); `Pause`/`Resume(Background)`; background
-      stops only at safe points (between pairs, blobs, objects).
+      (generalizing the alias pool's idleGate); `Pause`/`Resume(Background)`. Two stops
+      for background work, so optional work never holds up a shutdown: graceful, at the
+      next safe point (between pairs, blobs, objects), keeping what is done; and hard, at
+      once, abandoning work in flight (an ingest's optional alias kinds, a diff mid-way),
+      leaving the store as the last commit left it.
    d. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
       with status and pause/resume.
 2. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map

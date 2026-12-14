@@ -783,10 +783,17 @@ func TestRescan(t *testing.T) {
 	if rep, err := reassemble.New(st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
 		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
 	}
-	a := reassemble.New(st, Registry(), reassemble.WithLog(t.Logf))
+	a := reassemble.New(st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithIngestAliases(true))
 	rep, err := a.Rescan(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for seed := range uint64(2) { // what rescan stored got its aliases, as ingest's would
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
+		dg.Write(makeTar(corpus(seed + 1)))
+		if as, err := st.Aliases(dg.Sum().ID); err != nil || len(as) == 0 {
+			t.Errorf("tar %d: aliases %v, %v", seed, as, err)
+		}
 	}
 	if rep.Decomposed < 2 || rep.Freed < int64(len(datas[0])+len(datas[1])) {
 		t.Errorf("rescan: %+v", rep)

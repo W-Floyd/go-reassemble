@@ -77,7 +77,8 @@ dates fail: digits to -search-numeric-maxlen (10), then alphanumeric to -search-
   verify [-all] [-aliases] [OBJECT...]
                                 rebuild and check the identity hash and size; -aliases:
                                 the aliases recorded too; -all: every ref
-  rescan [-v]                   decompose stored blobs with the current analyzers
+  rescan [-no-aliases] [-v]     decompose stored blobs with the current analyzers; the
+                                objects it stores get their aliases as ingest's do
   pack [-v] [-mem SIZE]         store blobs as deltas of other releases' files, -j at
                                 once; a blob is searched again only once its bases change;
                                 -mem bounds the memory diffs hold at once (default 4G):
@@ -657,6 +658,7 @@ func (c *command) pack(args []string) error {
 
 func (c *command) rescan(args []string) error {
 	fs := c.flags("rescan")
+	noAliases := fs.Bool("no-aliases", false, "")
 	verbose := fs.Bool("v", false, "")
 	if err := c.parse(fs, args); err != nil {
 		return err
@@ -664,7 +666,7 @@ func (c *command) rescan(args []string) error {
 	if fs.NArg() != 0 {
 		return usageError{"rescan takes no arguments"}
 	}
-	var opts []reassemble.Option
+	opts := []reassemble.Option{reassemble.WithIngestAliases(!*noAliases)}
 	if *verbose {
 		opts = append(opts, reassemble.WithLog(func(format string, a ...any) { fmt.Fprintf(c.stderr, format+"\n", a...) }))
 	}

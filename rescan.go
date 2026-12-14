@@ -93,11 +93,13 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	for _, b := range todo {
 		sizes[b.h] = b.size
 	}
-	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(b blob, prog *progress) error {
+	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(b blob, prog *progress, pool *aliasPool) error {
 		if rs, err := a.store.Recipes(b.h); err != nil || len(rs) > 0 {
 			return err // decomposed earlier in this rescan, inside another
 		}
-		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], a.newSession(ans), prog)
+		s := a.newSession(ans)
+		s.aliases = pool
+		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], s, prog)
 		if err != nil {
 			return err
 		}
@@ -171,8 +173,8 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 	for _, j := range todo {
 		sizes[j.h] = tgt[j.h].Size
 	}
-	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress) error {
-		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog)
+	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress, pool *aliasPool) error {
+		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog, pool)
 		if err != nil || !ok {
 			return err
 		}
@@ -185,8 +187,9 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 
 // concurrently runs fn on items, in the order given, a.jobs at a time in one batch per
 // group: a batch holds the store to itself, so separate ones would run one after another,
-// and a commit per group keeps an interrupted rescan's work.
-func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(T, *progress) error) error {
+// and a commit per group keeps an interrupted rescan's work. With WithIngestAliases, the
+// objects a group stores get their aliases as ingest's do, read while they are at hand.
+func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(T, *progress, *aliasPool) error) error {
 	if len(items) == 0 {
 		return ctx.Err()
 	}
@@ -200,6 +203,12 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 		group := items[:min(a.jobs, len(items))]
 		items = items[len(group):]
 		err := a.batch(func() error {
+			actx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			pool, err := a.startAliases(actx)
+			if err != nil {
+				return err
+			}
 			g, gctx := errgroup.WithContext(ctx)
 			for _, it := range group {
 				g.Go(func() error {
@@ -208,10 +217,18 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 					}
 					prog.begin(id(it))
 					defer prog.end(id(it))
-					return fn(it, prog)
+					return fn(it, prog, pool)
 				})
 			}
-			return g.Wait()
+			err = g.Wait()
+			if err != nil {
+				cancel()
+			}
+			if pool != nil {
+				a.gateIngestEnded()
+				pool.finish(nil, nil)
+			}
+			return err
 		})
 		if err != nil {
 			return err
@@ -222,7 +239,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
 // recipe they propose beside the ones it already has.
-func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress) (bool, error) {
+func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *aliasPool) (bool, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
 		return false, err
@@ -232,7 +249,9 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 		return false, err
 	}
 	obj := &tempObject{prog.readerAt(h, f), target.Digests(), hint}
-	return a.decompose(ctx, obj, 0, a.newSession(sub), &ancestors{h: h})
+	s := a.newSession(sub)
+	s.aliases = pool
+	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 }
 
 type tempObject struct {

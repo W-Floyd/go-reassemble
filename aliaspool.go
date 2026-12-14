@@ -231,6 +231,9 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 	p.mu.Lock()
 	p.flush()
 	p.mu.Unlock()
+	if top == nil && p.rep.Objects == 0 && p.rep.Failed == 0 {
+		return // a rescan group that stored nothing: one line per group would drown the log
+	}
 	p.a.logf("aliases of %d objects (%d bytes) during ingest, %d failed; %d queued at its end, done %s after",
 		p.rep.Objects, p.rep.Bytes, p.rep.Failed, p.left, time.Since(end).Round(time.Millisecond))
 }

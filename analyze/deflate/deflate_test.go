@@ -52,7 +52,8 @@ func TestAnalyze(t *testing.T) {
 		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@1"},
 		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@1"},
 		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1"},
-		{"zlib -9, memLevel 9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 9}), "zlib@1"},
+		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1"},
+		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@1"},
 		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

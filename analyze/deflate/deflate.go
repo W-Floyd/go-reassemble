@@ -105,13 +105,15 @@ func stream(obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemb
 	return p, corr, nil
 }
 
-// zlibUpTo is the largest stream tried as zlib's own: zlib rebuilds on one core, preflate
-// across all of them, which past this outruns the corrections it saves.
-const zlibUpTo = 64 << 20
+// zlibUpTo is the largest stream tried as zlib's own: zlib analyzes and rebuilds on one
+// core, preflate across all of them, and on an M4 preflate is faster from about 1 MB of
+// plain text (scratch/smallbench: 11.5 against 9.5 ms to rebuild 1 MB; 2.8 against 3.4 ms at
+// 256 KB). Fewer, slower cores move the crossover up, more move it down.
+const zlibUpTo = 256 << 10
 
-// byZlib proposes zlib@1 for a stream the pinned zlib reproduces exactly, at settings found
-// by racing its candidates (internal/zlib.Identify), and nil for any other: no corrections,
-// where preflate's are 24-38 bytes even for zlib's streams.
+// byZlib proposes zlib@1 for a stream the pinned zlib reproduces exactly at one of the
+// settings it is mostly used at (internal/zlib.Likely), and nil for any other: no
+// corrections, and an eighth of preflate's time for a stream of a few KB.
 func byZlib(obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	size := obj.Size()
 	stream := make([]byte, size)
@@ -124,7 +126,7 @@ func byZlib(obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposa
 	if err != nil || int64(len(plain)) > limit || br.Len() != 0 {
 		return nil, nil // not one whole stream: preflate says why
 	}
-	zp, ok, err := izlib.Identify(stream, plain, izlib.Candidates(-15))
+	zp, ok, err := izlib.Identify(stream, plain, izlib.Likely(-15))
 	if err != nil || !ok {
 		return nil, err
 	}

@@ -110,22 +110,18 @@ func NewEncoder(p Params) (*Encoder, error) {
 // Write compresses p, finishing the stream if finish, and calls emit with the output it
 // gives, lent for the call; emit returning false stops it.
 func (e *Encoder) Write(p []byte, finish bool, emit func([]byte) bool) error {
-	var in *C.uchar
-	if len(p) > 0 {
-		in = (*C.uchar)(unsafe.Pointer(&p[0]))
-	}
-	n := C.ulong(len(p))
+	off := 0 // into p: a pointer past its end is not one Go allows
 	for {
+		var in *C.uchar
+		if off < len(p) {
+			in = (*C.uchar)(unsafe.Pointer(&p[off]))
+		}
 		var more C.int
-		k := C.zs_feed(e.s, in, n, (*C.uchar)(unsafe.Pointer(&e.out[0])), C.ulong(len(e.out)), boolInt(finish), &more)
+		k := C.zs_feed(e.s, in, C.ulong(len(p)-off), (*C.uchar)(unsafe.Pointer(&e.out[0])), C.ulong(len(e.out)), boolInt(finish), &more)
 		if k < 0 {
 			return fmt.Errorf("zlib: deflate: error %d", int(k))
 		}
-		left := C.ulong(e.s.avail_in)
-		if consumed := n - left; consumed > 0 {
-			in = (*C.uchar)(unsafe.Add(unsafe.Pointer(in), consumed))
-		}
-		n = left
+		off = len(p) - int(e.s.avail_in)
 		if k > 0 && !emit(e.out[:k]) {
 			return nil
 		}
@@ -144,7 +140,14 @@ func boolInt(b bool) C.int {
 
 func (e *Encoder) Close() { C.zs_free(e.s) }
 
-// Candidates are the settings worth racing for a stream of window bits (negative: raw):
+// Likely are the settings zlib is mostly used at, for a stream of window bits (negative:
+// raw): its default level 6, then 9 and 1, at its default memLevel. Few enough to try on
+// every stream: one that is none of them costs a first block each before preflate.
+func Likely(window int) []Params {
+	return []Params{{6, window, 8, 0}, {9, window, 8, 0}, {1, window, 8, 0}}
+}
+
+// Candidates are the settings worth trying for a stream of window bits (negative: raw):
 // zlib's levels, its default first, at the default memLevel and the largest. Strategies
 // other than the default are rare enough to leave to preflate.
 func Candidates(window int) []Params {
@@ -157,69 +160,54 @@ func Candidates(window int) []Params {
 	return ps
 }
 
-// chunk is how much plain text each candidate takes at a time: a wrong one usually
-// diverges within zlib's first block, about 16 K symbols at memLevel 8.
+// chunk is how much plain text a candidate takes at a time before its output is compared.
 const chunk = 64 << 10
 
-// Identify returns the first of cands that compresses plain to exactly stream, racing them
-// a chunk of plain text at a time and dropping each at its first wrong byte, so a wrong one
-// costs only what it compressed before that. A match is a byte-for-byte proof.
+// Identify returns the first of cands that compresses plain to exactly stream, trying them
+// in turn, each dropped at its first wrong byte: a wrong one costs what it compressed before
+// it diverged (at most its first block, which zlib emits whole), and a match is a byte-for-
+// byte proof. In turn, not side by side: a race paid every candidate's state and, until
+// the first block came out, every candidate's work.
 func Identify(stream, plain []byte, cands []Params) (Params, bool, error) {
-	type racer struct {
-		p   Params
-		e   *Encoder
-		pos int // bytes of stream matched
-		out bool
-	}
-	var rs []*racer
-	defer func() {
-		for _, r := range rs {
-			r.e.Close()
-		}
-	}()
 	for _, p := range cands {
-		e, err := NewEncoder(p)
+		ok, err := matches(stream, plain, p)
 		if err != nil {
-			continue // settings this zlib rejects match nothing
+			return Params{}, false, err
 		}
-		rs = append(rs, &racer{p: p, e: e})
-	}
-	for off := 0; ; off += chunk {
-		end := min(off+chunk, len(plain))
-		finish := end == len(plain)
-		alive := rs[:0]
-		for _, r := range rs {
-			ok := true
-			err := r.e.Write(plain[off:end], finish, func(b []byte) bool {
-				if r.pos+len(b) > len(stream) || !bytes.Equal(b, stream[r.pos:r.pos+len(b)]) {
-					ok = false
-					return false
-				}
-				r.pos += len(b)
-				return true
-			})
-			if err != nil {
-				return Params{}, false, err
-			}
-			if ok {
-				alive = append(alive, r)
-			} else {
-				r.e.Close()
-			}
-		}
-		rs = alive
-		if finish || len(rs) == 0 {
-			break
-		}
-	}
-	for i, r := range rs {
-		if r.pos == len(stream) {
-			rs = append(rs[:i], rs[i+1:]...)
-			r.e.Close()
-			return r.p, true, nil
+		if ok {
+			return p, true, nil
 		}
 	}
 	return Params{}, false, nil
+}
+
+// matches reports whether p compresses plain to exactly stream, stopping at the first
+// wrong byte.
+func matches(stream, plain []byte, p Params) (bool, error) {
+	e, err := NewEncoder(p)
+	if err != nil {
+		return false, nil // settings this zlib rejects match nothing
+	}
+	defer e.Close()
+	pos, ok := 0, true
+	emit := func(b []byte) bool {
+		if pos+len(b) > len(stream) || !bytes.Equal(b, stream[pos:pos+len(b)]) {
+			ok = false
+			return false
+		}
+		pos += len(b)
+		return true
+	}
+	for off := 0; ok; off += chunk {
+		end := min(off+chunk, len(plain))
+		if err := e.Write(plain[off:end], end == len(plain), emit); err != nil {
+			return false, err
+		}
+		if end == len(plain) {
+			break
+		}
+	}
+	return ok && pos == len(stream), nil
 }
 
 // Deflate compresses src with p, appending to dst.

@@ -78,6 +78,22 @@ static long zs_once(z_stream *s, unsigned char *dst, unsigned long cap, const un
 
 static unsigned long zs_bound(z_stream *s, unsigned long n) { return deflateBound(s, n); }
 
+// zs_each compresses inputs lying end to end in src, input i ending at ends[i], each as a
+// stream of its own, end to end into dst (cap bytes), stream i ending at outs[i]. It
+// returns 0, or a negative zlib error.
+static int zs_each(z_stream *s, unsigned char *dst, unsigned long cap, const unsigned char *src,
+		const long long *ends, long long *outs, int n) {
+	unsigned long in = 0, out = 0;
+	for (int i = 0; i < n; i++) {
+		long r = zs_once(s, dst + out, cap - out, src + in, (unsigned long)ends[i] - in);
+		if (r < 0) return (int)r;
+		out += (unsigned long)r;
+		in = (unsigned long)ends[i];
+		outs[i] = (long long)out;
+	}
+	return 0;
+}
+
 // zi_new starts an inflate stream for zlib streams of any window, or returns NULL.
 static z_stream *zi_new(void) {
 	z_stream *s = calloc(1, sizeof(z_stream));
@@ -87,6 +103,26 @@ static z_stream *zi_new(void) {
 		return NULL;
 	}
 	return s;
+}
+
+// zi_each inflates streams lying end to end in src, stream i ending at ends[i], each of at
+// most maxes[i] bytes, end to end into dst (cap bytes), output i ending at outs[i], or -1 if
+// stream i is not one whole zlib stream of at most maxes[i] bytes.
+static long zi_once(z_stream *s, unsigned char *dst, unsigned long cap, const unsigned char *src,
+		unsigned long n);
+static void zi_each(z_stream *s, unsigned char *dst, const unsigned char *src,
+		const long long *ends, const long long *maxes, long long *outs, int n) {
+	unsigned long in = 0, out = 0;
+	for (int i = 0; i < n; i++) {
+		long r = maxes[i] < 0 ? -1 : zi_once(s, dst + out, (unsigned long)maxes[i] + 1, src + in, (unsigned long)ends[i] - in);
+		in = (unsigned long)ends[i];
+		if (r < 0 || r > maxes[i]) {
+			outs[i] = -1;
+			continue;
+		}
+		out += (unsigned long)r;
+		outs[i] = (long long)out;
+	}
 }
 
 static void zi_free(z_stream *s) {
@@ -321,6 +357,9 @@ func NewInflater() (*Inflater, error) {
 // into dst's spare room (growing it), returning dst with the plain text appended and
 // whether src was such a stream.
 func (f *Inflater) Inflate(dst, src []byte, max int) ([]byte, bool) {
+	if max < 0 {
+		return dst, false
+	}
 	off := len(dst)
 	dst = slices.Grow(dst, max+1)[:off+max+1] // one past max: a longer stream fails, not truncates
 	var in *C.uchar
@@ -335,3 +374,65 @@ func (f *Inflater) Inflate(dst, src []byte, max int) ([]byte, bool) {
 }
 
 func (f *Inflater) Close() { C.zi_free(f.s) }
+
+// DeflateEach compresses inputs lying end to end in src, input i ending at ends[i], each as
+// a stream of its own, appending them end to end to dst; it returns dst and where each
+// stream ends in it. One call for many inputs: a cgo call each, for inputs of a few KiB,
+// cost the Go scheduler more CPU than compressing them.
+func (d *Deflater) DeflateEach(dst, src []byte, ends []int64) ([]byte, []int64, error) {
+	if len(ends) == 0 {
+		return dst, nil, nil
+	}
+	bound, in := 0, int64(0)
+	for _, e := range ends {
+		bound += int(C.zs_bound(d.s, C.ulong(e-in)))
+		in = e
+	}
+	off := len(dst)
+	dst = slices.Grow(dst, bound+1)[:off+bound+1] // +1: an address for empty output
+	outs := make([]int64, len(ends))
+	var sp *C.uchar
+	if len(src) > 0 {
+		sp = (*C.uchar)(unsafe.Pointer(&src[0]))
+	}
+	r := C.zs_each(d.s, (*C.uchar)(unsafe.Pointer(&dst[off])), C.ulong(bound), sp,
+		(*C.longlong)(unsafe.Pointer(&ends[0])), (*C.longlong)(unsafe.Pointer(&outs[0])), C.int(len(ends)))
+	if r < 0 {
+		return dst[:off], nil, fmt.Errorf("zlib: deflate: error %d", int(r))
+	}
+	for i := range outs {
+		outs[i] += int64(off)
+	}
+	return dst[:off+int(outs[len(outs)-1]-int64(off))], outs, nil
+}
+
+// InflateEach inflates streams lying end to end in src, stream i ending at ends[i], each
+// of at most maxes[i] bytes, appending their output end to end to dst; it returns dst and
+// where each output ends in it, -1 for a stream that is not one whole zlib stream of at
+// most its max (which adds nothing to dst); a negative max fails its stream.
+func (f *Inflater) InflateEach(dst, src []byte, ends, maxes []int64) ([]byte, []int64) {
+	if len(ends) == 0 {
+		return dst, nil
+	}
+	total := int64(0)
+	for _, m := range maxes {
+		total += max(m, 0)
+	}
+	off := len(dst)
+	dst = slices.Grow(dst, int(total)+1)[:off+int(total)+1] // room for the last stream's one past max
+	outs := make([]int64, len(ends))
+	var sp *C.uchar
+	if len(src) > 0 {
+		sp = (*C.uchar)(unsafe.Pointer(&src[0]))
+	}
+	C.zi_each(f.s, (*C.uchar)(unsafe.Pointer(&dst[off])), sp, (*C.longlong)(unsafe.Pointer(&ends[0])),
+		(*C.longlong)(unsafe.Pointer(&maxes[0])), (*C.longlong)(unsafe.Pointer(&outs[0])), C.int(len(ends)))
+	end := int64(0)
+	for i := range outs {
+		if outs[i] >= 0 {
+			end = outs[i]
+			outs[i] += int64(off)
+		}
+	}
+	return dst[:off+int(end)], outs
+}

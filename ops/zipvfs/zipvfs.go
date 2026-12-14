@@ -279,15 +279,18 @@ func Plan(p Params, res []byte, size int64) (Header, []Piece, error) {
 	return h, ps, nil
 }
 
-// write writes ps, compressing images on every core, a window of them ahead of the writer.
+// write writes ps, compressing images on every core, a window of them ahead of the writer,
+// in batches: a 4 KiB page each, the handoffs between goroutines cost as much CPU as
+// compressing.
 func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.ReaderAt, pageSize int, zp zlib.Params) error {
+	const batch = 64
 	type job struct {
-		page int64
-		out  chan result
+		pages []int64
+		out   chan result
 	}
 	workers := runtime.GOMAXPROCS(0)
-	window := make(chan *job, 64*workers) // images in order, compressed ahead
-	jobs := make(chan *job, 64*workers)
+	window := make(chan *job, 4*workers) // images in order, compressed ahead
+	jobs := make(chan *job, 4*workers)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -297,16 +300,22 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 			if zerr == nil {
 				defer z.Close()
 			}
-			page := make([]byte, pageSize)
-			var buf []byte
+			var pages []byte
 			for j := range jobs {
 				r := result{err: zerr}
-				if r.err == nil {
-					_, r.err = plain.ReadAt(page, (j.page-1)*int64(pageSize))
+				pages = slices.Grow(pages[:0], len(j.pages)*pageSize)[:len(j.pages)*pageSize]
+				ends := make([]int64, len(j.pages))
+				for i, pg := range j.pages {
+					if r.err != nil {
+						break
+					}
+					if _, r.err = plain.ReadAt(pages[i*pageSize:(i+1)*pageSize], (pg-1)*int64(pageSize)); r.err != nil {
+						r.err = fmt.Errorf("page %d: %w", pg, r.err)
+					}
+					ends[i] = int64((i + 1) * pageSize)
 				}
 				if r.err == nil {
-					buf, r.err = z.Compress(buf[:0], page)
-					r.img = slices.Clone(buf)
+					r.img, r.ends, r.err = z.CompressEach(nil, pages, ends)
 				}
 				j.out <- r
 			}
@@ -315,21 +324,35 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 	go func() {
 		defer close(jobs)
 		defer close(window)
+		j := &job{}
+		send := func() bool {
+			j.out = make(chan result, 1)
+			select {
+			case window <- j:
+			case <-ctx.Done():
+				return false
+			}
+			jobs <- j
+			j = &job{}
+			return true
+		}
 		for _, p := range ps {
 			if p.Page == 0 {
 				continue
 			}
-			j := &job{page: p.Page, out: make(chan result, 1)}
-			select {
-			case window <- j:
-			case <-ctx.Done():
+			if j.pages = append(j.pages, p.Page); len(j.pages) == batch && !send() {
 				return
 			}
-			jobs <- j
+		}
+		if len(j.pages) > 0 {
+			send()
 		}
 	}()
 	defer wg.Wait()
 	defer cancel()
+	var cur result
+	var k, from int // cur's next image, and where it starts
+	var curPages []int64
 	for _, p := range ps {
 		if p.Page == 0 {
 			if _, err := w.Write(res[p.From : p.From+p.Len]); err != nil {
@@ -337,20 +360,25 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 			}
 			continue
 		}
-		j, ok := <-window
-		if !ok {
-			return ctx.Err()
+		if k == len(curPages) {
+			j, ok := <-window
+			if !ok {
+				return ctx.Err()
+			}
+			cur, curPages, k, from = <-j.out, j.pages, 0, 0
+			if cur.err != nil {
+				return cur.err
+			}
 		}
-		r := <-j.out
-		if r.err != nil {
-			return fmt.Errorf("page %d: %w", j.page, r.err)
+		img := cur.img[from:int(cur.ends[k])]
+		if int64(len(img)) != p.Len {
+			return fmt.Errorf("page %d compresses to %d bytes, its image was %d", curPages[k], len(img), p.Len)
 		}
-		if int64(len(r.img)) != p.Len {
-			return fmt.Errorf("page %d compresses to %d bytes, its image was %d", j.page, len(r.img), p.Len)
-		}
-		if _, err := w.Write(r.img); err != nil {
+		if _, err := w.Write(img); err != nil {
 			return err
 		}
+		from = int(cur.ends[k])
+		k++
 	}
 	return nil
 }
@@ -367,9 +395,17 @@ func NewCompressor(zp zlib.Params) (*Compressor, error) {
 // Compress appends page's image to dst.
 func (c *Compressor) Compress(dst, page []byte) ([]byte, error) { return c.d.Deflate(dst, page) }
 
+// CompressEach appends the streams of pages lying end to end in src, the ith ending at
+// ends[i], to dst end to end, returning where each ends: as Compress does each, in one call.
+func (c *Compressor) CompressEach(dst, src []byte, ends []int64) ([]byte, []int64, error) {
+	return c.d.DeflateEach(dst, src, ends)
+}
+
 func (c *Compressor) Close() { c.d.Close() }
 
+// result is a batch's images, end to end, and where each ends.
 type result struct {
-	img []byte
-	err error
+	img  []byte
+	ends []int64
+	err  error
 }

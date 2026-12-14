@@ -252,6 +252,96 @@ const (
 	batchBytes = 1 << 20
 )
 
+// check inflates items' streams, compresses them back with z and compares, and checks their
+// md5s, each step one call for all of them: one per cell cost the scheduler more than the
+// work. It returns the plain text of each item reproduced, nil for the rest, and proofs.
+func check(f *inflater, z *sop.Compressor, zerr error, items []item, streams *[]byte) (res, error) {
+	r := res{plain: make([][]byte, len(items)), proof: make([]sop.Proof, len(items))}
+	if zerr != nil {
+		return r, zerr
+	}
+	if f.f == nil {
+		var err error
+		if f.f, err = izlib.NewInflater(); err != nil {
+			return r, err
+		}
+	}
+	*streams = (*streams)[:0]
+	ends := make([]int64, len(items))
+	maxes := make([]int64, len(items))
+	for i, it := range items {
+		*streams = append(*streams, it.v[4:]...)
+		ends[i] = int64(len(*streams))
+		if n := int64(binary.LittleEndian.Uint32(it.v)); n <= 1032*int64(len(it.v)) {
+			maxes[i] = n
+		} else {
+			maxes[i] = -1 // past deflate's greatest ratio: inflates to nothing it can hold
+		}
+	}
+	plains, outs := f.f.InflateEach(nil, *streams, ends, maxes)
+	var ok []int // items inflating to their size
+	var pends []int64
+	from := int64(0)
+	for i, o := range outs {
+		if o < 0 {
+			continue
+		}
+		if maxes[i] >= 0 && o-from == maxes[i] {
+			ok = append(ok, i)
+			pends = append(pends, o)
+			r.plain[i] = plains[from:o:o]
+		}
+		from = o
+	}
+	// plains holds only reproduced items' text end to end when every item inflated; else
+	// the ones that did, which is what pends marks out.
+	cat := plains
+	if len(ok) != len(items) {
+		cat = make([]byte, 0, len(plains))
+		pends = pends[:0]
+		for _, i := range ok {
+			cat = append(cat, r.plain[i]...)
+			pends = append(pends, int64(len(cat)))
+		}
+	}
+	made, mends, err := z.CompressEach(nil, cat, pends)
+	if err != nil {
+		return r, err
+	}
+	from = 0
+	for k, i := range ok {
+		it := items[i]
+		stream := made[from:mends[k]]
+		from = mends[k]
+		if !bytes.Equal(stream, it.v[4:]) {
+			r.plain[i] = nil
+			continue
+		}
+		pr := sop.Proof{Size: uint32(len(r.plain[i])), Stream: sha256.Sum256(it.v[4:])}
+		if it.sum != nil {
+			if m := md5.Sum(it.v); !bytes.Equal(m[:], it.sum) {
+				r.plain[i] = nil
+				continue
+			}
+			copy(pr.MD5[:], it.sum)
+		}
+		r.proof[i] = pr
+	}
+	return r, nil
+}
+
+// item is a cell with its values.
+type item struct {
+	c      *sop.Cell
+	v, sum []byte // the blob value, and the md5 value if any
+}
+
+// res is check's result.
+type res struct {
+	plain [][]byte // nil: not reproduced
+	proof []sop.Proof
+}
+
 // pass is what blobs found.
 type pass struct {
 	raw    [][2]uint32 // cells not reproduced, as Params.Raw lists them
@@ -264,14 +354,6 @@ type pass struct {
 // settings reproduce to w in walk order: on every core a window ahead of the writer, each
 // cell is inflated, compressed back with sop's Compressor and compared, and its md5 checked.
 func (d *db) blobs(ctx context.Context, p sop.Params, w io.Writer) (pass, error) {
-	type item struct {
-		c      *sop.Cell
-		v, sum []byte // the blob value, and the md5 value if any
-	}
-	type res struct {
-		plain [][]byte // nil: not reproduced
-		proof []sop.Proof
-	}
 	type job struct {
 		items []item
 		out   chan res
@@ -291,30 +373,9 @@ func (d *db) blobs(ctx context.Context, p sop.Params, w io.Writer) (pass, error)
 			if zerr == nil {
 				defer z.Close()
 			}
-			var out []byte
+			var streams []byte
 			for j := range jobs {
-				r := res{plain: make([][]byte, len(j.items)), proof: make([]sop.Proof, len(j.items))}
-				err := zerr
-				for i, it := range j.items {
-					if err != nil {
-						break
-					}
-					plain, ok := f.inflate(it.v, nil)
-					if !ok {
-						continue
-					}
-					if out, err = z.Compress(out[:0], plain); err != nil || !bytes.Equal(out, it.v[4:]) {
-						continue
-					}
-					pr := sop.Proof{Size: uint32(len(plain)), Stream: sha256.Sum256(it.v[4:])}
-					if it.sum != nil {
-						if m := md5.Sum(it.v); !bytes.Equal(m[:], it.sum) {
-							continue
-						}
-						copy(pr.MD5[:], it.sum)
-					}
-					r.plain[i], r.proof[i] = plain, pr
-				}
+				r, err := check(&f, z, zerr, j.items, &streams)
 				j.out <- r
 				j.err <- err
 			}

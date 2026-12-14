@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 	"testing"
 )
 
@@ -52,6 +53,21 @@ func TestDeflate(t *testing.T) {
 			if again, err := d.Deflate(out[:0:0], text.Bytes()); err != nil || !bytes.Equal(again, out) {
 				t.Errorf("a reused Deflater writes otherwise: %v", err)
 			}
+			// DeflateEach writes what Deflate does, input by input, an empty one included.
+			srcs := [][]byte{text.Bytes()[:5000], nil, text.Bytes()}
+			var cat, want []byte
+			var ends []int64
+			for _, b := range srcs {
+				cat = append(cat, b...)
+				ends = append(ends, int64(len(cat)))
+				if want, err = d.Deflate(want, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			each, outs, err := d.DeflateEach([]byte("x"), cat, ends)
+			if err != nil || !bytes.Equal(each[1:], want) || outs[len(outs)-1] != int64(len(each)) {
+				t.Errorf("DeflateEach writes otherwise: %v", err)
+			}
 			var r io.Reader
 			if tt.p.WindowBits < 0 {
 				r = flate.NewReader(bytes.NewReader(out))
@@ -77,6 +93,7 @@ func TestDeflate(t *testing.T) {
 			}{
 				{out, n, true},
 				{out, n - 1, false}, // longer than max
+				{out, -1, false},    // a negative max holds nothing
 				{append(out[:len(out):len(out)], 0), n, false}, // bytes after it
 				{out[:len(out)-1], n, false},                   // cut short
 				{out, n, true},                                 // reused after failing
@@ -84,6 +101,19 @@ func TestDeflate(t *testing.T) {
 				back, ok := f.Inflate([]byte("x"), c.src, c.max)
 				if ok != c.want || ok && !bytes.Equal(back[1:], text.Bytes()) || string(back[:1]) != "x" {
 					t.Errorf("Inflate(%d of %d bytes, max %d): ok %v, want %v", len(c.src), len(out), c.max, ok, c.want)
+				}
+				// InflateEach agrees, the case between two good streams.
+				src := slices.Concat(out, c.src, out)
+				ends := []int64{int64(len(out)), int64(len(out) + len(c.src)), int64(len(src))}
+				all, outs := f.InflateEach([]byte("x"), src, ends, []int64{int64(n), int64(c.max), int64(n)})
+				mid := outs[1] >= 0
+				wantAll := slices.Concat([]byte("x"), text.Bytes())
+				if mid {
+					wantAll = append(wantAll, text.Bytes()...)
+				}
+				wantAll = append(wantAll, text.Bytes()...)
+				if mid != c.want || !bytes.Equal(all, wantAll) || outs[2] != int64(len(all)) {
+					t.Errorf("InflateEach(%d of %d bytes, max %d): ok %v, want %v", len(c.src), len(out), c.max, mid, c.want)
 				}
 			}
 		})

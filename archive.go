@@ -435,6 +435,19 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMod
 		}
 		return dg.Sum(), nil
 	}
+	inputs := a.inputsOf(ctx, n)
+	err := n.op.Build(ctx, a, n.recipe.Params, inputs, n.size, mw)
+	if cerr := closeInputs(inputs); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return Digests{}, fmt.Errorf("reassemble: %s: %w", n.recipe.Op, err)
+	}
+	return dg.Sum(), nil
+}
+
+// inputsOf are the inputs n's op builds from.
+func (a *Archive) inputsOf(ctx context.Context, n *node) []Input {
 	inputs := make([]Input, len(n.inputs))
 	for i, c := range n.inputs {
 		if c == nil {
@@ -443,7 +456,11 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMod
 			inputs[i] = &nodeInput{a: a, ctx: ctx, n: c}
 		}
 	}
-	err := n.op.Build(ctx, a, n.recipe.Params, inputs, n.size, mw)
+	return inputs
+}
+
+func closeInputs(inputs []Input) error {
+	var err error
 	for _, in := range inputs {
 		if ni, ok := in.(*nodeInput); ok {
 			if cerr := ni.close(); err == nil {
@@ -451,10 +468,7 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMod
 			}
 		}
 	}
-	if err != nil {
-		return Digests{}, fmt.Errorf("reassemble: %s: %w", n.recipe.Op, err)
-	}
-	return dg.Sum(), nil
+	return err
 }
 
 // CreateTemp gives ops scratch space from the store.
@@ -475,7 +489,8 @@ func (b inlineInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b)
 func (b inlineInput) Stored() bool                   { return true }
 
 // nodeInput is an input that is a stored blob, or is built on demand: streamed through a
-// pipe for Open, or built once to a temporary file for ReaderAt.
+// pipe for Open, and for ReaderAt read through its op if Random, else built once to a
+// temporary file.
 type nodeInput struct {
 	a       *Archive
 	ctx     context.Context
@@ -543,6 +558,16 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 		}
 		in.ra, in.closers = b, append(in.closers, b.Close)
 		return b, nil
+	}
+	if r, ok := in.n.op.(Random); ok && !innerChecks(in.ctx) {
+		inputs := in.a.inputsOf(in.ctx, in.n)
+		in.closers = append(in.closers, func() error { return closeInputs(inputs) })
+		ra, release, err := r.ReaderAt(in.ctx, in.a, in.n.recipe.Params, inputs, in.n.size)
+		if err != nil {
+			return nil, err
+		}
+		in.ra, in.closers = ra, append(in.closers, release)
+		return ra, nil
 	}
 	f, err := in.a.store.CreateTemp()
 	if err != nil {

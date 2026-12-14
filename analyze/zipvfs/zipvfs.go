@@ -261,7 +261,7 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 			if zerr == nil {
 				defer z.Close()
 			}
-			var buf, img []byte
+			var buf, imgs, plains, check []byte
 			for j := range jobs {
 				var out [][]byte
 				var raw []int64
@@ -272,25 +272,53 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 					buf = slices.Grow(buf[:0], int(last.Off+6+int64(last.Size)-lo))[:last.Off+6+int64(last.Size)-lo]
 					_, err = obj.ReadAt(buf, lo)
 				}
-				for pg := j.first; err == nil && pg < j.first+j.n; pg++ {
-					e := es[pg-1]
-					src := buf[e.Off+6-lo : e.Off+6-lo+int64(e.Size)]
-					var page []byte
-					if page, err = inflate(f, src, h.PageSize, make([]byte, 0, h.PageSize+1)); err != nil {
-						err = fmt.Errorf("page %d: %w", pg, err)
-						break
+				// The run's images end to end, inflated and the used pages compressed back
+				// in one call each: one per page cost the scheduler more than the work.
+				imgs, plains = imgs[:0], plains[:0]
+				var ends, maxes, usedEnds []int64
+				var usedPages []int64
+				if err == nil {
+					for pg := j.first; pg < j.first+j.n; pg++ {
+						e := es[pg-1]
+						imgs = append(imgs, buf[e.Off+6-lo:e.Off+6-lo+int64(e.Size)]...)
+						ends = append(ends, int64(len(imgs)))
+						maxes = append(maxes, int64(h.PageSize))
 					}
-					out = append(out, page)
-					if !used[pg] {
-						continue
-					}
-					if img, err = z.Compress(img[:0], page); err != nil {
-						break
-					}
-					if !bytes.Equal(img, src) {
-						raw = append(raw, pg)
+					var outs []int64
+					plains, outs = f.InflateEach(plains, imgs, ends, maxes)
+					for i, o := range outs {
+						if o != int64((i+1)*h.PageSize) {
+							err = fmt.Errorf("page %d: not one zlib stream of a page", j.first+int64(i))
+							break
+						}
 					}
 				}
+				check = check[:0]
+				for i := 0; err == nil && i < int(j.n); i++ {
+					page := plains[i*h.PageSize : (i+1)*h.PageSize : (i+1)*h.PageSize]
+					out = append(out, page)
+					if pg := j.first + int64(i); used[pg] {
+						check = append(check, page...)
+						usedEnds = append(usedEnds, int64(len(check)))
+						usedPages = append(usedPages, pg)
+					}
+				}
+				if err == nil && len(usedPages) > 0 {
+					var made []byte
+					var outs []int64
+					if made, outs, err = z.CompressEach(nil, check, usedEnds); err == nil {
+						from := int64(0)
+						for k, pg := range usedPages {
+							i := pg - j.first
+							img := imgs[ends[i]-int64(es[pg-1].Size) : ends[i]]
+							if !bytes.Equal(made[from:outs[k]], img) {
+								raw = append(raw, pg)
+							}
+							from = outs[k]
+						}
+					}
+				}
+				plains = nil // handed to the writer with out
 				j.out <- out
 				j.raw <- raw
 				j.err <- err

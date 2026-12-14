@@ -48,6 +48,16 @@ type Op interface {
 	Build(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size int64, w io.Writer) error
 }
 
+// Random is an op that serves its output at offsets without writing it whole: an input it
+// builds is read through ReaderAt, not built to a temporary file first, which for a 580 MB
+// database read page by page was half of verifying it. What it serves is checked only by
+// the object built from it, so a build checking every object's hash writes it whole.
+type Random interface {
+	// ReaderAt reads the output at offsets, safe for concurrent use, until release; the
+	// inputs stay the caller's to close.
+	ReaderAt(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size int64) (ra io.ReaderAt, release func() error, err error)
+}
+
 // Hint is what a parent knows about a child it emits.
 type Hint struct {
 	Path string // its name in the container

@@ -633,7 +633,8 @@ type plan struct {
 	w     *Walker
 	pages []page
 	cells []cell
-	plain int64 // blobs' length
+	refs  []int32 // per cell, the pages with cuts of it
+	plain int64   // blobs' length
 }
 
 // plan walks the skeleton.
@@ -657,6 +658,17 @@ func makePlan(p Params, skel io.ReaderAt, skelSize, size int64) (*plan, error) {
 	w.Visit = func(v Visit) error {
 		pl.pages[v.Page-1] = page{off: cursor, kind: v.Kind, table: uint16(v.Table), cell: int32(v.Cell), seg: int32(v.Seg)}
 		cursor += int64(v.Kept)
+		last := -1
+		for _, x := range v.Cuts {
+			if x.Cell == last {
+				continue
+			}
+			last = x.Cell
+			if x.Cell >= len(pl.refs) {
+				pl.refs = append(pl.refs, make([]int32, x.Cell+1-len(pl.refs))...)
+			}
+			pl.refs[x.Cell]++
+		}
 		return nil
 	}
 	w.Cell = func(c *Cell) error {
@@ -718,6 +730,12 @@ func NewCompressor(zp zlib.Params) (*Compressor, error) {
 
 // Compress appends plain's stream to dst.
 func (c *Compressor) Compress(dst, plain []byte) ([]byte, error) { return c.d.Deflate(dst, plain) }
+
+// CompressEach appends the streams of plain texts lying end to end in src, the ith ending at
+// ends[i], to dst end to end, returning where each ends: as Compress does each, in one call.
+func (c *Compressor) CompressEach(dst, src []byte, ends []int64) ([]byte, []int64, error) {
+	return c.d.DeflateEach(dst, src, ends)
+}
 
 func (c *Compressor) Close() { c.d.Close() }
 
@@ -854,6 +872,83 @@ func Prove(ctx context.Context, p Params, skel io.ReaderAt, skelSize, blobsSize 
 	return nil
 }
 
+// makeEach compresses cells cis' plain text, read from plain, in one call, and makes their
+// md5s.
+func (pl *plan) makeEach(z *Compressor, buf *[]byte, cis []int32, plain io.ReaderAt) ([]*made, error) {
+	n := 0
+	for _, ci := range cis {
+		n += int(pl.cells[ci].size)
+	}
+	*buf = slices.Grow((*buf)[:0], n)[:n]
+	ends := make([]int64, len(cis))
+	at := 0
+	for i, ci := range cis {
+		c := &pl.cells[ci]
+		if _, err := plain.ReadAt((*buf)[at:at+int(c.size)], c.plain); err != nil {
+			return nil, err
+		}
+		at += int(c.size)
+		ends[i] = int64(at)
+	}
+	out, outs, err := z.CompressEach(nil, *buf, ends)
+	if err != nil {
+		return nil, err
+	}
+	ms := make([]*made, len(cis))
+	from := int64(0)
+	for i, ci := range cis {
+		c := &pl.cells[ci]
+		stream := out[from:outs[i]:outs[i]]
+		from = outs[i]
+		if len(stream) != int(c.blen)-4 {
+			return nil, fmt.Errorf("cell %d compresses to %d bytes, holds %d", ci, len(stream), c.blen-4)
+		}
+		m := &made{stream: stream}
+		if c.md5 >= 0 {
+			h := md5.New()
+			h.Write(binary.LittleEndian.AppendUint32(nil, c.size))
+			h.Write(stream)
+			h.Sum(m.md5[:0])
+		}
+		ms[i] = m
+	}
+	return ms, nil
+}
+
+// page writes page p into out from its kept bytes, read into kept, and its cells' values,
+// which get gives.
+func (pl *plan) page(p uint32, pg page, skel io.ReaderAt, skelSize int64, kept, out []byte, get func(int32) *made) error {
+	cuts, n, err := pl.cuts(p, pg, skel, skelSize, kept)
+	if err != nil {
+		return err
+	}
+	return pl.assemble(p, cuts, kept[:n], out, get)
+}
+
+// assemble writes page p into out from its kept bytes and its cuts' values.
+func (pl *plan) assemble(p uint32, cuts []Cut, kept, out []byte, get func(int32) *made) error {
+	var sp, op int
+	for _, x := range cuts {
+		k := x.Off - op
+		copy(out[op:], kept[sp:sp+k])
+		op, sp = op+k, sp+k
+		m := get(int32(x.Cell))
+		if m == nil {
+			return fmt.Errorf("sqliteblob: page %d: cell %d not compressed", p, x.Cell)
+		}
+		b, err := m.bytes(&pl.cells[x.Cell], x)
+		if err != nil {
+			return err
+		}
+		op += copy(out[op:], b)
+	}
+	if op+len(kept)-sp != len(out) {
+		return fmt.Errorf("sqliteblob: page %d rebuilds to %d bytes", p, op+len(kept)-sp)
+	}
+	copy(out[op:], kept[sp:])
+	return nil
+}
+
 // write writes the file, page after page, compressing cells on every core in the order
 // their first pages come, a window of them ahead of the writer; a cell is held from its
 // first page to its last.
@@ -890,33 +985,11 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 			if zerr == nil {
 				defer z.Close()
 			}
-			var buf, out []byte
+			var buf []byte
 			for j := range jobs {
 				r := result{err: zerr}
-				for _, ci := range j.cells {
-					if r.err != nil {
-						break
-					}
-					c := &pl.cells[ci]
-					buf = slices.Grow(buf[:0], int(c.size))[:c.size]
-					if _, r.err = plain.ReadAt(buf, c.plain); r.err != nil {
-						break
-					}
-					if out, r.err = z.Compress(out[:0], buf); r.err != nil {
-						break
-					}
-					if len(out) != int(c.blen)-4 {
-						r.err = fmt.Errorf("cell %d compresses to %d bytes, holds %d", ci, len(out), c.blen-4)
-						break
-					}
-					m := &made{stream: slices.Clone(out)}
-					if c.md5 >= 0 {
-						h := md5.New()
-						h.Write(binary.LittleEndian.AppendUint32(nil, c.size))
-						h.Write(out)
-						h.Sum(m.md5[:0])
-					}
-					r.ms = append(r.ms, m)
+				if r.err == nil {
+					r.ms, r.err = pl.makeEach(z, &buf, j.cells, plain)
 				}
 				j.out <- r
 			}
@@ -962,29 +1035,9 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 			}
 			next += len(j.cells)
 		}
-		cuts, n, err := pl.cuts(p, pg, skel, skelSize, kept)
-		if err != nil {
+		if err := pl.page(p, pg, skel, skelSize, kept, out, func(ci int32) *made { return held[ci] }); err != nil {
 			return err
 		}
-		var sp, op int
-		for _, x := range cuts {
-			k := x.Off - op
-			copy(out[op:], kept[sp:sp+k])
-			op, sp = op+k, sp+k
-			m := held[int32(x.Cell)]
-			if m == nil {
-				return fmt.Errorf("sqliteblob: page %d: cell %d not compressed", p, x.Cell)
-			}
-			b, err := m.bytes(&pl.cells[x.Cell], x)
-			if err != nil {
-				return err
-			}
-			op += copy(out[op:], b)
-		}
-		if op+n-sp != ps {
-			return fmt.Errorf("sqliteblob: page %d rebuilds to %d bytes", p, op+n-sp)
-		}
-		copy(out[op:], kept[sp:n])
 		if _, err := w.Write(out); err != nil {
 			return err
 		}
@@ -997,4 +1050,183 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 		return errors.New("sqliteblob: cells left over")
 	}
 	return nil
+}
+
+// ReaderAt serves the database page by page, as a zipvfs file rebuilt from it reads it:
+// each page is made when read, a cell compressed on the first read of a page it lies in and
+// dropped after the last, so nothing is written whole.
+func (Op) ReaderAt(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64) (io.ReaderAt, func() error, error) {
+	p, err := parse(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	skel, err := inputs[1].ReaderAt()
+	if err != nil {
+		return nil, nil, err
+	}
+	pl, err := makePlan(p, skel, inputs[1].Size(), size)
+	if err != nil {
+		return nil, nil, err
+	}
+	if pl.plain != inputs[0].Size() {
+		return nil, nil, fmt.Errorf("sqliteblob: the cells' plain text is %d bytes, blobs %d", pl.plain, inputs[0].Size())
+	}
+	plain, err := inputs[0].ReaderAt()
+	if err != nil {
+		return nil, nil, err
+	}
+	// zs keeps the compressors made, one per page being made at once.
+	r := &random{ctx: ctx, pl: pl, skel: skel, skelSize: inputs[1].Size(), plain: plain, size: size, cells: map[int32]*entry{}, zs: make(chan *Compressor, 1024)}
+	return r, r.release, nil
+}
+
+type random struct {
+	ctx      context.Context
+	pl       *plan
+	skel     io.ReaderAt
+	skelSize int64
+	plain    io.ReaderAt
+	size     int64
+	zs       chan *Compressor // idle ones
+
+	mu    sync.Mutex
+	cells map[int32]*entry
+}
+
+// entry is a cell being compressed, by the page that opened it, or held, until left pages
+// with cuts of it are made.
+type entry struct {
+	done chan struct{} // closed once m or err is set
+	m    *made
+	err  error
+	ci   int32
+	left int32
+}
+
+func (r *random) ReadAt(b []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("sqliteblob: negative offset")
+	}
+	ps := int64(r.pl.w.PageSize)
+	kept := make([]byte, ps)
+	page := make([]byte, ps)
+	n := 0
+	for n < len(b) && off+int64(n) < r.size {
+		if err := r.ctx.Err(); err != nil {
+			return n, err
+		}
+		at := off + int64(n)
+		i := at / ps
+		dst := page
+		if at%ps == 0 && int64(len(b)-n) >= ps {
+			dst = b[n : n+int(ps)] // a whole page: made in place
+		}
+		if err := r.page(uint32(i+1), kept, dst); err != nil {
+			return n, err
+		}
+		if &dst[0] == &page[0] {
+			copy(b[n:], page[at%ps:])
+		}
+		n += int(min(ps-at%ps, int64(len(b)-n)))
+	}
+	if n < len(b) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (r *random) page(p uint32, kept, out []byte) error {
+	cuts, n, err := r.pl.cuts(p, r.pl.pages[p-1], r.skel, r.skelSize, kept)
+	if err != nil {
+		return err
+	}
+	if len(cuts) == 0 {
+		return r.pl.assemble(p, nil, kept[:n], out, nil)
+	}
+	// One lock and one compression call a page: one each per cell cost more than
+	// compressing a typical small cell.
+	es := make(map[int32]*entry, 8)
+	var mine []*entry // opened here, so compressed here: the rest by the pages that opened them
+	r.mu.Lock()
+	for _, x := range cuts {
+		ci := int32(x.Cell)
+		if es[ci] != nil {
+			continue
+		}
+		e := r.cells[ci]
+		if e == nil {
+			e = &entry{done: make(chan struct{}), ci: ci, left: r.pl.refs[ci]}
+			r.cells[ci] = e
+			mine = append(mine, e)
+		}
+		es[ci] = e
+	}
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		for _, e := range es {
+			if e.left--; e.left == 0 {
+				delete(r.cells, e.ci)
+			}
+		}
+		r.mu.Unlock()
+	}()
+	if len(mine) > 0 {
+		var ms []*made
+		z, err := r.compressor()
+		if err == nil {
+			cis := make([]int32, len(mine))
+			for i, e := range mine {
+				cis[i] = e.ci
+			}
+			var buf []byte
+			ms, err = r.pl.makeEach(z, &buf, cis, r.plain)
+			r.idle(z)
+		}
+		for i, e := range mine {
+			if e.err = err; err == nil {
+				e.m = ms[i]
+			}
+			close(e.done)
+		}
+	}
+	for _, e := range es {
+		select {
+		case <-e.done:
+		case <-r.ctx.Done():
+			return r.ctx.Err()
+		}
+		if e.err != nil {
+			return e.err
+		}
+	}
+	return r.pl.assemble(p, cuts, kept[:n], out, func(ci int32) *made { return es[ci].m })
+}
+
+func (r *random) compressor() (*Compressor, error) {
+	select {
+	case z := <-r.zs:
+		return z, nil
+	default:
+		return NewCompressor(r.pl.w.Params.Params)
+	}
+}
+
+func (r *random) idle(z *Compressor) {
+	select {
+	case r.zs <- z:
+	default:
+		z.Close()
+	}
+}
+
+func (r *random) release() error {
+	for {
+		select {
+		case z := <-r.zs:
+			z.Close()
+		default:
+			return nil
+		}
+	}
 }

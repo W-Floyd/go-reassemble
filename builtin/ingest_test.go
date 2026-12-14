@@ -305,7 +305,8 @@ type ingestCase struct {
 	scratch    int  // with before: bytes written to scratch space ingesting data
 	failStream bool // tar's Stream fails partway, and ingest falls back
 	// buildScratch is bytes written to scratch space building data: inputs built on demand
-	// are streamed, and only what is read again behind a stream is kept aside.
+	// are streamed or, by a Random op, read at random, and only what is read again behind
+	// a stream is kept aside.
 	buildScratch int
 	// passes is how many objects, at any depth, were stored by a recipe from one pass: a
 	// child read from a pipe, as a decompressor writes it, is streamed as it is spooled.
@@ -377,7 +378,7 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "sqlite database with Go's zlib blobs", data: sqliteDB(t, sizedZlib(true))},
 		// The plain database, its child, is decomposed in turn, and built to scratch space
 		// for zipvfs@1 to read at random.
-		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1", buildScratch: len(sqlFile)},
+		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1"},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
 		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3, passes: 1},

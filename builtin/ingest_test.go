@@ -347,6 +347,9 @@ func TestIngestRebuild(t *testing.T) {
 		// Deflated members decompose through preflate, the smallest too.
 		{name: "zip deflated", data: makeZip(files, zip.Deflate), wantOp: "splice@1", members: 3, streamed: true},
 		{name: "tar.gz", data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3},
+		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
+		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3},
+		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3},
 		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3},
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.
 		{name: "large tar.gz by gzip -9", data: sysGzip(t, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 8<<20)}))), wantOp: "splice@1", members: 3},

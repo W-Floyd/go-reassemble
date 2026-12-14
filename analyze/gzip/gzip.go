@@ -14,6 +14,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
@@ -100,6 +101,25 @@ func streamLen(obj reassemble.Object, off int64) (int64, error) {
 	return c.n, nil
 }
 
+// speculateAbove is the stream size from which the guess is analyzed before it is checked:
+// below it the scan is quick, and a small wrong guess can be stored before it is revoked.
+var speculateAbove int64 = 64 << 20
+
+// revocable is r, failing every read once revoked is set.
+type revocable struct {
+	r       io.ReaderAt
+	revoked *atomic.Bool
+}
+
+func (r revocable) ReadAt(p []byte, off int64) (int, error) {
+	if r.revoked.Load() {
+		return 0, errGuessWrong
+	}
+	return r.r.ReadAt(p, off)
+}
+
+var errGuessWrong = errors.New("gzip: the member's stream is not where it was guessed")
+
 // innerName is what the member decompresses to, for the hint: its FNAME, or the gzip's own
 // name without the extension.
 func innerName(fname, outer string) string {
@@ -143,7 +163,28 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			break // trailing bytes that are not another member go in the residue
 		}
 		start := off + int64(h)
-		sl, err := streamLen(obj, start)
+		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind}
+		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
+		// but the trailer and analyzed while the stream's length is found, which takes a full
+		// inflate on one core; a wrong guess is analyzed again, the first left for GC.
+		var guess func() (reassemble.InputSpec, error)
+		var wrong atomic.Bool
+		guessLen := size - 8 - start
+		type scan struct {
+			n   int64
+			err error
+		}
+		scanned := make(chan scan, 1)
+		go func() { // first: ChildAsync runs the child itself when no slot is free
+			n, err := streamLen(obj, start)
+			wrong.Store(err != nil || n != guessLen) // its reads fail from here: nothing of it is stored
+			scanned <- scan{n, err}
+		}()
+		if off == 0 && guessLen >= speculateAbove {
+			guess = emit.ChildAsync(io.NewSectionReader(revocable{obj, &wrong}, start, guessLen), hint)
+		}
+		sc := <-scanned
+		sl, err := sc.n, sc.err
 		if err != nil {
 			return nil, fmt.Errorf("member at %d: %w", off, err)
 		}
@@ -153,8 +194,10 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err := literal(start); err != nil {
 			return nil, err
 		}
-		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind}
-		in := emit.ChildAsync(io.NewSectionReader(obj, start, sl), hint)
+		in := guess
+		if in == nil || sl != guessLen {
+			in = emit.ChildAsync(io.NewSectionReader(obj, start, sl), hint)
+		}
 		b.Entry(b.Pending(in, sl), reassemble.Entry{Path: hint.Path, Kind: hint.Kind})
 		done = start + sl
 		off = done + 8

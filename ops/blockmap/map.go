@@ -2,10 +2,11 @@ package blockmap
 
 import (
 	"bufio"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/zeebo/blake3"
 )
 
 // Source is a file whose blocks an image may hold. Map opens one at a time.
@@ -22,7 +23,7 @@ type blockLoc struct {
 }
 
 func keyOf(b []byte) blockKey {
-	s := sha256.Sum256(b)
+	s := blake3.Sum256(b)
 	return blockKey(s[:16])
 }
 

@@ -13,7 +13,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +21,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/zeebo/blake3"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
@@ -327,7 +328,7 @@ func check(f *inflater, z *sop.Compressor, zerr error, items []item, streams *[]
 			r.plain[i] = nil
 			continue
 		}
-		pr := sop.Proof{Size: uint32(len(r.plain[i])), Stream: sha256.Sum256(it.v[4:])}
+		pr := sop.Proof{Size: uint32(len(r.plain[i])), Stream: blake3.Sum256(it.v[4:])}
 		if it.sum != nil {
 			if m := md5.Sum(it.v); !bytes.Equal(m[:], it.sum) {
 				r.plain[i] = nil

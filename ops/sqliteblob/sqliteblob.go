@@ -34,7 +34,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -43,6 +42,8 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+
+	"github.com/zeebo/blake3"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/zlib"
@@ -788,7 +789,7 @@ func (pl *plan) cuts(p uint32, pg page, skel io.ReaderAt, skelSize int64, kept [
 // Proof is a made cell's values as an analyzer found them in the file, in walk order.
 type Proof struct {
 	Size   uint32   // its plain text's length
-	Stream [32]byte // sha256 of its zlib stream
+	Stream [32]byte // blake3 of its zlib stream: checked in the same process, never stored
 	MD5    [md5.Size]byte
 }
 
@@ -859,7 +860,7 @@ func Prove(ctx context.Context, p Params, skel io.ReaderAt, skelSize, blobsSize 
 		for len(closed) > 0 && pl.cells[closed[0]].last <= p {
 			ci := closed[0]
 			m, c := held[ci], &pl.cells[ci]
-			if sha256.Sum256(m.stream) != proofs[ci].Stream || c.md5 >= 0 && m.md5 != proofs[ci].MD5 {
+			if blake3.Sum256(m.stream) != proofs[ci].Stream || c.md5 >= 0 && m.md5 != proofs[ci].MD5 {
 				return fmt.Errorf("sqliteblob: cell %d is not the stream proved", ci)
 			}
 			delete(held, ci)

@@ -61,8 +61,8 @@ type earlyRead struct {
 // object ingest names. Not if its head and size are stored: it is probably stored already.
 //
 // With top, it reads no further than ingest has, until ingest's own work ends: just behind
-// it, what it reads is still in the page cache. Left to its own pace on idle cores, it fell
-// behind a 40 GB map tar's stream and read it all from disk again, the cache being 20 GB.
+// it, what it reads is likely still in the page cache, which for a 40 GB map tar.gz was
+// half the file's size. Behind a hash pass at disk speed it still falls back to disk.
 func (p *aliasPool) early(sec *io.SectionReader, top *streamProgress) error {
 	if p == nil {
 		return nil

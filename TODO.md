@@ -42,11 +42,6 @@ the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimat
 
 - A pack with nothing new still took 116 s on the trial store: 53,617 blobs skipped at
   ~2 ms each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
-- Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
-  a release's databases recompress only what changed. 97% of UFI_NETWORK blobs are
-  unchanged between releases, UFI_MD's mostly change. Sized: ~100M entries a release,
-  16 bytes each to rule out a false hit (one skips a check), ~1.6 GB of index a release
-  for maybe 15-20% of a later release's map ingest: not worth it as is.
 - Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
   each behavior change so the trial store keeps working; `deflate` is at 6) with
   `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and

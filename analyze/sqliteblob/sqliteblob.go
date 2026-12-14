@@ -261,6 +261,10 @@ const (
 // check inflates items' streams, compresses them back with z and compares, and checks their
 // md5s, each step one call for all of them: one per cell cost the scheduler more than the
 // work. It returns the plain text of each item reproduced, nil for the rest, and proofs.
+//
+// Remembering streams proven in earlier releases would not pay: between two releases of a
+// tile's UFI_NETWORK and UFI_MD, the streams found again were 19% and 37% of cells, but
+// only 4% and 6% of their plain text, which is what compressing back costs.
 func check(f *inflater, z *sop.Compressor, zerr error, items []item, streams *[]byte) (res, error) {
 	r := res{plain: make([][]byte, len(items)), proof: make([]sop.Proof, len(items))}
 	if zerr != nil {

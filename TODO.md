@@ -7,17 +7,15 @@ tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min mor
 the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate.
 
 1. Library observability and steering:
-   a. Typed events through `WithObserver(func(Event))` (Phase, Progress, Stored, Rejected,
-      Delta); slog becomes one observer; a channel adapter that drops when full, counted.
-   b. `Archive.Status()`: operations in flight (kind, object, done/total, started), slots
-      and memory budgets in use.
-   c. Short batches: an ingest holds `fsstore.Batch` for a whole file (checkpoints commit
+   a. (done: WithObserver, Events, Archive.Status) Rebuild the CLI's slog records from
+      events, so the two cannot drift.
+   b. Short batches: an ingest holds `fsstore.Batch` for a whole file (checkpoints commit
       but keep it), so pack's commits wait behind it; background work cannot interleave.
-   d. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
+   c. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
       rescan) in the context; one scheduler of CPU slots and memory, foreground first
       (generalizing the alias pool's idleGate); `Pause`/`Resume(Background)`; background
       stops only at safe points (between pairs, blobs, objects).
-   e. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
+   d. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
       with status and pause/resume.
 2. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref

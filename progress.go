@@ -13,6 +13,7 @@ import (
 type progress struct {
 	a          *Archive
 	verb       string
+	id         uint64 // in a.ops
 	sizes      map[Hash]int64
 	start      time.Time
 	n, bytes   int64 // in all
@@ -31,7 +32,13 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 	for _, h := range blobs {
 		p.bytes += sizes[h]
 	}
+	p.id = a.ops.add(&opEntry{op: verb, total: p.bytes, started: p.start, done: func() int64 {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.doneBytes
+	}})
 	a.logf("%s %d blobs, %s", verb, p.n, mb(p.bytes))
+	a.observe(Phase{Op: verb, Total: p.bytes, Time: p.start})
 	go func() {
 		defer close(p.gone)
 		t := time.NewTicker(progressEvery)
@@ -91,6 +98,7 @@ func (r *progressReader) ReadAt(b []byte, off int64) (int, error) {
 func (p *progress) stop() {
 	close(p.quit)
 	<-p.gone
+	p.a.ops.remove(p.id)
 	p.log()
 }
 
@@ -100,6 +108,11 @@ func (p *progress) log() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	elapsed := time.Since(p.start)
+	ev := Progress{Op: p.verb, Done: p.doneBytes, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Elapsed: elapsed, Time: time.Now()}
+	if p.doneBytes > 0 && p.doneBytes < p.bytes {
+		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-p.doneBytes) / float64(p.doneBytes))
+	}
+	p.a.observe(ev)
 	attrs := []slog.Attr{
 		slog.String("cmd", p.verb),
 		slog.Int64("done", p.doneBytes), slog.Int64("total", p.bytes),

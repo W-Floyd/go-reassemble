@@ -49,6 +49,9 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 			src.Discard()
 		}
 	}()
+	if depth == 0 {
+		s.top.arm() // before the first read: a pass counts from its first byte
+	}
 	br := bufio.NewReaderSize(r, passBuffer)
 	head, err := br.Peek(headSize + 1)
 	if err != nil && err != io.EOF {
@@ -64,9 +67,6 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 	}
 	var d Digests
 	if an, st, key := a.streamerFor(head, sniff, hint, depth, s); st != nil {
-		if depth == 0 {
-			s.top.arm()
-		}
 		var ok bool
 		if d, ok, err = a.stream(ctx, an, st, key, src, br, slices.Clone(head), hint, depth, s, anc); err != nil {
 			return Digests{}, nil, err
@@ -202,12 +202,14 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	rec, err := a.assemble(ctx, an, p, d, src)
 	if err != nil {
 		a.logf("%s %s: %s streamed, rejected: %v", d.ID, hint.Path, an.ID(), err)
+		a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
 		return d, false, nil
 	}
 	if _, err := a.store.PutRecipe(rec); err != nil {
 		return d, false, err
 	}
 	a.logf("%s %s: %s, proven from one pass", d.ID, hint.Path, rec.Op)
+	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op})
 	if v, ok := an.(Viewer); ok {
 		em := &emitter{a: a, depth: depth + 1, s: s, anc: &ancestors{h: d.ID, up: anc, src: src}, noHold: true}
 		defer em.release()

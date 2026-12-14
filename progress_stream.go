@@ -24,22 +24,28 @@ type streamProgress struct {
 	frontier int64
 	armedAt  time.Time // zero until armed
 	start    time.Time
+	id       uint64 // in a.ops
 
 	quit, gone chan struct{}
 }
 
-// progressMin is the least an object must be for its pass to be reported: smaller ones end
-// before a first record would be due, and a tree's thousands would only add noise.
-const progressMin = 64 << 20
+// DefaultProgressMin is the least an object must be for its pass to be reported: smaller
+// ones end before a first record would be due, and a tree's thousands would only add noise.
+const DefaultProgressMin = 64 << 20
+
+// WithProgressMin reports passes over objects of n bytes and more (DefaultProgressMin).
+func WithProgressMin(n int64) Option { return func(a *Archive) { a.progressMin = n } }
 
 // startStream starts reporting a pass over an object of total bytes, or returns nil (which
-// reports nothing) if it is smaller than progressMin.
+// reports nothing) if it is smaller than WithProgressMin's.
 func (a *Archive) startStream(cmd, name string, total int64, objects *atomic.Int64) *streamProgress {
-	if total < progressMin {
+	if total < a.progressMin {
 		return nil
 	}
 	p := &streamProgress{a: a, cmd: cmd, name: name, total: total, objects: objects, start: time.Now(), quit: make(chan struct{}), gone: make(chan struct{})}
+	p.id = a.ops.add(&opEntry{op: cmd, object: name, total: total, started: p.start, done: p.done})
 	a.log.Info("phase", "cmd", cmd, "object", name, "total", total)
+	a.observe(Phase{Op: cmd, Object: name, Total: total, Time: p.start})
 	go func() {
 		defer close(p.gone)
 		t := time.NewTicker(progressEvery)
@@ -56,15 +62,14 @@ func (a *Archive) startStream(cmd, name string, total int64, objects *atomic.Int
 	return p
 }
 
-// arm starts the pace the end is estimated from.
+// arm starts counting from offset 0, and the pace the end is estimated from; again, it
+// starts over (an ingest's decomposition, after its hash pass read the object once).
 func (p *streamProgress) arm() {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
-	if p.armedAt.IsZero() {
-		p.armedAt, p.frontier = time.Now(), 0
-	}
+	p.armedAt, p.frontier = time.Now(), 0
 	p.mu.Unlock()
 }
 
@@ -86,13 +91,28 @@ func (p *streamProgress) stop() {
 	}
 	close(p.quit)
 	<-p.gone
+	p.a.ops.remove(p.id)
 	p.log()
+}
+
+func (p *streamProgress) done() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return min(p.frontier, p.total)
 }
 
 func (p *streamProgress) log() {
 	p.mu.Lock()
 	done, armedAt := min(p.frontier, p.total), p.armedAt
 	p.mu.Unlock()
+	ev := Progress{Op: p.cmd, Object: p.name, Done: done, Total: p.total, PeakRSS: peakRSS(), Elapsed: time.Since(p.start), Time: time.Now()}
+	if p.objects != nil {
+		ev.Objects = p.objects.Load()
+	}
+	if !armedAt.IsZero() && done > 0 && done < p.total {
+		ev.ETA = time.Duration(float64(time.Since(armedAt)) * float64(p.total-done) / float64(done))
+	}
+	p.a.observe(ev)
 	attrs := []slog.Attr{
 		slog.String("cmd", p.cmd), slog.String("object", p.name),
 		slog.Int64("done", done), slog.Int64("total", p.total),

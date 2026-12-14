@@ -19,17 +19,20 @@ import (
 
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
 type Archive struct {
-	store      Store
-	id         HashAlgo // the store's
-	reg        *Registry
-	maxDepth   int
-	keepBlobs  bool
-	deltas     bool
-	rebuildAll bool
-	tool       string
-	now        func() time.Time
-	logf       func(format string, args ...any) // log's Info, formatted
-	log        *slog.Logger
+	store       Store
+	id          HashAlgo // the store's
+	reg         *Registry
+	maxDepth    int
+	keepBlobs   bool
+	deltas      bool
+	rebuildAll  bool
+	tool        string
+	now         func() time.Time
+	logf        func(format string, args ...any) // log's Info, formatted
+	log         *slog.Logger
+	observer    func(Event) // WithObserver
+	progressMin int64       // WithProgressMin
+	ops         ops         // long passes in flight, for Status
 
 	ingestAliases bool
 
@@ -113,6 +116,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	WithWideHash(DefaultWideHash)(a)
 	WithAliasPin(DefaultAliasPin)(a)
+	WithProgressMin(DefaultProgressMin)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
 	for _, o := range opts {

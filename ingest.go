@@ -297,6 +297,9 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	}()
 	ok, err := a.Exists(d.ID)
 	if err != nil || ok {
+		if err == nil {
+			a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Existing: true})
+		}
 		if err == nil && !hint.Synthetic {
 			var was bool
 			if was, err = a.foundReal(d.ID); was && depth > 0 { // Ingest takes the top object's last
@@ -316,6 +319,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		if err != nil {
 			return d, nil, err
 		}
+		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
 		if hint.Synthetic {
 			if err := a.markSynthetic(d.ID); err != nil {
 				return d, nil, err
@@ -411,11 +415,13 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		rec, err := a.propose(ctx, an, obj, em)
 		if err != nil {
 			a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
+			a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
 			continue
 		}
 		if _, err := a.store.PutRecipe(rec); err != nil {
 			return false, err
 		}
+		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op})
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
 		if v, ok := an.(Viewer); ok {
 			return true, a.views(ctx, an, v, obj, em, rec)

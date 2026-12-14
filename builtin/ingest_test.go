@@ -947,6 +947,109 @@ func TestEffort(t *testing.T) {
 	}
 }
 
+// TestObserver checks the events an archive reports against what it did: a Phase and a
+// final Progress (all done) for each long pass, its operation in Status while it runs, a
+// Stored for every object stored by a recipe, of that recipe's op, and a Delta for each
+// delta pack stores.
+func TestObserver(t *testing.T) {
+	v1 := makeGzip(makeTar(corpus(1)))
+	small := corpus(1)[1].data
+	edited := slices.Concat(small[:30_000], []byte("a small edit"), small[30_100:])
+	for _, tt := range []struct {
+		name   string
+		inputs [][]byte // ingested in turn, each at the same path
+		run    string   // then: "verify" or "pack"
+		deltas int
+	}{
+		{name: "ingest, verify", inputs: [][]byte{v1}, run: "verify"},
+		{name: "ingest twice, pack", inputs: [][]byte{makeTar([]file{{"tool", small}}), makeTar([]file{{"tool", edited}})}, run: "pack", deltas: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := memstore.New()
+			var mu sync.Mutex
+			var evs []reassemble.Event
+			var a *reassemble.Archive
+			sawOp := map[string]bool{}
+			obs := func(e reassemble.Event) {
+				mu.Lock()
+				evs = append(evs, e)
+				mu.Unlock()
+				if p, ok := e.(reassemble.Phase); ok {
+					for _, o := range a.Status().Ops {
+						if o.Op == p.Op {
+							mu.Lock()
+							sawOp[p.Op] = true
+							mu.Unlock()
+						}
+					}
+				}
+			}
+			a = reassemble.New(st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
+			ctx := context.Background()
+			var refs []reassemble.Digests
+			for i, in := range tt.inputs {
+				d, err := a.Ingest(ctx, bytes.NewReader(in), reassemble.Hint{Path: fmt.Sprintf("r%d/x", i)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				refs = append(refs, d)
+			}
+			wantOps := []string{"ingest"}
+			switch tt.run {
+			case "verify":
+				if _, err := a.Verify(ctx, refs[0].ID, false); err != nil {
+					t.Fatal(err)
+				}
+				wantOps = append(wantOps, "verify")
+			case "pack":
+				if _, err := a.Pack(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wantOps = append(wantOps, "packing")
+			}
+			if ops := a.Status().Ops; len(ops) != 0 {
+				t.Errorf("ops in flight after: %+v", ops)
+			}
+			phases, finished := map[string]bool{}, map[string]bool{}
+			stored := map[reassemble.Hash]string{}
+			deltas := 0
+			for _, e := range evs {
+				switch e := e.(type) {
+				case reassemble.Phase:
+					phases[e.Op] = true
+				case reassemble.Progress:
+					if e.Done == e.Total {
+						finished[e.Op] = true
+					}
+				case reassemble.Stored:
+					if e.Recipe != "" {
+						stored[e.ID] = e.Recipe
+					}
+				case reassemble.Delta:
+					deltas++
+				}
+			}
+			for _, op := range wantOps {
+				if !phases[op] || !finished[op] || !sawOp[op] {
+					t.Errorf("%s: phase %v, finished %v, in Status %v", op, phases[op], finished[op], sawOp[op])
+				}
+			}
+			if deltas != tt.deltas {
+				t.Errorf("%d Delta events, want %d", deltas, tt.deltas)
+			}
+			st.AllRecipes(func(r *reassemble.Recipe) error {
+				if strings.HasPrefix(r.Op, "hdiffpatch") {
+					return nil // pack's, reported as Delta
+				}
+				if op, ok := stored[r.Target.ID]; !ok || op != r.Op {
+					t.Errorf("%s by %s: Stored %q", r.Target.ID, r.Op, op)
+				}
+				return nil
+			})
+		})
+	}
+}
+
 // TestRescan stores with only phase 1's analyzers, then rescans with all of them: the
 // gzip and its deflate stream decompose, their blobs are freed, and every ref still builds.
 // A rescan with no analyzer new to a blob does not open it.

@@ -588,7 +588,9 @@ func (a *Archive) storeDelta(ctx context.Context, f *deltaFound) error {
 	if *ref.Ref != *f.rec.Inputs[1].Ref {
 		return fmt.Errorf("reassemble: delta stored as %s, want %s", ref.Ref.ID, f.rec.Inputs[1].Ref.ID)
 	}
-	_, err = a.store.PutRecipe(f.rec)
+	if _, err = a.store.PutRecipe(f.rec); err == nil {
+		a.observe(Delta{Target: f.rec.Target.ID, Base: f.rec.Inputs[0].Ref.ID, Size: int64(len(f.delta))})
+	}
 	return err
 }
 

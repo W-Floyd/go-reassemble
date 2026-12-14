@@ -120,7 +120,7 @@ func (a *Archive) retryOpaque(ctx context.Context, s *session) error {
 			}
 			sub := a.newSession(ans)
 			sub.aliases = s.aliases
-			ok, err := a.rescanBlob(ctx, o.h, o.hint, sub)
+			ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
 			if err != nil {
 				return err
 			}

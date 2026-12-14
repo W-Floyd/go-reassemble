@@ -3,6 +3,7 @@ package reassemble
 import (
 	"cmp"
 	"context"
+	"io"
 	"slices"
 	"sync"
 
@@ -88,11 +89,15 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		todo = append(todo, b)
 	}
 	var mu sync.Mutex
-	err = concurrently(ctx, a, todo, func(b blob) error {
+	sizes := map[Hash]int64{}
+	for _, b := range todo {
+		sizes[b.h] = b.size
+	}
+	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(b blob, prog *progress) error {
 		if rs, err := a.store.Recipes(b.h); err != nil || len(rs) > 0 {
 			return err // decomposed earlier in this rescan, inside another
 		}
-		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], a.newSession(ans))
+		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], a.newSession(ans), prog)
 		if err != nil {
 			return err
 		}
@@ -162,8 +167,12 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 		}
 	}
 	var mu sync.Mutex
-	return concurrently(ctx, a, todo, func(j job) error {
-		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub)
+	sizes := map[Hash]int64{}
+	for _, j := range todo {
+		sizes[j.h] = tgt[j.h].Size
+	}
+	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress) error {
+		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog)
 		if err != nil || !ok {
 			return err
 		}
@@ -177,7 +186,16 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 // concurrently runs fn on items, in the order given, a.jobs at a time in one batch per
 // group: a batch holds the store to itself, so separate ones would run one after another,
 // and a commit per group keeps an interrupted rescan's work.
-func concurrently[T any](ctx context.Context, a *Archive, items []T, fn func(T) error) error {
+func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(T, *progress) error) error {
+	if len(items) == 0 {
+		return ctx.Err()
+	}
+	ids := make([]Hash, len(items))
+	for i, it := range items {
+		ids[i] = id(it)
+	}
+	prog := newProgress(a, verb, ids, sizes)
+	defer prog.stop()
 	for len(items) > 0 {
 		group := items[:min(a.jobs, len(items))]
 		items = items[len(group):]
@@ -188,7 +206,9 @@ func concurrently[T any](ctx context.Context, a *Archive, items []T, fn func(T) 
 					if err := gctx.Err(); err != nil {
 						return err
 					}
-					return fn(it)
+					prog.begin(id(it))
+					defer prog.end(id(it))
+					return fn(it, prog)
 				})
 			}
 			return g.Wait()
@@ -202,7 +222,7 @@ func concurrently[T any](ctx context.Context, a *Archive, items []T, fn func(T) 
 
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
 // recipe they propose beside the ones it already has.
-func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers) (bool, error) {
+func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress) (bool, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
 		return false, err
@@ -211,12 +231,12 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 	if err := a.Build(ctx, h, f); err != nil {
 		return false, err
 	}
-	obj := &tempObject{f, target.Digests(), hint}
+	obj := &tempObject{prog.readerAt(h, f), target.Digests(), hint}
 	return a.decompose(ctx, obj, 0, a.newSession(sub), &ancestors{h: h})
 }
 
 type tempObject struct {
-	f    TempFile
+	f    io.ReaderAt
 	d    Digests
 	hint Hint
 }
@@ -227,19 +247,19 @@ func (o *tempObject) Digests() Digests                        { return o.d }
 func (o *tempObject) Hint() Hint                              { return o.hint }
 
 // rescanBlob decomposes blob h in session s.
-func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, s *session) (bool, error) {
+func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, s *session, prog *progress) (bool, error) {
 	bl, err := a.store.OpenBlob(h)
 	if err != nil {
 		return false, err
 	}
 	defer bl.Close()
 	// A recipe for it is checked against h, so bytes changed at rest are not named h.
-	obj := &blobObject{bl, Digests{h, bl.Size()}, hint}
+	obj := &blobObject{prog.readerAt(h, bl), Digests{h, bl.Size()}, hint}
 	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 }
 
 type blobObject struct {
-	b    Blob
+	b    io.ReaderAt
 	d    Digests
 	hint Hint
 }

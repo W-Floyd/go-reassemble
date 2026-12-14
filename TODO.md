@@ -4,11 +4,10 @@
 
 Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8 GB map
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
-the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate.
+the next map package (`PROFILE='*navi_*'`) before 6-8: their order is an estimate.
 
 1. Library observability and steering:
-   a. (done: WithObserver, Events, Status, Tasks) Rebuild the CLI's slog records from
-      events, so the two cannot drift. Report from more of the work: ops at build (zipvfs,
+   a. Rebuild the CLI's slog records from events, so the two cannot drift. Report from more of the work: ops at build (zipvfs,
       sqliteblob, preflate frames), the alias step, tar and zip members; hdiffpatch's diff
       only has its expected time: an atomic counter in its match loop, polled from Go,
       would give it a real one.
@@ -24,7 +23,7 @@ the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
 3. Progress records for the alias step (`aliases`, and ingest's alias tail): the one long
-   pass still silent; the rest report (aa15170).
+   pass still silent.
 4. `--debug-addr` (127.0.0.1 by default, reached by an SSH tunnel): net/http/pprof and expvar,
    to profile a running process; pprof labels per analyzer and op.
 5. Aliases of a large streamed child are taken after its ingest, from its scratch copy

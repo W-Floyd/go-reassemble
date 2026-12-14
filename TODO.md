@@ -4,35 +4,34 @@
 
 Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8 GB map
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
-the next map package (`PROFILE='navi_*'`) before 3-6: their order is an estimate.
+the next map package (`PROFILE='navi_*'`) before 2-4: their order is an estimate.
 
 1. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-2. Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
-   a release's databases recompress only what changed. 97% of UFI_NETWORK blobs are
-   unchanged between releases, UFI_MD's mostly change. Tens of millions of entries a
-   release: size the index first.
-3. Read a large top-level file once: today it is hashed, read by early aliases, inflated
+2. Read a large top-level file once: today it is hashed, read by early aliases, inflated
    and read by preflate, partly from disk (217 GB read in the map tar's first 5.5 min,
    much of it scratch rereads). Hash it during decomposition and check it is stored after.
-4. cgo and scheduler overhead in zlib-heavy paths: ~10 s of CPU a large database (larger
-   batches a C call, dedicated worker threads).
-5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+3. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+4. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
-7. sqliteblob's blobs and skeleton are tried by every analyzer (aes, cpio, deflate, ext4,
+5. sqliteblob's blobs and skeleton are tried by every analyzer (aes, cpio, deflate, ext4,
    gzip, ...), all rejecting: emit them as data not to analyze, with a path for pack.
-8. `reassemble benchmark NAME` for wide-hash, rebuild-sequential, zlib-upto and
+6. `reassemble benchmark NAME` for wide-hash, rebuild-sequential, zlib-upto and
    zipvfs-hold (the logic of scratch/widebench, seqbench, smallbench), and `benchmark ingest
    FILE -try NAME=V1,V2` with per-phase timings; code comments still point at the
    gitignored scratch tools.
-9. A switch to store map databases opaque when time matters more than size.
+7. A switch to store map databases opaque when time matters more than size.
 
 ## Do later
 
+- Remember proven row blobs and pages across ingests (keyed by hash and zlib settings):
+  a release's databases recompress only what changed. 97% of UFI_NETWORK blobs are
+  unchanged between releases, UFI_MD's mostly change. Sized: ~100M entries a release,
+  16 bytes each to rule out a false hit (one skips a check), ~1.6 GB of index a release
+  for maybe 15-20% of a later release's map ingest: not worth it as is.
 - Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
   each behavior change so the trial store keeps working; `deflate` is at 6) with
   `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and

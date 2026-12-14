@@ -92,14 +92,24 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 		if ok {
 			return a.streamed(src, d, hint, depth, s, anc)
 		}
-	} else {
-		dg, hd := a.newDigester(src.size), a.newHeadDigester()
-		if _, err := io.CopyBuffer(io.MultiWriter(dg, hd), br, make([]byte, passBuffer)); err != nil {
+	} else if depth == 0 && s.topRaw != nil && !hint.Data {
+		hd := a.newHeadDigester()
+		hd.Write(head)
+		src.head = hd.Sum()
+		if hs, err := a.store.Heads(src.head, src.size); err != nil {
+			return Digests{}, nil, err
+		} else if len(hs) == 0 { // new, probably: hashed as decomposition reads it
+			owned = false
+			pd := a.hashPending(ctx, s.topRaw, src.size, s.top)
+			return a.ingestPending(ctx, src, pd, hint, s, anc)
+		}
+		if d, err = a.hashPass(br, src); err != nil {
 			return Digests{}, nil, err
 		}
-		d, src.head = dg.Sum(), hd.Sum()
-		if src.size < 0 {
-			src.size = d.Size
+		s.top.arm()
+	} else {
+		if d, err = a.hashPass(br, src); err != nil {
+			return Digests{}, nil, err
 		}
 		if depth == 0 { // named: decomposing starts
 			s.top.arm()
@@ -107,6 +117,20 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 	}
 	owned = false
 	return a.ingestSource(ctx, src, d, hint, depth, s, anc)
+}
+
+// hashPass reads src through br to its end for its digests and head.
+func (a *Archive) hashPass(br io.Reader, src *source) (Digests, error) {
+	dg, hd := a.newDigester(src.size), a.newHeadDigester()
+	if _, err := io.CopyBuffer(io.MultiWriter(dg, hd), br, make([]byte, passBuffer)); err != nil {
+		return Digests{}, err
+	}
+	d := dg.Sum()
+	src.head = hd.Sum()
+	if src.size < 0 {
+		src.size = d.Size
+	}
+	return d, nil
 }
 
 // streamed records src, stored by a recipe from one pass as d, as ingestSource records an
@@ -208,7 +232,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 		return d, false, nil
 	}
 	// As decompose would find: nothing new to do, or this analyzer to be skipped.
-	if ok, err := a.Exists(d.ID); err != nil || ok || anc.has(d.ID) {
+	if ok, err := a.Exists(d.ID); err != nil || ok || anc.has(d) {
 		return d, false, err
 	}
 	if tried, err := a.store.Tried(d.ID, hint.Kind); err != nil || slices.Contains(tried, key) {

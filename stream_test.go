@@ -138,53 +138,77 @@ func (earlyStore) Heads(Hash, int64) ([]Hash, error)         { return nil, nil }
 func (earlyStore) AliasKinds() ([]DigestKind, error)         { return []DigestKind{KindMD5}, nil }
 func (earlyStore) OptionalAliasKinds() ([]DigestKind, error) { return nil, nil }
 
-// The early alias read of the top object reads no further than ingest has until ingest's own
-// work ends, then reads the rest; either way it hashes the whole object.
+// What reads the top object beside ingest, the early alias read and a pending hash, reads no
+// further than ingest has until released (ingest's own work ends; the digest is asked for),
+// then reads the rest; either way it hashes the whole object.
 func TestEarlyFollows(t *testing.T) {
 	data := make([]byte, 4*passBuffer+123)
 	for i := range data {
 		data[i] = byte(i * 7)
 	}
+	want := HashBLAKE3.Digests(data)
 	for _, tt := range []struct {
-		name  string
-		ended bool // ingest's own work ends before it reads past the first piece
+		name     string
+		pending  bool // a pending hash, not the early alias read
+		released bool // released before ingest reads past the first piece
 	}{
-		{"ingest reads on", false},
-		{"ingest ends first", true},
+		{"early, ingest reads on", false, false},
+		{"early, ingest ends first", false, true},
+		{"pending, ingest reads on", true, false},
+		{"pending, asked for first", true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a := New(earlyStore{}, NewRegistry(), WithIngestAliases(true), WithProgressMin(0))
-			p, err := a.startAliases(context.Background(), "x")
-			if err != nil {
-				t.Fatal(err)
-			}
 			top := &streamProgress{total: int64(len(data))}
 			top.arm()
 			top.reached(0, passBuffer)
-			if err := p.early(io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data))), top); err != nil {
-				t.Fatal(err)
+			r := io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data)))
+			var waiting func() bool
+			var release, wait func() (Digests, error)
+			if tt.pending {
+				pd := a.hashPending(context.Background(), r, int64(len(data)), top)
+				waiting = func() bool {
+					select {
+					case <-pd.done:
+						return false
+					default:
+						return true
+					}
+				}
+				release = pd.get
+				wait = pd.get
+			} else {
+				p, err := a.startAliases(context.Background(), "x")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.finish(nil, nil)
+				if err := p.early(r, top); err != nil {
+					t.Fatal(err)
+				}
+				waiting = func() bool {
+					for _, ts := range a.Tasks() {
+						if ts.Kind == "alias" {
+							return ts.Done <= passBuffer
+						}
+					}
+					return false
+				}
+				release = func() (Digests, error) { p.ownWorkEnded(); return Digests{}, nil }
+				wait = func() (Digests, error) { <-p.top.done; return p.top.d, p.top.err }
 			}
 			time.Sleep(20 * earlyPoll)
-			waiting := false
-			for _, ts := range a.Tasks() {
-				if ts.Kind == "alias" {
-					waiting = ts.Done <= passBuffer
-				}
+			if !waiting() {
+				t.Error("not waiting where ingest has read to")
 			}
-			if !waiting {
-				t.Errorf("the early read is not waiting where ingest has read to: %+v", a.Tasks())
-			}
-			if tt.ended {
-				p.ownWorkEnded()
+			if tt.released {
+				release()
 			} else {
 				top.reached(passBuffer, int64(len(data)-passBuffer))
 			}
-			<-p.top.done
-			if p.top.err != nil || p.top.d != HashBLAKE3.Digests(data) {
-				t.Errorf("hashed %+v, %v", p.top.d, p.top.err)
+			if d, err := wait(); err != nil || d != want {
+				t.Errorf("hashed %+v, %v", d, err)
 			}
-			p.ownWorkEnded()
-			p.finish(nil, nil)
 		})
 	}
 }

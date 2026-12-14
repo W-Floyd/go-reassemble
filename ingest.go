@@ -94,6 +94,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 			if s.top, ictx = a.startStream(ctx, "ingest", hint.Path, sec.Size(), &s.stored); s.top != nil {
 				defer s.top.stop()
 				r = io.NewSectionReader(progressAt{sec, s.top}, 0, sec.Size())
+				s.topRaw = sec
 			}
 			if err := pool.early(sec, s.top); err != nil {
 				return err
@@ -208,6 +209,7 @@ type session struct {
 	aliases *aliasPool // nil without WithIngestAliases
 
 	top    *streamProgress // the top object's, if its size is known
+	topRaw io.ReaderAt     // its bytes, read without counting as progress
 	stored atomic.Int64    // objects recorded
 }
 
@@ -223,14 +225,25 @@ func (a *Archive) newSession(an analyzers) *session {
 // ancestors are the objects being decomposed above one: an object nested in itself is
 // stored whole. Siblings are ingested at once, so this is per chain, not per session.
 type ancestors struct {
-	h   Hash
-	up  *ancestors
-	src *source // h's bytes, if read in this ingest: what its children are read in place from
+	h       Hash
+	size    int64
+	pending *pendingDigest // h, not yet known
+	up      *ancestors
+	src     *source // h's bytes, if read in this ingest: what its children are read in place from
 }
 
-func (c *ancestors) has(h Hash) bool {
+// has reports whether d is one of them. A pending one is waited for only if its size is d's.
+func (c *ancestors) has(d Digests) bool {
 	for ; c != nil; c = c.up {
-		if c.h == h {
+		h := c.h
+		if c.pending != nil {
+			if c.size != d.Size {
+				continue
+			}
+			pd, _ := c.pending.get()
+			h = pd.ID
+		}
+		if h == d.ID {
 			return true
 		}
 	}
@@ -319,40 +332,50 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		}
 		return d, src, err
 	}
-	adopt := func() (Digests, *source, error) {
-		err := a.adopt(src, d)
-		if err == nil {
-			err = a.recordHead(src, d)
-		}
-		if err != nil {
-			return d, nil, err
-		}
-		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
-		if hint.Synthetic {
-			if err := a.markSynthetic(d.ID); err != nil {
-				return d, nil, err
-			}
-		} else if depth > 0 { // Ingest takes the top object's last
-			s.aliases.add(d, nil, nil)
-		}
-		return d, nil, a.record(s, hint, d.ID)
-	}
 	// An object nested in itself, or nested too deep, is stored as it is.
-	if anc.has(d.ID) || depth >= a.maxDepth {
-		return adopt()
+	if anc.has(d) || depth >= a.maxDepth {
+		return a.adoptSource(src, d, hint, depth, s)
 	}
 	if hint.Data { // and left so by rescan
 		if err := a.store.AddTried(d.ID, hint.Kind, []string{rawKey}); err != nil {
 			return d, nil, err
 		}
-		return adopt()
+		return a.adoptSource(src, d, hint, depth, s)
 	}
-
 	obj := &fileObject{src: src, d: d, hint: hint}
-	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{h: d.ID, up: anc, src: src})
+	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{h: d.ID, size: d.Size, up: anc, src: src})
 	if err != nil {
 		return Digests{}, nil, err
 	}
+	return a.decomposed(ctx, obj, ok, src, d, hint, depth, s, anc)
+}
+
+// ingestPending is ingestSource for a top object whose head is not stored, so probably new:
+// it is decomposed while pd hashes it, not after, and the rest waits for the hash. Were it
+// stored after all (stored before heads were recorded), what this stores again changes
+// nothing.
+func (a *Archive) ingestPending(ctx context.Context, src *source, pd *pendingDigest, hint Hint, s *session, anc *ancestors) (_ Digests, kept *source, _ error) {
+	defer func() {
+		if kept == nil {
+			src.Discard()
+		}
+	}()
+	obj := &fileObject{src: src, d: Digests{Size: src.size}, pending: pd, hint: hint}
+	ok, err := a.decompose(ctx, obj, 0, s, &ancestors{size: src.size, pending: pd, up: anc, src: src})
+	d, herr := pd.get()
+	if err == nil {
+		err = herr
+	}
+	if err != nil {
+		return Digests{}, nil, err
+	}
+	obj.d, obj.pending = d, nil
+	return a.decomposed(ctx, obj, ok, src, d, hint, 0, s, anc)
+}
+
+// decomposed records obj, of src's bytes, decomposed if ok, else trying a delta against
+// earlier objects at its path, or else stored as it is.
+func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
 	if !ok && a.deltas && hint.Path != "" {
 		cands, err := a.pathPeers(hint, d.ID)
 		if err != nil {
@@ -375,7 +398,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		s.mu.Unlock()
 	}
 	if !ok || a.keepBlobs {
-		return adopt()
+		return a.adoptSource(src, d, hint, depth, s)
 	}
 	if err := a.recordHead(src, d); err != nil {
 		return d, nil, err
@@ -391,22 +414,60 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 	return d, src, a.record(s, hint, d.ID)
 }
 
+// adoptSource stores src, d's bytes, as a blob, and records it.
+func (a *Archive) adoptSource(src *source, d Digests, hint Hint, depth int, s *session) (Digests, *source, error) {
+	err := a.adopt(src, d)
+	if err == nil {
+		err = a.recordHead(src, d)
+	}
+	if err != nil {
+		return d, nil, err
+	}
+	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	if hint.Synthetic {
+		if err := a.markSynthetic(d.ID); err != nil {
+			return d, nil, err
+		}
+	} else if depth > 0 { // Ingest takes the top object's last
+		s.aliases.add(d, nil, nil)
+	}
+	return d, nil, a.record(s, hint, d.ID)
+}
+
 // decompose tries the analyzers on obj in turn, and stores the first recipe that verifies.
 // Analyzers recorded as having left obj opaque under its hint's kind are skipped; if none
 // decomposes it, the rest are recorded too.
 // anc are obj and the objects above it.
 func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *session, anc *ancestors) (bool, error) {
-	d, hint := obj.Digests(), obj.Hint()
-	tried, err := a.store.Tried(d.ID, hint.Kind)
-	if err != nil {
-		return false, err
+	size, hint := obj.Size(), obj.Hint()
+	var tried []string
+	if !pendingObject(obj) { // a pending one is new: nothing tried
+		var err error
+		if tried, err = a.store.Tried(obj.Digests().ID, hint.Kind); err != nil {
+			return false, err
+		}
 	}
-	head := make([]byte, min(d.Size, headSize))
+	head := make([]byte, min(size, headSize))
 	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
 		return false, err
 	}
 	em := &emitter{a: a, depth: depth + 1, s: s, anc: anc}
 	defer em.release()
+	type rejection struct {
+		an  Analyzer
+		err error
+	}
+	var held []rejection // while obj's hash is pending, reported once it is known
+	reject := func(an Analyzer, err error) {
+		d := obj.Digests()
+		a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
+		a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
+	}
+	defer func() {
+		for _, r := range held {
+			reject(r.an, r.err)
+		}
+	}()
 	var keys []string
 	for i, an := range s.list {
 		if err := ctx.Err(); err != nil {
@@ -417,20 +478,24 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			continue
 		}
 		keys = append(keys, key)
-		if !an.Sniff(head, d.Size, hint) {
+		if !an.Sniff(head, size, hint) {
 			continue
 		}
-		actx, at := a.withTask(ctx, "analyze", an.ID().String(), d.Size)
+		actx, at := a.withTask(ctx, "analyze", an.ID().String(), size)
 		rec, err := a.propose(actx, an, obj, em)
 		at.End()
 		if err != nil {
-			a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
-			a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
+			if pendingObject(obj) {
+				held = append(held, rejection{an, err})
+			} else {
+				reject(an, err)
+			}
 			continue
 		}
 		if _, err := a.store.PutRecipe(rec); err != nil {
 			return false, err
 		}
+		d := obj.Digests()
 		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op})
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
 		if v, ok := an.(Viewer); ok {
@@ -444,7 +509,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 	if len(keys) == 0 {
 		return false, nil
 	}
-	return false, a.store.AddTried(d.ID, hint.Kind, keys)
+	return false, a.store.AddTried(obj.Digests().ID, hint.Kind, keys)
 }
 
 // propose runs an analyzer and verifies its proposal by building it.
@@ -704,15 +769,31 @@ func (a *Archive) recordHead(src *source, d Digests) error {
 
 // fileObject is an object being ingested.
 type fileObject struct {
-	src  *source
-	d    Digests
-	hint Hint
+	src     *source
+	d       Digests // its ID unknown while pending
+	pending *pendingDigest
+	hint    Hint
 }
 
 func (o *fileObject) ReadAt(p []byte, off int64) (int, error) { return o.src.ReadAt(p, off) }
 func (o *fileObject) Size() int64                             { return o.d.Size }
 func (o *fileObject) Hint() Hint                              { return o.hint }
-func (o *fileObject) Digests() Digests                        { return o.d }
+
+// Digests waits for a pending hash; one that failed gives the zero ID, which no build
+// matches, and the ingest returns its error.
+func (o *fileObject) Digests() Digests {
+	if o.pending != nil {
+		d, _ := o.pending.get()
+		return d
+	}
+	return o.d
+}
+
+// pendingObject reports whether obj's identity is still being hashed.
+func pendingObject(obj Object) bool {
+	o, ok := obj.(*fileObject)
+	return ok && o.pending != nil && !o.pending.released()
+}
 
 type emitter struct {
 	a     *Archive

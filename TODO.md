@@ -28,13 +28,9 @@ the next map package (`PROFILE='*navi_*'`) before 5-7: their order is an estimat
 3. Aliases of a large streamed child are taken after its ingest, from its scratch copy
    (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
    it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-4. Read a large top-level file from disk once when its first analyzer is not a Streamer
-   (gzip, as the 40 GB map tar.gz is): a hash pass, then decomposition reads it again,
-   past a 20 GB page cache from disk, with the early alias read trailing the hash pass.
-   Hash it during decomposition, when its head is not stored, and check it is stored after.
-5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+4. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+5. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

@@ -521,8 +521,8 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				// Ingested any other way, the store is the same: children one at a time, not
 				// streamed, streamed and built as well as proven, with aliases taken as
-				// objects are stored, which leaves ingest's alias step nothing to do, or with every
-				// object hashed across cores.
+				// objects are stored, which leaves ingest's alias step nothing to do, with every
+				// object hashed across cores, or with the top object hashed as it is decomposed.
 				for _, other := range []struct {
 					name    string
 					reg     *reassemble.Registry
@@ -534,6 +534,9 @@ func TestIngestRebuild(t *testing.T) {
 					{"rebuilt", reg, reassemble.WithRebuildAll(true), false},
 					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true},
 					{"hashed across cores", reg, reassemble.WithWideHash(1), false},
+					// Reported, as a large object is: a new top object is hashed as it is
+					// decomposed, not before.
+					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false},
 				} {
 					var o reassemble.Store = memstore.NewWith(st.Identity())
 					if other.aliased {

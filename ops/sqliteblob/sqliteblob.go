@@ -880,26 +880,39 @@ func (pl *plan) makeEach(z *Compressor, buf *[]byte, cis []int32, plain io.Reade
 		n += int(pl.cells[ci].size)
 	}
 	*buf = slices.Grow((*buf)[:0], n)[:n]
+	// Cells next to each other in blobs are read in one call: a call each, from a delta's
+	// scratch file, was two thirds of rebuilding a 580 MB database.
 	ends := make([]int64, len(cis))
-	at := 0
+	at, run, from := 0, 0, int64(0) // run: where the read pending starts in buf, from in blobs
 	for i, ci := range cis {
 		c := &pl.cells[ci]
-		if _, err := plain.ReadAt((*buf)[at:at+int(c.size)], c.plain); err != nil {
-			return nil, err
+		if at > run && c.plain != from+int64(at-run) {
+			if _, err := plain.ReadAt((*buf)[run:at], from); err != nil {
+				return nil, err
+			}
+			run = at
+		}
+		if at == run {
+			from = c.plain
 		}
 		at += int(c.size)
 		ends[i] = int64(at)
+	}
+	if at > run {
+		if _, err := plain.ReadAt((*buf)[run:at], from); err != nil {
+			return nil, err
+		}
 	}
 	out, outs, err := z.CompressEach(nil, *buf, ends)
 	if err != nil {
 		return nil, err
 	}
 	ms := make([]*made, len(cis))
-	from := int64(0)
+	var prev int64
 	for i, ci := range cis {
 		c := &pl.cells[ci]
-		stream := out[from:outs[i]:outs[i]]
-		from = outs[i]
+		stream := out[prev:outs[i]:outs[i]]
+		prev = outs[i]
 		if len(stream) != int(c.blen)-4 {
 			return nil, fmt.Errorf("cell %d compresses to %d bytes, holds %d", ci, len(stream), c.blen-4)
 		}
@@ -1172,6 +1185,8 @@ func (r *random) page(p uint32, kept, out []byte) error {
 		r.mu.Unlock()
 	}()
 	if len(mine) > 0 {
+		// In blobs' order, so neighbours are read at once: a page holds its cells last first.
+		slices.SortFunc(mine, func(a, b *entry) int { return cmp.Compare(a.ci, b.ci) })
 		var ms []*made
 		z, err := r.compressor()
 		if err == nil {

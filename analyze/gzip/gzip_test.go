@@ -14,7 +14,8 @@ import (
 )
 
 // With the stream guessed (as for a large gzip), every member's plain text is still found
-// whether the guess holds or not, and the file rebuilds.
+// whether the guess holds or not, and the file rebuilds; rapidgzip confirms a guess that
+// holds, and one that does not falls to the scan.
 func TestGuessedStream(t *testing.T) {
 	defer gz.SetSpeculateAbove(0)()
 	text := func(seed int) []byte {
@@ -35,12 +36,15 @@ func TestGuessedStream(t *testing.T) {
 		name  string
 		data  []byte
 		plain [][]byte
+		held  bool // rapidgzip confirms the guess
 	}{
-		{"one member: guessed right", member(text(1)), [][]byte{text(1)}},
-		{"two members", append(member(text(1)), member(text(2))...), [][]byte{text(1), text(2)}},
-		{"padded with zeros", append(member(text(1)), make([]byte, 512)...), [][]byte{text(1)}},
+		{"one member: guessed right", member(text(1)), [][]byte{text(1)}, true},
+		{"two members", append(member(text(1)), member(text(2))...), [][]byte{text(1), text(2)}, false},
+		{"padded with zeros", append(member(text(1)), make([]byte, 512)...), [][]byte{text(1)}, false},
+		{"padded with a zero", append(member(text(1)), 0), [][]byte{text(1)}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			held := gz.GuessesHeld()
 			st := memstore.New()
 			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
 			ctx := context.Background()
@@ -58,6 +62,9 @@ func TestGuessedStream(t *testing.T) {
 			var got bytes.Buffer
 			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), tt.data) {
 				t.Fatalf("rebuild: %v", err)
+			}
+			if got := gz.GuessesHeld() - held; got != map[bool]int64{true: 1}[tt.held] {
+				t.Errorf("rapidgzip confirmed %d guesses", got)
 			}
 		})
 	}

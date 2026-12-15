@@ -8,10 +8,7 @@ the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimat
 
 1. Large deflate streams, after the parallel analysis (c5b6daf; not yet measured on the
    trial server, where in-order analysis was one parse thread at ~55 MB/s):
-   a. The gzip analyzer still inflates a whole stream on one core to find where it ends
-      (`streamLen`, ~15% of the map tar's CPU) beside the deflate analysis: rapidgzip's
-      pass could give it.
-   b. rapidgzip prints to stderr on a stream it cannot decode (std::cerr): route its
+   a. rapidgzip prints to stderr on a stream it cannot decode (std::cerr): route its
       messages to the log, or silence them.
 2. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop

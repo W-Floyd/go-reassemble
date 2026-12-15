@@ -6,3 +6,6 @@ func SetSpeculateAbove(n int64) func() {
 	speculateAbove = n
 	return func() { speculateAbove = old }
 }
+
+// GuessesHeld is how many guessed streams rapidgzip has confirmed.
+func GuessesHeld() int64 { return guessesHeld.Load() }

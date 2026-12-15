@@ -19,6 +19,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/internal/rapidgzip"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
@@ -102,6 +103,26 @@ func streamLen(obj reassemble.Object, off int64) (int64, error) {
 	return c.n, nil
 }
 
+// guessHolds reports whether obj's deflate stream at off is exactly n bytes, decoding it on
+// every core: rapidgzip fails on any byte left after a stream (it reads them as a header
+// that cannot be there) and on a stream that runs past them. A failure sends the caller to
+// streamLen, which finds the length wherever it is.
+func guessHolds(obj reassemble.Object, off, n int64) bool {
+	r, err := rapidgzip.Open(io.NewSectionReader(obj, off, n), n, 0, 0)
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	if _, err = io.Copy(io.Discard, r); err != nil {
+		return false
+	}
+	guessesHeld.Add(1)
+	return true
+}
+
+// guessesHeld counts guesses rapidgzip confirmed, for tests.
+var guessesHeld atomic.Int64
+
 // speculateAbove is the stream size from which the guess is analyzed before it is checked:
 // below it the scan is quick, and a small wrong guess can be stored before it is revoked.
 var speculateAbove int64 = 64 << 20
@@ -166,8 +187,10 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		start := off + int64(h)
 		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true}
 		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
-		// but the trailer and analyzed while the stream's length is found, which takes a full
-		// inflate on one core; a wrong guess is analyzed again, the first left for GC.
+		// but the trailer and analyzed while the guess is checked, which takes a full inflate
+		// (rapidgzip's, on every core: on one, the 18.5 GB map tar.gz's took as long as its
+		// analysis did once that was parallel); a wrong guess is analyzed again, the first
+		// left for GC.
 		var guess func() (reassemble.InputSpec, error)
 		var wrong atomic.Bool
 		guessLen := size - 8 - start
@@ -176,12 +199,18 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			err error
 		}
 		scanned := make(chan scan, 1)
+		speculate := off == 0 && guessLen >= speculateAbove
 		go func() { // first: ChildAsync runs the child itself when no slot is free
+			// The guess, checked on every core; any other length found on one, as before.
+			if speculate && guessHolds(obj, start, guessLen) {
+				scanned <- scan{guessLen, nil}
+				return
+			}
 			n, err := streamLen(obj, start)
 			wrong.Store(err != nil || n != guessLen) // its reads fail from here: nothing of it is stored
 			scanned <- scan{n, err}
 		}()
-		if off == 0 && guessLen >= speculateAbove {
+		if speculate {
 			guess = emit.ChildAsync(io.NewSectionReader(revocable{obj, &wrong}, start, guessLen), hint)
 		}
 		sc := <-scanned

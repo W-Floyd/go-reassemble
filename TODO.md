@@ -111,42 +111,70 @@ prefix.
    - a lead-in shorter than `WARM_UP_BYTES`;
    - a segment cut one byte short.
 
-Findings from reviewing adfc1c3 and 3cf615d, unverified:
+Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-15):
 
-1. A fragmented layout costs more than not implementing BuildRange. `cutSegments` merges
-   only pieces adjacent in the input; every other piece gets its own `OpenRange`, and
-   `nodeInput.OpenRange` (archive.go:694) starts a fresh build each time. `CopySegments`
+1. Confirmed. A fragmented layout costs more than not implementing BuildRange.
+   `cutSegments` merges only pieces adjacent in the input; every other piece gets its
+   own `OpenRange`, and `nodeInput.OpenRange` (archive.go:694) starts a fresh build each
+   time. `CopySegments`
    keeps one stream per input (segcopy.go:23, `st[sg.Input]`) and spills re-reads to
    scratch, so a blockmap over a rebuilt input with 500 fragments, a range over 200 of
    them, is 200 builds -- worse than the non-Ranged fallback (archive.go:379), which
    builds the output once. Memoize per input within one `CopySegmentsRange`, or drop to
-   `ReaderAt` for an input already opened more than once.
-2. Nothing checks that a Ranged op wrote the n bytes it promises. op.go:66 states the
-   contract, but `buildRange`'s Ranged branch (archive.go:365) returns as soon as
-   `BuildRange` returns nil, so a short write ends the pipe and the reader sees a clean
+   `ReaderAt` for an input already opened more than once. This is the one that changes
+   the design.
+2. Confirmed. Nothing checks that a Ranged op wrote the n bytes it promises. op.go:66
+   states the contract, but `buildRange`'s Ranged branch (archive.go:365) returns as soon
+   as `BuildRange` returns nil, so a short write ends the pipe and the reader sees a clean
    EOF. `CopySegmentsRange` checks per piece (segcopy.go:123), but a hand-written op has
-   no such guard. Count what `w` received and error unless it is n.
-3. blockmap's `BuildRange` re-reads the whole runs input on every range request.
-   `Layout` -> `resolve` -> `readRuns` (blockmap.go:216) does `Open` plus `ReadAll`, so a
-   runs input that is a built object is rebuilt in full per request -- what Ranged's doc
+   no such guard. Count what `w` received and error unless it is n. The count also catches
+   an over-write, which now only inflates the `taskWriter`'s progress past its total.
+3. Confirmed. blockmap's `BuildRange` re-reads the whole runs input on every range
+   request. `Layout` -> `resolve` -> `readRuns` (blockmap.go:216) does `Open` plus
+   `ReadAll`, so a runs input that is a built object is rebuilt in full per request --
+   what Ranged's doc
    says it avoids. Cache the resolved runs per params+input (step 4 covers it), or say so
    in `BuildRange`'s doc.
-4. Off-by-one clamp. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
+4. Confirmed, correction of c955cc3 stands; its file list is incomplete. Off-by-one
+   clamp. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
    then takes `min(off+n, len(b))`: with off > 0 and n near MaxInt64 the sum wraps and the
    slice bounds panic. `objectInput.OpenRange` (ingest.go:1030) is fine: it takes
    `min(n, size-off)`, never sums `off+n`, so its `SectionReader` limit is always at or
-   above `off`. Clamp the length before adding, in `inlineInput.OpenRange` and in the test
-   inputs (aescbc_test.go, blockmap_test.go), which share the pattern.
-5. `CopySegmentsRange` (segcopy.go:134) returns nil after writing fewer than n bytes when
-   the segments leave a gap. It already validates off and n, so check that the pieces sum
-   to n.
-6. The `pOff == pEnd` branch (segcopy.go:158) is unreachable: the guard at :153 skips
-   segments wholly outside the range, and `splice.Check` and `blockmap.Layout` both reject
-   n <= 0. Drop it, or support zero-length segments on purpose.
-7. `buildRange` (archive.go:361) dereferences `node.recipe.Op` without the guard
-   `runInner` gained at :523. It holds only because `openRange` sends every recipe-less
-   node to `openStored` (:336). Matters once a node kind with no recipe can reach
-   `buildRange`.
+   above `off`. Clamp the length before adding, in `inlineInput.OpenRange` and in every
+   test input sharing the pattern -- five, not two: `input` (ops/aescbc/aescbc_test.go:23),
+   `bytesInput` (ops/blockmap/blockmap_test.go:217), `onDemand`
+   (ops/blockmap/blockmap_test.go:252), `sliceInput` (range_test.go:351) and `countInput`
+   (range_test.go:374). The fix is `b[off:min(n, int64(len(b))-off)]`.
+5. Hardening, not a live bug. `CopySegmentsRange` (segcopy.go:134) returns nil after
+   writing fewer than n bytes when the segments leave a gap. Current Layout ops cannot
+   leave one: `splice.Check` rejects `n <= 0` and enforces `total == size`
+   (splice.go:46-73), and `blockmap.Layout` tiles `[0, size)` exactly, zeros filling gaps
+   (blockmap.go:142-170). But `CopySegmentsRange` is exported: a future Layout op with a
+   gap would silently write short. It already validates off and n, so check that the
+   pieces sum to n.
+6. Confirmed, dead code. The `pOff == pEnd` branch (segcopy.go:158) is unreachable: the
+   guard at :153 skips segments wholly outside the range, and `splice.Check` and
+   `blockmap.Layout` both reject n <= 0. Drop it, or support zero-length segments on
+   purpose.
+7. Confirmed, latent. `buildRange` (archive.go:361) dereferences `node.recipe.Op`
+   without the guard `runInner` gained at :523. It holds only because `openRange` sends
+   every recipe-less node to `openStored` (:336) -- the recipe-less kinds are exactly
+   `held` (archive.go:207) and `blob` (:209). Matters once a node kind with no recipe
+   can reach `buildRange`.
+
+Checked and sound, no action:
+
+- No goroutine leak from an abandoned `pipeRange` reader: `pipeReader.Close`
+  (archive.go:718) closes the `PipeReader` -- unblocking the writer with
+  `io.ErrClosedPipe` -- then waits on `done`. Same contract as `Open`, and
+  `CopySegmentsRange` closes every piece, ahead-opened ones included, via its defer.
+- `rangeWriter`'s slice arithmetic is correct, and its `off+n` cannot overflow:
+  `openRange` clamps first (`off < size`, `n >= 1`).
+- `cutSegments`' merge condition is safe: same input implies same `Stored()`, and
+  adjacency is tested within the input.
+- Test coverage is adequate: `TestOpenRange` over stored/cat/splice objects,
+  `TestOpenRangeStopsTheBuild`, ahead-window tests overriding `BuildAhead`, and
+  `TestOpenBigBlob` for the `runInner` fix.
 
 ## Do later
 

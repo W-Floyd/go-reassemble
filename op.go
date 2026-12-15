@@ -24,6 +24,10 @@ type Input interface {
 	Size() int64
 	// Open reads the input from the start, once.
 	Open() (io.ReadCloser, error)
+	// OpenRange reads [off, off+n), without building what comes before it if the input is
+	// built on demand. n is clamped to the input's end; a range at or past the end gives an
+	// empty reader. Negative bounds are an error.
+	OpenRange(off, n int64) (io.ReadCloser, error)
 	// ReaderAt reads it at random. For an input that is not stored as bytes, the first call
 	// starts building it to a temporary file, and a read waits for the bytes it wants.
 	ReaderAt() (io.ReaderAt, error)
@@ -57,6 +61,14 @@ type Random interface {
 	// ReaderAt reads the output at offsets, safe for concurrent use, until release; the
 	// inputs stay the caller's to close.
 	ReaderAt(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size int64) (ra io.ReaderAt, release func() error, err error)
+}
+
+// Ranged is an op that builds a range of its output without building what comes before it:
+// a resumed download, an HTTP range request. BuildRange writes exactly n bytes, [off,
+// off+n) of the output, to w; it asks its inputs for ranges with OpenRange. What it writes
+// is checked only by a whole build, as Random's is.
+type Ranged interface {
+	BuildRange(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size, off, n int64, w io.Writer) error
 }
 
 // Hint is what a parent knows about a child it emits.

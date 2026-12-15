@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"testing"
@@ -192,6 +193,16 @@ func (b bytesInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.
 func (b bytesInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
 func (b bytesInput) Stored() bool                   { return true }
 
+func (b bytesInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("negative range [%d, +%d)", off, n)
+	}
+	if off >= int64(len(b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+}
+
 func inputSizes(inputs []reassemble.Input) []int64 {
 	out := make([]int64, len(inputs))
 	for i, in := range inputs {
@@ -216,6 +227,16 @@ func (o *onDemand) ReaderAt() (io.ReaderAt, error) {
 	return bytes.NewReader(o.b), nil
 }
 func (o *onDemand) Stored() bool { return false }
+
+func (o *onDemand) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("negative range [%d, +%d)", off, n)
+	}
+	if off >= int64(len(o.b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(o.b[off:min(off+n, int64(len(o.b)))])), nil
+}
 
 // scratch counts bytes written to its store's scratch space.
 type scratch struct {

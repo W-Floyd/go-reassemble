@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"testing"
@@ -18,6 +19,16 @@ func (b input) Size() int64                    { return int64(len(b)) }
 func (b input) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(b)), nil }
 func (b input) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
 func (b input) Stored() bool                   { return true }
+
+func (b input) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("negative range [%d, +%d)", off, n)
+	}
+	if off >= int64(len(b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+}
 
 func build(t *testing.T, p Params, plain []byte) []byte {
 	t.Helper()

@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1016,6 +1017,17 @@ func (i objectInput) Open() (io.ReadCloser, error) {
 }
 func (i objectInput) ReaderAt() (io.ReaderAt, error) { return i.o, nil }
 func (i objectInput) Stored() bool                   { return true }
+
+func (i objectInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("reassemble: object input: negative range [%d, +%d)", off, n)
+	}
+	size := i.o.Size()
+	if off >= size {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(io.NewSectionReader(i.o, off, min(n, size-off))), nil
+}
 
 type countWriter struct {
 	w io.Writer

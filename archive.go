@@ -305,6 +305,133 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 	return a.pipe(ctx, n), n.size, nil
 }
 
+// OpenRange returns a reader of [off, off+n) of object h, building only what the range
+// needs: an op that is Ranged builds the range itself, and anything else falls back to
+// building the object from its start and discarding the prefix, as Open does. n is clamped
+// to the object's end; a range at or past the end gives an empty reader. Negative bounds
+// are an error.
+//
+// What it serves is not checked against the object's identity hash, which covers the whole
+// object: only a Ranged op's own correctness stands between the caller and wrong bytes.
+func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadCloser, error) {
+	node, err := a.planner().plan(h)
+	if err != nil {
+		return nil, err
+	}
+	return a.openRange(ctx, node, off, n)
+}
+
+// openRange is OpenRange for a node a planner has picked.
+func (a *Archive) openRange(ctx context.Context, node *node, off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("reassemble: %s: negative range [%d, +%d)", node.hash, off, n)
+	}
+	if off >= node.size {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	n = min(n, node.size-off)
+	if n == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if node.blob || node.held != nil {
+		b, err := a.openStored(node)
+		if err != nil {
+			return nil, err
+		}
+		return &sectionCloser{io.NewSectionReader(b, off, n), b.Close}, nil
+	}
+	return a.pipeRange(ctx, node, off, n), nil
+}
+
+// pipeRange builds [off, off+n) of n in a goroutine, for reading as it is written.
+func (a *Archive) pipeRange(ctx context.Context, node *node, off, n int64) *pipeReader {
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pw.CloseWithError(a.buildRange(ctx, node, off, n, pw))
+	}()
+	return &pipeReader{pr, done}
+}
+
+// buildRange writes [off, off+n) of node's bytes to w.
+func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io.Writer) error {
+	if n >= a.progressMin { // a task of the range's bytes, as runInner makes of an input's
+		var t *Task
+		ctx, t = a.withTask(ctx, "build", node.recipe.Op, n)
+		defer t.End()
+		w = &taskWriter{w: w, t: t}
+	}
+	if rg, ok := node.op.(Ranged); ok {
+		inputs := a.inputsOf(ctx, node)
+		var err error
+		pprof.Do(ctx, pprof.Labels("op", node.recipe.Op), func(ctx context.Context) {
+			err = rg.BuildRange(ctx, a, node.recipe.Params, inputs, node.size, off, n, w)
+		})
+		if cerr := closeInputs(inputs); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return fmt.Errorf("reassemble: %s: %w", node.recipe.Op, err)
+		}
+		return nil
+	}
+	// The op is not Ranged: build it whole, discarding the bytes before off and stopping the
+	// build once the range has been written, so a range near the end does not wait for the
+	// object before it.
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rw := &rangeWriter{w: w, off: off, end: off + n, stop: cancel}
+	var err error
+	if innerChecks(ctx) {
+		_, err = a.run(cctx, node, rw)
+	} else {
+		var d Digests
+		if d, err = a.exec(cctx, node, rw, digestNone); err == nil && d.Size != node.size {
+			err = fmt.Errorf("reassemble: built %d bytes for %s, want %d", d.Size, node.hash, node.size)
+		}
+	}
+	if rw.done { // the range arrived whole; what the stopped build says of the rest is not the caller's
+		return nil
+	}
+	return err
+}
+
+// rangeWriter forwards [off, end) of what is written to it, discarding what comes before
+// and stopping the build behind it once the range has gone through.
+type rangeWriter struct {
+	w        io.Writer
+	off, end int64
+	seen     int64
+	done     bool
+	stop     context.CancelFunc
+}
+
+func (rw *rangeWriter) Write(p []byte) (int, error) {
+	s, e := rw.seen, rw.seen+int64(len(p))
+	rw.seen = e
+	switch {
+	case e <= rw.off: // before the range
+	case s >= rw.end: // past the range: let the build stop
+		rw.finish()
+	default:
+		if _, err := rw.w.Write(p[max(s, rw.off)-s : min(e, rw.end)-s]); err != nil {
+			return 0, err
+		}
+		if e >= rw.end {
+			rw.finish()
+		}
+	}
+	return len(p), nil
+}
+
+func (rw *rangeWriter) finish() {
+	if !rw.done {
+		rw.done = true
+		rw.stop()
+	}
+}
+
 // Size returns object h's length without building it.
 func (a *Archive) Size(h Hash) (int64, error) {
 	if s, err := a.store.BlobSize(h); err == nil || !errors.Is(err, ErrNotFound) {
@@ -393,7 +520,7 @@ func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error
 // runInner builds n as an input of what is being built, checking its size: its hash is
 // checked only withInnerChecks, since a wrong input makes a wrong output, which is checked.
 func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
-	if n.size >= a.progressMin { // a task under what reads it, its own inputs' under it
+	if n.recipe != nil && n.size >= a.progressMin { // a task under what reads it, its own inputs' under it
 		var t *Task
 		ctx, t = a.withTask(ctx, "build", n.recipe.Op, n.size)
 		defer t.End()
@@ -513,6 +640,24 @@ func (b inlineInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes
 func (b inlineInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
 func (b inlineInput) Stored() bool                   { return true }
 
+func (b inlineInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("reassemble: inline input: negative range [%d, +%d)", off, n)
+	}
+	if off >= int64(len(b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+}
+
+// sectionCloser is a section of a reader, closing it (a stored blob) when the reader is.
+type sectionCloser struct {
+	*io.SectionReader
+	close func() error
+}
+
+func (s *sectionCloser) Close() error { return s.close() }
+
 // nodeInput is an input that is a stored blob, or is built on demand: streamed through a
 // pipe for Open, and for ReaderAt read through its op if Random, else built once to a
 // temporary file, read as it is written.
@@ -544,6 +689,10 @@ func (in *nodeInput) Open() (io.ReadCloser, error) {
 		return in.a.openStored(in.n)
 	}
 	return in.a.pipe(in.ctx, in.n), nil
+}
+
+func (in *nodeInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	return in.a.openRange(in.ctx, in.n, off, n)
 }
 
 // pipe builds n in a goroutine, for reading as it is written.

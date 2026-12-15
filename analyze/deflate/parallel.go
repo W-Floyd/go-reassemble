@@ -71,11 +71,12 @@ type firstParams struct {
 // child, and its confirmed boundaries cut the stream into groups that resumed analyzers
 // analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
 // order; each group's plain text must hash as the child's does over the same range.
-func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, error) {
+// It also returns how many groups were analyzed and matched.
+func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, int, error) {
 	size := obj.Size()
 	rgz, err := rapidgzip.Open(obj, size, ParallelWorkers, parallelChunk)
 	if err != nil {
-		return reassemble.InputSpec{}, nil, fmt.Errorf("%w: %w", errInflate, err)
+		return reassemble.InputSpec{}, nil, 0, fmt.Errorf("%w: %w", errInflate, err)
 	}
 	defer rgz.Close()
 	ctx, cancel := context.WithCancel(ctx)
@@ -94,6 +95,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		pw.CloseWithError(perr)
 	}()
 
+	prog := &analyzed{t: reassemble.TaskOf(ctx), size: size}
 	slots := sync.Map{} // group index -> chan result
 	slot := func(i int) chan result {
 		c, _ := slots.LoadOrStore(i, make(chan result, 1))
@@ -114,7 +116,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		wg.Go(func() {
 			for g := range groups {
 				if g.i == 0 {
-					slot(0) <- analyzeFirst(ctx, obj, size, g, first)
+					slot(0) <- analyzeFirst(ctx, prog.reader(obj, g), size, g, first)
 					continue
 				}
 				<-fready
@@ -122,7 +124,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 					slot(g.i) <- result{err: fmt.Errorf("group %d: no parameters from the first", g.i)}
 					continue
 				}
-				slot(g.i) <- analyzeResumed(ctx, obj, size, g, fp.p)
+				slot(g.i) <- analyzeResumed(ctx, prog.reader(obj, g), size, g, fp.p)
 			}
 		})
 	}
@@ -133,7 +135,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	var frames bytes.Buffer
 	var n int64
 	var aerr error
-	ended := false
+	ended, matched := false, 0
 	cdone := make(chan struct{})
 	go func() {
 		defer close(cdone)
@@ -156,7 +158,8 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 			default:
 				frames.Write(r.frames)
 				n, ended = r.n, g.last
-				parallelGroups.Store(int64(g.i + 1))
+				matched = g.i + 1
+				parallelGroups.Store(int64(matched))
 				if frames.Len() > limit {
 					aerr = fmt.Errorf("%w: past %d bytes", preflate.ErrCorrections, limit)
 				}
@@ -182,19 +185,19 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	}
 	switch {
 	case aerr != nil && !errors.Is(aerr, context.Canceled):
-		return child, nil, aerr
+		return child, nil, matched, aerr
 	case perr != nil && !errors.Is(perr, context.Canceled):
-		return child, nil, fmt.Errorf("%w: %w", errInflate, perr)
+		return child, nil, matched, fmt.Errorf("%w: %w", errInflate, perr)
 	case cerr != nil:
-		return child, nil, cerr
+		return child, nil, matched, cerr
 	case aerr != nil:
-		return child, nil, aerr
+		return child, nil, matched, aerr
 	case !ended:
-		return child, nil, errors.New("deflate: the stream's last group was not analyzed")
+		return child, nil, matched, errors.New("deflate: the stream's last group was not analyzed")
 	case n != size:
-		return child, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+		return child, nil, matched, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
 	}
-	return child, frames.Bytes(), nil
+	return child, frames.Bytes(), matched, nil
 }
 
 // produce copies the stream's plain text to w, cutting it into groups at the boundaries
@@ -281,6 +284,48 @@ func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, su
 	}
 }
 
+// analyzed reports, into the analysis's task, the compressed bytes all groups have read
+// through, so that its progress counts every group rather than the first.
+type analyzed struct {
+	t    *reassemble.Task
+	size int64
+	n    atomic.Int64
+}
+
+// reader reads obj for g's analysis, counting what it reads in order through g's range.
+func (p *analyzed) reader(obj io.ReaderAt, g *group) io.ReaderAt {
+	if p.t == nil {
+		return obj
+	}
+	end := p.size
+	if !g.last {
+		end = int64(g.end.Bit / 8)
+	}
+	return &groupReader{r: obj, p: p, frontier: int64(g.start.Bit / 8), end: end}
+}
+
+type groupReader struct {
+	r             io.ReaderAt
+	p             *analyzed
+	mu            sync.Mutex
+	frontier, end int64
+}
+
+func (r *groupReader) ReadAt(b []byte, off int64) (int, error) {
+	n, err := r.r.ReadAt(b, off)
+	r.mu.Lock()
+	var d int64
+	if off <= r.frontier {
+		f := min(max(r.frontier, off+int64(n)), r.end)
+		d, r.frontier = max(0, f-r.frontier), max(r.frontier, f)
+	}
+	r.mu.Unlock()
+	if d > 0 {
+		r.p.t.Set(min(r.p.n.Add(d), r.p.size), r.p.size)
+	}
+	return n, err
+}
+
 // leadFor is the last of cps at least ParallelLead before c, or the first.
 func leadFor(cps []rapidgzip.Checkpoint, c rapidgzip.Checkpoint) rapidgzip.Checkpoint {
 	l := cps[0]
@@ -294,7 +339,7 @@ func leadFor(cps []rapidgzip.Checkpoint, c rapidgzip.Checkpoint) rapidgzip.Check
 
 // analyzeFirst analyzes the first group from the stream's start, sending first its first
 // chunk's parameters as soon as they are known, or none if it never gets that far.
-func analyzeFirst(ctx context.Context, obj reassemble.Object, size int64, g *group, first chan<- firstParams) result {
+func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, first chan<- firstParams) result {
 	a := preflate.NewAnalyzer(true, false)
 	defer a.Free()
 	var frames bytes.Buffer
@@ -303,7 +348,7 @@ func analyzeFirst(ctx context.Context, obj reassemble.Object, size int64, g *gro
 	if g.last {
 		end = -1
 	}
-	n, done, err := a.Range(reassemble.ReportReads(ctx, obj, size), size, 0, end, skip, &frames, plain)
+	n, done, err := a.Range(obj, size, 0, end, skip, &frames, plain)
 	if !plain.sent {
 		p, ok := a.Params()
 		first <- firstParams{p, ok}
@@ -334,7 +379,7 @@ func (w *paramsWriter) Write(p []byte) (int, error) {
 }
 
 // analyzeResumed analyzes a group after the first: warmed from its lead, then to its end.
-func analyzeResumed(ctx context.Context, obj reassemble.Object, size int64, g *group, p preflate.Params) result {
+func analyzeResumed(ctx context.Context, obj io.ReaderAt, size int64, g *group, p preflate.Params) result {
 	if err := ctx.Err(); err != nil {
 		return result{err: err}
 	}

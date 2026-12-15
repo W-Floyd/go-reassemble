@@ -26,6 +26,15 @@ func WithLog(logf func(format string, args ...any)) Option {
 	}
 }
 
+// LogOf is the logger of the archive whose task ctx carries, for an analyzer to say what it
+// did that its proposal does not show; outside any task, one that discards.
+func LogOf(ctx context.Context) *slog.Logger {
+	if t := TaskOf(ctx); t != nil && t.a.log != nil {
+		return t.a.log
+	}
+	return discardLog
+}
+
 var discardLog = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
 
 // lineHandler hands each record to a printf-style function as one line.

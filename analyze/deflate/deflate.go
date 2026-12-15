@@ -55,10 +55,15 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	var err error
 	if ParallelWorkers > 0 && obj.Size() >= ParallelGroup {
 		// Any failure but too many corrections is analyzed again in order: at worst, as before.
-		p, corr, err = parallel(ctx, obj, emit)
+		var groups int
+		p, corr, groups, err = parallel(ctx, obj, emit)
+		log := reassemble.LogOf(ctx).With("object", obj.Hint().Path, "size", obj.Size(), "groups", groups)
 		if err != nil && !errors.Is(err, preflate.ErrCorrections) && ctx.Err() == nil {
+			log.Warn("deflate: resumed analysis failed, analyzing in order", "err", err)
 			parallelFallbacks.Add(1)
 			p, corr, err = run(ctx, obj, emit, 0)
+		} else if err == nil {
+			log.Info("deflate: analyzed in groups at once")
 		}
 	} else {
 		p, corr, err = run(ctx, obj, emit, 0)

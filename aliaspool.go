@@ -308,11 +308,13 @@ func (p *aliasPool) lacking(r aliasResult) aliasResult {
 // gateWindow, less a reserve, and halves what it may once the process saturates. A CPU-bound
 // ingest is busiest often enough that alias work then waits for its end: on an M4, two
 // spinning goroutines beside one slowed it 10 to 20%. Alias work takes cores a chunk at a
-// time, so it yields within one chunk's hashing.
+// time, so it yields within one chunk's hashing. It counts physical cores: a hardware
+// thread beside a busy sibling is not idle: counting threads, a 20-core, 40-thread server
+// running ingest on 25 still gave alias work 16% of samples.
 type idleGate struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
-	cores  float64 // GOMAXPROCS
+	cores  float64 // GOMAXPROCS, at most the physical cores
 	limit  float64 // cores alias work may use
 	inUse  int
 	held   time.Duration // core-time alias work held since the last tick
@@ -329,10 +331,18 @@ const (
 )
 
 func newIdleGate() *idleGate {
-	g := &idleGate{cores: float64(runtime.GOMAXPROCS(0)), stop: make(chan struct{}), since: time.Now()}
+	g := &idleGate{cores: float64(gateCores(runtime.GOMAXPROCS(0), physicalCores())), stop: make(chan struct{}), since: time.Now()}
 	g.cond = sync.NewCond(&g.mu)
 	go g.watch()
 	return g
+}
+
+// gateCores is the cores the gate shares out: procs, at most the physical cores if known.
+func gateCores(procs, physical int) int {
+	if physical > 0 {
+		return min(procs, physical)
+	}
+	return procs
 }
 
 // account adds the core-time held since inUse last changed. g.mu is held.
@@ -373,7 +383,7 @@ func (g *idleGate) watch() {
 				ingest = g.cores // how much more it wants is hidden
 			}
 			busiest[i%gateWindow] = ingest
-			if ingest == g.cores {
+			if ingest >= g.cores {
 				g.limit /= 2
 			} else {
 				g.limit = max(0, g.cores-reserve-slices.Max(busiest[:]))

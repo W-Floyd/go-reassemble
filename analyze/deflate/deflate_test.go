@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -76,7 +79,23 @@ func TestAnalyze(t *testing.T) {
 			fallbacks, _ := deflate.ParallelStats()
 			gz := bytes.NewBuffer(tt.data)
 			st := memstore.New()
-			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
+			var mu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				t.Logf(format, args...)
+				mu.Lock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+				mu.Unlock()
+			}
+			var analyses []reassemble.TaskStatus // the deflate analyzer's, as they ended
+			obs := func(e reassemble.Event) {
+				if e, ok := e.(reassemble.TaskEnded); ok && e.Status.Kind == "analyze" && strings.HasPrefix(e.Status.Name, "deflate") {
+					mu.Lock()
+					analyses = append(analyses, e.Status)
+					mu.Unlock()
+				}
+			}
+			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(logf), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
 			ctx := context.Background()
 			d, err := a.Ingest(ctx, bytes.NewReader(gz.Bytes()), reassemble.Hint{Path: "x.gz"})
 			if err != nil {
@@ -106,8 +125,29 @@ func TestAnalyze(t *testing.T) {
 			if len(ops) != 1 || ops[0] != tt.op {
 				t.Errorf("stream decomposed by %v, want %s", ops, tt.op)
 			}
+			// Preflate's progress counts the whole stream, in order or in groups (byZlib, for
+			// small streams only, reports none).
+			if len(analyses) == 0 {
+				t.Error("no deflate analysis task")
+			}
+			for _, st := range analyses {
+				if tt.op != "preflate@1" {
+					break
+				}
+				if st.Total == 0 || st.Done != st.Total {
+					t.Errorf("deflate analysis ended at %d of %d", st.Done, st.Total)
+				}
+			}
 			if f, groups := deflate.ParallelStats(); tt.parallel && (f != fallbacks || groups < 3) {
 				t.Errorf("parallel: %d fallbacks, %d groups", f-fallbacks, groups)
+			} else if tt.parallel {
+				// The path taken is logged, with the groups analyzed.
+				want := fmt.Sprintf("groups=%d", groups)
+				if !slices.ContainsFunc(lines, func(l string) bool {
+					return strings.Contains(l, "analyzed in groups at once") && strings.Contains(l, want)
+				}) {
+					t.Errorf("no log of %s analyzed in groups", want)
+				}
 			}
 		})
 	}

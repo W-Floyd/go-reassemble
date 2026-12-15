@@ -123,7 +123,7 @@ Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-1
    builds the output once. Memoize per input within one `CopySegmentsRange`, or drop to
    `ReaderAt` for an input already opened more than once. This is the one that changes
    the design.
-2. Confirmed. Nothing checks that a Ranged op wrote the n bytes it promises. op.go:66
+2. Confirmed; fixed in 077c5dc. Nothing checks that a Ranged op wrote the n bytes it promises. op.go:66
    states the contract, but `buildRange`'s Ranged branch (archive.go:365) returns as soon
    as `BuildRange` returns nil, so a short write ends the pipe and the reader sees a clean
    EOF. `CopySegmentsRange` checks per piece (segcopy.go:123), but a hand-written op has
@@ -135,7 +135,7 @@ Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-1
    what Ranged's doc
    says it avoids. Cache the resolved runs per params+input (step 4 covers it), or say so
    in `BuildRange`'s doc.
-4. Confirmed, correction of c955cc3 stands; its file list is incomplete. Off-by-one
+4. Confirmed; fixed in 077c5dc. Correction of c955cc3 stands; its file list is incomplete. Off-by-one
    clamp. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
    then takes `min(off+n, len(b))`: with off > 0 and n near MaxInt64 the sum wraps and the
    slice bounds panic. `objectInput.OpenRange` (ingest.go:1030) is fine: it takes
@@ -145,14 +145,14 @@ Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-1
    `bytesInput` (ops/blockmap/blockmap_test.go:217), `onDemand`
    (ops/blockmap/blockmap_test.go:252), `sliceInput` (range_test.go:351) and `countInput`
    (range_test.go:374). The fix is `b[off:off+min(n, int64(len(b))-off)]`.
-5. Hardening, not a live bug. `CopySegmentsRange` (segcopy.go:134) returns nil after
+5. Hardening, not a live bug; fixed in 077c5dc. `CopySegmentsRange` (segcopy.go:134) returns nil after
    writing fewer than n bytes when the segments leave a gap. Current Layout ops cannot
    leave one: `splice.Check` rejects `n <= 0` and enforces `total == size`
    (splice.go:46-73), and `blockmap.Layout` tiles `[0, size)` exactly, zeros filling gaps
    (blockmap.go:142-170). But `CopySegmentsRange` is exported: a future Layout op with a
    gap would silently write short. It already validates off and n, so check that the
    pieces sum to n.
-6. Confirmed, dead code. The `pOff == pEnd` branch (segcopy.go:158) is unreachable: the
+6. Confirmed, dead code; dropped in 077c5dc. The `pOff == pEnd` branch (segcopy.go:158) is unreachable: the
    guard at :153 skips segments wholly outside the range, and `splice.Check` and
    `blockmap.Layout` both reject n <= 0. Drop it, or support zero-length segments on
    purpose.

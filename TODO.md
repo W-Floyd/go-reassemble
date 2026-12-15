@@ -113,7 +113,7 @@ prefix.
 
 Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-15):
 
-1. Confirmed. A fragmented layout costs more than not implementing BuildRange.
+1. Confirmed; fixed in de5f46e. A fragmented layout costs more than not implementing BuildRange.
    `cutSegments` merges only pieces adjacent in the input; every other piece gets its
    own `OpenRange`, and `nodeInput.OpenRange` (archive.go:694) starts a fresh build each
    time. `CopySegments`

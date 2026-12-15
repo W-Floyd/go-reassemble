@@ -27,7 +27,7 @@ func (b input) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if off >= int64(len(b)) {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }
 
 func build(t *testing.T, p Params, plain []byte) []byte {

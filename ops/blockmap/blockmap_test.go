@@ -221,7 +221,7 @@ func (b bytesInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if off >= int64(len(b)) {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }
 
 func inputSizes(inputs []reassemble.Input) []int64 {
@@ -256,7 +256,7 @@ func (o *onDemand) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if off >= int64(len(o.b)) {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return io.NopCloser(bytes.NewReader(o.b[off:min(off+n, int64(len(o.b)))])), nil
+	return io.NopCloser(bytes.NewReader(o.b[off : off+min(n, int64(len(o.b))-off)])), nil
 }
 
 // scratch counts bytes written to its store's scratch space.

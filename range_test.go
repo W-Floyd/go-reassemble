@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"strings"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -81,9 +83,11 @@ func checkOpenRange(t *testing.T, a *reassemble.Archive, h reassemble.Hash, cont
 		{off: size - 1, n: 10},   // clamped to the end
 		{off: size - 3, n: size}, // clamped, from near the end
 		{off: 0, n: size},
-		{off: size, n: 5},       // at the end: empty
-		{off: size + 100, n: 5}, // past the end: empty
-		{off: size / 2, n: 0},   // empty
+		{off: size, n: 5},                 // at the end: empty
+		{off: size + 100, n: 5},           // past the end: empty
+		{off: size / 2, n: 0},             // empty
+		{off: 0, n: math.MaxInt64},        // clamped to the end, without off+n wrapping
+		{off: size / 2, n: math.MaxInt64}, // the same, from mid-object
 		{off: -1, n: 5, wantErr: true},
 		{off: 5, n: -1, wantErr: true},
 	}
@@ -104,7 +108,7 @@ func checkOpenRange(t *testing.T, a *reassemble.Archive, h reassemble.Hash, cont
 			t.Fatalf("[%d, +%d): reading: %v", tt.off, tt.n, err)
 		}
 		r.Close()
-		hi := min(tt.off+tt.n, size)
+		hi := tt.off + min(tt.n, size-tt.off) // clamped without off+n wrapping
 		want := []byte{}
 		if tt.off < hi {
 			want = content[tt.off:hi]
@@ -231,6 +235,68 @@ func (o slowOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, 
 	return nil
 }
 
+// TestOpenRangeChecksWhatWasWritten checks OpenRange errors when a Ranged op writes
+// fewer bytes than the range it promised, or more: a short write would otherwise end the
+// pipe as a clean EOF, and an over-write pass unseen.
+func TestOpenRangeChecksWhatWasWritten(t *testing.T) {
+	for _, delta := range []int64{-1, 1} {
+		st := memstore.New()
+		reg := reassemble.NewRegistry()
+		if err := reg.RegisterOp(shortOp{delta: delta}); err != nil {
+			t.Fatal(err)
+		}
+		content := fill(9, 300)
+		h := putRecipe(t, st, shortOp{delta: delta}.ID(), content, json.RawMessage("{}"))
+		a := reassemble.New(st, reg)
+		r, err := a.OpenRange(context.Background(), h, 0, int64(len(content)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(r) // the op's write is checked as the range is built
+		r.Close()
+		if err == nil {
+			t.Fatalf("delta %d: no error for a range written %d bytes off", delta, delta)
+		}
+		if !strings.Contains(err.Error(), "wrote") {
+			t.Errorf("delta %d: error %q does not say what was written", delta, err)
+		}
+	}
+}
+
+// shortOp is patternOp whose BuildRange writes its range delta bytes off, instead of
+// exactly n bytes as Ranged promises.
+type shortOp struct{ delta int64 }
+
+func (o shortOp) ID() reassemble.OpID {
+	return reassemble.OpID{Name: fmt.Sprintf("short%d", o.delta), Version: 1}
+}
+func (shortOp) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1 << 30} }
+func (shortOp) Check(_ json.RawMessage, inputs []int64, _ int64) error {
+	if len(inputs) != 0 {
+		return fmt.Errorf("short: %d inputs, want 0", len(inputs))
+	}
+	return nil
+}
+
+func (shortOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
+	return writePattern(w, 0, size)
+}
+
+func (o shortOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
+	return writePattern(w, off, n+o.delta)
+}
+
+// TestCopySegmentsRangeRejectsGaps checks CopySegmentsRange errors when the segments do
+// not cover the range whole, instead of writing short and returning nil.
+func TestCopySegmentsRangeRejectsGaps(t *testing.T) {
+	in := sliceInput(fill(4, 500))
+	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 150, Len: 100}}
+	err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 250, io.Discard)
+	if err == nil {
+		t.Fatal("no error for segments leaving a 50-byte gap")
+	}
+}
+
 // TestCopySegmentsRange checks CopySegmentsRange gives exactly the bytes CopySegments
 // writes at [off, off+n): zeros, inputs read again apart, many pieces, and ranges at the
 // edges and across segments and zeros, with inputs built ahead or not.
@@ -355,7 +421,7 @@ func (b sliceInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if off >= int64(len(b)) {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }
 
 // countInput is bytes not stored, counting its OpenRange calls.
@@ -379,7 +445,7 @@ func (o *countInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if off >= int64(len(o.b)) {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return io.NopCloser(bytes.NewReader(o.b[off:min(off+n, int64(len(o.b)))])), nil
+	return io.NopCloser(bytes.NewReader(o.b[off : off+min(n, int64(len(o.b))-off)])), nil
 }
 
 // TestOpenBigBlob checks Open reads a stored blob of WithProgressMin's size and more: it

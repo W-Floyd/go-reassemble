@@ -75,6 +75,15 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		return fmt.Errorf("reassemble: negative range [%d, +%d)", off, n)
 	}
 	pieces := cutSegments(segs, off, n)
+	// segs should tile the output, so the pieces should cover the range whole; a Layout
+	// op that leaves a gap would otherwise write short and return nil.
+	var total int64
+	for i := range pieces {
+		total += pieces[i].n
+	}
+	if total != n {
+		return fmt.Errorf("reassemble: segments cover %d of the %d bytes in [%d, +%d)", total, n, off, n)
+	}
 	defer func() {
 		for i := range pieces {
 			if pieces[i].r != nil {
@@ -155,10 +164,6 @@ func cutSegments(segs []Segment, off, n int64) []piece {
 			continue
 		}
 		pOff, pEnd := max(pos, off)-pos, min(sEnd, end)-pos
-		if pOff == pEnd { // a segment of no bytes in the range
-			pos = sEnd
-			continue
-		}
 		if sg.Input < 0 {
 			out = append(out, piece{-1, 0, pEnd - pOff, nil})
 		} else {

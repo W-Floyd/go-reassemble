@@ -144,7 +144,7 @@ Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-1
    test input sharing the pattern -- five, not two: `input` (ops/aescbc/aescbc_test.go:23),
    `bytesInput` (ops/blockmap/blockmap_test.go:217), `onDemand`
    (ops/blockmap/blockmap_test.go:252), `sliceInput` (range_test.go:351) and `countInput`
-   (range_test.go:374). The fix is `b[off:min(n, int64(len(b))-off)]`.
+   (range_test.go:374). The fix is `b[off:off+min(n, int64(len(b))-off)]`.
 5. Hardening, not a live bug. `CopySegmentsRange` (segcopy.go:134) returns nil after
    writing fewer than n bytes when the segments leave a gap. Current Layout ops cannot
    leave one: `splice.Check` rejects `n <= 0` and enforces `total == size`

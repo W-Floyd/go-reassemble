@@ -363,6 +363,8 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		w = &taskWriter{w: w, t: t}
 	}
 	if rg, ok := node.op.(Ranged); ok {
+		var got sizeWriter
+		w = io.MultiWriter(w, &got)
 		inputs := a.inputsOf(ctx, node)
 		var err error
 		pprof.Do(ctx, pprof.Labels("op", node.recipe.Op), func(ctx context.Context) {
@@ -373,6 +375,11 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		}
 		if err != nil {
 			return fmt.Errorf("reassemble: %s: %w", node.recipe.Op, err)
+		}
+		// Ranged's contract is that BuildRange writes exactly n bytes; a short write
+		// would otherwise end the pipe as a clean EOF, an over-write pass unseen.
+		if got.n != n {
+			return fmt.Errorf("reassemble: %s: wrote %d bytes for [%d, +%d), want %d", node.recipe.Op, got.n, off, n, n)
 		}
 		return nil
 	}
@@ -647,7 +654,7 @@ func (b inlineInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if off >= int64(len(b)) {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }
 
 // sectionCloser is a section of a reader, closing it (a stored blob) when the reader is.

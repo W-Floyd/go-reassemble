@@ -67,9 +67,12 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 
 // CopySegmentsRange writes [off, off+n) of what segs lays out, in output order: each piece
 // from its input's OpenRange, or zeros. Pieces of one input that lie next to each other in
-// it are read as one range. Built inputs are opened aheadInputs pieces ahead of the one
-// being read, as CopySegments opens its streams. The caller has cut [off, off+n) to the
-// segments' total, as Archive.OpenRange does.
+// it are read as one range. An input read in more than one piece is opened once with
+// ReaderAt and read at random, as CopySegments does for an input it cannot stream: an
+// OpenRange per piece would rebuild an input built on demand once per piece. Built inputs
+// read in one piece are opened aheadInputs pieces ahead of the one being read, as
+// CopySegments opens its streams. The caller has cut [off, off+n) to the segments' total,
+// as Archive.OpenRange does.
 func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off, n int64, w io.Writer) (err error) {
 	if off < 0 || n < 0 {
 		return fmt.Errorf("reassemble: negative range [%d, +%d)", off, n)
@@ -94,6 +97,15 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		}
 	}()
 	buf := make([]byte, 256<<10)
+	// An input read in more than one piece is opened once with ReaderAt, not once per
+	// piece: each OpenRange of an input built on demand is a fresh build of it.
+	reads := make(map[int]int)
+	for i := range pieces {
+		if in := pieces[i].input; in >= 0 {
+			reads[in]++
+		}
+	}
+	ras := make(map[int]io.ReaderAt)
 	ahead := 0
 	for k := range pieces {
 		if err := ctx.Err(); err != nil {
@@ -110,10 +122,23 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			if p.r, err = in.OpenRange(p.off, p.n); err != nil {
 				return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, err)
 			}
+		} else if reads[p.input] > 1 {
+			ra, ok := ras[p.input]
+			if !ok {
+				var rerr error
+				if ra, rerr = in.ReaderAt(); rerr != nil {
+					return fmt.Errorf("input %d: %w", p.input, rerr)
+				}
+				ras[p.input] = ra
+			}
+			if cerr := copySection(w, ra, p.off, p.n, buf); cerr != nil {
+				return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, cerr)
+			}
+			continue
 		} else {
 			for BuildAhead > 0 && ahead < len(pieces) && ahead <= k+aheadInputs {
 				q := &pieces[ahead]
-				if q.r == nil && q.input >= 0 && !inputs[q.input].Stored() {
+				if q.r == nil && q.input >= 0 && !inputs[q.input].Stored() && reads[q.input] <= 1 {
 					r, oerr := inputs[q.input].OpenRange(q.off, q.n)
 					if oerr != nil {
 						return fmt.Errorf("input %d [%d, +%d): %w", q.input, q.off, q.n, oerr)

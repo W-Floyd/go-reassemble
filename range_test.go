@@ -374,16 +374,17 @@ func TestCopySegmentsRange(t *testing.T) {
 // are read as one range, and pieces apart are not.
 func TestCopySegmentsRangeMerges(t *testing.T) {
 	tests := []struct {
-		name string
-		segs []reassemble.Segment
-		off  int64
-		n    int64
-		want int // OpenRange calls
+		name  string
+		segs  []reassemble.Segment
+		off   int64
+		n     int64
+		want  int // OpenRange calls
+		wantR int // ReaderAt calls
 	}{
-		{"adjacent", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 100, Len: 100}}, 0, 200, 1},
-		{"adjacent, inside a range", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 100, Len: 100}}, 25, 150, 1},
-		{"apart, zeros between", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: -1, Len: 50}, {Input: 0, Off: 150, Len: 50}}, 0, 200, 2},
-		{"apart, not next to each other", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: -1, Len: 50}, {Input: 0, Off: 200, Len: 50}}, 0, 200, 2},
+		{"adjacent", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 100, Len: 100}}, 0, 200, 1, 0},
+		{"adjacent, inside a range", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 100, Len: 100}}, 25, 150, 1, 0},
+		{"apart, zeros between", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: -1, Len: 50}, {Input: 0, Off: 150, Len: 50}}, 0, 200, 0, 1},
+		{"apart, not next to each other", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: -1, Len: 50}, {Input: 0, Off: 200, Len: 50}}, 0, 200, 0, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -394,7 +395,30 @@ func TestCopySegmentsRangeMerges(t *testing.T) {
 			if in.n != tt.want {
 				t.Errorf("read in %d ranges, want %d", in.n, tt.want)
 			}
+			if in.nr != tt.wantR {
+				t.Errorf("read with %d ReaderAt, want %d", in.nr, tt.wantR)
+			}
 		})
+	}
+}
+
+// TestCopySegmentsRangeFragmented checks an input read in several pieces is opened once,
+// with ReaderAt, not once per piece, and still writes the bytes in order.
+func TestCopySegmentsRangeFragmented(t *testing.T) {
+	b := fill(3, 400)
+	in := &countInput{b: b}
+	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 60}, {Input: -1, Len: 60}, {Input: 0, Off: 120, Len: 40}, {Input: -1, Len: 10}, {Input: 0, Off: 300, Len: 40}}
+	var got bytes.Buffer
+	if err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 210, &got); err != nil {
+		t.Fatal(err)
+	}
+	zero := make([]byte, 70)
+	want := bytes.Join([][]byte{b[:60], zero[:60], b[120:160], zero[:10], b[300:340]}, nil)
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Errorf("wrote %d bytes, want %d", got.Len(), len(want))
+	}
+	if in.n != 0 || in.nr != 1 {
+		t.Errorf("read with %d OpenRange and %d ReaderAt, want 0 and 1", in.n, in.nr)
 	}
 }
 
@@ -424,17 +448,18 @@ func (b sliceInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }
 
-// countInput is bytes not stored, counting its OpenRange calls.
+// countInput is bytes not stored, counting its OpenRange and ReaderAt calls.
 type countInput struct {
-	b []byte
-	n int
+	b  []byte
+	n  int // OpenRange calls
+	nr int // ReaderAt calls
 }
 
 func (o *countInput) Size() int64 { return int64(len(o.b)) }
 func (o *countInput) Open() (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(o.b)), nil
 }
-func (o *countInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(o.b), nil }
+func (o *countInput) ReaderAt() (io.ReaderAt, error) { o.nr++; return bytes.NewReader(o.b), nil }
 func (o *countInput) Stored() bool                   { return false }
 
 func (o *countInput) OpenRange(off, n int64) (io.ReadCloser, error) {

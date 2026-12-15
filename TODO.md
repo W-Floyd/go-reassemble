@@ -38,6 +38,98 @@ the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimat
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 
+## Ranged builds
+
+Goal: serve bytes [off, off+n) of an object without building everything before it, so that a
+library can answer HTTP range requests and resumed downloads. Today `Archive.Open` and
+`Archive.Build` stream from byte 0 only. A range near the end of JW.EUR.ccIC.001.029's
+39.4 GB map gzip costs the whole ~12 min rebuild; with ranges it should cost one preflate
+frame (64 MiB of plain text) plus its warm-up. Do the steps in order: each is usable
+alone, and every unconverted op falls back to building from its start and discarding the
+prefix.
+
+1. Core API (archive.go, op.go, segcopy.go).
+   - Add `Input.OpenRange(off, n int64) (io.ReadCloser, error)`. `inlineInput` and stored
+     blobs slice a reader (fsstore's `seekableBlob` already reads zstd frames at offsets).
+     A built `nodeInput` calls the new `Archive.buildRange` below. Do not use
+     `nodeInput.ReaderAt` for this: for an op that is not `Random`, it builds the whole
+     input into a temp file.
+   - Add an op interface `Ranged { BuildRange(ctx, env, params, inputs, size, off, n, w) error }`
+     next to `Random` (op.go:56). Ops ask their inputs for ranges with `OpenRange`.
+   - `Archive.OpenRange(ctx, h, off, n) (io.ReadCloser, error)` plans h as `Open` does,
+     then builds through `buildRange(ctx, node, off, n, w)`. That calls the op's
+     `BuildRange` if it is `Ranged`. Otherwise it runs the ordinary build into a writer
+     that discards bytes before off and stops after off+n (cancel ctx and return once
+     done, so the build behind it stops).
+   - Report progress as `runInner` does: a "build" task of n bytes.
+2. Layout ops: splice and blockmap implement `Layout` (prove.go:103), so one generic
+   `BuildRange` serves them. Cut the segment list to [off, off+n), shift the first and last
+   segments, and copy each piece from `OpenRange` of its input, or zeros. Put it beside
+   `CopySegments` in segcopy.go. Keep the build-ahead (`BuildAhead`, ahead.go): open the
+   next pieces' ranges ahead as `CopySegments` does.
+3. preflate (the hard step, and the one that decides whether maps can be served by range).
+   a. Frame index, recorded at ingest. For each frame of the corrections stream (framed
+      as uvarint plain length, uvarint corrections length, then the bytes; see
+      `readFrames` in ops/preflate/cgo.go), record:
+      - the frame's start in the plain text;
+      - its start in the deflate stream, in bits;
+      - the `skip_bits` low bits of the byte holding the boundary. These belong to the
+        previous block and cannot be recreated without the previous frame.
+      Analysis knows all three as it emits each frame: both `stream` in analyze/deflate
+      and `parallel` (each group's start is a `rapidgzip.Checkpoint` with Bit and Plain).
+      Plain offsets can be summed from the corrections' frame headers, so storing them
+      is optional. Store the index as a third input or in params, bump preflate@1's
+      version (pre-release: no migration), and regenerate ops.lock.
+   b. Fork (../preflate-rs, commit on main, push when asked): make
+      a resumed recreator public. `RecreateStreamProcessor::resumed`
+      (preflate/src/stream_processor.rs:965, added in 1ca36a3 for the validator of
+      resumed analysis) already starts from a warmed predictor, a dictionary and the
+      pending boundary bits. Add a public constructor that warms a predictor from a
+      lead-in, as `PreflateStreamProcessor::warm` does for analysis.
+      - The lead-in must be at least `WARM_UP_BYTES` (~33 KB) unless it starts the
+        stream. 4 MiB is the analysis default (`ParallelLead`).
+      - It needs the stream's parameters, which frame 0's corrections carry.
+      - Expose it through ops/preflate/ffi (lib.rs, preflate_ffi.h) as analysis was
+        (`pf_analyzer_resume`/`pf_analyzer_warm`), and pin the new rev in ffi/Cargo.toml.
+      - Add a test beside `verify_resume_matches_sequential` (stream_processor.rs:2187).
+        For each chunk k of its samples, recreating from k with a warmed lead-in must give
+        exactly the sequential recreation's bytes from chunk k on, including the partial
+        first byte.
+   c. `preflate.Op.BuildRange`:
+      - binary-search the index for the frames covering [off, off+n);
+      - `OpenRange` the plain input from (first frame's plain start − lead) to the last
+        frame's end, and the corrections for those frames plus frame 0's header;
+      - warm the predictor, recreate those frames, prepend the pending bits to the first
+        byte, then trim to [off, off+n).
+4. zipvfs and sqliteblob.
+   - zipvfs: map [off, off+n) of the file to its pieces and page images, and ask the plain
+     database (input 0) only for the pages those images hold. Building the plan reads
+     every piece's header; cache it (step 6).
+   - sqliteblob (`Random` already, via `ReaderAt`): implement `BuildRange` on the same
+     plan. A page needs every cell that overlaps it (`cell.first`..`cell.last`), so a
+     range pays for its edge cells in full. `makePlan` reads the whole skeleton; cache
+     the plan.
+5. Verifying a range. A range cannot be checked against the whole object's identity hash.
+   - With blake3 (the default `HashAlgo`, hash.go:49), use Bao-style verified streaming:
+     store an outboard tree at ingest (about 0.1% of the object at 64 KiB chunk groups)
+     and check any range against the root, which is the identity hash.
+   - With sha256, store a table of per-chunk hashes instead.
+   - Record the tree or table as the alias pass reads each object (aliases.go). Until
+     then `OpenRange` serves unverified bytes and must say so in its doc comment.
+6. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
+   per-archive LRU, bounded by bytes, of built preflate frames and of sqliteblob and zipvfs
+   plans, keyed by node hash plus frame or page. Then a resumed download costs one frame,
+   not a warm-up every time.
+7. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
+   and TestAnalyze (analyze/deflate), add the invariant: for random (off, n), including
+   0, size−1, the edges of every segment and frame, and n crossing them, `OpenRange` gives
+   exactly `Build`'s bytes [off, off+n). Run it with the ops' `BuildRange` used and
+   bypassed. Mutation checks that must fail:
+   - an index entry off by one bit;
+   - dropped boundary bits;
+   - a lead-in shorter than `WARM_UP_BYTES`;
+   - a segment cut one byte short.
+
 ## Do later
 
 - A pack with nothing new still took 116 s on the trial store: 53,617 blobs skipped at

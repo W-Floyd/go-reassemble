@@ -48,12 +48,7 @@ frame (64 MiB of plain text) plus its warm-up. Do the steps in order: each is us
 alone, and every unconverted op falls back to building from its start and discarding the
 prefix.
 
-1. Layout ops: splice and blockmap implement `Layout` (prove.go:103), so one generic
-   `BuildRange` serves them. Cut the segment list to [off, off+n), shift the first and last
-   segments, and copy each piece from `OpenRange` of its input, or zeros. Put it beside
-   `CopySegments` in segcopy.go. Keep the build-ahead (`BuildAhead`, ahead.go): open the
-   next pieces' ranges ahead as `CopySegments` does.
-2. preflate (the hard step, and the one that decides whether maps can be served by range).
+1. preflate (the hard step, and the one that decides whether maps can be served by range).
    a. Frame index, recorded at ingest. For each frame of the corrections stream (framed
       as uvarint plain length, uvarint corrections length, then the bytes; see
       `readFrames` in ops/preflate/cgo.go), record:
@@ -87,26 +82,26 @@ prefix.
         frame's end, and the corrections for those frames plus frame 0's header;
       - warm the predictor, recreate those frames, prepend the pending bits to the first
         byte, then trim to [off, off+n).
-3. zipvfs and sqliteblob.
+2. zipvfs and sqliteblob.
    - zipvfs: map [off, off+n) of the file to its pieces and page images, and ask the plain
      database (input 0) only for the pages those images hold. Building the plan reads
-     every piece's header; cache it (step 5).
+     every piece's header; cache it (step 4).
    - sqliteblob (`Random` already, via `ReaderAt`): implement `BuildRange` on the same
      plan. A page needs every cell that overlaps it (`cell.first`..`cell.last`), so a
      range pays for its edge cells in full. `makePlan` reads the whole skeleton; cache
      the plan.
-4. Verifying a range. A range cannot be checked against the whole object's identity hash.
+3. Verifying a range. A range cannot be checked against the whole object's identity hash.
    - With blake3 (the default `HashAlgo`, hash.go:49), use Bao-style verified streaming:
      store an outboard tree at ingest (about 0.1% of the object at 64 KiB chunk groups)
      and check any range against the root, which is the identity hash.
    - With sha256, store a table of per-chunk hashes instead.
    - Record the tree or table as the alias pass reads each object (aliases.go). Until
      then `OpenRange` serves unverified bytes and must say so in its doc comment.
-5. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
+4. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
    per-archive LRU, bounded by bytes, of built preflate frames and of sqliteblob and zipvfs
    plans, keyed by node hash plus frame or page. Then a resumed download costs one frame,
    not a warm-up every time.
-6. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
+5. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
    and TestAnalyze (analyze/deflate), add the invariant: for random (off, n), including
    0, size−1, the edges of every segment and frame, and n crossing them, `OpenRange` gives
    exactly `Build`'s bytes [off, off+n). Run it with the ops' `BuildRange` used and

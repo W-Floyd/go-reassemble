@@ -65,6 +65,123 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 	return nil
 }
 
+// CopySegmentsRange writes [off, off+n) of what segs lays out, in output order: each piece
+// from its input's OpenRange, or zeros. Pieces of one input that lie next to each other in
+// it are read as one range. Built inputs are opened aheadInputs pieces ahead of the one
+// being read, as CopySegments opens its streams. The caller has cut [off, off+n) to the
+// segments' total, as Archive.OpenRange does.
+func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off, n int64, w io.Writer) (err error) {
+	if off < 0 || n < 0 {
+		return fmt.Errorf("reassemble: negative range [%d, +%d)", off, n)
+	}
+	pieces := cutSegments(segs, off, n)
+	defer func() {
+		for i := range pieces {
+			if pieces[i].r != nil {
+				if cerr := pieces[i].r.Close(); err == nil {
+					err = cerr
+				}
+			}
+		}
+	}()
+	buf := make([]byte, 256<<10)
+	ahead := 0
+	for k := range pieces {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := &pieces[k]
+		if p.input < 0 {
+			if err := writeZeroes(w, p.n); err != nil {
+				return err
+			}
+			continue
+		}
+		if in := inputs[p.input]; in.Stored() {
+			if p.r, err = in.OpenRange(p.off, p.n); err != nil {
+				return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, err)
+			}
+		} else {
+			for BuildAhead > 0 && ahead < len(pieces) && ahead <= k+aheadInputs {
+				q := &pieces[ahead]
+				if q.r == nil && q.input >= 0 && !inputs[q.input].Stored() {
+					r, oerr := inputs[q.input].OpenRange(q.off, q.n)
+					if oerr != nil {
+						return fmt.Errorf("input %d [%d, +%d): %w", q.input, q.off, q.n, oerr)
+					}
+					q.r = newAheadReader(r)
+				}
+				ahead++
+			}
+			if p.r == nil {
+				if p.r, err = in.OpenRange(p.off, p.n); err != nil {
+					return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, err)
+				}
+			}
+		}
+		got, cerr := io.CopyBuffer(w, p.r, buf)
+		if cerr == nil && got != p.n {
+			cerr = io.ErrUnexpectedEOF
+		}
+		if cerr == nil {
+			cerr = p.r.Close()
+		}
+		p.r = nil
+		if cerr != nil {
+			return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, cerr)
+		}
+	}
+	return nil
+}
+
+// piece is a run of one input's bytes within a range, or zeros (input -1).
+type piece struct {
+	input  int
+	off, n int64
+	r      io.ReadCloser
+}
+
+// cutSegments cuts segs, in output order, to [off, off+n): the pieces that overlap the
+// range, shifted into it, with consecutive pieces of one input that lie next to each other
+// in it merged into one.
+func cutSegments(segs []Segment, off, n int64) []piece {
+	end := off + n
+	var out []piece
+	var pos int64 // segs' position in the output
+	for _, sg := range segs {
+		sEnd := pos + sg.Len
+		if sEnd <= off || pos >= end { // wholly before or after the range
+			pos = sEnd
+			continue
+		}
+		pOff, pEnd := max(pos, off)-pos, min(sEnd, end)-pos
+		if pOff == pEnd { // a segment of no bytes in the range
+			pos = sEnd
+			continue
+		}
+		if sg.Input < 0 {
+			out = append(out, piece{-1, 0, pEnd - pOff, nil})
+		} else {
+			out = append(out, piece{int(sg.Input), sg.Off + pOff, pEnd - pOff, nil})
+		}
+		pos = sEnd
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	// Consecutive pieces are adjacent in the output: segs tile it and the range is
+	// contiguous, so a segment between two overlapping ones must overlap too.
+	merged := out[:1]
+	for _, p := range out[1:] {
+		if l := &merged[len(merged)-1]; p.input == l.input && (p.input < 0 || l.off+l.n == p.off) {
+			l.n += p.n
+			continue
+		}
+		merged = append(merged, p)
+	}
+	return merged
+}
+
 type span struct{ start, end int64 }
 
 // segInput is how CopySegments reads one input.

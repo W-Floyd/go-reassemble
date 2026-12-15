@@ -110,6 +110,16 @@ func (o Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessag
 	return reassemble.CopySegments(ctx, env, inputs, segs, w)
 }
 
+// BuildRange writes [off, off+n) of the image, reading each run it overlaps from its
+// input's range: the same bytes Build writes there.
+func (o Op) BuildRange(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	segs, err := o.Layout(params, inputs, size)
+	if err != nil {
+		return err
+	}
+	return reassemble.CopySegmentsRange(ctx, inputs, segs, off, n, w)
+}
+
 // resolve is params' runs, read from their input if they are in one.
 func resolve(params json.RawMessage, inputs []reassemble.Input, size int64) (Params, []Run, error) {
 	p, err := parse(params)

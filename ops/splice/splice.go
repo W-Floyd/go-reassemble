@@ -95,3 +95,13 @@ func (o Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessag
 	}
 	return reassemble.CopySegments(ctx, env, inputs, segs, w)
 }
+
+// BuildRange writes [off, off+n) of the target, reading each piece it overlaps from its
+// input's range: the same bytes Build writes there.
+func (o Op) BuildRange(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	segs, err := o.Layout(params, inputs, size)
+	if err != nil {
+		return err
+	}
+	return reassemble.CopySegmentsRange(ctx, inputs, segs, off, n, w)
+}

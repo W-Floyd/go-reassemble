@@ -9,16 +9,18 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
 // TestOpenRange checks OpenRange gives exactly Build's bytes at [off, off+n), for a stored
-// blob, an object a recipe builds from blobs, and one a Ranged op builds: at the edges of
-// the range, past the end, and at zero and negative bounds.
+// blob, an object a recipe builds from blobs, one a Ranged op builds, and a splice over a
+// stored blob and a built object: at the edges of the range, past the end, and at zero and
+// negative bounds.
 func TestOpenRange(t *testing.T) {
 	st := memstore.New()
 	reg := reassemble.NewRegistry()
-	for _, op := range []reassemble.Op{catOp{}, patternOp{}} {
+	for _, op := range []reassemble.Op{catOp{}, patternOp{}, splice.Op{}} {
 		if err := reg.RegisterOp(op); err != nil {
 			t.Fatal(err)
 		}
@@ -36,13 +38,33 @@ func TestOpenRange(t *testing.T) {
 	part := len(blob) / 2
 	left, right := blob[:part], blob[part:]
 	lh, rh := st.PutBlob(left).ID, st.PutBlob(right).ID
-	ch := putRecipe(t, st, catOp{}.ID(), blob,
+	ch := putRecipe(t, st, catOp{}.ID(), blob, json.RawMessage("{}"),
 		reassemble.RefTo(lh, int64(len(left))), reassemble.RefTo(rh, int64(len(right))))
 	checkOpenRange(t, a, ch, blob)
 
 	// pattern: built by a Ranged op, which serves the range itself.
-	ph := putRecipe(t, st, patternOp{}.ID(), blob)
+	ph := putRecipe(t, st, patternOp{}.ID(), blob, json.RawMessage("{}"))
 	checkOpenRange(t, a, ph, blob)
+
+	// splice over the blob and an object built by cat: a segment of the built input reads
+	// it through its own build, which is not Ranged.
+	mid := make([]byte, 200)
+	for i := range mid {
+		mid[i] = byte(i*13 + 5)
+	}
+	l2, r2 := st.PutBlob(mid[:100]).ID, st.PutBlob(mid[100:]).ID
+	mh := putRecipe(t, st, catOp{}.ID(), mid, json.RawMessage("{}"),
+		reassemble.RefTo(l2, 100), reassemble.RefTo(r2, 100))
+	segs := []splice.Segment{{0, 100, 50}, {splice.Zeros, 0, 20}, {1, 30, 70}}
+	params, err := json.Marshal(splice.Params{Segments: segs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spliced := append(append([]byte{}, blob[100:150]...), make([]byte, 20)...)
+	spliced = append(spliced, mid[30:100]...)
+	sh := putRecipe(t, st, splice.ID, spliced, params,
+		reassemble.RefTo(bh, int64(len(blob))), reassemble.RefTo(mh, int64(len(mid))))
+	checkOpenRange(t, a, sh, spliced)
 }
 
 func checkOpenRange(t *testing.T, a *reassemble.Archive, h reassemble.Hash, content []byte) {
@@ -93,7 +115,7 @@ func checkOpenRange(t *testing.T, a *reassemble.Archive, h reassemble.Hash, cont
 	}
 }
 
-func putRecipe(t *testing.T, st *memstore.Store, op reassemble.OpID, content []byte, inputs ...reassemble.InputSpec) reassemble.Hash {
+func putRecipe(t *testing.T, st *memstore.Store, op reassemble.OpID, content []byte, params json.RawMessage, inputs ...reassemble.InputSpec) reassemble.Hash {
 	t.Helper()
 	dg := reassemble.NewDigester(reassemble.DefaultHash)
 	dg.Write(content)
@@ -101,7 +123,7 @@ func putRecipe(t *testing.T, st *memstore.Store, op reassemble.OpID, content []b
 		inputs = []reassemble.InputSpec{}
 	}
 	r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()),
-		Op: op.String(), Params: json.RawMessage("{}"), Inputs: inputs}
+		Op: op.String(), Params: params, Inputs: inputs}
 	if _, err := st.PutRecipe(r); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +182,7 @@ func TestOpenRangeStopsTheBuild(t *testing.T) {
 	for i := range content {
 		content[i] = byte(i)
 	}
-	h := putRecipe(t, st, slowOp{}.ID(), content)
+	h := putRecipe(t, st, slowOp{}.ID(), content, json.RawMessage("{}"))
 	a := reassemble.New(st, reg)
 
 	written = 0
@@ -207,6 +229,157 @@ func (o slowOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, 
 		*o.written += k
 	}
 	return nil
+}
+
+// TestCopySegmentsRange checks CopySegmentsRange gives exactly the bytes CopySegments
+// writes at [off, off+n): zeros, inputs read again apart, many pieces, and ranges at the
+// edges and across segments and zeros, with inputs built ahead or not.
+func TestCopySegmentsRange(t *testing.T) {
+	a, b, c := fill(1, 500), fill(2, 300), fill(3, 700)
+	tests := []struct {
+		name   string
+		inputs []reassemble.Input
+		segs   []reassemble.Segment
+		ranges [][2]int64
+	}{
+		{
+			name:   "one input, stored",
+			inputs: []reassemble.Input{sliceInput(a)},
+			segs:   []reassemble.Segment{{Input: 0, Off: 0, Len: 500}},
+			ranges: [][2]int64{{0, 500}, {100, 100}, {499, 1}, {0, 1}, {250, 250}},
+		},
+		{
+			name:   "one input, built",
+			inputs: []reassemble.Input{&countInput{b: a}},
+			segs:   []reassemble.Segment{{Input: 0, Off: 0, Len: 500}},
+			ranges: [][2]int64{{0, 500}, {100, 100}, {499, 1}, {0, 1}, {250, 250}},
+		},
+		{
+			name:   "zeros and two inputs",
+			inputs: []reassemble.Input{&countInput{b: a}, sliceInput(b)},
+			segs: []reassemble.Segment{
+				{Input: -1, Len: 30}, {Input: 0, Off: 0, Len: 500},
+				{Input: -1, Len: 20}, {Input: 1, Off: 0, Len: 300}, {Input: -1, Len: 10},
+			},
+			ranges: [][2]int64{{0, 860}, {25, 600}, {520, 30}, {530, 20}, {855, 5}, {30, 1}},
+		},
+		{
+			name:   "input read again apart",
+			inputs: []reassemble.Input{&countInput{b: a}},
+			segs:   []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 300, Len: 100}},
+			ranges: [][2]int64{{0, 200}, {50, 100}, {120, 80}, {199, 1}},
+		},
+		{
+			name:   "fragmented, many pieces",
+			inputs: []reassemble.Input{&countInput{b: a}, &countInput{b: b}, sliceInput(c)},
+			segs: []reassemble.Segment{
+				{Input: 0, Off: 0, Len: 40}, {Input: 1, Off: 0, Len: 60}, {Input: -1, Len: 10},
+				{Input: 0, Off: 100, Len: 30}, {Input: 1, Off: 200, Len: 50}, {Input: 0, Off: 400, Len: 20},
+				{Input: -1, Len: 5}, {Input: 2, Off: 0, Len: 10},
+			},
+			ranges: [][2]int64{{0, 225}, {35, 100}, {100, 30}, {220, 5}, {0, 1}, {40, 60}, {210, 15}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, ahead := range []int64{0, 256 << 20} {
+				defer func(old int64) { reassemble.BuildAhead = old }(reassemble.BuildAhead)
+				reassemble.BuildAhead = ahead
+				st := memstore.New()
+				var whole bytes.Buffer
+				if err := reassemble.CopySegments(context.Background(), st, tt.inputs, tt.segs, &whole); err != nil {
+					t.Fatalf("build-ahead %d: %v", ahead, err)
+				}
+				for _, rg := range tt.ranges {
+					var got bytes.Buffer
+					if err := reassemble.CopySegmentsRange(context.Background(), tt.inputs, tt.segs, rg[0], rg[1], &got); err != nil {
+						t.Fatalf("build-ahead %d: [%d, +%d): %v", ahead, rg[0], rg[1], err)
+					}
+					if want := whole.Bytes()[rg[0] : rg[0]+rg[1]]; !bytes.Equal(got.Bytes(), want) {
+						t.Errorf("build-ahead %d: [%d, +%d) differs", ahead, rg[0], rg[1])
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestCopySegmentsRangeMerges checks pieces of one input that lie next to each other in it
+// are read as one range, and pieces apart are not.
+func TestCopySegmentsRangeMerges(t *testing.T) {
+	tests := []struct {
+		name string
+		segs []reassemble.Segment
+		off  int64
+		n    int64
+		want int // OpenRange calls
+	}{
+		{"adjacent", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 100, Len: 100}}, 0, 200, 1},
+		{"adjacent, inside a range", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: 0, Off: 100, Len: 100}}, 25, 150, 1},
+		{"apart, zeros between", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: -1, Len: 50}, {Input: 0, Off: 150, Len: 50}}, 0, 200, 2},
+		{"apart, not next to each other", []reassemble.Segment{{Input: 0, Off: 0, Len: 100}, {Input: -1, Len: 50}, {Input: 0, Off: 200, Len: 50}}, 0, 200, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := &countInput{b: fill(1, 500)}
+			if err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, tt.segs, tt.off, tt.n, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if in.n != tt.want {
+				t.Errorf("read in %d ranges, want %d", in.n, tt.want)
+			}
+		})
+	}
+}
+
+func fill(seed byte, n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(uint(seed)*131 + uint(i)*17 + uint(i)>>8)
+	}
+	return b
+}
+
+// sliceInput is stored bytes.
+type sliceInput []byte
+
+func (b sliceInput) Size() int64                    { return int64(len(b)) }
+func (b sliceInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(b)), nil }
+func (b sliceInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
+func (b sliceInput) Stored() bool                   { return true }
+
+func (b sliceInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("negative range [%d, +%d)", off, n)
+	}
+	if off >= int64(len(b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(b[off:min(off+n, int64(len(b)))])), nil
+}
+
+// countInput is bytes not stored, counting its OpenRange calls.
+type countInput struct {
+	b []byte
+	n int
+}
+
+func (o *countInput) Size() int64 { return int64(len(o.b)) }
+func (o *countInput) Open() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(o.b)), nil
+}
+func (o *countInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(o.b), nil }
+func (o *countInput) Stored() bool                   { return false }
+
+func (o *countInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	o.n++
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("negative range [%d, +%d)", off, n)
+	}
+	if off >= int64(len(o.b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(o.b[off:min(off+n, int64(len(o.b)))])), nil
 }
 
 // TestOpenBigBlob checks Open reads a stored blob of WithProgressMin's size and more: it

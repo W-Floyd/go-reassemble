@@ -169,6 +169,27 @@ func TestMapBuild(t *testing.T) {
 				if env.n != tt.scratch || readerAts != tt.readerAts {
 					t.Errorf("build-ahead %d: kept %d bytes aside and read %d inputs at random, want %d and %d", ahead, env.n, readerAts, tt.scratch, tt.readerAts)
 				}
+				// BuildRange gives the same bytes as Build at a range: at the edges, at the
+				// boundaries of runs, and across them.
+				ranges := [][2]int64{{0, size}, {size - 1, 1}, {size / 2, size / 2}}
+				for _, r := range runs {
+					off := r.Block * bs
+					ranges = append(ranges,
+						[2]int64{off, 1},
+						[2]int64{max(off-1, 0), 2},
+						[2]int64{off, min(r.Count*bs, size-off)},
+						[2]int64{max(off-bs, 0), min(2*bs, size-max(off-bs, 0))},
+					)
+				}
+				for _, rg := range ranges {
+					var rb bytes.Buffer
+					if err := (Op{}).BuildRange(context.Background(), env, params, inputs, size, rg[0], rg[1], &rb); err != nil {
+						t.Fatalf("build-ahead %d: [%d, +%d): %v", ahead, rg[0], rg[1], err)
+					}
+					if !bytes.Equal(rb.Bytes(), got[rg[0]:rg[0]+rg[1]]) {
+						t.Errorf("build-ahead %d: BuildRange [%d, +%d) differs from Build", ahead, rg[0], rg[1])
+					}
+				}
 			}
 		})
 	}

@@ -59,6 +59,8 @@ one block is larger). --tune sets parameters whose best value depends on the mac
                                 (default 64G)
   rebuild-sequential SIZE       a deflate stream of one frame up to SIZE is rebuilt on one
                                 thread, a larger one by a thread a core (default 1M)
+  build-ahead SIZE              memory the next parts of a file may fill, built while the
+                                current one is read (default 256M; 0: each when read)
   preflate-workers N            groups of a deflate stream of preflate-group and more
                                 analyzed at once, each from a block boundary rapidgzip
                                 finds as it inflates (default half the CPUs; 0: in order)

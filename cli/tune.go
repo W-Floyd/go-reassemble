@@ -48,6 +48,12 @@ var tunables = []tunable{
 			preflate.SequentialUpTo = int(n)
 			return nil, err
 		}},
+	{"build-ahead", "memory the next inputs of a file built from parts may fill, built while the current one is read; 0: each built only when read", "256M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			reassemble.BuildAhead = n
+			return nil, err
+		}},
 	{"zipvfs-hold", "a ZIPVFS file whose plain database is built, not stored, is made reading it in order if the images it holds for their slots peak at most at this, else at random; 0: always at random", "1G",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

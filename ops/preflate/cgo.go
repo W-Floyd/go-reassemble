@@ -276,8 +276,8 @@ func (v *verifier) check(out []byte) error {
 // rebuild, and returns its length. Frames are recreated several at once where the stream
 // allows, so output lags the frames read.
 func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error) {
-	cr := bufio.NewReader(corrections)
-	var text, corr []byte
+	frames, stop := readFrames(plain, corrections)
+	defer close(stop)
 	var n int64
 	write := func(b []byte) error {
 		k, err := w.Write(b)
@@ -288,51 +288,105 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 	// and nothing follows it.
 	var rc recreator
 	started := false
-	start := func(parallel bool) {
-		rc, started = newRecreator(parallel), true
-	}
 	defer func() {
 		if started {
 			rc.free()
 		}
 	}()
-	for {
-		plen, err := binary.ReadUvarint(cr)
-		if err == io.EOF {
-			break
+	fr, ok := <-frames
+	for ok {
+		if fr.err != nil {
+			return n, fr.err
 		}
-		if err != nil {
-			return n, fmt.Errorf("preflate: corrections: %w", err)
-		}
-		clen, err := binary.ReadUvarint(cr)
-		if err != nil {
-			return n, fmt.Errorf("preflate: corrections: %w", err)
-		}
-		if plen > PlainLimit || clen > maxFrameCorrections {
-			return n, fmt.Errorf("preflate: a frame of %d plain and %d correction bytes", plen, clen)
-		}
-		text, corr = grow(text, int(plen)), grow(corr, int(clen))
-		if _, err := io.ReadFull(plain, text); err != nil {
-			return n, fmt.Errorf("preflate: plain text: %w", err)
-		}
-		if _, err := io.ReadFull(cr, corr); err != nil {
-			return n, fmt.Errorf("preflate: corrections: %w", err)
-		}
+		next, more := <-frames
 		if !started {
-			_, perr := cr.Peek(1)
-			start(perr != io.EOF || plen > uint64(SequentialUpTo))
+			rc, started = newRecreator(more || len(fr.text) > SequentialUpTo), true
 		}
-		if err := rc.feed(text, corr, write); err != nil {
+		err := rc.feed(fr.text, fr.corr, write)
+		select {
+		case fr.free <- fr:
+		default: // enough to reuse already
+		}
+		if err != nil {
 			return n, err
 		}
+		fr, ok = next, more
 	}
 	if !started { // no frames: the empty stream's recreator
-		start(false)
-	}
-	if k, _ := io.ReadFull(plain, make([]byte, 1)); k != 0 {
-		return n, errors.New("preflate: plain text left over after the last frame")
+		rc, started = newRecreator(false), true
 	}
 	return n, rc.finish(write)
+}
+
+// frame is one frame's plain text and corrections, or the error that ended the frames.
+type frame struct {
+	text, corr []byte
+	err        error
+	free       chan<- frame // where to hand it back once fed, for its buffers' reuse
+}
+
+// readFrames reads frames on a goroutine of its own, two ahead of the one being fed: feed
+// can take a frame's recreation on its thread, and plain, read only between feeds, held
+// up whatever built it (a tar of rebuilt databases ran 25% slower beneath preflate than
+// alone). Closing stop lets the goroutine go once a read returns.
+func readFrames(plain, corrections io.Reader) (<-chan frame, chan<- struct{}) {
+	frames := make(chan frame, 2)
+	free := make(chan frame, 4)
+	stop := make(chan struct{})
+	go func() {
+		defer close(frames)
+		send := func(f frame) bool {
+			select {
+			case frames <- f:
+				return true
+			case <-stop:
+				return false
+			}
+		}
+		fail := func(format string, args ...any) { send(frame{err: fmt.Errorf(format, args...)}) }
+		cr := bufio.NewReader(corrections)
+		for {
+			plen, err := binary.ReadUvarint(cr)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				fail("preflate: corrections: %w", err)
+				return
+			}
+			clen, err := binary.ReadUvarint(cr)
+			if err != nil {
+				fail("preflate: corrections: %w", err)
+				return
+			}
+			if plen > PlainLimit || clen > maxFrameCorrections {
+				fail("preflate: a frame of %d plain and %d correction bytes", plen, clen)
+				return
+			}
+			var f frame
+			select {
+			case f = <-free:
+			default:
+				f.free = free
+			}
+			f.text, f.corr = grow(f.text, int(plen)), grow(f.corr, int(clen))
+			if _, err := io.ReadFull(plain, f.text); err != nil {
+				fail("preflate: plain text: %w", err)
+				return
+			}
+			if _, err := io.ReadFull(cr, f.corr); err != nil {
+				fail("preflate: corrections: %w", err)
+				return
+			}
+			if !send(f) {
+				return
+			}
+		}
+		if k, _ := io.ReadFull(plain, make([]byte, 1)); k != 0 {
+			fail("preflate: plain text left over after the last frame")
+		}
+	}()
+	return frames, stop
 }
 
 func grow(b []byte, n int) []byte {

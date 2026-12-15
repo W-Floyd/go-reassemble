@@ -136,33 +136,38 @@ func TestMapBuild(t *testing.T) {
 				r.Input++
 				shifted[i] = r
 			}
-			inputs := []reassemble.Input{bytesInput(EncodeRuns(shifted))}
-			counts := make([]onDemand, len(tt.files))
-			for i, f := range tt.files {
-				counts[i].b = f
-				inputs = append(inputs, &counts[i])
-			}
-			params, _ := json.Marshal(Params{BlockSize: bs, RunsInput: new(int64)})
-			if err := (Op{}).Check(params, inputSizes(inputs), size); err != nil {
-				t.Fatal(err)
-			}
-			env := &scratch{Store: memstore.New()}
-			var op bytes.Buffer
-			if err := (Op{}).Build(context.Background(), env, params, inputs, size, &op); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(op.Bytes(), got) {
-				t.Error("Op.Build differs from Build")
-			}
-			readerAts := 0
-			for i, c := range counts {
-				if c.opens > 1 {
-					t.Errorf("input %d opened %d times", i, c.opens)
+			// With inputs built ahead or not, and a budget so small every chunk ahead waits.
+			for _, ahead := range []int64{0, 1, 256 << 20} {
+				defer func(old int64) { reassemble.BuildAhead = old }(reassemble.BuildAhead)
+				reassemble.BuildAhead = ahead
+				inputs := []reassemble.Input{bytesInput(EncodeRuns(shifted))}
+				counts := make([]onDemand, len(tt.files))
+				for i, f := range tt.files {
+					counts[i].b = f
+					inputs = append(inputs, &counts[i])
 				}
-				readerAts += c.readerAts
-			}
-			if env.n != tt.scratch || readerAts != tt.readerAts {
-				t.Errorf("kept %d bytes aside and read %d inputs at random, want %d and %d", env.n, readerAts, tt.scratch, tt.readerAts)
+				params, _ := json.Marshal(Params{BlockSize: bs, RunsInput: new(int64)})
+				if err := (Op{}).Check(params, inputSizes(inputs), size); err != nil {
+					t.Fatal(err)
+				}
+				env := &scratch{Store: memstore.New()}
+				var op bytes.Buffer
+				if err := (Op{}).Build(context.Background(), env, params, inputs, size, &op); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(op.Bytes(), got) {
+					t.Errorf("build-ahead %d: Op.Build differs from Build", ahead)
+				}
+				readerAts := 0
+				for i, c := range counts {
+					if c.opens > 1 {
+						t.Errorf("build-ahead %d: input %d opened %d times", ahead, i, c.opens)
+					}
+					readerAts += c.readerAts
+				}
+				if env.n != tt.scratch || readerAts != tt.readerAts {
+					t.Errorf("build-ahead %d: kept %d bytes aside and read %d inputs at random, want %d and %d", ahead, env.n, readerAts, tt.scratch, tt.readerAts)
+				}
 			}
 		})
 	}

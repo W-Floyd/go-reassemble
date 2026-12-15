@@ -20,7 +20,7 @@ const maxStreams = 64
 // input is let go after its last segment, so its stream, scratch and open blob do not
 // outlive their use.
 func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, w io.Writer) (err error) {
-	st := planSegments(inputs, segs)
+	st, firsts := planSegments(inputs, segs)
 	defer func() {
 		for _, s := range st {
 			if s != nil {
@@ -31,9 +31,20 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 		}
 	}()
 	buf := make([]byte, 256<<10)
+	ahead, cur := 0, -1 // firsts opened, and the latest of them begun
 	for k, sg := range segs {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		for cur+1 < len(firsts) && firsts[cur+1].seg <= k {
+			cur++
+		}
+		for ; BuildAhead > 0 && ahead < len(firsts) && ahead <= cur+aheadInputs; ahead++ {
+			if s := st[firsts[ahead].input]; s.r == nil && !s.done {
+				if err := s.open(env, true); err != nil {
+					return err
+				}
+			}
 		}
 		if sg.Input < 0 {
 			if err := writeZeroes(w, sg.Len); err != nil {
@@ -74,9 +85,12 @@ type segInput struct {
 	done    bool
 }
 
+// first is where an input streamed is first read.
+type first struct{ input, seg int }
+
 // planSegments decides how each input is read, simulating the streams to find what each
-// must keep aside.
-func planSegments(inputs []Input, segs []Segment) []*segInput {
+// must keep aside, and lists the inputs streamed in the order they are first read.
+func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 	st := make([]*segInput, len(inputs))
 	for k, sg := range segs {
 		if sg.Input < 0 {
@@ -91,6 +105,7 @@ func planSegments(inputs []Input, segs []Segment) []*segInput {
 	}
 	open := 0
 	seen := make([]bool, len(inputs))
+	var firsts []first
 	for k, sg := range segs {
 		if sg.Input < 0 || st[sg.Input].in.Stored() {
 			continue
@@ -100,6 +115,7 @@ func planSegments(inputs []Input, segs []Segment) []*segInput {
 			seen[sg.Input] = true
 			if s.stream = open < maxStreams; s.stream {
 				open++
+				firsts = append(firsts, first{int(sg.Input), k})
 			}
 		}
 		if !s.stream {
@@ -139,7 +155,25 @@ func planSegments(inputs []Input, segs []Segment) []*segInput {
 			at += x.end - x.start
 		}
 	}
-	return st
+	return st, firsts
+}
+
+// open starts reading the stream, ahead of its first read if ahead.
+func (s *segInput) open(env Env, ahead bool) error {
+	r, err := s.in.Open()
+	if err != nil {
+		return err
+	}
+	if ahead {
+		r = newAheadReader(r)
+	}
+	s.r = r
+	if len(s.saved) > 0 {
+		if s.spool, err = env.CreateTemp(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // copy writes input bytes [off, end) to w.
@@ -155,15 +189,8 @@ func (s *segInput) copy(env Env, w io.Writer, off, end int64, buf []byte) error 
 		return copySection(w, s.ra, off, end-off, buf)
 	}
 	if s.r == nil {
-		r, err := s.in.Open()
-		if err != nil {
+		if err := s.open(env, false); err != nil {
 			return err
-		}
-		s.r = r
-		if len(s.saved) > 0 {
-			if s.spool, err = env.CreateTemp(); err != nil {
-				return err
-			}
 		}
 	}
 	if off < s.pos {

@@ -131,11 +131,12 @@ Findings from reviewing adfc1c3 and 3cf615d, unverified:
    runs input that is a built object is rebuilt in full per request -- what Ranged's doc
    says it avoids. Cache the resolved runs per params+input (step 4 covers it), or say so
    in `BuildRange`'s doc.
-4. Off-by-one clamps. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
+4. Off-by-one clamp. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
    then takes `min(off+n, len(b))`: with off > 0 and n near MaxInt64 the sum wraps and the
-   slice bounds panic. `objectInput.OpenRange` (ingest.go:1029) does not panic but builds a
-   `SectionReader` whose limit is below its offset, reading empty rather than clamping as
-   op.go:27 documents. Clamp the length before adding, in both and in the test inputs.
+   slice bounds panic. `objectInput.OpenRange` (ingest.go:1030) is fine: it takes
+   `min(n, size-off)`, never sums `off+n`, so its `SectionReader` limit is always at or
+   above `off`. Clamp the length before adding, in `inlineInput.OpenRange` and in the test
+   inputs (aescbc_test.go, blockmap_test.go), which share the pattern.
 5. `CopySegmentsRange` (segcopy.go:134) returns nil after writing fewer than n bytes when
    the segments leave a gap. It already validates off and n, so check that the pieces sum
    to n.

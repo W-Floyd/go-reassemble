@@ -298,6 +298,17 @@ func TestCopySegmentsRangeRejectsGaps(t *testing.T) {
 	}
 }
 
+// TestCopySegmentsRangeRejectsOverflow checks CopySegmentsRange errors on a range whose
+// end wraps int64, instead of cutting every segment away and reporting a short copy.
+func TestCopySegmentsRangeRejectsOverflow(t *testing.T) {
+	in := sliceInput(fill(4, 500))
+	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 500}}
+	err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, math.MaxInt64-1, 2, io.Discard)
+	if err == nil {
+		t.Fatal("no error for a range whose end wraps int64")
+	}
+}
+
 // TestCopySegmentsRange checks CopySegmentsRange gives exactly the bytes CopySegments
 // writes at [off, off+n): zeros, inputs read again apart, many pieces, and ranges at the
 // edges and across segments and zeros, with inputs built ahead or not.

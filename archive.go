@@ -356,6 +356,11 @@ func (a *Archive) pipeRange(ctx context.Context, node *node, off, n int64) *pipe
 
 // buildRange writes [off, off+n) of node's bytes to w.
 func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io.Writer) error {
+	if node.recipe == nil {
+		// Only a blob or held node has no recipe, and openRange serves those from storage;
+		// a recipe-less node here means the planner broke that invariant.
+		return fmt.Errorf("reassemble: %s: no recipe to build a range from", node.hash)
+	}
 	if n >= a.progressMin { // a task of the range's bytes, as runInner makes of an input's
 		var t *Task
 		ctx, t = a.withTask(ctx, "build", node.recipe.Op, n)

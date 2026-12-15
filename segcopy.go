@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sort"
 )
@@ -79,6 +80,9 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off, n int64, w io.Writer) (err error) {
 	if off < 0 || n < 0 {
 		return fmt.Errorf("reassemble: negative range [%d, +%d)", off, n)
+	}
+	if off > math.MaxInt64-n { // off+n would wrap, and cutSegments would cut to nothing
+		return fmt.Errorf("reassemble: range [%d, +%d) overflows int64", off, n)
 	}
 	pieces := cutSegments(segs, off, n)
 	// segs should tile the output, so the pieces should cover the range whole; a Layout

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -414,12 +415,130 @@ func TestCopySegmentsRangeFragmented(t *testing.T) {
 	}
 	zero := make([]byte, 70)
 	want := bytes.Join([][]byte{b[:60], zero[:60], b[120:160], zero[:10], b[300:340]}, nil)
-	if !bytes.Equal(got.Bytes(), want) {
-		t.Errorf("wrote %d bytes, want %d", got.Len(), len(want))
+	if g := got.Bytes(); !bytes.Equal(g, want) {
+		i := firstDiff(g, want)
+		t.Errorf("wrote %d bytes, want %d: they differ at byte %d: got %q, want %q",
+			len(g), len(want), i, g[i:min(i+8, len(g))], want[i:min(i+8, len(want))])
 	}
 	if in.n != 0 || in.nr != 1 {
 		t.Errorf("read with %d OpenRange and %d ReaderAt, want 0 and 1", in.n, in.nr)
 	}
+}
+
+// firstDiff is the first index where got and want differ, or the shorter length when one
+// is a prefix of the other.
+func firstDiff(got, want []byte) int {
+	i := 0
+	for i < min(len(got), len(want)) && got[i] == want[i] {
+		i++
+	}
+	return i
+}
+
+// TestCopySegmentsRangeFragmentedErrors checks the fragmented path's failures: an input
+// whose ReaderAt fails, one whose reader ends short of a piece, and a context canceled
+// before the read begins.
+func TestCopySegmentsRangeFragmentedErrors(t *testing.T) {
+	b := fill(3, 400)
+	// Three pieces of input 0, apart: the fragmented path, one ReaderAt for all of them.
+	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 60}, {Input: -1, Len: 60}, {Input: 0, Off: 120, Len: 40}, {Input: -1, Len: 10}, {Input: 0, Off: 300, Len: 40}}
+
+	t.Run("ReaderAt fails", func(t *testing.T) {
+		in := &failReaderInput{b: b}
+		err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 210, io.Discard)
+		if !errors.Is(err, errNoRandom) {
+			t.Fatalf("error %v, want one wrapping errNoRandom", err)
+		}
+		if !strings.Contains(err.Error(), "[0, +60)") {
+			t.Errorf("error %q does not say which piece failed", err)
+		}
+	})
+
+	t.Run("reader ends short", func(t *testing.T) {
+		in := &shortReaderInput{b: b, limit: 100} // the piece at [120, +40) runs past it
+		err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 210, io.Discard)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("error %v, want io.ErrUnexpectedEOF", err)
+		}
+		if !strings.Contains(err.Error(), "[120, +40)") {
+			t.Errorf("error %q does not say which piece ran short", err)
+		}
+	})
+
+	t.Run("context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		in := &countInput{b: b}
+		err := reassemble.CopySegmentsRange(ctx, []reassemble.Input{in}, segs, 0, 210, io.Discard)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error %v, want context.Canceled", err)
+		}
+		if in.n != 0 || in.nr != 0 {
+			t.Errorf("read with %d OpenRange and %d ReaderAt for a canceled context, want 0 and 0", in.n, in.nr)
+		}
+	})
+}
+
+// TestCopySegmentsRangeMixed checks that an input read in one piece is still opened ahead
+// and read through OpenRange while a fragmented one goes through ReaderAt: the
+// reads[input] <= 1 guard keeps the two paths apart.
+func TestCopySegmentsRangeMixed(t *testing.T) {
+	defer func(old int64) { reassemble.BuildAhead = old }(reassemble.BuildAhead)
+	reassemble.BuildAhead = 256 << 20
+	frag, single := &countInput{b: fill(1, 400)}, &countInput{b: fill(2, 300)}
+	// Input 0 is read in two pieces apart; input 1 in one piece.
+	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 60}, {Input: 1, Off: 0, Len: 300}, {Input: -1, Len: 20}, {Input: 0, Off: 200, Len: 40}}
+	var got bytes.Buffer
+	if err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{frag, single}, segs, 0, 420, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Join([][]byte{frag.b[:60], single.b, make([]byte, 20), frag.b[200:240]}, nil)
+	if g := got.Bytes(); !bytes.Equal(g, want) {
+		i := firstDiff(g, want)
+		t.Errorf("wrote %d bytes, want %d: they differ at byte %d", len(g), len(want), i)
+	}
+	if frag.nr != 1 || frag.n != 0 {
+		t.Errorf("fragmented input read with %d OpenRange and %d ReaderAt, want 0 and 1", frag.n, frag.nr)
+	}
+	if single.nr != 0 || single.n != 1 {
+		t.Errorf("single-piece input read with %d OpenRange and %d ReaderAt, want 1 and 0", single.n, single.nr)
+	}
+}
+
+// errNoRandom is what failReaderInput's ReaderAt fails with.
+var errNoRandom = errors.New("no random access")
+
+// failReaderInput is bytes whose ReaderAt always fails.
+type failReaderInput struct{ b []byte }
+
+func (o *failReaderInput) Size() int64 { return int64(len(o.b)) }
+func (o *failReaderInput) Open() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(o.b)), nil
+}
+func (o *failReaderInput) ReaderAt() (io.ReaderAt, error) {
+	return nil, errNoRandom
+}
+func (o *failReaderInput) Stored() bool { return false }
+func (o *failReaderInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("unexpected OpenRange [%d, +%d)", off, n)
+}
+
+// shortReaderInput is bytes whose ReaderAt ends at limit bytes: a piece past it runs short.
+type shortReaderInput struct {
+	b     []byte
+	limit int64
+}
+
+func (o *shortReaderInput) Size() int64 { return int64(len(o.b)) }
+func (o *shortReaderInput) Open() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(o.b)), nil
+}
+func (o *shortReaderInput) Stored() bool { return false }
+func (o *shortReaderInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("unexpected OpenRange [%d, +%d)", off, n)
+}
+func (o *shortReaderInput) ReaderAt() (io.ReaderAt, error) {
+	return io.NewSectionReader(bytes.NewReader(o.b), 0, o.limit), nil
 }
 
 func fill(seed byte, n int) []byte {

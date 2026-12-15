@@ -72,7 +72,10 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 // OpenRange per piece would rebuild an input built on demand once per piece. Built inputs
 // read in one piece are opened aheadInputs pieces ahead of the one being read, as
 // CopySegments opens its streams. The caller has cut [off, off+n) to the segments' total,
-// as Archive.OpenRange does.
+// as Archive.OpenRange does. The ReaderAt an input read in more than one piece is opened
+// with is not closed here: the caller lets go of the inputs it passed, as CopySegments'
+// caller does. An Input whose ReaderAt returns a fresh unshared reader per call would have
+// one leak per fragmented input.
 func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off, n int64, w io.Writer) (err error) {
 	if off < 0 || n < 0 {
 		return fmt.Errorf("reassemble: negative range [%d, +%d)", off, n)
@@ -127,7 +130,7 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			if !ok {
 				var rerr error
 				if ra, rerr = in.ReaderAt(); rerr != nil {
-					return fmt.Errorf("input %d: %w", p.input, rerr)
+					return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, rerr)
 				}
 				ras[p.input] = ra
 			}

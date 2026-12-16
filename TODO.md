@@ -129,12 +129,14 @@ Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-1
    EOF. `CopySegmentsRange` checks per piece (segcopy.go:123), but a hand-written op has
    no such guard. Count what `w` received and error unless it is n. The count also catches
    an over-write, which now only inflates the `taskWriter`'s progress past its total.
-3. Confirmed. blockmap's `BuildRange` re-reads the whole runs input on every range
-   request. `Layout` -> `resolve` -> `readRuns` (blockmap.go:216) does `Open` plus
-   `ReadAll`, so a runs input that is a built object is rebuilt in full per request --
-   what Ranged's doc
-   says it avoids. Cache the resolved runs per params+input (step 4 covers it), or say so
-   in `BuildRange`'s doc.
+3. Confirmed; fixed in 73f8568. blockmap's `BuildRange` re-reads the whole runs input
+   on every range request. `Layout` -> `resolve` -> `readRuns` (blockmap.go:216) does
+   `Open` plus `ReadAll`, so a runs input that is a built object is rebuilt in full per
+   request -- what Ranged's doc says it avoids. `buildRangeFromRuns` (blockmap.go) now
+   binary searches the runs input's `ReaderAt` and reads only the runs overlapping
+   `[off, off+n)` (`readRunAt`, `segments`); `TestBuildRangeReadsOnlyTheRunsItOverlaps`
+   checks a one-run range reads in O(log n) calls. The per-params+input cache (step 4)
+   remains for repeated ranges over a large runs input.
 4. Confirmed; fixed in 077c5dc. Correction of c955cc3 stands; its file list is incomplete. Off-by-one
    clamp. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
    then takes `min(off+n, len(b))`: with off > 0 and n near MaxInt64 the sum wraps and the
@@ -167,14 +169,29 @@ Checked and sound, no action:
 - No goroutine leak from an abandoned `pipeRange` reader: `pipeReader.Close`
   (archive.go:718) closes the `PipeReader` -- unblocking the writer with
   `io.ErrClosedPipe` -- then waits on `done`. Same contract as `Open`, and
-  `CopySegmentsRange` closes every piece, ahead-opened ones included, via its defer.
+  `CopySegmentsRange` closes every piece, ahead-opened ones included, via its defer;
+  a piece whose copy fails or reads short is closed by the piece loop itself
+  (segcopy.go, `TestCopySegmentsRangeClosesPieceOnCopyError`).
 - `rangeWriter`'s slice arithmetic is correct, and its `off+n` cannot overflow:
   `openRange` clamps first (`off < size`, `n >= 1`).
 - `cutSegments`' merge condition is safe: same input implies same `Stored()`, and
   adjacency is tested within the input.
 - Test coverage is adequate: `TestOpenRange` over stored/cat/splice objects,
   `TestOpenRangeStopsTheBuild`, ahead-window tests overriding `BuildAhead`, and
-  `TestOpenBigBlob` for the `runInner` fix.
+  `TestOpenBigBlob` for the `runInner` fix; plus `TestOpenRangeCatchesASwallowedRefusal`,
+  `TestOpenRangeChecksWhatWasWritten`, `TestLimitWriter*` (limitwriter_test.go: offered
+  count, forwarded count, over-flag, short write, remembered downstream error),
+  `TestCopySegmentsRangeClosesPieceOnCopyError`, and
+  `TestBuildRangeReadsOnlyTheRunsItOverlaps`.
+
+Additional review of 73f8568 (branch HEAD; range code):
+
+- Fixed in 73f8568: a failed or short piece copy leaked its reader (`p.r = nil` before
+  the deferred close); `CopySegmentsRange` now closes it unconditionally.
+- Fixed in 73f8568: `limitWriter` remembers the first downstream write error and
+  `verified` refuses on it, so a non-sticky writer cannot let a swallowed error pass by
+  accepting later bytes.
+- Fixed in 73f8568: blockmap finding 3 above.
 
 ## Do later
 

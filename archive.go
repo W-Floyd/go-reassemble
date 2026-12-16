@@ -369,8 +369,9 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 	}
 	if rg, ok := node.op.(Ranged); ok {
 		// limitWriter refuses to forward past the range's n bytes: an op that
-		// over-writes cannot deliver a byte outside the range to the caller, and the
-		// offered count behind it still catches an op that swallows the refusal.
+		// over-writes cannot deliver a byte outside the range to the caller, and
+		// verified behind it still catches an op that swallows the refusal or a
+		// downstream write error.
 		lim := &limitWriter{w: w, limit: n}
 		inputs := a.inputsOf(ctx, node)
 		var err error
@@ -383,10 +384,12 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		if err != nil {
 			return fmt.Errorf("reassemble: %s: %w", node.recipe.Op, err)
 		}
-		// Ranged's contract is that BuildRange writes exactly n bytes; a short write
-		// would otherwise end the pipe as a clean EOF, an over-write pass unseen.
-		if lim.got != n {
-			return fmt.Errorf("reassemble: %s: wrote %d bytes for [%d, +%d), want %d", node.recipe.Op, lim.got, off, n, n)
+		// Ranged's contract is that BuildRange writes exactly n bytes and every byte
+		// offered reaches the caller: a short write would otherwise end the pipe as a
+		// clean EOF, an over-write pass unseen, and a swallowed downstream write error
+		// would truncate the range unseen.
+		if err := lim.verified(node.recipe.Op, off, n); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -576,12 +579,14 @@ func (w *sizeWriter) Write(p []byte) (int, error) { w.n += int64(len(p)); return
 // limitWriter forwards at most limit bytes to w and refuses the rest: a Ranged op's
 // contract is that BuildRange writes exactly n bytes, and a byte past the range must not
 // reach the caller even for a moment. It counts every byte offered, forwarded or refused,
-// so an op that swallows the refusal is still caught by the count check behind it.
+// and keeps the count w accepted, so that an op swallowing either a refusal or a
+// downstream write error is still caught by verified behind it.
 type limitWriter struct {
 	w     io.Writer
 	limit int64
-	fwd   int64 // bytes forwarded to w
+	fwd   int64 // bytes w accepted
 	got   int64 // bytes offered to Write, forwarded or refused
+	over  bool  // an op offered bytes past the range
 }
 
 func (l *limitWriter) Write(p []byte) (int, error) {
@@ -589,15 +594,36 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 	var k int64
 	if l.fwd < l.limit {
 		k = min(int64(len(p)), l.limit-l.fwd)
-		if _, err := l.w.Write(p[:k]); err != nil {
-			return 0, err
+		n, err := l.w.Write(p[:k])
+		l.fwd += int64(n)
+		if err == nil && int64(n) < k {
+			err = io.ErrShortWrite
 		}
-		l.fwd += k
+		if err != nil {
+			return n, err
+		}
 	}
 	if k < int64(len(p)) {
+		l.over = true
 		return int(k), fmt.Errorf("wrote %d bytes, %d past the %d-byte range", l.fwd, int64(len(p))-k, l.limit)
 	}
 	return len(p), nil
+}
+
+// verified checks the range was delivered whole: the op offered exactly n bytes (an op
+// that swallows the refusal is caught by the offered count) and w accepted all n (an op
+// that swallows a downstream write error is caught here, instead of ending the caller's
+// pipe as a clean, short EOF).
+func (l *limitWriter) verified(op string, off, n int64) error {
+	switch {
+	case l.over:
+		return fmt.Errorf("reassemble: %s: wrote past the %d-byte range for [%d, +%d)", op, n, off, n)
+	case l.got < n:
+		return fmt.Errorf("reassemble: %s: wrote only %d bytes for [%d, +%d), want %d", op, l.got, off, n, n)
+	case l.fwd < n:
+		return fmt.Errorf("reassemble: %s: delivered only %d of %d bytes for [%d, +%d) to the caller", op, l.fwd, n, off, n)
+	}
+	return nil
 }
 func (w *sizeWriter) Sum() Digests { return Digests{Size: w.n} }
 

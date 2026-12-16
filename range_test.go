@@ -31,24 +31,35 @@ func TestOpenRange(t *testing.T) {
 	}
 	a := reassemble.New(st, reg)
 
+	// No two fixtures may share content: identical hashes would let one path stand in for
+	// another — the planner picks the cheapest plan for a hash, so a shared fixture could
+	// pass every check below without exercising all three build paths.
 	blob := make([]byte, 1000)
 	for i := range blob {
 		blob[i] = byte(i*31 + 7)
 	}
 	bh := st.PutBlob(blob).ID
-	checkOpenRange(t, a, bh, blob)
 
-	// cat over two blobs: built, and not Ranged, so OpenRange falls back to building whole.
-	part := len(blob) / 2
-	left, right := blob[:part], blob[part:]
+	// cat over two blobs of its own content: built, and not Ranged, so OpenRange falls
+	// back to building whole.
+	catContent := make([]byte, 1000)
+	for i := range catContent {
+		catContent[i] = byte(i*17 + 3)
+	}
+	part := len(catContent) / 2
+	left, right := catContent[:part], catContent[part:]
 	lh, rh := st.PutBlob(left).ID, st.PutBlob(right).ID
-	ch := putRecipe(t, st, catOp{}.ID(), blob, json.RawMessage("{}"),
+	ch := putRecipe(t, st, catOp{}.ID(), catContent, json.RawMessage("{}"),
 		reassemble.RefTo(lh, int64(len(left))), reassemble.RefTo(rh, int64(len(right))))
-	checkOpenRange(t, a, ch, blob)
 
-	// pattern: built by a Ranged op, which serves the range itself.
-	ph := putRecipe(t, st, patternOp{}.ID(), blob, json.RawMessage("{}"))
-	checkOpenRange(t, a, ph, blob)
+	// pattern: built by a Ranged op, which serves the range itself. Its content is
+	// patternOp's own bytes at a length no other fixture has, so it cannot stand in for
+	// the stored or cat-built paths.
+	patContent := make([]byte, 1200)
+	for i := range patContent {
+		patContent[i] = patternByte(int64(i))
+	}
+	ph := putRecipe(t, st, patternOp{}.ID(), patContent, json.RawMessage("{}"))
 
 	// splice over the blob and an object built by cat: a segment of the built input reads
 	// it through its own build, which is not Ranged.
@@ -68,6 +79,27 @@ func TestOpenRange(t *testing.T) {
 	spliced = append(spliced, mid[30:100]...)
 	sh := putRecipe(t, st, splice.ID, spliced, params,
 		reassemble.RefTo(bh, int64(len(blob))), reassemble.RefTo(mh, int64(len(mid))))
+
+	fixtures := []struct {
+		name string
+		h    reassemble.Hash
+	}{
+		{"stored blob", bh},
+		{"cat-built", ch},
+		{"pattern-built", ph},
+		{"spliced", sh},
+	}
+	for i := range fixtures {
+		for j := i + 1; j < len(fixtures); j++ {
+			if fixtures[i].h == fixtures[j].h {
+				t.Fatalf("%s and %s share hash %x", fixtures[i].name, fixtures[j].name, fixtures[j].h)
+			}
+		}
+	}
+
+	checkOpenRange(t, a, bh, blob)
+	checkOpenRange(t, a, ch, catContent)
+	checkOpenRange(t, a, ph, patContent)
 	checkOpenRange(t, a, sh, spliced)
 }
 
@@ -332,6 +364,86 @@ func (o shortOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessa
 
 func fillByteFn(seed byte) func(int64) byte {
 	return func(i int64) byte { return fillByte(seed, i) }
+}
+
+// writePatternIgnoringErrors writes fn's bytes for [off, off+n), swallowing every write
+// error: the misbehaving build where a refusal — or a downstream write error — is
+// ignored, and only the counts behind limitWriter can catch it.
+func writePatternIgnoringErrors(fn func(int64) byte, w io.Writer, off, n int64) {
+	buf := make([]byte, 64<<10)
+	for n > 0 {
+		k := min(n, int64(len(buf)))
+		for i := range k {
+			buf[i] = fn(off + int64(i))
+		}
+		_, _ = w.Write(buf[:k])
+		off, n = off+k, n-k
+	}
+}
+
+// swallowOp writes its range delta bytes off, and ignores every write error instead of
+// returning it: the misbehaving build where only the counts behind limitWriter can catch
+// the miscount, because the op itself returns nil.
+type swallowOp struct {
+	delta int64
+	seed  byte // fill's seed: the op's object is fill(seed, size)
+}
+
+func (o swallowOp) ID() reassemble.OpID {
+	return reassemble.OpID{Name: fmt.Sprintf("swallow%d", o.delta), Version: 1}
+}
+func (swallowOp) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1 << 30} }
+func (swallowOp) Check(_ json.RawMessage, inputs []int64, _ int64) error {
+	if len(inputs) != 0 {
+		return fmt.Errorf("swallow: %d inputs, want 0", len(inputs))
+	}
+	return nil
+}
+
+func (o swallowOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
+	return writePatternWith(fillByteFn(o.seed), w, 0, size)
+}
+
+func (o swallowOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
+	writePatternIgnoringErrors(fillByteFn(o.seed), w, off, n+o.delta)
+	return nil
+}
+
+// TestOpenRangeCatchesASwallowedRefusal checks the counts behind limitWriter still catch
+// a Ranged op that swallows the write errors: an over-write's refusal and a short write
+// must fail the range even when the op ignores them and returns nil — otherwise a
+// truncated or over-long range would be served as if it were whole.
+func TestOpenRangeCatchesASwallowedRefusal(t *testing.T) {
+	for _, delta := range []int64{-1, 1} {
+		st := memstore.New()
+		reg := reassemble.NewRegistry()
+		if err := reg.RegisterOp(swallowOp{delta: delta, seed: 9}); err != nil {
+			t.Fatal(err)
+		}
+		content := fill(9, 300)
+		h := putRecipe(t, st, swallowOp{delta: delta, seed: 9}.ID(), content, json.RawMessage("{}"))
+		a := reassemble.New(st, reg)
+		r, err := a.OpenRange(context.Background(), h, 0, int64(len(content)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r) // the op's writes are checked as the range is built
+		r.Close()
+		if err == nil {
+			t.Fatalf("delta %d: no error for a range written %d bytes off and swallowed", delta, delta)
+		}
+		if !strings.Contains(err.Error(), "wrote") {
+			t.Errorf("delta %d: error %q does not say what was written", delta, err)
+		}
+		want := int64(len(content))
+		if delta < 0 {
+			want += delta
+		}
+		if int64(len(got)) != want || !bytes.Equal(got, content[:want]) {
+			t.Errorf("delta %d: caller received %d bytes %q, want the %d-byte range", delta, len(got),
+				got[:min(len(got), 16)], want)
+		}
+	}
 }
 
 // TestCopySegmentsRangeRejectsGaps checks CopySegmentsRange errors when the segments do

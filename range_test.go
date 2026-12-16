@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -625,5 +626,182 @@ func TestOpenBigBlob(t *testing.T) {
 	r.Close()
 	if size != int64(len(big)) || !bytes.Equal(got, big) {
 		t.Errorf("read %d bytes of %d", len(got), size)
+	}
+}
+
+// rangeAt checks one pair of bounds of the invariant TODO.md's step 5 states: OpenRange
+// returns exactly Build's bytes at [off, off+n), clamped at the object's end.
+func rangeAt(t *testing.T, a *reassemble.Archive, h reassemble.Hash, off, n int64, content []byte) {
+	t.Helper()
+	r, err := a.OpenRange(context.Background(), h, off, n)
+	if err != nil {
+		t.Fatalf("OpenRange([%d, +%d)): %v", off, n, err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("OpenRange([%d, +%d)): reading: %v", off, n, err)
+	}
+	r.Close()
+	hi := off + min(n, int64(len(content))-off) // clamped without off+n wrapping
+	want := []byte{}
+	if off < hi {
+		want = content[off:hi]
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("OpenRange([%d, +%d)): got %d bytes %q, want %q", off, n, len(got),
+			got[:min(len(got), 16)], want[:min(len(want), 16)])
+	}
+}
+
+// TestOpenRangeRandomInvariant checks the invariant at random bounds over a fixed seed: a
+// stored blob, an object a recipe builds through an op that is not Ranged (OpenRange falls
+// back to building whole), an object a Ranged op builds, and a splice whose segments come
+// from all three. The bounds include the edges (0, size-1, size), ranges that cross
+// segment and input boundaries, and n large enough to be clamped without wrapping.
+func TestOpenRangeRandomInvariant(t *testing.T) {
+	st := memstore.New()
+	reg := reassemble.NewRegistry()
+	for _, op := range []reassemble.Op{catOp{}, patternOp{}, splice.Op{}} {
+		if err := reg.RegisterOp(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := reassemble.New(st, reg)
+
+	blob := make([]byte, 100_001) // a prime, so no segment size below divides it
+	for i := range blob {
+		blob[i] = patternByte(int64(i))
+	}
+	bh := st.PutBlob(blob).ID
+
+	// built, and not Ranged: cat over three unequal blobs.
+	parts := [][]byte{blob[:40_000], blob[40_000:90_000], blob[90_000:]}
+	refs := make([]reassemble.InputSpec, 0, len(parts))
+	for _, p := range parts {
+		refs = append(refs, reassemble.RefTo(st.PutBlob(p).ID, int64(len(p))))
+	}
+	ch := putRecipe(t, st, catOp{}.ID(), blob, json.RawMessage("{}"), refs...)
+
+	// built by a Ranged op, which serves the range itself.
+	ph := putRecipe(t, st, patternOp{}.ID(), blob, json.RawMessage("{}"))
+
+	// splice over the blob, a zeros segment, and the built object: a range can start
+	// inside any of the three segments and cross into the next.
+	mid := make([]byte, 12_345)
+	for i := range mid {
+		mid[i] = byte(i*13 + 5)
+	}
+	mh := putRecipe(t, st, catOp{}.ID(), mid, json.RawMessage("{}"),
+		reassemble.RefTo(st.PutBlob(mid[:5_000]).ID, 5_000),
+		reassemble.RefTo(st.PutBlob(mid[5_000:]).ID, int64(len(mid)-5_000)))
+	segs := []splice.Segment{{0, 20_000, 40_000}, {splice.Zeros, 0, 500}, {1, 5_000, int64(len(mid) - 5_000)}}
+	spl := append(append([]byte{}, blob[20_000:60_000]...), make([]byte, 500)...)
+	spl = append(spl, mid[5_000:]...)
+	params, err := json.Marshal(splice.Params{Segments: segs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := putRecipe(t, st, splice.ID, spl, params,
+		reassemble.RefTo(bh, int64(len(blob))), reassemble.RefTo(mh, int64(len(mid))))
+
+	objs := []struct {
+		name    string
+		h       reassemble.Hash
+		content []byte
+	}{
+		{"stored blob", bh, blob},
+		{"built, not Ranged", ch, blob},
+		{"built, Ranged", ph, blob},
+		{"spliced", sh, spl},
+	}
+	rng := rand.New(rand.NewSource(2026)) // fixed seed: a failure is reproducible
+	for _, o := range objs {
+		size := int64(len(o.content))
+		bounds := [][2]int64{
+			{0, 1}, {0, size}, {size - 1, 1}, {size - 1, size}, {size, 0}, {size, 5}, {size + 100, 5},
+			{0, 0}, {size / 2, 0}, {0, math.MaxInt64}, {size / 2, math.MaxInt64}, {size, math.MaxInt64},
+		}
+		for i := 0; i < 200; i++ {
+			bounds = append(bounds, [2]int64{rng.Int63n(size + 101), rng.Int63n(size + 101)})
+		}
+		for _, b := range bounds {
+			rangeAt(t, a, o.h, b[0], b[1], o.content)
+		}
+	}
+}
+
+// plainPatternOp is patternOp's output without BuildRange: the same bytes, built only
+// whole. It exercises the fallback OpenRange takes for an op that is not Ranged — and the
+// fallback's answer must equal the Ranged op's byte for byte.
+type plainPatternOp struct{}
+
+func (plainPatternOp) ID() reassemble.OpID        { return reassemble.OpID{Name: "pattern", Version: 1} }
+func (plainPatternOp) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1 << 30} }
+func (plainPatternOp) Check(_ json.RawMessage, inputs []int64, _ int64) error {
+	if len(inputs) != 0 {
+		return fmt.Errorf("pattern: %d inputs, want 0", len(inputs))
+	}
+	return nil
+}
+func (plainPatternOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
+	return writePattern(w, 0, size)
+}
+
+// TestOpenRangeRangedEqualsFallback checks the two paths to a range agree byte for byte:
+// the Ranged op serves [off, off+n) itself, and the fallback (an op without BuildRange)
+// builds the object whole and skips the prefix — both must equal Build's bytes. The same
+// op ID and recipe live in two archives with different registries over separate stores,
+// so neither archive's path can stand in for the other's.
+func TestOpenRangeRangedEqualsFallback(t *testing.T) {
+	content := make([]byte, 500_003)
+	for i := range content {
+		content[i] = patternByte(int64(i))
+	}
+	mkArchive := func(op reassemble.Op) (*reassemble.Archive, reassemble.Hash) {
+		st := memstore.New()
+		reg := reassemble.NewRegistry()
+		if err := reg.RegisterOp(op); err != nil {
+			t.Fatal(err)
+		}
+		h := putRecipe(t, st, op.ID(), content, json.RawMessage("{}"))
+		return reassemble.New(st, reg), h
+	}
+	ranged, rh := mkArchive(patternOp{})
+	fallback, fh := mkArchive(plainPatternOp{})
+
+	size := int64(len(content))
+	rng := rand.New(rand.NewSource(7))
+	bounds := [][2]int64{
+		{0, 1}, {0, size}, {size - 1, 1}, {size - 1, size}, {size, 0}, {size, 5}, {size + 100, 5},
+		{0, 0}, {size / 2, 0}, {0, math.MaxInt64}, {size / 2, math.MaxInt64}, {size, math.MaxInt64},
+	}
+	for i := 0; i < 100; i++ {
+		bounds = append(bounds, [2]int64{rng.Int63n(size + 101), rng.Int63n(size + 101)})
+	}
+	readOne := func(a *reassemble.Archive, h reassemble.Hash, off, n int64) []byte {
+		r, err := a.OpenRange(context.Background(), h, off, n)
+		if err != nil {
+			t.Fatalf("OpenRange([%d, +%d)): %v", off, n, err)
+		}
+		defer r.Close()
+		got, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatalf("OpenRange([%d, +%d)): reading: %v", off, n, err)
+		}
+		return got
+	}
+	for _, b := range bounds {
+		off, n := b[0], b[1]
+		hi := off + min(n, size-off)
+		want := []byte{}
+		if off < hi {
+			want = content[off:hi]
+		}
+		if g := readOne(ranged, rh, off, n); !bytes.Equal(g, want) {
+			t.Errorf("ranged OpenRange([%d, +%d)): got %d bytes, want %d", off, n, len(g), len(want))
+		}
+		if g := readOne(fallback, fh, off, n); !bytes.Equal(g, want) {
+			t.Errorf("fallback OpenRange([%d, +%d)): got %d bytes, want %d", off, n, len(g), len(want))
+		}
 	}
 }

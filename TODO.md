@@ -41,75 +41,148 @@ the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimat
 ## Ranged builds
 
 Goal: serve bytes [off, off+n) of an object without building everything before it, so that a
-library can answer HTTP range requests and resumed downloads. Today `Archive.Open` and
-`Archive.Build` stream from byte 0 only. A range near the end of JW.EUR.ccIC.001.029's
-39.4 GB map gzip costs the whole ~12 min rebuild; with ranges it should cost one preflate
-frame (64 MiB of plain text) plus its warm-up. Do the steps in order: each is usable
-alone, and every unconverted op falls back to building from its start and discarding the
-prefix.
+library can answer HTTP range requests and resumed downloads. `Archive.OpenRange` and the
+`Ranged` interface are built and merged (c678f1e), as are `BuildRange` for `splice@1` and
+`blockmap@1` (via `CopySegmentsRange`); every other op falls back to building from its
+start and discarding the prefix. A range near the end of JW.EUR.ccIC.001.029's 39.4 GB map
+gzip costs the whole ~12 min rebuild; with ranges it should cost one preflate frame
+(64 MiB of plain text) plus its warm-up. Do the remaining steps in order: each is usable
+alone, and every unconverted op keeps falling back.
 
 1. preflate (the hard step, and the one that decides whether maps can be served by range).
    a. Frame index, recorded at ingest. For each frame of the corrections stream (framed
       as uvarint plain length, uvarint corrections length, then the bytes; see
       `readFrames` in ops/preflate/cgo.go), record:
-      - the frame's start in the plain text;
-      - its start in the deflate stream, in bits;
+      - the frame's start and end in the plain text;
+      - its start in the DEFLATE OUTPUT stream, in bits (frame 0 at bit 0; the coordinate
+        [off, off+n) is measured in);
       - the `skip_bits` low bits of the byte holding the boundary. These belong to the
-        previous block and cannot be recreated without the previous frame.
-      Analysis knows all three as it emits each frame: both `stream` in analyze/deflate
-      and `parallel` (each group's start is a `rapidgzip.Checkpoint` with Bit and Plain).
-      Plain offsets can be summed from the corrections' frame headers, so storing them
-      is optional. Store the index as a third input or in params, bump preflate@1's
-      version (pre-release: no migration), and regenerate ops.lock.
+        previous block and cannot be recreated without the previous frame;
+      - the boundary byte from the ORIGINAL stream (its low `skip_bits` bits are what a
+        resumed recreator emits first); the analyzer parses the stream so it has it;
+      - the corrections record's offset and length in the corrections stream (the framed
+        record, not the payload — the output-stream bit offset says nothing about the
+        corrections stream's layout);
+      - stream level: `position_determined` (warming a predictor from plain text is
+        proven only for these streams; false → fall back to building whole) and the
+        recreated stream's padded output size (the last frame's end sentinel: a frame
+        owns the bytes whose last bit it emits, and the last block pads itself to a
+        byte).
+      A frame `i` owns output bits [DeflateBitStart(i), DeflateBitStart(i+1)); a byte
+      shared by two frames (an unaligned boundary) is owned by the later one, which
+      completes it. Analysis knows all of it as it emits each frame: both `stream` in
+      analyze/deflate and `parallel` (each group's start is a `rapidgzip.Checkpoint` with
+      Bit and Plain). Store the index as a third input (`preflate@2`): `Check` must accept
+      three inputs (it currently requires `params=="{}"` and two inputs, and a rebase
+      cannot add an input). Choose the @1 compatibility policy before implementing: keep
+      `preflate@1` registered alongside `@2` (leading option), or bump and rescan, or
+      drop @1 (pre-release: no migration — old @1 objects are refused). Regenerate
+      ops.lock as a separate step.
    b. Fork (../preflate-rs, commit on main, push when asked): make
       a resumed recreator public. `RecreateStreamProcessor::resumed`
       (preflate/src/stream_processor.rs:965, added in 1ca36a3 for the validator of
       resumed analysis) already starts from a warmed predictor, a dictionary and the
       pending boundary bits. Add a public constructor that warms a predictor from a
       lead-in, as `PreflateStreamProcessor::warm` does for analysis.
-      - The lead-in must be at least `WARM_UP_BYTES` (~33 KB) unless it starts the
-        stream. 4 MiB is the analysis default (`ParallelLead`).
-      - It needs the stream's parameters, which frame 0's corrections carry.
+      - The lead-in is the INITIAL slice fed before the first frame, not the retained
+        dictionary: it must be at least `WARM_UP_BYTES` = (1<<15)+2*MAX_MATCH+16 = 33300
+        bytes (stream_processor.rs:1206) unless the range starts at the stream start.
+        The 32 KiB `shrink_to_dictionary` cap is retained history, not a lead-in rule.
+        4 MiB is the analysis default (`ParallelLead`).
+      - Warming from plain text is proven only for position-determined streams
+        (`oracle::position_determined(&params)`); gate on it and fall back otherwise.
+      - It needs the stream's parameters, which frame 0's corrections carry
+        (`ReconstructionData`, pub(crate)); the constructor parses the envelope and
+        returns frame 0's decoded inner corrections payload (the raw record is an
+        envelope, not a payload). `resumed` already queues the boundary byte's pending
+        bits first.
       - Expose it through ops/preflate/ffi (lib.rs, preflate_ffi.h) as analysis was
         (`pf_analyzer_resume`/`pf_analyzer_warm`), and pin the new rev in ffi/Cargo.toml.
+        Feed/finish reuse `pf_recreator_feed`/`pf_recreator_finish`/`pf_recreator_free`
+        over a resumed handle; for Resumed, the last block pads itself so no tail
+        emission is needed.
+      - Spike first: the open question is whether `warm_up_dictionary` (plain lead-in —
+        what parallel recreation already uses) reproduces the analysis-side predictor
+        state byte-exactly, on both position-determined and other streams. A resumed
+        build cannot parse the compressed lead-in (it IS the output), so the strong
+        `warm_up(blocks)` state is unavailable.
       - Add a test beside `verify_resume_matches_sequential` (stream_processor.rs:2187).
         For each chunk k of its samples, recreating from k with a warmed lead-in must give
         exactly the sequential recreation's bytes from chunk k on, including the partial
-        first byte.
+        first byte, an unaligned boundary (skip_bits != 0), `first == 0`, a range ending
+        on and starting on a shared boundary byte, and a byte holding multiple frame
+        starts; and a range reaching the end must be byte-complete.
    c. `preflate.Op.BuildRange`:
-      - binary-search the index for the frames covering [off, off+n);
+      - binary-search the index for the frames owning the bytes of [off, off+n) — frame
+        i owns the bytes whose last bit it emits, frame i+1 owns a shared unaligned
+        boundary byte, and a byte may hold more than one frame start;
       - `OpenRange` the plain input from (first frame's plain start − lead) to the last
         frame's end, and the corrections for those frames plus frame 0's header;
       - warm the predictor, recreate those frames, prepend the pending bits to the first
-        byte, then trim to [off, off+n).
+        byte, then trim to [off, off+n): the resumed stream starts at the boundary byte,
+        so skip (off − boundary byte offset), copy n, stop after frame `last` and
+        discard the pending partial bits (a range reaching the end is byte-complete:
+        the last block pads itself).
 2. zipvfs and sqliteblob.
    - zipvfs: map [off, off+n) of the file to its pieces and page images, and ask the plain
-     database (input 0) only for the pages those images hold. Building the plan reads
-     every piece's header; cache it (step 4).
-   - sqliteblob (`Random` already, via `ReaderAt`): implement `BuildRange` on the same
-     plan. A page needs every cell that overlaps it (`cell.first`..`cell.last`), so a
-     range pays for its edge cells in full. `makePlan` reads the whole skeleton; cache
-     the plan.
-3. Verifying a range. A range cannot be checked against the whole object's identity hash.
+     database (input 0) only for the pages those images hold. Build reads the whole
+     residue (small) and derives `Plan(p, residue, size)` from it alone — Header +
+     pieces in file order, each piece's output offset the sum of preceding lengths
+     (Walk puts the header+map in the first residue piece). Residue pieces
+     (`Page==0`) copy from the residue; page pieces ask the plain input via
+     `OpenRange((Page-1)*PageSize, PageSize)` per page, merging adjacent pages, and
+     recompress each page with the params (check `len(image) == p.Len`). Keep Build's
+     plain-size check: `inputs[0].Size() == h.Size`. The plain database is not
+     necessarily a stored blob — Build streams a held input and uses `ReaderAt` past
+     `MaxHeld` (1 GiB) — so read through the input's range API, not a stored-blob
+     assumption. Building the plan reads every piece's header; cache it (step 4).
+   - sqliteblob: `Op.ReaderAt` already reconstructs page by page (`makePlan`,
+     `cell.first`..`cell.last`, `plan.cuts`); `BuildRange` delegates to it and copies
+     [off, off+n) — a page needs every cell overlapping it, so a range pays for its
+     edge cells in full. `makePlan` reads the whole skeleton; cache the plan. `Env` is
+     `CreateTemp` only, so the cache is package-side keyed by (skeleton hash, params,
+     size), or `Env` is extended deliberately.
+3. Verifying a range. A range cannot be checked against the whole object's identity hash:
+   a range verifier binds the stored tree to the store DB's record (the trust anchor), and
+   defends against blob swaps and corruption, not recipe tampering.
    - With blake3 (the default `HashAlgo`, hash.go:49), use Bao-style verified streaming:
      store an outboard tree at ingest (about 0.1% of the object at 64 KiB chunk groups)
-     and check any range against the root, which is the identity hash.
+     and check any range against the stored root — a separately stored root, not the
+     identity hash itself (a blake3 object's identity hash is blake3(content), not the
+     tree root).
    - With sha256, store a table of per-chunk hashes instead.
-   - Record the tree or table as the alias pass reads each object (aliases.go). Until
-     then `OpenRange` serves unverified bytes and must say so in its doc comment.
+   - Verify and serve fused from one buffer: each covering chunk is read, validated
+     against its node, then its overlap with [off, off+n) emitted from the same buffer —
+     no second unchecked read of a range. A chunk hash covers the whole chunk, so an
+     unaligned edge validates the full covering chunk.
+   - Clamp the final chunk to the object size: its length is min(chunkSize, size −
+     chunkStart) and its hash covers exactly those real bytes, not a padded buffer. An
+     empty clamped request short-circuits before any chunk is expanded or read.
+   - Record the tree or table AT INGEST, when the bytes are first available — not in the
+     alias pass (aliases are optional, so an alias-pass record would be missing for most
+     stores). Until then `OpenRange` serves unverified bytes and must say so in its doc
+     comment.
 4. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
    per-archive LRU, bounded by bytes, of built preflate frames and of sqliteblob and zipvfs
-   plans, keyed by node hash plus frame or page. Then a resumed download costs one frame,
-   not a warm-up every time.
+   plans, keyed by node hash plus frame or page, and including the op version in the key
+   (a pre-release bump like preflate@2 must not hit a stale cache). Then a resumed
+   download costs one frame, not a warm-up every time. The module has no LRU dependency:
+   add one deliberately or write the ~40-line LRU. Caching is performance-only:
+   correctness must hold with caches off; test both.
 5. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
    and TestAnalyze (analyze/deflate), add the invariant: for random (off, n), including
    0, size−1, the edges of every segment and frame, and n crossing them, `OpenRange` gives
    exactly `Build`'s bytes [off, off+n). Run it with the ops' `BuildRange` used and
-   bypassed. Mutation checks that must fail:
+   bypassed. The core-API half is covered: `TestOpenRangeRandomInvariant` and
+   `TestOpenRangeRangedEqualsFallback` (range_test.go). For preflate, frames are 64 MiB of
+   plain text and their output offsets are the frame index's (do not hardcode an offset);
+   the 100 MiB synthetic cases are fast enough. Mutation checks that must fail:
    - an index entry off by one bit;
    - dropped boundary bits;
    - a lead-in shorter than `WARM_UP_BYTES`;
    - a segment cut one byte short.
+   These are caught by the byte comparison against `Build`; the verification layer adds
+   detection of stored-blob corruption or swaps, not of a wrong index or lead-in.
 
 Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-15):
 
@@ -184,7 +257,17 @@ Checked and sound, no action:
   `TestCopySegmentsRangeClosesPieceOnCopyError`, and
   `TestBuildRangeReadsOnlyTheRunsItOverlaps`.
 
-Additional review of 73f8568 (branch HEAD; range code):
+Additional review of 73f8568 (branch HEAD; range code) — all fixed in 73f8568, kept
+for the record:
+
+- Fixed in 73f8568: blockmap's `BuildRange` re-read the whole runs input per range;
+  `buildRangeFromRuns` binary-searches the runs input's `ReaderAt` and reads only the
+  overlapping runs (`readRunAt`, `segments`).
+- Fixed in 73f8568: the fragmented-layout re-read (finding 1): `cutSegments` merges
+  only pieces adjacent in the input; `CopySegmentsRange` keeps one stream per input
+  and spills re-reads to scratch.
+
+The review block above:
 
 - Fixed in 73f8568: a failed or short piece copy leaked its reader (`p.r = nil` before
   the deferred close); `CopySegmentsRange` now closes it unconditionally.

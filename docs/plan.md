@@ -782,10 +782,22 @@ type Op interface {
 	Build(ctx context.Context, env Env, params json.RawMessage, inputs []Input, w io.Writer) error
 }
 
+// Ranged is an op that can serve a byte range itself, without building the
+// output before it. Implemented by splice@1 and blockmap@1 (through
+// CopySegmentsRange); other ops fall back to building the whole object,
+// discarding the prefix and stopping once the range is through.
+type Ranged interface {
+	// BuildRange writes exactly n bytes — bytes [off, off+n) of the output — to w.
+	BuildRange(ctx context.Context, env Env, params json.RawMessage, inputs []Input,
+		size, off, n int64, w io.Writer) error
+}
+
 type Input interface {
 	Size() int64
 	Open() (io.ReadCloser, error)  // sequential
+	OpenRange(off, n int64) (io.ReadCloser, error) // clamps at the input's end; empty at or past it; negative bounds error
 	ReaderAt() (io.ReaderAt, error) // random; materializes a virtual input once
+	Stored() bool                   // whether ReaderAt is cheap
 }
 
 type Env interface {
@@ -817,6 +829,7 @@ type Archive struct{ /* Store, Registry, secrets location, limits, cache */ }
 func Open(store Store, reg *Registry, opts ...Option) (*Archive, error)
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Hash, error)
 func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, error) // verifies as it reads
+func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadCloser, error) // bytes [off, off+n); clamps n at the object's end
 func (a *Archive) Rescan(ctx context.Context, opts RescanOptions) (RescanReport, error)
 func (a *Archive) Lookup(ctx context.Context, d Digest) ([]Hash, error) // by any alias kind or the identity hash
 func (a *Archive) Aliases(ctx context.Context) (AliasReport, error)     // take the alias kinds objects lack
@@ -969,8 +982,64 @@ hold their own ops to the same rules.
    - Refs are the only roots, so `ingest` requires `-ref NAME`, or `-no-ref` to store an
      object gc may collect.
    - `gc -prune-recipes` drops recipes a cheaper, no-wider one dominates, before sweeping.
-8. **Range reads** for ops whose output offsets map to input offsets (`splice`,
-   `blockmap`), so a byte range can be served without building from the start.
+8. **Range reads** (`Archive.OpenRange`, see below): `OpenRange`, the `Ranged` op
+   interface and its `limitWriter` guard, and `Ranged` for `splice@1` and
+   `blockmap@1` (through `CopySegmentsRange`) are built. Not built: `BuildRange`
+   for the other ops (preflate, zipvfs, sqliteblob), range verification, caches.
+
+### Range reads
+
+`Archive.OpenRange(ctx, h, off, n)` serves bytes `[off, off+n)` of an object. It
+clamps at the object's end: negative bounds are an error, an `off` at or past the
+size is an empty reader, and `n` becomes `min(n, size-off)`. A stored blob or a
+held object is served from storage with no build at all. Otherwise:
+
+- An op implementing `Ranged` serves the range itself: `BuildRange` writes
+exactly `n` bytes to `w`. The archive wraps `w` in a `limitWriter` that refuses
+to forward past the range's `n` bytes (so a byte outside the range cannot reach
+the caller even momentarily), counts every byte offered and every byte accepted
+by the writer downstream, flags an over-write, and remembers the first
+downstream write error. A write error, a short write, an over-write, or an op
+that swallows the refusal is an error; the caller receives exactly the range
+bytes or an error, never a silent partial result.
+- Any other op falls back: build the whole object, discard the prefix, and cancel
+the build once the range has gone through. When the range arrived whole, the
+cancelled build is the op being stopped, not a failure, and is not returned.
+
+A range is not checked against the object's identity hash (a hash of the whole
+object authenticates no partial range), and verification data is not recorded
+yet: until it is, `OpenRange` serves unverified bytes and its doc says so. What
+range verification is to defend against is a stored blob that is swapped or
+corrupt, not recipe tampering. A second limitation is that the `Ranged` contract
+only counts bytes, not their content: a wrong range is caught by the whole-build
+comparison tests, not by the archive at serve time.
+
+`BuildRange` is an op's word: an op that serves a range itself implements `Ranged`;
+the archive checks only the byte count and stream errors, so a range whose bytes
+are wrong is caught by testing it against `Build`, not at serve time. A range
+ending in the object's final byte needs no finish step: a deflate stream's last
+block pads itself to a byte, so the last frame's last feed completes it. A frame
+owns the bytes whose last bit it emits (an unaligned boundary byte is owned by
+the later frame, which completes it), and a byte can hold more than one frame
+start.
+
+### Observability and steering
+
+The archive reports progress on every task, and controls when background work
+runs. Two priorities and two stops:
+
+- Builds and diffs report progress as bytes flow. A compute-bound diff with no
+bytes flowing (hdiffpatch) reports positions searched from its match loop.
+- Work is foreground (ingest, verify, get) or background (pack, compact,
+aliases, rescan), and one scheduler holds the CPU slots and memory, foreground
+first. Pause and resume apply to background work only, with a graceful stop (at
+the next safe point, keeping what is done) and a hard one (abandoning work in
+flight, leaving the store as the last commit left it).
+- An ingest holds its store transaction for a whole file; the store is to
+allow a long ingest to commit at safe points and let background batches run
+between them.
+- `reassemble serve` is one archive taking ingest, pack and compact requests
+from other processes, with status and pause/resume.
 
 ## Lessons from go-unbrick
 
@@ -1012,6 +1081,11 @@ Its history shows what the analyzers here will hit:
 
 ## Open questions
 
+- **Range verification.** Whether the verification data is part of the store's record
+  for an object or a separate object of its own, and how `gc` keeps it (it is
+  recorded at ingest, when the bytes are first available — not in the optional
+  alias pass). The tree's root is bound to the stored record, so a recipe change
+  does not invalidate it.
 - **Deltas over 2 GiB.** `hdiffpatch@1` builds any size, but pack's in-memory diff needs
   about 6× the base in memory (10× past 2 GiB). Options: HDiffPatch's stream diff (`-s`,
   about 35 MB, patches about twice the size) for pairs over the budget, or split the image

@@ -156,11 +156,11 @@ Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-1
    guard at :153 skips segments wholly outside the range, and `splice.Check` and
    `blockmap.Layout` both reject n <= 0. Drop it, or support zero-length segments on
    purpose.
-7. Confirmed, latent. `buildRange` (archive.go:361) dereferences `node.recipe.Op`
-   without the guard `runInner` gained at :523. It holds only because `openRange` sends
-   every recipe-less node to `openStored` (:336) -- the recipe-less kinds are exactly
-   `held` (archive.go:207) and `blob` (:209). Matters once a node kind with no recipe
-   can reach `buildRange`.
+7. Confirmed, latent; fixed in 4a63bb1. `buildRange` (archive.go:361) dereferences
+   `node.recipe.Op` without the guard `runInner` gained at :523. It holds only because
+   `openRange` sends every recipe-less node to `openStored` (:336) -- the recipe-less
+   kinds are exactly `held` (archive.go:207) and `blob` (:209). Matters once a node kind
+   with no recipe can reach `buildRange`. `buildRange` now errors on a nil recipe.
 
 Checked and sound, no action:
 

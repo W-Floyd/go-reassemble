@@ -368,12 +368,14 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		w = &taskWriter{w: w, t: t}
 	}
 	if rg, ok := node.op.(Ranged); ok {
-		var got sizeWriter
-		w = io.MultiWriter(w, &got)
+		// limitWriter refuses to forward past the range's n bytes: an op that
+		// over-writes cannot deliver a byte outside the range to the caller, and the
+		// offered count behind it still catches an op that swallows the refusal.
+		lim := &limitWriter{w: w, limit: n}
 		inputs := a.inputsOf(ctx, node)
 		var err error
 		pprof.Do(ctx, pprof.Labels("op", node.recipe.Op), func(ctx context.Context) {
-			err = rg.BuildRange(ctx, a, node.recipe.Params, inputs, node.size, off, n, w)
+			err = rg.BuildRange(ctx, a, node.recipe.Params, inputs, node.size, off, n, lim)
 		})
 		if cerr := closeInputs(inputs); err == nil {
 			err = cerr
@@ -383,8 +385,8 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		}
 		// Ranged's contract is that BuildRange writes exactly n bytes; a short write
 		// would otherwise end the pipe as a clean EOF, an over-write pass unseen.
-		if got.n != n {
-			return fmt.Errorf("reassemble: %s: wrote %d bytes for [%d, +%d), want %d", node.recipe.Op, got.n, off, n, n)
+		if lim.got != n {
+			return fmt.Errorf("reassemble: %s: wrote %d bytes for [%d, +%d), want %d", node.recipe.Op, lim.got, off, n, n)
 		}
 		return nil
 	}
@@ -570,7 +572,34 @@ const (
 type sizeWriter struct{ n int64 }
 
 func (w *sizeWriter) Write(p []byte) (int, error) { w.n += int64(len(p)); return len(p), nil }
-func (w *sizeWriter) Sum() Digests                { return Digests{Size: w.n} }
+
+// limitWriter forwards at most limit bytes to w and refuses the rest: a Ranged op's
+// contract is that BuildRange writes exactly n bytes, and a byte past the range must not
+// reach the caller even for a moment. It counts every byte offered, forwarded or refused,
+// so an op that swallows the refusal is still caught by the count check behind it.
+type limitWriter struct {
+	w     io.Writer
+	limit int64
+	fwd   int64 // bytes forwarded to w
+	got   int64 // bytes offered to Write, forwarded or refused
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	l.got += int64(len(p))
+	var k int64
+	if l.fwd < l.limit {
+		k = min(int64(len(p)), l.limit-l.fwd)
+		if _, err := l.w.Write(p[:k]); err != nil {
+			return 0, err
+		}
+		l.fwd += k
+	}
+	if k < int64(len(p)) {
+		return int(k), fmt.Errorf("wrote %d bytes, %d past the %d-byte range", l.fwd, int64(len(p))-k, l.limit)
+	}
+	return len(p), nil
+}
+func (w *sizeWriter) Sum() Digests { return Digests{Size: w.n} }
 
 // built checks that what was built for n is n.
 func built(n *node, d Digests) error {

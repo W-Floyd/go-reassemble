@@ -152,11 +152,15 @@ func (patternOp) Check(_ json.RawMessage, inputs []int64, _ int64) error {
 func patternByte(i int64) byte { return byte(i*31 + 7) }
 
 func writePattern(w io.Writer, off, n int64) error {
+	return writePatternWith(patternByte, w, off, n)
+}
+
+func writePatternWith(fn func(int64) byte, w io.Writer, off, n int64) error {
 	buf := make([]byte, 64<<10)
 	for n > 0 {
 		k := min(n, int64(len(buf)))
 		for i := range k {
-			buf[i] = patternByte(off + int64(i))
+			buf[i] = fn(off + int64(i))
 		}
 		if _, err := w.Write(buf[:k]); err != nil {
 			return err
@@ -172,6 +176,30 @@ func (patternOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage,
 
 func (patternOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
 	return writePattern(w, off, n)
+}
+
+// otherPatternOp is a second Ranged op with its own byte function: its object's content
+// is neither patternOp's nor any stored fixture's, so the random-invariant test's build
+// paths are genuinely different, not one path serving the same bytes three times.
+type otherPatternOp struct{}
+
+func (otherPatternOp) ID() reassemble.OpID        { return reassemble.OpID{Name: "otherpattern", Version: 1} }
+func (otherPatternOp) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1 << 30} }
+func (otherPatternOp) Check(_ json.RawMessage, inputs []int64, _ int64) error {
+	if len(inputs) != 0 {
+		return fmt.Errorf("otherpattern: %d inputs, want 0", len(inputs))
+	}
+	return nil
+}
+
+func otherPatternByte(i int64) byte { return byte(i*53 + 29) }
+
+func (otherPatternOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
+	return writePatternWith(otherPatternByte, w, 0, size)
+}
+
+func (otherPatternOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
+	return writePatternWith(otherPatternByte, w, off, n)
 }
 
 // TestOpenRangeStopsTheBuild checks the fallback for an op that is not Ranged stops the
@@ -239,22 +267,24 @@ func (o slowOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, 
 
 // TestOpenRangeChecksWhatWasWritten checks OpenRange errors when a Ranged op writes
 // fewer bytes than the range it promised, or more: a short write would otherwise end the
-// pipe as a clean EOF, and an over-write pass unseen.
+// pipe as a clean EOF, and an over-write pass unseen. The caller must receive the range's
+// bytes and no more: an over-write is refused at the write, not reported after the bytes
+// have gone out.
 func TestOpenRangeChecksWhatWasWritten(t *testing.T) {
 	for _, delta := range []int64{-1, 1} {
 		st := memstore.New()
 		reg := reassemble.NewRegistry()
-		if err := reg.RegisterOp(shortOp{delta: delta}); err != nil {
+		if err := reg.RegisterOp(shortOp{delta: delta, seed: 9}); err != nil {
 			t.Fatal(err)
 		}
 		content := fill(9, 300)
-		h := putRecipe(t, st, shortOp{delta: delta}.ID(), content, json.RawMessage("{}"))
+		h := putRecipe(t, st, shortOp{delta: delta, seed: 9}.ID(), content, json.RawMessage("{}"))
 		a := reassemble.New(st, reg)
 		r, err := a.OpenRange(context.Background(), h, 0, int64(len(content)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = io.ReadAll(r) // the op's write is checked as the range is built
+		got, err := io.ReadAll(r) // the op's write is checked as the range is built
 		r.Close()
 		if err == nil {
 			t.Fatalf("delta %d: no error for a range written %d bytes off", delta, delta)
@@ -262,12 +292,24 @@ func TestOpenRangeChecksWhatWasWritten(t *testing.T) {
 		if !strings.Contains(err.Error(), "wrote") {
 			t.Errorf("delta %d: error %q does not say what was written", delta, err)
 		}
+		want := int64(len(content))
+		if delta < 0 {
+			want += delta
+		}
+		if int64(len(got)) != want || !bytes.Equal(got, content[:want]) {
+			t.Errorf("delta %d: caller received %d bytes %q, want the %d-byte range", delta, len(got),
+				got[:min(len(got), 16)], want)
+		}
 	}
 }
 
-// shortOp is patternOp whose BuildRange writes its range delta bytes off, instead of
-// exactly n bytes as Ranged promises.
-type shortOp struct{ delta int64 }
+// shortOp writes its object's fill bytes, but BuildRange writes its range delta bytes off,
+// instead of exactly n bytes as Ranged promises: the misbehaving build the range checks
+// must catch, and whose bytes the caller must still receive whole.
+type shortOp struct {
+	delta int64
+	seed  byte // fill's seed: the op's object is fill(seed, size)
+}
 
 func (o shortOp) ID() reassemble.OpID {
 	return reassemble.OpID{Name: fmt.Sprintf("short%d", o.delta), Version: 1}
@@ -280,12 +322,16 @@ func (shortOp) Check(_ json.RawMessage, inputs []int64, _ int64) error {
 	return nil
 }
 
-func (shortOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
-	return writePattern(w, 0, size)
+func (o shortOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
+	return writePatternWith(fillByteFn(o.seed), w, 0, size)
 }
 
 func (o shortOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
-	return writePattern(w, off, n+o.delta)
+	return writePatternWith(fillByteFn(o.seed), w, off, n+o.delta)
+}
+
+func fillByteFn(seed byte) func(int64) byte {
+	return func(i int64) byte { return fillByte(seed, i) }
 }
 
 // TestCopySegmentsRangeRejectsGaps checks CopySegmentsRange errors when the segments do
@@ -556,9 +602,15 @@ func (o *shortReaderInput) ReaderAt() (io.ReaderAt, error) {
 func fill(seed byte, n int) []byte {
 	b := make([]byte, n)
 	for i := range b {
-		b[i] = byte(uint(seed)*131 + uint(i)*17 + uint(i)>>8)
+		b[i] = fillByte(seed, int64(i))
 	}
 	return b
+}
+
+// fillByte is byte i of fill(seed, n): content as a function of absolute offset, so a
+// range of a fill-built object can be checked against the object's own bytes.
+func fillByte(seed byte, i int64) byte {
+	return byte(uint(seed)*131 + uint(i)*17 + uint(i)>>8)
 }
 
 // sliceInput is stored bytes.
@@ -661,48 +713,80 @@ func rangeAt(t *testing.T, a *reassemble.Archive, h reassemble.Hash, off, n int6
 func TestOpenRangeRandomInvariant(t *testing.T) {
 	st := memstore.New()
 	reg := reassemble.NewRegistry()
-	for _, op := range []reassemble.Op{catOp{}, patternOp{}, splice.Op{}} {
+	for _, op := range []reassemble.Op{catOp{}, otherPatternOp{}, splice.Op{}} {
 		if err := reg.RegisterOp(op); err != nil {
 			t.Fatal(err)
 		}
 	}
 	a := reassemble.New(st, reg)
 
-	blob := make([]byte, 100_001) // a prime, so no segment size below divides it
+	// stored: a prime-length blob, so no segment size below divides it.
+	blob := make([]byte, 100_001)
 	for i := range blob {
 		blob[i] = patternByte(int64(i))
 	}
 	bh := st.PutBlob(blob).ID
 
-	// built, and not Ranged: cat over three unequal blobs.
-	parts := [][]byte{blob[:40_000], blob[40_000:90_000], blob[90_000:]}
+	// built, and not Ranged: cat over three unequal blobs of its own content.
+	catContent := make([]byte, 80_003)
+	for i := range catContent {
+		catContent[i] = byte(i*17 + 11)
+	}
+	parts := [][]byte{catContent[:30_000], catContent[30_000:60_000], catContent[60_000:]}
 	refs := make([]reassemble.InputSpec, 0, len(parts))
 	for _, p := range parts {
 		refs = append(refs, reassemble.RefTo(st.PutBlob(p).ID, int64(len(p))))
 	}
-	ch := putRecipe(t, st, catOp{}.ID(), blob, json.RawMessage("{}"), refs...)
+	ch := putRecipe(t, st, catOp{}.ID(), catContent, json.RawMessage("{}"), refs...)
 
-	// built by a Ranged op, which serves the range itself.
-	ph := putRecipe(t, st, patternOp{}.ID(), blob, json.RawMessage("{}"))
-
-	// splice over the blob, a zeros segment, and the built object: a range can start
-	// inside any of the three segments and cross into the next.
-	mid := make([]byte, 12_345)
-	for i := range mid {
-		mid[i] = byte(i*13 + 5)
+	// built by a Ranged op, whose content is otherPatternOp's own: neither patternOp's
+	// nor the stored blob's, so this path cannot stand in for the others.
+	rangedContent := make([]byte, 90_007) // a different prime: no two fixtures share a length
+	for i := range rangedContent {
+		rangedContent[i] = otherPatternByte(int64(i))
 	}
-	mh := putRecipe(t, st, catOp{}.ID(), mid, json.RawMessage("{}"),
-		reassemble.RefTo(st.PutBlob(mid[:5_000]).ID, 5_000),
-		reassemble.RefTo(st.PutBlob(mid[5_000:]).ID, int64(len(mid)-5_000)))
-	segs := []splice.Segment{{0, 20_000, 40_000}, {splice.Zeros, 0, 500}, {1, 5_000, int64(len(mid) - 5_000)}}
-	spl := append(append([]byte{}, blob[20_000:60_000]...), make([]byte, 500)...)
-	spl = append(spl, mid[5_000:]...)
+	ph := putRecipe(t, st, otherPatternOp{}.ID(), rangedContent, json.RawMessage("{}"))
+
+	// splice over the stored blob, the cat-built object, zeros, and the Ranged-built
+	// object: a range can start inside any segment and cross into the next.
+	segs := []splice.Segment{
+		{0, 20_000, 40_000},    // the stored blob
+		{1, 10_000, 20_000},    // the cat-built object
+		{splice.Zeros, 0, 500}, // zeros
+		{2, 5_000, 30_000},     // the Ranged-built object
+	}
+	// In segment order: the stored blob, the cat-built object, zeros, the Ranged object.
+	spl := append([]byte{}, blob[20_000:60_000]...)
+	spl = append(spl, catContent[10_000:30_000]...)
+	spl = append(spl, make([]byte, 500)...)
+	spl = append(spl, rangedContent[5_000:35_000]...)
 	params, err := json.Marshal(splice.Params{Segments: segs})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sh := putRecipe(t, st, splice.ID, spl, params,
-		reassemble.RefTo(bh, int64(len(blob))), reassemble.RefTo(mh, int64(len(mid))))
+		reassemble.RefTo(bh, int64(len(blob))),
+		reassemble.RefTo(ch, int64(len(catContent))),
+		reassemble.RefTo(ph, int64(len(rangedContent))))
+
+	// No two fixtures may share content: identical hashes would let one path stand in
+	// for another, and the invariant could pass without exercising all of them.
+	fixtures := []struct {
+		name string
+		h    reassemble.Hash
+	}{
+		{"stored blob", bh},
+		{"built, not Ranged", ch},
+		{"built, Ranged", ph},
+		{"spliced", sh},
+	}
+	for i := range fixtures {
+		for j := i + 1; j < len(fixtures); j++ {
+			if fixtures[i].h == fixtures[j].h {
+				t.Fatalf("%s and %s share hash %x", fixtures[i].name, fixtures[j].name, fixtures[i].h)
+			}
+		}
+	}
 
 	objs := []struct {
 		name    string
@@ -710,8 +794,8 @@ func TestOpenRangeRandomInvariant(t *testing.T) {
 		content []byte
 	}{
 		{"stored blob", bh, blob},
-		{"built, not Ranged", ch, blob},
-		{"built, Ranged", ph, blob},
+		{"built, not Ranged", ch, catContent},
+		{"built, Ranged", ph, rangedContent},
 		{"spliced", sh, spl},
 	}
 	rng := rand.New(rand.NewSource(2026)) // fixed seed: a failure is reproducible

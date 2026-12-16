@@ -65,8 +65,11 @@ type Random interface {
 
 // Ranged is an op that builds a range of its output without building what comes before it:
 // a resumed download, an HTTP range request. BuildRange writes exactly n bytes, [off,
-// off+n) of the output, to w; it asks its inputs for ranges with OpenRange. What it writes
-// is checked only by a whole build, as Random's is.
+// off+n) of the output, to w; it asks its inputs for ranges with OpenRange. What it wrote is
+// counted as it goes: offering more than n bytes, offering fewer, or having the caller
+// take fewer is an error at the end of the build (Archive.buildRange). What the bytes are
+// is still checked only by a whole build, as Random's, so a build checking every object's
+// hash writes it whole.
 type Ranged interface {
 	BuildRange(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size, off, n int64, w io.Writer) error
 }

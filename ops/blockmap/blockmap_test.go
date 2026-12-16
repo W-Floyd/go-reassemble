@@ -224,6 +224,92 @@ func (b bytesInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }
 
+// countingReadsInput is a runs input that counts every ReadAt call, to check a range
+// reads only the runs it overlaps, not the whole runs input.
+type countingReadsInput struct {
+	bytesInput
+	reads int
+}
+
+func (c *countingReadsInput) ReaderAt() (io.ReaderAt, error) {
+	return freadAt{f: func(p []byte, off int64) (int, error) {
+		c.reads++
+		return bytes.NewReader(c.bytesInput).ReadAt(p, off)
+	}}, nil
+}
+
+// freadAt adapts a function to io.ReaderAt.
+type freadAt struct {
+	f func(p []byte, off int64) (int, error)
+}
+
+func (f freadAt) ReadAt(p []byte, off int64) (int, error) { return f.f(p, off) }
+
+// TestBuildRangeReadsOnlyTheRunsItOverlaps checks BuildRange with the runs in an input
+// reads the run input's ReaderAt only for the runs overlapping the range, not the whole
+// runs input: a built runs input is not rebuilt per range request.
+func TestBuildRangeReadsOnlyTheRunsItOverlaps(t *testing.T) {
+	const count = 100
+	f := randBytes(rand.New(rand.NewPCG(3, 4)), count*bs)
+	runs := make([]Run, count)
+	for i := range runs {
+		runs[i] = Run{Block: int64(i) * 2, Input: 0, InputBlock: int64(i), Count: 1}
+	}
+	runsInput := &countingReadsInput{bytesInput: EncodeRuns(runs)}
+	inputs := []reassemble.Input{fixedInput{b: f}, runsInput}
+	size := int64(count * 2 * bs)
+	runsIdx := int64(1)
+	params, _ := json.Marshal(Params{BlockSize: bs, RunsInput: &runsIdx})
+	if err := (Op{}).Check(params, inputSizes(inputs), size); err != nil {
+		t.Fatal(err)
+	}
+
+	// A one-block range at the start overlaps run 0 only.
+	var got bytes.Buffer
+	runsInput.reads = 0
+	if err := (Op{}).BuildRange(context.Background(), &scratch{Store: memstore.New()}, params, inputs, size, 0, bs, &got); err != nil {
+		t.Fatal(err)
+	}
+	// A binary search over 100 runs is at most 7 reads, plus the covering run: far fewer
+	// than the 100 a whole runs-input read would take.
+	if runsInput.reads > 9 {
+		t.Errorf("read the runs input %d times for a one-run range, want no more than a binary search and the covering run", runsInput.reads)
+	}
+	if !bytes.Equal(got.Bytes(), f[:bs]) {
+		t.Errorf("range [0, +%d) differs from Build's bytes", bs)
+	}
+
+	// A one-block range in the middle overlaps run 50 only.
+	got.Reset()
+	runsInput.reads = 0
+	mid := int64(50 * 2 * bs)
+	if err := (Op{}).BuildRange(context.Background(), &scratch{Store: memstore.New()}, params, inputs, size, mid, bs, &got); err != nil {
+		t.Fatal(err)
+	}
+	if runsInput.reads > 9 { // binary search over 100 runs is at most 7 reads, plus the covering run
+		t.Errorf("read the runs input %d times for a one-run range in the middle, want no more than a binary search and the covering run", runsInput.reads)
+	}
+	if !bytes.Equal(got.Bytes(), f[50*bs:51*bs]) {
+		t.Errorf("range [%d, +%d) differs from Build's bytes", mid, bs)
+	}
+}
+
+// fixedInput is bytes that are not stored, so a range is read through OpenRange.
+type fixedInput struct{ b []byte }
+
+func (in fixedInput) Size() int64                    { return int64(len(in.b)) }
+func (in fixedInput) Stored() bool                   { return false }
+func (in fixedInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(in.b), nil }
+func (in fixedInput) Open() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(in.b)), nil
+}
+func (in fixedInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off >= int64(len(in.b)) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(in.b[off : off+min(n, int64(len(in.b))-off)])), nil
+}
+
 func inputSizes(inputs []reassemble.Input) []int64 {
 	out := make([]int64, len(inputs))
 	for i, in := range inputs {

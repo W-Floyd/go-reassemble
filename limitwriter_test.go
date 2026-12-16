@@ -43,8 +43,11 @@ func TestLimitWriterKeepsTheDownstreamCount(t *testing.T) {
 	if n != 3 || !errors.Is(err, diskGone) {
 		t.Errorf("Write = (%d, %v), want (3, %v)", n, err, diskGone)
 	}
-	if err := lim.verified("test", 0, 10); err == nil || !strings.Contains(err.Error(), "delivered only 3 of 10") {
-		t.Errorf("verified() = %v, want a delivered-only-3-of-10 error", err)
+	if err := lim.verified("test", 0, 10); err == nil || !errors.Is(err, diskGone) {
+		t.Errorf("verified() = %v, want an error wrapping %v", err, diskGone)
+	}
+	if errors.Is(err, io.ErrShortWrite) {
+		t.Errorf("verified() = %v, a failed downstream write must not be reported as a short write", err)
 	}
 }
 
@@ -83,6 +86,41 @@ func TestLimitWriterFlagsAnOverWrite(t *testing.T) {
 	if err := lim.verified("test", 0, 10); err == nil {
 		t.Error("verified() = nil, want the over flag to still refuse the range")
 	}
+}
+
+// TestLimitWriterKeepsTheErrorAcrossALaterWrite checks a downstream write error is
+// remembered: an op that swallows it and keeps writing to a writer that accepts the later
+// bytes must still fail verified, not be taken for a range delivered whole.
+func TestLimitWriterKeepsTheErrorAcrossALaterWrite(t *testing.T) {
+	diskGone := errors.New("disk gone")
+	lim := &limitWriter{w: &flakyWriter{accept: 4, err: diskGone}, limit: 10}
+	if n, err := lim.Write(make([]byte, 10)); n != 4 || !errors.Is(err, diskGone) {
+		t.Fatalf("first Write = (%d, %v), want (4, %v)", n, err, diskGone)
+	}
+	// A later write the flaky writer accepts in full: fwd reaches the limit, so only the
+	// remembered error can refuse the range.
+	if n, err := lim.Write(make([]byte, 6)); n != 6 || err != nil {
+		t.Fatalf("second Write = (%d, %v), want (6, nil)", n, err)
+	}
+	if err := lim.verified("test", 0, 10); err == nil || !errors.Is(err, diskGone) {
+		t.Errorf("verified() = %v, want the remembered %v", err, diskGone)
+	}
+}
+
+// flakyWriter accepts the first accept bytes of its first write and fails it with err;
+// later writes succeed in full, as a writer whose error is not sticky would.
+type flakyWriter struct {
+	accept int
+	err    error
+	failed bool
+}
+
+func (w *flakyWriter) Write(p []byte) (int, error) {
+	if !w.failed {
+		w.failed = true
+		return w.accept, w.err
+	}
+	return len(p), nil
 }
 
 // TestLimitWriterVerifiedWhenDeliveredWhole checks the counts do not refuse a range that

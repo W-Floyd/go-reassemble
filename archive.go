@@ -587,6 +587,7 @@ type limitWriter struct {
 	fwd   int64 // bytes w accepted
 	got   int64 // bytes offered to Write, forwarded or refused
 	over  bool  // an op offered bytes past the range
+	err   error // the first error w reported, so a later accepted write cannot hide it
 }
 
 func (l *limitWriter) Write(p []byte) (int, error) {
@@ -595,11 +596,20 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 	if l.fwd < l.limit {
 		k = min(int64(len(p)), l.limit-l.fwd)
 		n, err := l.w.Write(p[:k])
+		if n < 0 {
+			n = 0
+		}
+		if int64(n) > k { // a misbehaving writer cannot have accepted more than offered
+			n = int(k)
+		}
 		l.fwd += int64(n)
 		if err == nil && int64(n) < k {
 			err = io.ErrShortWrite
 		}
 		if err != nil {
+			if l.err == nil {
+				l.err = err
+			}
 			return n, err
 		}
 	}
@@ -611,13 +621,16 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 }
 
 // verified checks the range was delivered whole: the op offered exactly n bytes (an op
-// that swallows the refusal is caught by the offered count) and w accepted all n (an op
-// that swallows a downstream write error is caught here, instead of ending the caller's
-// pipe as a clean, short EOF).
+// that swallows the refusal is caught by the offered count), no downstream write failed
+// (an op that swallowed the write error is caught here, even if a later write to a
+// non-sticky writer succeeded), and w accepted all n (an op that swallowed a short write
+// is caught here, instead of ending the caller's pipe as a clean, short EOF).
 func (l *limitWriter) verified(op string, off, n int64) error {
 	switch {
 	case l.over:
 		return fmt.Errorf("reassemble: %s: wrote past the %d-byte range for [%d, +%d)", op, n, off, n)
+	case l.err != nil:
+		return fmt.Errorf("reassemble: %s: downstream write failed for [%d, +%d): %w", op, off, n, l.err)
 	case l.got < n:
 		return fmt.Errorf("reassemble: %s: wrote only %d bytes for [%d, +%d), want %d", op, l.got, off, n, n)
 	case l.fwd < n:

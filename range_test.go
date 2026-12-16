@@ -711,6 +711,85 @@ func (o *shortReaderInput) ReaderAt() (io.ReaderAt, error) {
 	return io.NewSectionReader(bytes.NewReader(o.b), 0, o.limit), nil
 }
 
+// closeCountingInput is bytes that counts Close calls on the readers OpenRange and Open
+// return: a piece's reader must be closed when the copy of it fails, not left for a
+// deferred cleanup the piece has already been cleared from.
+type closeCountingInput struct {
+	b     []byte
+	read  []byte // what an OpenRange reader gives (may be short); b when nil
+	close int    // readers closed
+}
+
+func (o *closeCountingInput) Size() int64 { return int64(len(o.b)) }
+func (o *closeCountingInput) Open() (io.ReadCloser, error) {
+	return o.wrap(bytes.NewReader(o.b)), nil
+}
+func (o *closeCountingInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(o.b), nil }
+func (o *closeCountingInput) Stored() bool                   { return false }
+func (o *closeCountingInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	b := o.b
+	if o.read != nil {
+		b = o.read
+	}
+	if off >= int64(len(b)) {
+		return o.wrap(bytes.NewReader(nil)), nil
+	}
+	return o.wrap(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
+}
+func (o *closeCountingInput) wrap(r io.Reader) io.ReadCloser {
+	return closerFunc{Reader: r, f: func() error { o.close++; return nil }}
+}
+
+type closerFunc struct {
+	io.Reader
+	f func() error
+}
+
+func (c closerFunc) Close() error { return c.f() }
+
+// TestCopySegmentsRangeClosesPieceOnCopyError checks a piece's reader is closed when the
+// copy of it fails — a downstream write error or a reader that ends short — not left open
+// by clearing the piece for the deferred cleanup.
+func TestCopySegmentsRangeClosesPieceOnCopyError(t *testing.T) {
+	b := fill(3, 100)
+	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 100}}
+
+	t.Run("downstream write error", func(t *testing.T) {
+		in := &closeCountingInput{b: b}
+		err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 100, errWriter{fail: errors.New("disk gone"), after: 10})
+		if err == nil {
+			t.Fatal("no error for a downstream write that failed")
+		}
+		if in.close != 1 {
+			t.Errorf("closed %d readers, want 1", in.close)
+		}
+	})
+
+	t.Run("reader ends short", func(t *testing.T) {
+		in := &closeCountingInput{b: b, read: b[:40]}
+		err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 100, io.Discard)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("error %v, want io.ErrUnexpectedEOF", err)
+		}
+		if in.close != 1 {
+			t.Errorf("closed %d readers, want 1", in.close)
+		}
+	})
+}
+
+// errWriter accepts the first after bytes, then fails every write with fail.
+type errWriter struct {
+	after int
+	fail  error
+}
+
+func (w errWriter) Write(p []byte) (int, error) {
+	if len(p) <= w.after {
+		return len(p), nil
+	}
+	return 0, w.fail
+}
+
 func fill(seed byte, n int) []byte {
 	b := make([]byte, n)
 	for i := range b {

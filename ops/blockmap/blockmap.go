@@ -111,13 +111,130 @@ func (o Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessag
 }
 
 // BuildRange writes [off, off+n) of the image, reading each run it overlaps from its
-// input's range: the same bytes Build writes there.
+// input's range: the same bytes Build writes there. When the runs are in an input, only
+// the runs covering the range are read, through that input's ReaderAt: reading the whole
+// runs input would rebuild a built one on every range request, which is what Ranged
+// exists to avoid.
 func (o Op) BuildRange(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	p, err := parse(params)
+	if err != nil {
+		return err
+	}
+	if p.RunsInput != nil {
+		return o.buildRangeFromRuns(ctx, p, inputs, size, off, n, w)
+	}
 	segs, err := o.Layout(params, inputs, size)
 	if err != nil {
 		return err
 	}
 	return reassemble.CopySegmentsRange(ctx, inputs, segs, off, n, w)
+}
+
+// buildRangeFromRuns serves [off, off+n) when the runs are an input: it reads only the
+// runs overlapping the range from the runs input's ReaderAt, and lays them out as segments
+// of the inputs they name. The runs are sorted by block and do not overlap, so the ones
+// overlapping [off, off+n) are a contiguous slice found by binary search.
+func (o Op) buildRangeFromRuns(ctx context.Context, p Params, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	if off < 0 || n < 0 || off > size || n == 0 {
+		return reassemble.CopySegmentsRange(ctx, inputs, nil, off, n, w)
+	}
+	end := min(off+n, size)
+	bs := p.BlockSize
+	first, last := off/bs, (end-1)/bs // blocks the range touches, inclusive
+	rin := inputs[*p.RunsInput]
+	ra, err := rin.ReaderAt()
+	if err != nil {
+		return err
+	}
+	numRuns := rin.Size() / 32
+	// lo is the first run starting after block first-1; the run overlapping first, if any,
+	// is lo-1. Binary search over starts.
+	lo, hi := int64(0), numRuns
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		r, err := readRunAt(ra, mid)
+		if err != nil {
+			return err
+		}
+		if r.Block < first {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	start := max(lo-1, 0)
+
+	var runs []Run
+	for i := start; i < numRuns; i++ {
+		r, err := readRunAt(ra, i)
+		if err != nil {
+			return err
+		}
+		if r.Block > last {
+			break
+		}
+		runs = append(runs, r)
+	}
+	segs, err := segments(runs, bs, inputs, size, first*bs)
+	if err != nil {
+		return err
+	}
+	return reassemble.CopySegmentsRange(ctx, inputs, segs, off, n, w)
+}
+
+// readRunAt reads the run at index i of the runs input.
+func readRunAt(ra io.ReaderAt, i int64) (Run, error) {
+	var b [32]byte
+	if _, err := ra.ReadAt(b[:], i*32); err != nil {
+		return Run{}, err
+	}
+	return Run{
+		int64(binary.LittleEndian.Uint64(b[:])), int64(binary.LittleEndian.Uint64(b[8:])),
+		int64(binary.LittleEndian.Uint64(b[16:])), int64(binary.LittleEndian.Uint64(b[24:])),
+	}, nil
+}
+
+// segments lays out runs as segments of the outputs' inputs, starting at output offset
+// origin: what Layout does, for the slice of runs covering a range. Runs before origin are
+// not passed, so a run overlapping origin must start before it and is clipped to it.
+func segments(runs []Run, bs int64, inputs []reassemble.Input, size, origin int64) ([]reassemble.Segment, error) {
+	var out []reassemble.Segment
+	zeros := func(n int64) {
+		if n > 0 {
+			out = append(out, reassemble.Segment{Input: -1, Len: n})
+		}
+	}
+	// laidOut is the output offset the segments so far end at. It must start at zero:
+	// cutSegments walks the output from its start, and the runs before origin are not
+	// passed here. A run that begins before origin is clipped to it, and the bytes before
+	// it are zeros, as Layout writes them.
+	var pos int64
+	for _, r := range runs {
+		if r.Count <= 0 || r.Input < 0 || r.Input >= int64(len(inputs)) {
+			return nil, fmt.Errorf("run at block %d is empty or names no input", r.Block)
+		}
+		start, end := r.Block*bs, (r.Block+r.Count)*bs
+		if end < origin {
+			continue
+		}
+		if start < origin {
+			// the run begins before the range: clip its start to origin
+			start = origin
+		}
+		if start < pos || end > size {
+			return nil, fmt.Errorf("run at block %d is out of order or past the image", r.Block)
+		}
+		zeros(start - pos)
+		o := r.InputBlock*bs + (start - r.Block*bs)
+		n := min(end-start, max(inputs[r.Input].Size()-o, 0))
+		if n > 0 {
+			out = append(out, reassemble.Segment{Input: r.Input, Off: o, Len: n})
+		}
+		zeros(end - start - n)
+		pos = end
+	}
+	zeros(size - pos)
+	return out, nil
 }
 
 // resolve is params' runs, read from their input if they are in one.

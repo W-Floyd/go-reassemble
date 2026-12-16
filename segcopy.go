@@ -164,8 +164,12 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		if cerr == nil && got != p.n {
 			cerr = io.ErrUnexpectedEOF
 		}
-		if cerr == nil {
-			cerr = p.r.Close()
+		// Close the piece whatever happened: a piece left open on an error is a build
+		// goroutine blocked on a full pipe (pipeReader's Close waits it out) or an
+		// ahead reader's goroutine parked on its budget, and clearing p.r below would
+		// hide it from the deferred close.
+		if err := p.r.Close(); cerr == nil {
+			cerr = err
 		}
 		p.r = nil
 		if cerr != nil {

@@ -434,10 +434,102 @@ least once a minute while builds run.
 
 **Pins.** `reassemble cache pin REF` holds a ref's built copy regardless of value, for a
 release that must be served instantly. Pins count against the budget, and when pins alone
-exceed it the CLI says so instead of evicting other pins.
+exceed it the CLI says so instead of evicting other pins. Consumers can also pin as ingest
+meets an object ([below](#consumer-hooks-pinning-in-the-cache-at-ingest)).
 
 **Concurrency.** Concurrent requests for the same hash share one build. The first caller
 streams it and the rest read its output as it is written to the cache.
+
+### Consumer hooks: pinning in the cache at ingest
+
+The cache learns what is worth keeping only from reads, after they have happened. A consumer
+often knows earlier. A map gzip that is identical across releases and served on every
+install costs a 12-minute preflate rebuild per read if only its recipe is kept. Its
+decomposition saves nothing, because the gzip itself dedups whole across releases.
+Consumers can therefore register hooks that classify objects as ingest meets them, and pin
+the ones they will serve often.
+
+Terms:
+- A **stored blob** is the only way to get an object's bytes. It is never evicted.
+- A **cached copy** is a kept copy of an object that a recipe can also build. The resolver
+  uses it because a disk read is cheaper. The cache may evict it, once the object is
+  checked to stay buildable without it (the planner's `without` check).
+- A copy **pinned in the cache** is never evicted. It is pinned by `cache pin`, or by a hook.
+
+```go
+// CachePolicy classifies what ingest, rescan and compact meet. Several compose: any Pin
+// pins, any Defer defers. Policies are deployment choices, so they go on the Archive, not
+// the Registry.
+type CachePolicy interface {
+	// Classify is asked once per object with Analyzer zero, then once per analyzer that
+	// sniffed it, before that analyzer runs.
+	Classify(ctx context.Context, c Candidate) Verdict
+}
+
+type Candidate struct {
+	Path     []string    // container paths from the top object down
+	Hint     Hint        // kind, Synthetic
+	Size     int64       // -1 while a streamed object's end is unknown
+	Head     []byte      // its first headSize bytes, as sniffing saw them
+	Object   io.ReaderAt // nil while streamed: its bytes have not all arrived
+	Depth    int
+	Analyzer OpID // zero for the per-object ask
+	Role     Role // the analyzer's: Expose or Compact
+}
+
+type Verdict struct {
+	Pin    bool   // keep the object's bytes in the cache, never evicted (per-object ask)
+	Defer  bool   // skip this analyzer for now; compact or a rescan tries it later
+	Reason string // stored with the pin; shown by cache ls and in the Pinned event
+}
+
+func WithCachePolicy(p ...CachePolicy) Option
+```
+
+**Where it is asked.** Before `decompose` tries an analyzer, and in `streamerFor`. On a
+streamed object (the plain text of a deflate stream, piped) only the path, kind, a lower
+bound of the size and the head are known. A policy that wants to look further answers Defer
+there, and is asked again once the object has been copied to scratch and can be read in
+place. Effort becomes a built-in policy: `EffortExpose` defers every Compact analyzer.
+
+**What a pin does.**
+- Ingest already has the object's bytes. It admits them to the cache instead of discarding
+  them once a recipe verifies, and records the pin with its reason.
+- Analysis still runs on the children, so they stay browsable, get aliases, and dedup
+  against other releases. The policy may Defer the expensive analyzer that would rebuild the
+  parent from its children: preflate on the map gzip's deflate stream, 64% of ingest CPU on
+  the trial. `compact` computes that recipe later.
+- `cache unpin` drops the pin. The copy then becomes an ordinary cached copy, evictable only
+  once the object is buildable without it. If it is not (its forward recipe was deferred),
+  `cache unpin` says so; `compact` first, or `cache unpin --compact`, makes the recipe.
+
+**Recipes from parent to child.** A pinned parent is read at disk speed. Its children
+should be too, rather than only through the forward chain. Ingest gives each child of a
+pinned parent an extra recipe from the parent, beside its own:
+- a member of an uncompressed container: `splice@1` with one segment, the member's range
+  of the parent;
+- a deflate stream's content: `inflate@2(parent, index)`. The second input is the stream's
+  go-rapidgzip index (sparse windows: go-reassemble is the index's only reader), recorded
+  by the decode that analysis already does. inflate@2 is `Ranged`: a range decodes from its
+  nearest index point.
+
+Both ops are `Ranged`, so a file in a tar in a pinned gzip reads by decoding just its range.
+The resolver picks per read between the child's own blob, its cached copy, the recipe from
+the pinned parent, and the forward chain. The index is an object like any other, so gc
+keeps it while a recipe needs it.
+
+**Cost.** A pinned object costs its bytes on top of whatever its children cost. It is worth
+it for an object read often, expensive to rebuild, and identical across releases. When such
+an object changes, the new release stores it whole again: too large for pack's deltas.
+Pins count against the cache budget like `cache pin`'s.
+
+**Order of work.**
+1. `CachePolicy` with Pin and Defer, Effort as a policy, pin records, `cache ls/pin/unpin`.
+   A minimal `cache/`: pinned copies only, no eviction.
+2. `inflate@2` with an index input and `BuildRange`. Ingest keeps the index from its decode,
+   and records the parent-to-child recipes for children of pinned parents.
+3. `compact` computes deferred forward recipes; `cache unpin` checks buildability.
+4. Value-based eviction of unpinned copies, as above.
 
 ## Choosing what to store
 

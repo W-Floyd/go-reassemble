@@ -212,6 +212,46 @@ pub extern "C" fn pf_recreator_new(plain_limit: usize, parallel: i32) -> *mut Pf
     Box::into_raw(Box::new(PfRecreator { r: ParallelRecreateStreamProcessor::new(config, MAX_IN_FLIGHT) }))
 }
 
+/// A recreator resuming at a chunk boundary mid-stream, in *r. first is the stream's first
+/// chunk's corrections, for its parameters; lead the plain text ending at the chunk's plain
+/// start, position (its last 32 KiB matter, all of it if shorter); boundary the stream's byte
+/// holding the chunk's first bit, skip_bits (0-7) of whose low bits belong to the chunk
+/// before. Its output starts with that byte, those bits filled in. Returns 2, setting *r to
+/// NULL, for a stream not position-determined: one only recreated from its start.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_recreator_resume(
+    plain_limit: usize,
+    parallel: i32,
+    first: *const u8,
+    first_len: usize,
+    lead: *const u8,
+    lead_len: usize,
+    position: u64,
+    boundary: u8,
+    skip_bits: u32,
+    r: *mut *mut PfRecreator,
+    err: *mut PfBuf,
+) -> i32 {
+    unsafe { *r = std::ptr::null_mut() };
+    let mut not_resumable = false;
+    let rc = guard(err, || {
+        let config = PreflateConfig { plain_text_limit: plain_limit, parallel: parallel != 0, ..PreflateConfig::default() };
+        let (f, l) = unsafe { (input(first, first_len), input(lead, lead_len)) };
+        match ParallelRecreateStreamProcessor::resume(config, MAX_IN_FLIGHT, f, l, position, boundary, skip_bits) {
+            Ok(p) => {
+                unsafe { *r = Box::into_raw(Box::new(PfRecreator { r: p })) };
+                Ok(())
+            }
+            Err(e) if e.exit_code() == ExitCode::NotResumable => {
+                not_resumable = true;
+                Ok(())
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    });
+    if rc == 0 && not_resumable { 2 } else { rc }
+}
+
 /// Takes the next chunk's plain text and corrections, as pf_analyzer_feed gave them, and
 /// puts into *out the stream recreated so far and not yet returned: it lags the chunks fed,
 /// and may be empty.

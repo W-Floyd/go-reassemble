@@ -84,7 +84,8 @@ func lent(p *C.uint8_t, n C.size_t) []byte {
 // tests). It returns the framed corrections and how many bytes of r the stream took, and
 // fails once the corrections pass maxCorrections.
 func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, n int64, err error) {
-	return stream(r, size, chunk, plain, maxCorrections, false)
+	corrections, _, n, err = stream(r, size, chunk, plain, maxCorrections, false)
+	return corrections, n, err
 }
 
 // StreamVerified is Stream that also rebuilds the stream from each frame's plain text and
@@ -92,10 +93,20 @@ func Stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 // matches r: a proof that Rebuild of what it returns gives r's stream, at a fraction of
 // rebuilding after, since rebuilding keeps pace with analysis on other cores.
 func StreamVerified(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, n int64, err error) {
-	return stream(r, size, chunk, plain, maxCorrections, true)
+	corrections, _, n, err = stream(r, size, chunk, plain, maxCorrections, true)
+	return corrections, n, err
 }
 
-func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int, verify bool) (corrections []byte, n int64, err error) {
+// Frame is where a frame of a stream starts: Plain bytes into its plain text, its record
+// Corr bytes into the framed corrections, and its first bit SkipBits into byte Byte of the
+// stream, whose value is Boundary (its low SkipBits bits belong to the frame before).
+type Frame struct {
+	Plain, Corr, Byte int64
+	SkipBits          uint8
+	Boundary          byte
+}
+
+func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int, verify bool) (corrections []byte, starts []Frame, n int64, err error) {
 	if chunk <= 0 {
 		chunk = ChunkPlain
 	}
@@ -116,12 +127,13 @@ func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 	buf := make([]byte, window)
 	for {
 		if n >= size {
-			return nil, n, errors.New("preflate: the stream has no end")
+			return nil, nil, n, errors.New("preflate: the stream has no end")
 		}
 		data := buf[:min(window, size-n)]
 		if _, err := r.ReadAt(data, n); err != nil && err != io.EOF {
-			return nil, n, err
+			return nil, nil, n, err
 		}
+		start := Frame{Plain: total, Corr: int64(frames.Len()), Byte: n, SkipBits: uint8(C.pf_analyzer_skip_bits(a)), Boundary: data[0]}
 		var corr, e C.pf_buf
 		var p *C.uint8_t
 		var plen, consumed C.size_t
@@ -130,60 +142,64 @@ func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 		case 0:
 		case 2: // no whole block in the window: widen it
 			if int64(len(data)) == size-n {
-				return nil, n, errors.New("preflate: the stream ends inside a block")
+				return nil, nil, n, errors.New("preflate: the stream ends inside a block")
 			}
 			window *= 2
 			buf = make([]byte, window)
 			continue
 		case 3:
-			return nil, n, ErrBlockTooBig
+			return nil, nil, n, ErrBlockTooBig
 		default:
-			return nil, n, errors.New("preflate: " + string(take(e)))
+			return nil, nil, n, errors.New("preflate: " + string(take(e)))
 		}
 		c := take(corr)
 		text := lent(p, plen)
 		if consumed == 0 && len(text) == 0 && done == 0 {
-			return nil, n, errors.New("preflate: no progress")
+			return nil, nil, n, errors.New("preflate: no progress")
 		}
+		starts = append(starts, start)
 		n += int64(consumed)
 		if total += int64(len(text)); total > MaxPlain(size) {
-			return nil, n, fmt.Errorf("preflate: plain text over %d bytes", MaxPlain(size))
+			return nil, nil, n, fmt.Errorf("preflate: plain text over %d bytes", MaxPlain(size))
 		}
 		frames.Write(binary.AppendUvarint(nil, uint64(len(text))))
 		frames.Write(binary.AppendUvarint(nil, uint64(len(c))))
 		frames.Write(c)
 		if frames.Len() > maxCorrections {
-			return nil, n, fmt.Errorf("%w: past %d bytes", ErrCorrections, maxCorrections)
+			return nil, nil, n, fmt.Errorf("%w: past %d bytes", ErrCorrections, maxCorrections)
 		}
 		if v != nil {
 			v.feed(text, c)
 		}
 		if _, err := plain.Write(text); err != nil {
-			return nil, n, err
+			return nil, nil, n, err
 		}
 		if done != 0 {
 			if v != nil {
 				err := v.finish(n)
 				v = nil
 				if err != nil {
-					return nil, n, err
+					return nil, nil, n, err
 				}
 			}
-			return frames.Bytes(), n, nil
+			return frames.Bytes(), starts, n, nil
 		}
 	}
 }
 
 // recreator rebuilds a stream frame by frame, several at once where the stream allows: its
 // output lags the frames fed.
-type recreator struct{ rc *C.pf_recreator }
+type recreator struct {
+	rc    *C.pf_recreator
+	owned bool // freed by recreate
+}
 
 func newRecreator(parallel bool) recreator {
 	p := C.int(0)
 	if parallel {
 		p = 1
 	}
-	return recreator{C.pf_recreator_new(C.size_t(PlainLimit), p)}
+	return recreator{C.pf_recreator_new(C.size_t(PlainLimit), p), true}
 }
 
 // SequentialUpTo is the largest one-frame stream Rebuild recreates on the calling thread
@@ -276,6 +292,42 @@ func (v *verifier) check(out []byte) error {
 // rebuild, and returns its length. Frames are recreated several at once where the stream
 // allows, so output lags the frames read.
 func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error) {
+	// One small frame is recreated on this thread: decided once the first frame is read
+	// and nothing follows it.
+	return recreate(plain, corrections, w, func(first frame, more bool) (recreator, error) {
+		return newRecreator(more || len(first.text) > SequentialUpTo), nil
+	})
+}
+
+// ErrNotResumable is a stream that is only rebuilt from its start: its predictor cannot be
+// warmed from plain text (it is not position-determined).
+var ErrNotResumable = errors.New("preflate: the stream is only rebuilt from its start")
+
+// RebuildFrom is Rebuild from frame f on: plain and corrections hold the frames from f,
+// framed as Stream gave them, first is the stream's first frame's corrections (for its
+// parameters), and lead the plain text before f (its last 32 KiB matter). What it writes
+// starts at byte f.Byte of the stream; a partial last byte the next frame completes is left
+// out. A stream only rebuilt from its start gives ErrNotResumable.
+func RebuildFrom(first, lead []byte, f Frame, plain, corrections io.Reader, w io.Writer) (int64, error) {
+	var rc *C.pf_recreator
+	var e C.pf_buf
+	switch C.pf_recreator_resume(C.size_t(PlainLimit), 1, ptr(first), C.size_t(len(first)), ptr(lead), C.size_t(len(lead)),
+		C.uint64_t(f.Plain), C.uint8_t(f.Boundary), C.uint32_t(f.SkipBits), &rc, &e) {
+	case 0:
+	case 2:
+		return 0, ErrNotResumable
+	default:
+		return 0, errors.New("preflate: " + string(take(e)))
+	}
+	r := recreator{rc: rc} // freed here: recreate does not own it
+	defer r.free()
+	return recreate(plain, corrections, w, func(frame, bool) (recreator, error) { return r, nil })
+}
+
+// recreate feeds the frames in plain and corrections to the recreator start gives for the
+// first (and whether more follow), and writes the stream to w. With no frames, start gets
+// the zero frame.
+func recreate(plain, corrections io.Reader, w io.Writer, start func(first frame, more bool) (recreator, error)) (int64, error) {
 	frames, stop := readFrames(plain, corrections)
 	defer close(stop)
 	var n int64
@@ -284,12 +336,10 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		n += int64(k)
 		return err
 	}
-	// One small frame is recreated on this thread: decided once the first frame is read
-	// and nothing follows it.
 	var rc recreator
 	started := false
 	defer func() {
-		if started {
+		if started && rc.owned {
 			rc.free()
 		}
 	}()
@@ -300,7 +350,11 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		}
 		next, more := <-frames
 		if !started {
-			rc, started = newRecreator(more || len(fr.text) > SequentialUpTo), true
+			var err error
+			if rc, err = start(fr, more); err != nil {
+				return n, err
+			}
+			started = true
 		}
 		err := rc.feed(fr.text, fr.corr, write)
 		select {
@@ -312,8 +366,12 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 		}
 		fr, ok = next, more
 	}
-	if !started { // no frames: the empty stream's recreator
-		rc, started = newRecreator(false), true
+	if !started {
+		var err error
+		if rc, err = start(frame{}, false); err != nil {
+			return n, err
+		}
+		started = true
 	}
 	return n, rc.finish(write)
 }

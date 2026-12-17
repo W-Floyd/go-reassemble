@@ -1,6 +1,5 @@
 [net]
 git-fetch-with-cli = true
 
-[build]
-# cgo refuses archives that carry LLVM bitcode.
-rustflags = ["-C", "embed-bitcode=no"]
+# Bitcode, which cgo refuses, is stripped from the archive by build.sh: embed-bitcode=no
+# would rule out LTO.

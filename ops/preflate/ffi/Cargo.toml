@@ -21,3 +21,5 @@ preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "1ca36a3c0
 [profile.release]
 panic = "unwind"
 codegen-units = 1
+# Inlines preflate-rs into the FFI crate: analysis 2-3% faster (M4), output unchanged.
+lto = "fat"

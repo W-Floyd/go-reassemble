@@ -86,6 +86,12 @@ type Hint struct {
 	// analyzer could open (a database's rows' plain text, end to end), kept at Path for
 	// pack, unlike Raw.
 	Data bool
+	// End, if set, is told where the child's content ends by an analyzer that decodes to it:
+	// for deflate, the byte after the stream's final block. A container that could only guess
+	// the child's extent learns the real one from the child's own decode, not a second one.
+	// It may be called more than once, always with the same value, late (a retry), or never
+	// (the child was stored already, or its analysis failed before the end). Not recorded.
+	End func(n int64)
 }
 
 // Object is the bytes an analyzer inspects.

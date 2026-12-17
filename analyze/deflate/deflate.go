@@ -92,6 +92,13 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	return &reassemble.Proposal{Op: preflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c}, Verified: true}, nil
 }
 
+// reportEnd tells obj's container, if it asked (Hint.End), that its stream ends at n.
+func reportEnd(obj reassemble.Object, n int64) {
+	if f := obj.Hint().End; f != nil {
+		f(n)
+	}
+}
+
 // stream analyzes obj in frames of chunk bytes of plain text (0: preflate.ChunkPlain), and
 // stores the plain text as a child as preflate produces it: a stream is never whole in
 // memory. Corrections past the share allowed stop it early. A failure stores no child: its
@@ -111,6 +118,9 @@ func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter,
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
 	pr.CloseWithError(errors.New("deflate: plain text no longer read")) // unblocks Stream if Child gave up
 	<-done
+	if aerr == nil {
+		reportEnd(obj, n)
+	}
 	if aerr != nil {
 		return p, nil, aerr
 	}
@@ -141,6 +151,9 @@ func byZlib(obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposa
 	br := bytes.NewReader(stream) // a ByteReader: flate reads no further than the stream
 	limit := preflate.MaxPlain(size)
 	plain, err := io.ReadAll(io.LimitReader(flate.NewReader(br), limit+1))
+	if err == nil && int64(len(plain)) <= limit {
+		reportEnd(obj, size-int64(br.Len()))
+	}
 	if err != nil || int64(len(plain)) > limit || br.Len() != 0 {
 		return nil, nil // not one whole stream: preflate says why
 	}
@@ -210,6 +223,9 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 	}
 	<-idone
 	<-pdone
+	if aerr == nil {
+		reportEnd(obj, n)
+	}
 	switch {
 	case aerr != nil:
 		return p, nil, aerr

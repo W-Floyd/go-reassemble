@@ -7,5 +7,8 @@ func SetSpeculateAbove(n int64) func() {
 	return func() { speculateAbove = old }
 }
 
-// GuessesHeld is how many guessed streams guessHolds has confirmed.
+// GuessesHeld is how many guessed streams have been confirmed.
 func GuessesHeld() int64 { return guessesHeld.Load() }
+
+// Scans is how many streams have been decoded only for their length.
+func Scans() int64 { return scans.Load() }

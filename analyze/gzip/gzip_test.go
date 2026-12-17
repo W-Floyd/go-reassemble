@@ -14,8 +14,9 @@ import (
 )
 
 // With the stream guessed (as for a large gzip), every member's plain text is still found
-// whether the guess holds or not, and the file rebuilds; guessHolds confirms a guess that
-// holds, and one that does not falls to the scan.
+// whether the guess holds or not, and the file rebuilds. The deflate analyzer's report of
+// where the stream ends confirms or corrects the guess; only a member not guessed, or a
+// guess never analyzed (its stream stored already), is decoded again for its length.
 func TestGuessedStream(t *testing.T) {
 	defer gz.SetSpeculateAbove(0)()
 	text := func(seed int) []byte {
@@ -25,29 +26,39 @@ func TestGuessedStream(t *testing.T) {
 		}
 		return b.Bytes()
 	}
-	member := func(b []byte) []byte {
+	named := func(b []byte, name string) []byte {
 		var out bytes.Buffer
 		w := gzip.NewWriter(&out)
+		w.Name = name
 		w.Write(b)
 		w.Close()
 		return out.Bytes()
 	}
+	member := func(b []byte) []byte { return named(b, "") }
 	for _, tt := range []struct {
 		name  string
+		pre   []byte // ingested first
 		data  []byte
 		plain [][]byte
-		held  bool // guessHolds confirms the guess
+		held  bool  // the guess is confirmed
+		scans int64 // streams decoded for their length alone
 	}{
-		{"one member: guessed right", member(text(1)), [][]byte{text(1)}, true},
-		{"two members", append(member(text(1)), member(text(2))...), [][]byte{text(1), text(2)}, false},
-		{"padded with zeros", append(member(text(1)), make([]byte, 512)...), [][]byte{text(1)}, false},
-		{"padded with a zero", append(member(text(1)), 0), [][]byte{text(1)}, false},
+		{"one member: guessed right", nil, member(text(1)), [][]byte{text(1)}, true, 0},
+		{"two members", nil, append(member(text(1)), member(text(2))...), [][]byte{text(1), text(2)}, false, 1},
+		{"padded with zeros", nil, append(member(text(1)), make([]byte, 512)...), [][]byte{text(1)}, false, 0},
+		{"padded with a zero", nil, append(member(text(1)), 0), [][]byte{text(1)}, false, 0},
+		{"stream stored already", named(text(1), "a"), named(text(1), "b"), [][]byte{text(1)}, true, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			held := gz.GuessesHeld()
 			st := memstore.New()
 			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
 			ctx := context.Background()
+			if tt.pre != nil {
+				if _, err := a.Ingest(ctx, bytes.NewReader(tt.pre), reassemble.Hint{Path: "pre.gz"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			held, scans := gz.GuessesHeld(), gz.Scans()
 			d, err := a.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "x.gz"})
 			if err != nil {
 				t.Fatal(err)
@@ -65,6 +76,9 @@ func TestGuessedStream(t *testing.T) {
 			}
 			if got := gz.GuessesHeld() - held; got != map[bool]int64{true: 1}[tt.held] {
 				t.Errorf("%d guesses confirmed", got)
+			}
+			if got := gz.Scans() - scans; got != tt.scans {
+				t.Errorf("%d streams scanned for their length, want %d", got, tt.scans)
 			}
 		})
 	}

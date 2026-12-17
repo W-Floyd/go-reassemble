@@ -97,7 +97,11 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		defer close(pdone)
 		defer close(groups)
 		defer close(sums)
-		perr = produce(ctx, r, &cps, pw, groups, sums)
+		perr = produce(ctx, r, &cps, func() {
+			if end, ok := r.StreamEnd(); ok {
+				reportEnd(obj, (end+7)/8)
+			}
+		}, pw, groups, sums)
 		pw.CloseWithError(perr)
 	}()
 
@@ -207,11 +211,11 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 }
 
 // produce copies r's plain text to w, cutting it into groups at the boundaries r appends to
-// *bounds as it is read. It holds the plain text from the last boundary hashed, or from a
+// *bounds as it is read, calling ended once r ends. It holds the plain text from the last boundary hashed, or from a
 // window before the lead a group starting at the latest boundary would take, whichever is
 // earlier: enough to hash each group and to take the next one's dictionary. Each group goes to groups once its end is known, and to
 // sums, in order, with its plain text's hash.
-func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, w io.Writer, groups, sums chan<- *group) error {
+func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, ended func(), w io.Writer, groups, sums chan<- *group) error {
 	send := func(ch chan<- *group, g *group) error {
 		select {
 		case ch <- g:
@@ -269,6 +273,7 @@ func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, w io.Writer
 			cur = nx
 		}
 		if eof {
+			ended()
 			h.Write(held[hashed-base:])
 			cur.end, cur.last, cur.sum = checkpoint{Plain: u}, true, h.Sum(nil)
 			if err := send(groups, cur); err != nil {

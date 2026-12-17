@@ -4,7 +4,6 @@
 package gzip
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -16,14 +15,13 @@ import (
 	"sync/atomic"
 
 	rgz "github.com/W-Floyd/go-rapidgzip"
-	"github.com/klauspost/compress/flate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "gzip", Version: 1}
+var ID = reassemble.OpID{Name: "gzip", Version: 2}
 
 type Analyzer struct{}
 
@@ -72,61 +70,52 @@ func header(b []byte) (int, string, error) {
 	return n, name, nil
 }
 
-// counter counts what flate consumes. flate reads through ReadByte and Read on a reader
-// that has both, never ahead, so the count is where the stream ends.
-type counter struct {
-	r *bufio.Reader
-	n int64
-}
-
-func (c *counter) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
-}
-
-func (c *counter) ReadByte() (byte, error) {
-	b, err := c.r.ReadByte()
-	if err == nil {
-		c.n++
-	}
-	return b, err
-}
-
-// streamLen decodes the deflate stream at off and returns its length.
+// streamLen decodes the deflate stream at off on every core and returns its length.
 func streamLen(obj reassemble.Object, off int64) (int64, error) {
-	c := &counter{r: bufio.NewReaderSize(io.NewSectionReader(obj, off, obj.Size()-off), 1<<16)}
-	fr := flate.NewReader(c)
-	if _, err := io.Copy(io.Discard, fr); err != nil {
-		return 0, err
-	}
-	return c.n, nil
-}
-
-// guessHolds reports whether obj's deflate stream at off is exactly n bytes, decoding it on
-// every core: a stream that runs past them fails, and one that ends before them ends short.
-// A failure sends the caller to streamLen, which finds the length wherever it is.
-func guessHolds(obj reassemble.Object, off, n int64) bool {
+	scans.Add(1)
+	n := obj.Size() - off
 	r, err := rgz.NewRawReaderAt(io.NewSectionReader(obj, off, n), n)
 	if err != nil {
-		return false
+		return 0, err
 	}
 	defer r.Close()
-	if _, err = io.Copy(io.Discard, r); err != nil {
-		return false
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return 0, err
 	}
-	if end, ok := r.StreamEnd(); !ok || (end+7)/8 != n {
-		return false
+	end, ok := r.StreamEnd()
+	if !ok {
+		return 0, errors.New("gzip: the stream's end is unknown")
 	}
-	guessesHeld.Add(1)
-	return true
+	return (end + 7) / 8, nil
 }
 
-// guessesHeld counts guesses confirmed, for tests.
-var guessesHeld atomic.Int64
+// Counts, for tests: guesses confirmed, and streams scanned for their length.
+var guessesHeld, scans atomic.Int64
 
-// speculateAbove is the stream size from which the guess is analyzed before it is checked:
-// below it the scan is quick, and a small wrong guess can be stored before it is revoked.
+// guessEnd is the length of the guessed stream, from guess's own analysis if it reported
+// one through ends, or else -1 once guess is done.
+func guessEnd(guess func() (reassemble.InputSpec, error), ends <-chan int64) int64 {
+	done := make(chan struct{})
+	go func() {
+		guess() // waited for again by the splice, or left for the emitter to cancel
+		close(done)
+	}()
+	select {
+	case n := <-ends:
+		return n
+	case <-done:
+		select {
+		case n := <-ends:
+			return n
+		default:
+			return -1
+		}
+	}
+}
+
+// speculateAbove is the stream size from which the guess is analyzed rather than scanned
+// for first: below it the scan is quick, and a small wrong guess can be stored before it is
+// revoked.
 var speculateAbove int64 = 64 << 20
 
 // revocable is r, failing every read once revoked is set.
@@ -189,36 +178,38 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		start := off + int64(h)
 		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true}
 		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
-		// but the trailer and analyzed while the guess is checked, which takes a full inflate
-		// (go-rapidgzip's, on every core: on one, the 18.5 GB map tar.gz's took as long as its
-		// analysis did once that was parallel); a wrong guess is analyzed again, the first
-		// left for GC.
+		// but the trailer and analyzed at once; the deflate analyzer's own inflate reports
+		// where it ends, which a second inflate of an 18.5 GB map tar.gz's stream would take
+		// every core from the analysis to find. A wrong guess is analyzed again, the first
+		// left for GC; one never reported (stored already, or failed first) is scanned for.
 		var guess func() (reassemble.InputSpec, error)
 		var wrong atomic.Bool
 		guessLen := size - 8 - start
-		type scan struct {
-			n   int64
-			err error
-		}
-		scanned := make(chan scan, 1)
-		speculate := off == 0 && guessLen >= speculateAbove
-		go func() { // first: ChildAsync runs the child itself when no slot is free
-			// The guess, checked on every core; any other length found on one, as before.
-			if speculate && guessHolds(obj, start, guessLen) {
-				scanned <- scan{guessLen, nil}
-				return
+		sl := int64(-1)
+		if off == 0 && guessLen >= speculateAbove {
+			ends := make(chan int64, 1)
+			ghint := hint
+			ghint.End = func(n int64) {
+				select {
+				case ends <- n:
+				default:
+				}
 			}
-			n, err := streamLen(obj, start)
-			wrong.Store(err != nil || n != guessLen) // its reads fail from here: nothing of it is stored
-			scanned <- scan{n, err}
-		}()
-		if speculate {
-			guess = emit.ChildAsync(io.NewSectionReader(revocable{obj, &wrong}, start, guessLen), hint)
+			guess = emit.ChildAsync(io.NewSectionReader(revocable{obj, &wrong}, start, guessLen), ghint)
+			sl = guessEnd(guess, ends)
 		}
-		sc := <-scanned
-		sl, err := sc.n, sc.err
-		if err != nil {
-			return nil, fmt.Errorf("member at %d: %w", off, err)
+		if sl < 0 {
+			var err error
+			if sl, err = streamLen(obj, start); err != nil {
+				return nil, fmt.Errorf("member at %d: %w", off, err)
+			}
+		}
+		if guess != nil {
+			if sl == guessLen {
+				guessesHeld.Add(1)
+			} else {
+				wrong.Store(true) // its reads fail from here: nothing of it is stored
+			}
 		}
 		if start+sl+8 > size {
 			return nil, fmt.Errorf("member at %d has no trailer", off)

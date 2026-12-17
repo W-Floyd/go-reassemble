@@ -149,6 +149,22 @@ func TestAnalyze(t *testing.T) {
 					t.Errorf("no log of %s analyzed in groups", want)
 				}
 			}
+			// Each path tells a container where the stream ends (Hint.End), also when what it
+			// was given runs past it, as a container's guess may: here the gzip trailer.
+			var emu sync.Mutex
+			var ends []int64
+			raw := tt.data[10:] // past the 10-byte header every member here has
+			end := func(n int64) {
+				emu.Lock()
+				ends = append(ends, n)
+				emu.Unlock()
+			}
+			if _, err := reassemble.New(memstore.New(), builtin.Registry()).Ingest(ctx, bytes.NewReader(raw), reassemble.Hint{Path: "x", Kind: deflate.Kind, End: end}); err != nil {
+				t.Fatal(err)
+			}
+			if want := int64(len(raw) - 8); len(ends) == 0 || slices.ContainsFunc(ends, func(n int64) bool { return n != want }) {
+				t.Errorf("stream ends reported %v, want %d", ends, want)
+			}
 		})
 	}
 }

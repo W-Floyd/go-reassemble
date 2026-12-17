@@ -15,11 +15,11 @@ import (
 	"strings"
 	"sync/atomic"
 
+	rgz "github.com/W-Floyd/go-rapidgzip"
 	"github.com/klauspost/compress/flate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
-	"github.com/W-Floyd/go-reassemble/internal/rapidgzip"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
@@ -104,11 +104,10 @@ func streamLen(obj reassemble.Object, off int64) (int64, error) {
 }
 
 // guessHolds reports whether obj's deflate stream at off is exactly n bytes, decoding it on
-// every core: rapidgzip fails on any byte left after a stream (it reads them as a header
-// that cannot be there) and on a stream that runs past them. A failure sends the caller to
-// streamLen, which finds the length wherever it is.
+// every core: a stream that runs past them fails, and one that ends before them ends short.
+// A failure sends the caller to streamLen, which finds the length wherever it is.
 func guessHolds(obj reassemble.Object, off, n int64) bool {
-	r, err := rapidgzip.Open(io.NewSectionReader(obj, off, n), n, 0, 0)
+	r, err := rgz.NewRawReaderAt(io.NewSectionReader(obj, off, n), n)
 	if err != nil {
 		return false
 	}
@@ -116,11 +115,14 @@ func guessHolds(obj reassemble.Object, off, n int64) bool {
 	if _, err = io.Copy(io.Discard, r); err != nil {
 		return false
 	}
+	if end, ok := r.StreamEnd(); !ok || (end+7)/8 != n {
+		return false
+	}
 	guessesHeld.Add(1)
 	return true
 }
 
-// guessesHeld counts guesses rapidgzip confirmed, for tests.
+// guessesHeld counts guesses confirmed, for tests.
 var guessesHeld atomic.Int64
 
 // speculateAbove is the stream size from which the guess is analyzed before it is checked:
@@ -188,7 +190,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true}
 		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
 		// but the trailer and analyzed while the guess is checked, which takes a full inflate
-		// (rapidgzip's, on every core: on one, the 18.5 GB map tar.gz's took as long as its
+		// (go-rapidgzip's, on every core: on one, the 18.5 GB map tar.gz's took as long as its
 		// analysis did once that was parallel); a wrong guess is analyzed again, the first
 		// left for GC.
 		var guess func() (reassemble.InputSpec, error)

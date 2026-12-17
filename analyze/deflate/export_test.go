@@ -7,12 +7,12 @@ func SetSplitAbove(n int64) func() {
 	return func() { splitAbove = old }
 }
 
-// SetParallel sets resumed analysis's workers, group and lead, and rapidgzip's chunk, for a
-// test, returning a func that restores them.
-func SetParallel(workers int, group, lead, chunk int64) func() {
-	ow, og, ol, oc := ParallelWorkers, ParallelGroup, ParallelLead, parallelChunk
-	ParallelWorkers, ParallelGroup, ParallelLead, parallelChunk = workers, group, lead, chunk
-	return func() { ParallelWorkers, ParallelGroup, ParallelLead, parallelChunk = ow, og, ol, oc }
+// SetParallel sets resumed analysis's workers, group and lead for a test, returning a func
+// that restores them.
+func SetParallel(workers int, group, lead int64) func() {
+	ow, og, ol := ParallelWorkers, ParallelGroup, ParallelLead
+	ParallelWorkers, ParallelGroup, ParallelLead = workers, group, lead
+	return func() { ParallelWorkers, ParallelGroup, ParallelLead = ow, og, ol }
 }
 
 // ParallelStats are the analyses that fell back to split, and the last one's groups.

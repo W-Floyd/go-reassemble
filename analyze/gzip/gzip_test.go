@@ -14,7 +14,7 @@ import (
 )
 
 // With the stream guessed (as for a large gzip), every member's plain text is still found
-// whether the guess holds or not, and the file rebuilds; rapidgzip confirms a guess that
+// whether the guess holds or not, and the file rebuilds; guessHolds confirms a guess that
 // holds, and one that does not falls to the scan.
 func TestGuessedStream(t *testing.T) {
 	defer gz.SetSpeculateAbove(0)()
@@ -36,7 +36,7 @@ func TestGuessedStream(t *testing.T) {
 		name  string
 		data  []byte
 		plain [][]byte
-		held  bool // rapidgzip confirms the guess
+		held  bool // guessHolds confirms the guess
 	}{
 		{"one member: guessed right", member(text(1)), [][]byte{text(1)}, true},
 		{"two members", append(member(text(1)), member(text(2))...), [][]byte{text(1), text(2)}, false},
@@ -64,7 +64,7 @@ func TestGuessedStream(t *testing.T) {
 				t.Fatalf("rebuild: %v", err)
 			}
 			if got := gz.GuessesHeld() - held; got != map[bool]int64{true: 1}[tt.held] {
-				t.Errorf("rapidgzip confirmed %d guesses", got)
+				t.Errorf("%d guesses confirmed", got)
 			}
 		})
 	}

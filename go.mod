@@ -1,9 +1,10 @@
 module github.com/W-Floyd/go-reassemble
 
-go 1.26.5
+go 1.27
 
 require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365
+	github.com/W-Floyd/go-rapidgzip v0.0.0-20261217202843-e34f33005dde
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/glaslos/ssdeep v1.2.0
 	github.com/glaslos/tlsh v0.4.0
@@ -22,13 +23,9 @@ require (
 
 require (
 	github.com/dsoprea/go-logging v0.0.0-20200710184922-b02d349568dd // indirect
-	github.com/go-errors/errors v1.0.2 // indirect
-	golang.org/x/net v0.0.0-20200501053045-e0ff5e5a1de5 // indirect
-)
-
-require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
+	github.com/go-errors/errors v1.0.2 // indirect
 	github.com/go-viper/mapstructure/v2 v2.4.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
@@ -43,6 +40,7 @@ require (
 	github.com/spf13/cast v1.10.0 // indirect
 	github.com/subosito/gotenv v1.6.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.4 // indirect
+	golang.org/x/net v0.0.0-20200501053045-e0ff5e5a1de5 // indirect
 	golang.org/x/text v0.28.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

@@ -1,5 +1,7 @@
 github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365 h1:2JEdIXg9t7YSIwis1aWVCgoz5D+1LdOnjladchD0UTY=
 github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365/go.mod h1:WXcGU+lr0bsbTKwhoq6czOsU+0DVGGSLiw5Rto+Lwyc=
+github.com/W-Floyd/go-rapidgzip v0.0.0-20261217202843-e34f33005dde h1:hY+ZtNmZIaYHqYFKqP3PBz312WFaT66fgsCSenOZZ0Y=
+github.com/W-Floyd/go-rapidgzip v0.0.0-20261217202843-e34f33005dde/go.mod h1:Ja4ODUyMG+NPq8KmAAIkcXGmF1HVK/R6BoNozZzOKtU=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=

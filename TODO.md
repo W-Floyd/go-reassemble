@@ -6,10 +6,8 @@ Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8
 tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
 the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimate.
 
-1. Large deflate streams, after the parallel analysis (c5b6daf; not yet measured on the
-   trial server, where in-order analysis was one parse thread at ~55 MB/s):
-   a. rapidgzip prints to stderr on a stream it cannot decode (std::cerr): route its
-      messages to the log, or silence them.
+1. Large deflate streams: measure the parallel analysis (c5b6daf, now on go-rapidgzip) on
+   the trial server, where in-order analysis was one parse thread at ~55 MB/s.
 2. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
@@ -71,7 +69,7 @@ alone, and every unconverted op keeps falling back.
       A frame `i` owns output bits [DeflateBitStart(i), DeflateBitStart(i+1)); a byte
       shared by two frames (an unaligned boundary) is owned by the later one, which
       completes it. Analysis knows all of it as it emits each frame: both `stream` in
-      analyze/deflate and `parallel` (each group's start is a `rapidgzip.Checkpoint` with
+      analyze/deflate and `parallel` (each group's start is a `checkpoint` with
       Bit and Plain). Store the index as a third input (`preflate@2`): `Check` must accept
       three inputs (it currently requires `params=="{}"` and two inputs, and a rebase
       cannot add an input). Choose the @1 compatibility policy before implementing: keep
@@ -281,7 +279,7 @@ The review block above:
 - A pack with nothing new still took 116 s on the trial store: 53,617 blobs skipped at
   ~2 ms each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
-  each behavior change so the trial store keeps working; `deflate` is at 6) with
+  each behavior change so the trial store keeps working; `deflate` is at 7) with
   `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and
   fixtures.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with

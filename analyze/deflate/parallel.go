@@ -11,8 +11,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	rgz "github.com/W-Floyd/go-rapidgzip"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/internal/rapidgzip"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 )
 
@@ -35,9 +36,9 @@ var (
 // window is the plain text a group's dictionary takes from before its lead.
 const window = 32 << 10
 
-// parallelChunk is the compressed bytes rapidgzip decodes per unit of work (0: its 4 MiB),
-// about the spacing of the boundaries groups can start at.
-var parallelChunk int64
+// checkpoint is a deflate block boundary: Bit bits into the stream, at Plain bytes of its
+// plain text.
+type checkpoint struct{ Bit, Plain uint64 }
 
 // Counts, for tests: analyses that fell back to split, and the last one's groups.
 var parallelFallbacks, parallelGroups atomic.Int64
@@ -46,7 +47,7 @@ var parallelFallbacks, parallelGroups atomic.Int64
 // end), its analysis warmed from lead, after dict.
 type group struct {
 	i                int
-	lead, start, end rapidgzip.Checkpoint
+	lead, start, end checkpoint
 	last             bool
 	dict             []byte
 	sum              []byte // blake3 of its plain text, from the inflate side
@@ -67,18 +68,23 @@ type firstParams struct {
 	ok bool
 }
 
-// parallel is split with both halves on many cores: rapidgzip inflates the stream for the
+// parallel is split with both halves on many cores: go-rapidgzip inflates the stream for the
 // child, and its confirmed boundaries cut the stream into groups that resumed analyzers
 // analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
 // order; each group's plain text must hash as the child's does over the same range.
 // It also returns how many groups were analyzed and matched.
 func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, int, error) {
 	size := obj.Size()
-	rgz, err := rapidgzip.Open(obj, size, ParallelWorkers, parallelChunk)
+	// Boundaries arrive during Read, on produce's goroutine, never past the plain text read.
+	var cps []checkpoint
+	r, err := rgz.NewRawReaderAt(obj, size, rgz.WithWorkers(ParallelWorkers), rgz.WithLiveCheckpointWindows(false),
+		rgz.WithLiveCheckpoints(func(c rgz.Checkpoint) {
+			cps = append(cps, checkpoint{uint64(c.CompressedBit), uint64(c.Uncompressed)})
+		}))
 	if err != nil {
 		return reassemble.InputSpec{}, nil, 0, fmt.Errorf("%w: %w", errInflate, err)
 	}
-	defer rgz.Close()
+	defer r.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -91,7 +97,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		defer close(pdone)
 		defer close(groups)
 		defer close(sums)
-		perr = produce(ctx, rgz, pw, groups, sums)
+		perr = produce(ctx, r, &cps, pw, groups, sums)
 		pw.CloseWithError(perr)
 	}()
 
@@ -154,7 +160,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 			case r.err != nil:
 				aerr = r.err
 			case !bytes.Equal(r.sum, g.sum):
-				aerr = fmt.Errorf("deflate: preflate's plain text in group %d differs from rapidgzip's", g.i)
+				aerr = fmt.Errorf("deflate: preflate's plain text in group %d differs from the inflated", g.i)
 			default:
 				frames.Write(r.frames)
 				n, ended = r.n, g.last
@@ -200,13 +206,12 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	return child, frames.Bytes(), matched, nil
 }
 
-// produce copies the stream's plain text to w, cutting it into groups at the boundaries
-// rapidgzip confirms as it goes, which lag what it has read by about a chunk. It holds the
-// plain text from the last boundary hashed, or from a window before the lead a group starting
-// at the latest boundary would take, whichever is earlier: enough to hash each group and to
-// take the next one's dictionary. Each group goes to groups once its end is known, and to
+// produce copies r's plain text to w, cutting it into groups at the boundaries r appends to
+// *bounds as it is read. It holds the plain text from the last boundary hashed, or from a
+// window before the lead a group starting at the latest boundary would take, whichever is
+// earlier: enough to hash each group and to take the next one's dictionary. Each group goes to groups once its end is known, and to
 // sums, in order, with its plain text's hash.
-func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, sums chan<- *group) error {
+func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, w io.Writer, groups, sums chan<- *group) error {
 	send := func(ch chan<- *group, g *group) error {
 		select {
 		case ch <- g:
@@ -215,7 +220,6 @@ func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, su
 			return ctx.Err()
 		}
 	}
-	var cps []rapidgzip.Checkpoint
 	var held []byte   // plain text from base
 	var base uint64   // where held starts in the plain text
 	var hashed uint64 // plain text hashed so far
@@ -225,7 +229,7 @@ func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, su
 	h := reassemble.HashBLAKE3.New()
 	buf := make([]byte, 1<<20)
 	for {
-		k, rerr := rgz.Read(buf)
+		k, rerr := r.Read(buf)
 		if k > 0 {
 			if _, err := w.Write(buf[:k]); err != nil {
 				return err
@@ -237,7 +241,7 @@ func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, su
 		if rerr != nil && !eof {
 			return rerr
 		}
-		cps = rgz.Checkpoints(cps[:0])
+		cps := *bounds
 		for ; next < len(cps) && cps[next].Plain <= u; next++ {
 			c := cps[next]
 			if c.Plain <= hashed {
@@ -266,7 +270,7 @@ func produce(ctx context.Context, rgz *rapidgzip.Reader, w io.Writer, groups, su
 		}
 		if eof {
 			h.Write(held[hashed-base:])
-			cur.end, cur.last, cur.sum = rapidgzip.Checkpoint{Plain: u}, true, h.Sum(nil)
+			cur.end, cur.last, cur.sum = checkpoint{Plain: u}, true, h.Sum(nil)
 			if err := send(groups, cur); err != nil {
 				return err
 			}
@@ -327,7 +331,7 @@ func (r *groupReader) ReadAt(b []byte, off int64) (int, error) {
 }
 
 // leadFor is the last of cps at least ParallelLead before c, or the first.
-func leadFor(cps []rapidgzip.Checkpoint, c rapidgzip.Checkpoint) rapidgzip.Checkpoint {
+func leadFor(cps []checkpoint, c checkpoint) checkpoint {
 	l := cps[0]
 	for _, b := range cps {
 		if b.Plain <= c.Plain && int64(c.Plain-b.Plain) >= ParallelLead {

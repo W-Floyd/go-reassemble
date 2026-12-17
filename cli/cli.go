@@ -62,8 +62,8 @@ one block is larger). --tune sets parameters whose best value depends on the mac
   build-ahead SIZE              memory the next parts of a file may fill, built while the
                                 current one is read (default 256M; 0: each when read)
   preflate-workers N            groups of a deflate stream of preflate-group and more
-                                analyzed at once, each from a block boundary rapidgzip
-                                finds as it inflates (default half the CPUs; 0: in order)
+                                analyzed at once, each from a block boundary found as
+                                it inflates (default half the CPUs; 0: in order)
   preflate-group SIZE           plain text a group spans, about (default 64M)
   preflate-lead SIZE            plain text parsed before a group to warm its analysis
                                 (default 4M; at least 64K)

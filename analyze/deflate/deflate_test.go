@@ -69,12 +69,12 @@ func TestAnalyze(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetSplitAbove(tt.splitAbove)()
-			// Off, or groups of 64 KiB warmed from 40 KiB, at boundaries about every 16 KiB of
-			// stream: several groups in a stream of a few hundred KiB.
+			// Off, or groups of 64 KiB warmed from 40 KiB, cut at block boundaries: several groups
+			// in a stream of a few hundred KiB.
 			if tt.parallel {
-				defer deflate.SetParallel(4, 64<<10, 40<<10, 16<<10)()
+				defer deflate.SetParallel(4, 64<<10, 40<<10)()
 			} else {
-				defer deflate.SetParallel(0, 0, 0, 0)()
+				defer deflate.SetParallel(0, 0, 0)()
 			}
 			fallbacks, _ := deflate.ParallelStats()
 			gz := bytes.NewBuffer(tt.data)

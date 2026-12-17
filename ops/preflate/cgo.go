@@ -97,6 +97,17 @@ func StreamVerified(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCo
 	return corrections, n, err
 }
 
+// StreamIndexed is StreamVerified that also returns the stream's frame index (preflate@2's
+// third input).
+func StreamIndexed(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, x Index, n int64, err error) {
+	corrections, starts, n, err := stream(r, size, chunk, plain, maxCorrections, true)
+	if err != nil {
+		return nil, x, n, err
+	}
+	x, err = IndexOf(n, starts, corrections)
+	return corrections, x, n, err
+}
+
 // Frame is where a frame of a stream starts: Plain bytes into its plain text, its record
 // Corr bytes into the framed corrections, and its first bit SkipBits into byte Byte of the
 // stream, whose value is Boundary (its low SkipBits bits belong to the frame before).

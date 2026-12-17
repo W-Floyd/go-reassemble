@@ -27,7 +27,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, preflate.Op2{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer

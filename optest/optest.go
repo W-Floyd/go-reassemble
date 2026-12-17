@@ -54,7 +54,8 @@ func Generated(bs ...[]byte) Source {
 }
 
 // Golden builds every fixture under dir with the registry's ops and checks each output
-// against its recipe's target. src supplies the inputs not committed; nil for none.
+// against its recipe's target, and, for an op that is Ranged, that ranges of it read as the
+// same bytes. src supplies the inputs not committed; nil for none.
 func Golden(t *testing.T, reg *reassemble.Registry, dir string, src Source) {
 	t.Helper()
 	cases, err := filepath.Glob(filepath.Join(dir, "*", "*", "*", "recipe.json"))
@@ -75,6 +76,10 @@ func Golden(t *testing.T, reg *reassemble.Registry, dir string, src Source) {
 			if r.Got != r.Recipe.Target.Digests() {
 				t.Errorf("built %s (%d bytes), fixture records %s (%d bytes)",
 					r.Got.ID, r.Got.Size, r.Recipe.Target.ID, r.Recipe.Target.Size)
+				return
+			}
+			if err := checkRanges(reg, caseDir, src, r); err != nil {
+				t.Error(err)
 			}
 		})
 	}
@@ -84,6 +89,51 @@ func Golden(t *testing.T, reg *reassemble.Registry, dir string, src Source) {
 type Result struct {
 	Recipe *reassemble.Recipe
 	Got    reassemble.Digests
+	Out    []byte // the bytes built
+}
+
+// checkRanges reads ranges of r's target through a Ranged op's BuildRange, by
+// Archive.OpenRange, and compares them with r.Out: the first and last bytes, a third from
+// the middle, and pairs of bytes spread over it, which cross whatever pieces the op builds
+// from.
+func checkRanges(reg *reassemble.Registry, caseDir string, src Source, r *Result) error {
+	id, err := r.Recipe.OpID()
+	if err != nil {
+		return err
+	}
+	if op, ok := reg.Op(id); !ok {
+		return nil
+	} else if _, ok := op.(reassemble.Ranged); !ok {
+		return nil
+	}
+	size := int64(len(r.Out))
+	if size == 0 {
+		return nil
+	}
+	st, err := load(caseDir, r.Recipe, src)
+	if err != nil {
+		return err
+	}
+	if _, err := st.PutRecipe(r.Recipe); err != nil {
+		return err
+	}
+	a := reassemble.New(st, reg)
+	ranges := [][2]int64{{0, 1}, {size - 1, 1}, {size / 3, size / 3}}
+	for i := int64(1); i < 16; i++ {
+		ranges = append(ranges, [2]int64{i * size / 16, min(2, size-i*size/16)})
+	}
+	for _, rg := range ranges {
+		rc, err := a.OpenRange(context.Background(), r.Recipe.Target.ID, rg[0], rg[1])
+		if err != nil {
+			return fmt.Errorf("range [%d, +%d): %w", rg[0], rg[1], err)
+		}
+		b, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || !bytes.Equal(b, r.Out[rg[0]:rg[0]+rg[1]]) {
+			return fmt.Errorf("range [%d, +%d): %d bytes, not the build's (%v)", rg[0], rg[1], len(b), err)
+		}
+	}
+	return nil
 }
 
 // Build builds the fixture in caseDir, taking the inputs not in its inputs/ from src.
@@ -96,6 +146,18 @@ func Build(reg *reassemble.Registry, caseDir string, src Source) (*Result, error
 	if err != nil {
 		return nil, err
 	}
+	st, err := load(caseDir, r, src)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	got, err := reassemble.New(st, reg).BuildRecipe(context.Background(), r, &out)
+	return &Result{r, got, out.Bytes()}, err
+}
+
+// load is a store holding the fixture's inputs: those in caseDir's inputs/, and the rest
+// from src.
+func load(caseDir string, r *reassemble.Recipe, src Source) (*memstore.Store, error) {
 	st := memstore.New()
 	ents, err := os.ReadDir(filepath.Join(caseDir, "inputs"))
 	if err != nil && !os.IsNotExist(err) {
@@ -127,8 +189,7 @@ func Build(reg *reassemble.Registry, caseDir string, src Source) (*Result, error
 		}
 		st.PutBlob(b)
 	}
-	got, err := reassemble.New(st, reg).BuildRecipe(context.Background(), r, io.Discard)
-	return &Result{r, got}, err
+	return st, nil
 }
 
 // WriteFixture records a new case. r.Target.Size must be set; the digests are filled in from

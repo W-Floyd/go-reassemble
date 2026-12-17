@@ -3,19 +3,24 @@ package preflate
 import (
 	"bytes"
 	"compress/flate"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
+	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 )
 
 // A stream rebuilt from any frame on gives the original's bytes from that frame's boundary
 // byte, and one frame alone gives exactly the bytes it owns (a byte shared with the next
 // frame is the next one's); a stream that is not position-determined is refused past its
-// first frame, and rebuilt whole as before.
+// first frame, and rebuilt whole as before. preflate@2 serves any range of either kind from
+// its index, which records which kind the stream is.
 func TestRebuildFrom(t *testing.T) {
 	var text bytes.Buffer
 	r := rand.New(rand.NewPCG(3, 4))
@@ -48,9 +53,16 @@ func TestRebuildFrom(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var plain bytes.Buffer
-			corr, starts, n, err := stream(bytes.NewReader(tt.data), int64(len(tt.data)), 256<<10, &plain, maxFrameCorrections, false)
+			corr, x, n, err := StreamIndexed(bytes.NewReader(tt.data), int64(len(tt.data)), 256<<10, &plain, maxFrameCorrections)
 			if err != nil || n != int64(len(tt.data)) {
 				t.Fatalf("analysis: %d of %d bytes: %v", n, len(tt.data), err)
+			}
+			starts := x.Frames
+			if x.Resumable != tt.resumable {
+				t.Errorf("index says resumable %v", x.Resumable)
+			}
+			if y, err := ParseIndex(x.Encode()); err != nil || y.Resumable != x.Resumable || y.Size != x.Size || !slices.Equal(y.Frames, x.Frames) {
+				t.Fatalf("index does not survive encoding: %v", err)
 			}
 			unaligned := 0
 			for _, f := range starts[1:] {
@@ -69,6 +81,21 @@ func TestRebuildFrom(t *testing.T) {
 					return starts[k+1].Plain, starts[k+1].Corr, starts[k+1].Byte
 				}
 				return int64(len(p)), int64(len(corr)), int64(len(tt.data))
+			}
+			ins := []reassemble.Input{memInput(p), memInput(corr), memInput(x.Encode())}
+			size := int64(len(tt.data))
+			ranges := [][2]int64{{0, 1}, {0, size}, {size - 1, 1}, {size / 3, size / 3}}
+			for _, f := range starts[1:] { // around each boundary byte, and a frame's bytes alone
+				ranges = append(ranges, [2]int64{f.Byte - 1, 2}, [2]int64{f.Byte, 1}, [2]int64{f.Byte, min(1000, size-f.Byte)})
+			}
+			for _, rg := range ranges {
+				var out bytes.Buffer
+				if err := (Op2{}).BuildRange(context.Background(), nil, nil, ins, size, rg[0], rg[1], &out); err != nil {
+					t.Fatalf("range [%d, +%d): %v", rg[0], rg[1], err)
+				}
+				if !bytes.Equal(out.Bytes(), tt.data[rg[0]:rg[0]+rg[1]]) {
+					t.Fatalf("range [%d, +%d): %d bytes, not the original's", rg[0], rg[1], out.Len())
+				}
 			}
 			for k, f := range starts {
 				lead := p[max(0, f.Plain-40000):f.Plain]
@@ -104,4 +131,16 @@ func frameRecord(t *testing.T, corr []byte, starts []Frame, k int) []byte {
 		t.Fatalf("frame %d: bad framing", k)
 	}
 	return b[a+c : a+c+int(clen)]
+}
+
+// memInput is an op input in memory.
+type memInput []byte
+
+func (b memInput) Size() int64                    { return int64(len(b)) }
+func (b memInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(b)), nil }
+func (b memInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
+func (b memInput) Stored() bool                   { return true }
+func (b memInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	off = min(off, int64(len(b)))
+	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
 }

@@ -57,6 +57,7 @@ type group struct {
 // where in the stream it stopped.
 type result struct {
 	frames []byte
+	starts []preflate.Frame // where its frames start: Plain and Corr from the group's own
 	sum    []byte
 	n      int64
 	err    error
@@ -73,7 +74,7 @@ type firstParams struct {
 // analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
 // order; each group's plain text must hash as the child's does over the same range.
 // It also returns how many groups were analyzed and matched.
-func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, int, error) {
+func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
 	size := obj.Size()
 	// Boundaries arrive during Read, on produce's goroutine, never past the plain text read.
 	var cps []checkpoint
@@ -82,7 +83,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 			cps = append(cps, checkpoint{uint64(c.CompressedBit), uint64(c.Uncompressed)})
 		}))
 	if err != nil {
-		return reassemble.InputSpec{}, nil, 0, fmt.Errorf("%w: %w", errInflate, err)
+		return reassemble.InputSpec{}, nil, preflate.Index{}, 0, fmt.Errorf("%w: %w", errInflate, err)
 	}
 	defer r.Close()
 	ctx, cancel := context.WithCancel(ctx)
@@ -143,6 +144,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	// child's: the first failure stops everything.
 	limit := max(minCorrections, int(maxCorrections*float64(size)))
 	var frames bytes.Buffer
+	var starts []preflate.Frame
 	var n int64
 	var aerr error
 	ended, matched := false, 0
@@ -166,6 +168,11 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 			case !bytes.Equal(r.sum, g.sum):
 				aerr = fmt.Errorf("deflate: preflate's plain text in group %d differs from the inflated", g.i)
 			default:
+				for _, s := range r.starts {
+					s.Plain += int64(g.start.Plain)
+					s.Corr += int64(frames.Len())
+					starts = append(starts, s)
+				}
 				frames.Write(r.frames)
 				n, ended = r.n, g.last
 				matched = g.i + 1
@@ -195,19 +202,23 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	}
 	switch {
 	case aerr != nil && !errors.Is(aerr, context.Canceled):
-		return child, nil, matched, aerr
+		return child, nil, preflate.Index{}, matched, aerr
 	case perr != nil && !errors.Is(perr, context.Canceled):
-		return child, nil, matched, fmt.Errorf("%w: %w", errInflate, perr)
+		return child, nil, preflate.Index{}, matched, fmt.Errorf("%w: %w", errInflate, perr)
 	case cerr != nil:
-		return child, nil, matched, cerr
+		return child, nil, preflate.Index{}, matched, cerr
 	case aerr != nil:
-		return child, nil, matched, aerr
+		return child, nil, preflate.Index{}, matched, aerr
 	case !ended:
-		return child, nil, matched, errors.New("deflate: the stream's last group was not analyzed")
+		return child, nil, preflate.Index{}, matched, errors.New("deflate: the stream's last group was not analyzed")
 	case n != size:
-		return child, nil, matched, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+		return child, nil, preflate.Index{}, matched, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
 	}
-	return child, frames.Bytes(), matched, nil
+	x, err := preflate.IndexOf(size, starts, frames.Bytes())
+	if err != nil {
+		return child, nil, x, matched, err
+	}
+	return child, frames.Bytes(), x, matched, nil
 }
 
 // produce copies r's plain text to w, cutting it into groups at the boundaries r appends to
@@ -357,7 +368,8 @@ func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, fi
 	if g.last {
 		end = -1
 	}
-	n, done, err := a.Range(obj, size, 0, end, skip, &frames, plain)
+	var starts []preflate.Frame
+	n, done, err := a.Range(obj, size, 0, end, skip, &frames, plain, &starts)
 	if !plain.sent {
 		p, ok := a.Params()
 		first <- firstParams{p, ok}
@@ -365,7 +377,7 @@ func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, fi
 	if err == nil && g.last && !done {
 		err = errors.New("deflate: the stream did not end")
 	}
-	return result{frames: frames.Bytes(), sum: plain.h.Sum(nil), n: n, err: err}
+	return result{frames: frames.Bytes(), starts: starts, sum: plain.h.Sum(nil), n: n, err: err}
 }
 
 // paramsWriter hashes plain text and, once the analyzer has parameters (after its first
@@ -412,12 +424,13 @@ func analyzeResumed(ctx context.Context, obj io.ReaderAt, size int64, g *group, 
 	if g.last {
 		end = -1
 	}
-	n, done, err := a.Range(obj, size, startByte, end, skip, &frames, h)
+	var starts []preflate.Frame
+	n, done, err := a.Range(obj, size, startByte, end, skip, &frames, h, &starts)
 	if err == nil && g.last && !done {
 		err = errors.New("deflate: the stream did not end")
 	}
 	if err != nil {
 		err = fmt.Errorf("group %d: %w", g.i, err)
 	}
-	return result{frames: frames.Bytes(), sum: h.Sum(nil), n: n, err: err}
+	return result{frames: frames.Bytes(), starts: starts, sum: h.Sum(nil), n: n, err: err}
 }

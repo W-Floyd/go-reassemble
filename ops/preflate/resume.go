@@ -71,8 +71,11 @@ func (a *Analyzer) SkipBits() uint { return uint(C.pf_analyzer_skip_bits(a.a)) }
 
 // Range analyzes r's stream from byte start, where a stands, to the block boundary skip
 // bits into byte end (end < 0: to the stream's end), appending its frames to frames and its
-// plain text to plain. It returns where it stopped and whether the stream ended there.
-func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frames, plain io.Writer) (int64, bool, error) {
+// plain text to plain, and, if starts is not nil, where each frame starts to *starts: Plain
+// and Corr counted from what this call writes, Byte from r's start. It returns where it
+// stopped and whether the stream ended there.
+func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frames, plain io.Writer, starts *[]Frame) (int64, bool, error) {
+	var plainN, corrN int64
 	limit := size
 	if end >= 0 {
 		limit = min(size, end+int64(min(skip, 1)))
@@ -91,6 +94,7 @@ func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frame
 		if _, err := r.ReadAt(data, n); err != nil && err != io.EOF {
 			return n, false, err
 		}
+		fs := Frame{Plain: plainN, Corr: corrN, Byte: n, SkipBits: uint8(a.SkipBits()), Boundary: data[0]}
 		var corr, e C.pf_buf
 		var p *C.uint8_t
 		var plen, consumed C.size_t
@@ -115,10 +119,15 @@ func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frame
 			return n, false, errors.New("preflate: no progress")
 		}
 		n += int64(consumed)
-		frames.Write(binary.AppendUvarint(nil, uint64(len(text))))
-		frames.Write(binary.AppendUvarint(nil, uint64(len(c))))
+		if starts != nil {
+			*starts = append(*starts, fs)
+		}
+		head := binary.AppendUvarint(binary.AppendUvarint(nil, uint64(len(text))), uint64(len(c)))
+		frames.Write(head)
 		frames.Write(c)
 		plain.Write(text)
+		plainN += int64(len(text))
+		corrN += int64(len(head) + len(c))
 		if done != 0 {
 			return n, true, nil
 		}

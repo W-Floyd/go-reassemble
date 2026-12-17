@@ -18,7 +18,7 @@ import (
 	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 7}
+var ID = reassemble.OpID{Name: "deflate", Version: 8}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"
@@ -52,29 +52,30 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	}
 	var p reassemble.InputSpec
 	var corr []byte
+	var x preflate.Index
 	var err error
 	if ParallelWorkers > 0 && obj.Size() >= ParallelGroup {
 		// Any failure but too many corrections is analyzed again in order: at worst, as before.
 		var groups int
-		p, corr, groups, err = parallel(ctx, obj, emit)
+		p, corr, x, groups, err = parallel(ctx, obj, emit)
 		log := reassemble.LogOf(ctx).With("object", obj.Hint().Path, "size", obj.Size(), "groups", groups)
 		if err != nil && !errors.Is(err, preflate.ErrCorrections) && ctx.Err() == nil {
 			log.Warn("deflate: resumed analysis failed, analyzing in order", "err", err)
 			parallelFallbacks.Add(1)
-			p, corr, err = run(ctx, obj, emit, 0)
+			p, corr, x, err = run(ctx, obj, emit, 0)
 		} else if err == nil {
 			log.Info("deflate: analyzed in groups at once")
 		}
 	} else {
-		p, corr, err = run(ctx, obj, emit, 0)
+		p, corr, x, err = run(ctx, obj, emit, 0)
 	}
 	if errors.Is(err, errInflate) {
-		p, corr, err = stream(ctx, obj, emit, 0)
+		p, corr, x, err = stream(ctx, obj, emit, 0)
 	}
 	if errors.Is(err, preflate.ErrBlockTooBig) {
 		// One block holds more plain text than a frame: the stream goes whole into one frame,
 		// held in memory as before streaming, up to preflate.PlainLimit.
-		p, corr, err = stream(ctx, obj, emit, preflate.PlainLimit)
+		p, corr, x, err = stream(ctx, obj, emit, preflate.PlainLimit)
 	}
 	if err != nil {
 		return nil, err
@@ -88,8 +89,17 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	// StreamVerified rebuilt the stream from these very plain text and corrections.
-	return &reassemble.Proposal{Op: preflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c}, Verified: true}, nil
+	var xi reassemble.InputSpec
+	if b := x.Encode(); len(b) <= reassemble.MaxInline {
+		xi, err = emit.Data(b)
+	} else {
+		xi, err = emit.Raw(bytes.NewReader(b))
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Analysis rebuilt the stream from these very plain text and corrections.
+	return &reassemble.Proposal{Op: preflate.ID2, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c, xi}, Verified: true}, nil
 }
 
 // reportEnd tells obj's container, if it asked (Hint.End), that its stream ends at n.
@@ -104,15 +114,16 @@ func reportEnd(obj reassemble.Object, n int64) {
 // memory. Corrections past the share allowed stop it early. A failure stores no child: its
 // pipe closes with it. Members a streamed child had stored by then are left, unreferenced
 // until a GC.
-func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
+func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, preflate.Index, error) {
 	pr, pw := io.Pipe()
 	var corr []byte
+	var x preflate.Index
 	var n int64
 	var aerr error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		corr, n, aerr = preflate.StreamVerified(reassemble.ReportReads(ctx, obj, obj.Size()), obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
+		corr, x, n, aerr = preflate.StreamIndexed(reassemble.ReportReads(ctx, obj, obj.Size()), obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))))
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
@@ -122,15 +133,15 @@ func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter,
 		reportEnd(obj, n)
 	}
 	if aerr != nil {
-		return p, nil, aerr
+		return p, nil, x, aerr
 	}
 	if err != nil {
-		return p, nil, err
+		return p, nil, x, err
 	}
 	if n != obj.Size() {
-		return p, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, obj.Size())
+		return p, nil, x, fmt.Errorf("the stream ends at %d of %d bytes", n, obj.Size())
 	}
-	return p, corr, nil
+	return p, corr, x, nil
 }
 
 // ZlibUpTo is the largest stream tried as zlib's own (0: none): zlib analyzes and rebuilds
@@ -183,7 +194,7 @@ var errInflate = errors.New("deflate: inflating")
 // 30% faster than compress/flate. Unlike stream, a
 // failure may leave the child stored, unreferenced until a GC: worth it only for a stream
 // whose child is large enough to take long itself.
-func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, error) {
+func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, chunk int) (reassemble.InputSpec, []byte, preflate.Index, error) {
 	size := obj.Size()
 	pr, pw := io.Pipe()
 	var inflated []byte
@@ -206,12 +217,13 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 	var stop atomic.Bool
 	ph := reassemble.HashBLAKE3.New()
 	var corr []byte
+	var x preflate.Index
 	var n int64
 	var aerr error
 	pdone := make(chan struct{})
 	go func() {
 		defer close(pdone)
-		corr, n, aerr = preflate.StreamVerified(reassemble.ReportReads(ctx, obj, size), size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
+		corr, x, n, aerr = preflate.StreamIndexed(reassemble.ReportReads(ctx, obj, size), size, chunk, stoppable{ph, &stop}, max(minCorrections, int(maxCorrections*float64(size))))
 		if aerr != nil {
 			pr.CloseWithError(aerr) // fails the child too, if it is still reading
 		}
@@ -228,17 +240,17 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 	}
 	switch {
 	case aerr != nil:
-		return p, nil, aerr
+		return p, nil, x, aerr
 	case ierr != nil:
-		return p, nil, ierr
+		return p, nil, x, ierr
 	case err != nil:
-		return p, nil, err
+		return p, nil, x, err
 	case n != size:
-		return p, nil, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+		return p, nil, x, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
 	case !bytes.Equal(ph.Sum(nil), inflated):
-		return p, nil, errors.New("deflate: preflate's plain text differs from compress/flate's")
+		return p, nil, x, errors.New("deflate: preflate's plain text differs from compress/flate's")
 	}
-	return p, corr, nil
+	return p, corr, x, nil
 }
 
 // stoppable is a writer that fails once stop is set, ending the preflate pass writing to it.

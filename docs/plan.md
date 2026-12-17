@@ -1075,9 +1075,10 @@ hold their own ops to the same rules.
      object gc may collect.
    - `gc -prune-recipes` drops recipes a cheaper, no-wider one dominates, before sweeping.
 8. **Range reads** (`Archive.OpenRange`, see below): `OpenRange`, the `Ranged` op
-   interface and its `limitWriter` guard, and `Ranged` for `splice@1` and
-   `blockmap@1` (through `CopySegmentsRange`) are built. Not built: `BuildRange`
-   for the other ops (preflate, zipvfs, sqliteblob), range verification, caches.
+   interface and its `limitWriter` guard, and `Ranged` for `splice@1`,
+   `blockmap@1` (through `CopySegmentsRange`) and `preflate@2` (through its frame index)
+   are built. Not built: `BuildRange` for zipvfs and sqliteblob, range verification,
+   caches.
 
 ### Range reads
 
@@ -1112,8 +1113,17 @@ are wrong is caught by testing it against `Build`, not at serve time. A range
 ending in the object's final byte needs no finish step: a deflate stream's last
 block pads itself to a byte, so the last frame's last feed completes it. A frame
 owns the bytes whose last bit it emits (an unaligned boundary byte is owned by
-the later frame, which completes it), and a byte can hold more than one frame
-start.
+the later frame, which completes it), and no byte holds more than one frame start: a
+block takes at least 10 bits.
+
+`preflate@2` is `preflate@1` with a third input, the stream's frame index: per frame, its
+starts in the plain text, the corrections and the stream (byte and bit), and the boundary
+byte. A range rebuilds the frames that own it, the first resumed from the 32 KiB of plain
+text before it and the first frame's record (for the parameters). That resume is exact only
+for position-determined streams, whose hash chain does not depend on how the text before
+was split into tokens; the index records whether a stream is one. zlib -6 and -9 streams
+are; zlib -1's and Go's unflushed level 6 are not, and their ranges rebuild from the start,
+still only through the last frame needed.
 
 ### Observability and steering
 

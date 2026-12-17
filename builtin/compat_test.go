@@ -91,6 +91,7 @@ var (
 	fixSrc0, fixSrc1 = rnd(3, 3*4096), rnd(4, 4096+100)
 	fixBase          = rnd(5, 20_000)
 	fixText          = text(6, 30_000)
+	fixFrames        = text(7, 1_000_000) // several zlib blocks, so several preflate frames
 	fixRuns          = []blockmap.Run{{Block: 1, Input: 1, InputBlock: 0, Count: 3}, {Block: 6, Input: 2, InputBlock: 0, Count: 2}}
 )
 
@@ -98,7 +99,7 @@ var (
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -275,6 +276,28 @@ func fixtures(t *testing.T) []fixture {
 	if frames := countFrames(t, corrFrames); frames < 3 {
 		t.Fatalf("%d frames of corrections, want one per block", frames)
 	}
+	// preflate@2: the same, with the frame index; zlib -6's stream is position-determined, so
+	// its ranges resume mid-stream, and zlib -1's is not.
+	indexed := func(stream []byte, chunk int, resumable bool) ([]byte, []byte) {
+		corr, x, _, err := preflate.StreamIndexed(bytes.NewReader(stream), int64(len(stream)), chunk, io.Discard, 1<<30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(x.Frames) < 3 || x.Resumable != resumable {
+			t.Fatalf("%d frames, resumable %v: want several, resumable %v", len(x.Frames), x.Resumable, resumable)
+		}
+		return corr, x.Encode()
+	}
+	zlib6Frames, err := izlib.Deflate(nil, fixFrames, izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zlib1Frames, err := izlib.Deflate(nil, fixFrames, izlib.Params{Level: 1, WindowBits: -15, MemLevel: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrZ, idxZ := indexed(zlib6Frames, 256<<10, true)
+	corrZ1, idxZ1 := indexed(zlib1Frames, 256<<10, false)
 	type seg = [3]int64
 	fs := []fixture{
 		{"ranges-zeros-backwards", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 10, 20}, {-1, 0, 7}, {1, 0, 50}, {0, 0, 10}}}, ref(a), ref(b)), [][]byte{a, b}, nil, false},
@@ -296,6 +319,8 @@ func fixtures(t *testing.T) []fixture {
 		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6)), [][]byte{fixText, corr6}, text6, true},
 		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
 		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
+		{"zlib-6-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ), reassemble.InputSpec{Data: idxZ}), [][]byte{fixFrames, corrZ}, zlib6Frames, false},
+		{"zlib-1-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ1), reassemble.InputSpec{Data: idxZ1}), [][]byte{fixFrames, corrZ1}, zlib1Frames, false},
 	}
 	// zlib: want from internal/zlib.Deflate, whose output its own test pins by hash.
 	zlibCase := func(name string, p izlib.Params, plain []byte) fixture {
@@ -533,7 +558,7 @@ func TestFixtureOutputs(t *testing.T) {
 			continue
 		}
 		id, _ := f.recipe.OpID()
-		b, err := os.ReadFile(filepath.Join(fixtureDir, id.Name, "1", f.name, "recipe.json"))
+		b, err := os.ReadFile(filepath.Join(fixtureDir, id.Name, fmt.Sprint(id.Version), f.name, "recipe.json"))
 		if err != nil {
 			t.Errorf("%s/%s: %v", id, f.name, err)
 			continue

@@ -1,6 +1,7 @@
 // Package preflate is the preflate@1 op: a raw deflate stream rebuilt byte-exact from its
 // plain content and preflate-rs corrections. inputs: [plain, corrections]; params: {}.
 // The corrections are framed (see Rebuild), so a stream is rebuilt a chunk at a time.
+// preflate@2 (preflate2.go) adds the stream's frame index as a third input, for ranges.
 //
 // preflate@1 is preflate-rs at the commit pinned in ffi/Cargo.toml, linked statically
 // through cgo. Corrections from one preflate-rs version are only promised to rebuild with

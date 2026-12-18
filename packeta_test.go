@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"container/heap"
 	"slices"
 	"testing"
 	"time"
@@ -19,17 +20,24 @@ func TestPackEstimate(t *testing.T) {
 		next    [][]int
 		workers int
 		learned time.Duration // if set: diffs measured at this a second's prior bytes
+		running time.Duration // if set: blob 0 started this long ago
 		want    time.Duration
 	}{
-		{"three diffs in a chain", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{{1}, {2}, nil}, 8, 0, 3 * time.Second},
-		{"three diffs side by side", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 8, 0, time.Second},
-		{"one worker", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 1, 0, 3 * time.Second},
-		{"skips cost little", []packClass{classSkip, classSkip, classDiff}, []int64{0, 0, mb30}, [][]int{nil, nil, nil}, 1, 0, time.Second + 2*priorSkip},
-		{"diffs measured slower", []packClass{classDiff}, []int64{mb30}, [][]int{nil}, 1, 2 * time.Second, 2 * time.Second},
+		{"three diffs in a chain", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{{1}, {2}, nil}, 8, 0, 0, 3 * time.Second},
+		{"three diffs side by side", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 8, 0, 0, time.Second},
+		{"one worker", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 1, 0, 0, 3 * time.Second},
+		{"skips cost little", []packClass{classSkip, classSkip, classDiff}, []int64{0, 0, mb30}, [][]int{nil, nil, nil}, 1, 0, 0, time.Second + 2*priorSkip},
+		{"diffs measured slower", []packClass{classDiff}, []int64{mb30}, [][]int{nil}, 1, 2 * time.Second, 0, 2 * time.Second},
+		// Predicted a skip, running 10 s (a diff it was not foreseen to be): as long again.
+		{"an overrun", []packClass{classSkip}, []int64{0}, [][]int{nil}, 1, 0, 10 * time.Second, 10 * time.Second},
 	} {
 		e := newPackEstimator(tt.workers, tt.class, tt.bytes, tt.next)
 		if tt.learned > 0 { // as if a great many such diffs finished
 			e.took[classDiff], e.units[classDiff] = 1000*tt.learned, 1000*float64(mb30)
+		}
+		if tt.running > 0 {
+			e.started[0] = time.Now().Add(-tt.running)
+			e.start = e.started[0]
 		}
 		got, _ := e.estimate()
 		if d := got - tt.want; d < -tt.want/50 || d > tt.want/50 {
@@ -90,6 +98,45 @@ func TestMayPair(t *testing.T) {
 		{"one unsigned (too small to screen)", &a, nil, true},
 	} {
 		if got := mayPair(tt.x, tt.y); got != tt.want {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// Ready blobs run the longest chain first, then the oldest: pack must not end on one long
+// diff it could have started at once, with the other workers idle.
+func TestPackOrder(t *testing.T) {
+	mb30 := int64(priorDiff)
+	for _, tt := range []struct {
+		name  string
+		class []packClass
+		bytes []int64
+		next  [][]int
+		want  []int // the order the blobs ready at the start run in
+	}{
+		{"the largest diff first", []packClass{classDiff, classSkip, classDiff}, []int64{mb30, 0, 30 * mb30}, [][]int{nil, nil, nil}, []int{2, 0, 1}},
+		{"a long chain before a longer diff alone", []packClass{classDiff, classDiff, classDiff, classDiff}, []int64{mb30, 3 * mb30, 3 * mb30, 2 * mb30},
+			[][]int{{1}, {2}, nil, nil}, []int{0, 3}}, // 0 heads 7 s of diffs, 3 is 2 s
+		{"ties by age", []packClass{classSkip, classSkip, classSkip}, []int64{0, 0, 0}, [][]int{nil, nil, nil}, []int{0, 1, 2}},
+	} {
+		e := newPackEstimator(1, tt.class, tt.bytes, tt.next)
+		r := &readyQueue{chain: e.chains()}
+		waits := make([]int, len(tt.class))
+		for _, ns := range tt.next {
+			for _, j := range ns {
+				waits[j]++
+			}
+		}
+		for i, w := range waits {
+			if w == 0 {
+				heap.Push(r, i)
+			}
+		}
+		var got []int
+		for r.Len() > 0 {
+			got = append(got, heap.Pop(r).(int))
+		}
+		if !slices.Equal(got, tt.want) {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
 		}
 	}

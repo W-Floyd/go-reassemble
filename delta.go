@@ -3,6 +3,7 @@ package reassemble
 import (
 	"bytes"
 	"cmp"
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1148,26 +1149,34 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 	pk.a.logf("estimated pack's work in %s", time.Since(start).Round(time.Millisecond))
 
 	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
 	left := len(blobs)
-	ready := make(chan int, len(blobs))
+	ready := &readyQueue{chain: est.chains()}
 	for i, w := range waits {
 		if w == 0 {
-			ready <- i
+			heap.Push(ready, i)
 		}
 	}
 	g, gctx := errgroup.WithContext(ctx)
+	stop := context.AfterFunc(gctx, func() { mu.Lock(); cond.Broadcast(); mu.Unlock() })
+	defer stop()
+	take := func() (int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		for ready.Len() == 0 && left > 0 && gctx.Err() == nil {
+			cond.Wait()
+		}
+		if ready.Len() == 0 || gctx.Err() != nil {
+			return 0, false
+		}
+		return heap.Pop(ready).(int), true
+	}
 	for range workers {
 		g.Go(func() error {
 			for {
-				var i int
-				var ok bool
-				select {
-				case i, ok = <-ready:
-				case <-gctx.Done():
-					return gctx.Err()
-				}
+				i, ok := take()
 				if !ok {
-					return nil
+					return gctx.Err()
 				}
 				prog.begin(blobs[i])
 				est.begin(i)
@@ -1183,12 +1192,11 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 				mu.Lock()
 				for _, j := range next[i] {
 					if waits[j]--; waits[j] == 0 {
-						ready <- j
+						heap.Push(ready, j)
 					}
 				}
-				if left--; left == 0 {
-					close(ready)
-				}
+				left--
+				cond.Broadcast()
 				mu.Unlock()
 			}
 		})

@@ -200,7 +200,13 @@ func (e *packEstimator) estimate() (time.Duration, []slog.Attr) {
 		if !e.started[i].IsZero() {
 			in := now.Sub(e.started[i])
 			busy += in
-			c = max(c-in, c/10) // overrun: it is not done yet
+			if in < c {
+				c -= in
+			} else {
+				// Overrun, as a diff predicted cheap: as long again as it has run, the best
+				// guess at a task's time left knowing only how long it has taken.
+				c = in
+			}
 		}
 		left[i] = c
 		total += c
@@ -212,9 +218,22 @@ func (e *packEstimator) estimate() (time.Duration, []slog.Attr) {
 	if el := now.Sub(e.start); el > time.Second {
 		parallel = min(max(busy.Seconds()/el.Seconds(), 1), float64(e.workers))
 	}
-	chain := make([]time.Duration, n)
 	var critical time.Duration
-	for i := n - 1; i >= 0; i-- { // edges run from lower to higher index
+	for _, c := range e.chainsOf(left) {
+		critical = max(critical, c)
+	}
+	eta := max(time.Duration(float64(total)/parallel), critical)
+	return eta, []slog.Attr{
+		slog.Int64("pending_diff_bytes", pendingDiff),
+		slog.Int64("critical_s", int64(critical.Seconds())),
+		slog.Float64("parallel", float64(int(parallel*10))/10),
+	}
+}
+
+// chainsOf is, for each blob not done, left[i] and the longest chain of blobs that wait on it.
+func (e *packEstimator) chainsOf(left []time.Duration) []time.Duration {
+	chain := make([]time.Duration, len(left))
+	for i := len(left) - 1; i >= 0; i-- { // edges run from lower to higher index
 		if e.done[i] {
 			continue
 		}
@@ -223,14 +242,42 @@ func (e *packEstimator) estimate() (time.Duration, []slog.Attr) {
 			after = max(after, chain[j])
 		}
 		chain[i] = left[i] + after
-		critical = max(critical, chain[i])
 	}
-	eta := max(time.Duration(float64(total)/parallel), critical)
-	return eta, []slog.Attr{
-		slog.Int64("pending_diff_bytes", pendingDiff),
-		slog.Int64("critical_s", int64(critical.Seconds())),
-		slog.Float64("parallel", float64(int(parallel*10))/10),
+	return chain
+}
+
+// chains is each blob's expected cost with the longest chain that waits on it: what to start
+// first, so that pack does not end on one long diff with the other workers idle.
+func (e *packEstimator) chains() []time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	left := make([]time.Duration, len(e.class))
+	for i := range left {
+		left[i] = e.cost(i)
 	}
+	return e.chainsOf(left)
+}
+
+// readyQueue holds the blobs ready to run, the longest chain first, then the oldest.
+type readyQueue struct {
+	chain []time.Duration
+	q     []int
+}
+
+func (r *readyQueue) Len() int { return len(r.q) }
+func (r *readyQueue) Less(a, b int) bool {
+	x, y := r.q[a], r.q[b]
+	if r.chain[x] != r.chain[y] {
+		return r.chain[x] > r.chain[y]
+	}
+	return x < y
+}
+func (r *readyQueue) Swap(a, b int) { r.q[a], r.q[b] = r.q[b], r.q[a] }
+func (r *readyQueue) Push(x any)    { r.q = append(r.q, x.(int)) }
+func (r *readyQueue) Pop() any {
+	x := r.q[len(r.q)-1]
+	r.q = r.q[:len(r.q)-1]
+	return x
 }
 
 // expected is blob i's expected time, for its task.

@@ -209,6 +209,19 @@ func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 	return out, nil
 }
 
+func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
+	sizes, recipes := map[reassemble.Hash]int64{}, map[reassemble.Hash][]*reassemble.Recipe{}
+	for _, h := range hs {
+		if n, err := s.BlobSize(h); err == nil {
+			sizes[h] = n
+		}
+		if rs, _ := s.Recipes(h); len(rs) > 0 {
+			recipes[h] = rs
+		}
+	}
+	return sizes, recipes, nil
+}
+
 func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	id, err := r.ID()
 	if err != nil {

@@ -179,6 +179,81 @@ type planner struct {
 	// noHeld plans without bytes an ingest holds, which it may discard while a build reads
 	// them: for alias workers, which outlive the proposals they are held for.
 	noHeld bool
+	// looked holds what a PlanLookup store returned, for every object planning will visit.
+	looked map[Hash]looked
+}
+
+// looked is an object's blob size (-1 if not a blob) and recipes.
+type looked struct {
+	size    int64
+	recipes []*Recipe
+}
+
+// lookAhead fetches, a level of the recipe graph at a time, the blob sizes and recipes of
+// every object planning h will visit: plan tries every recipe of every object it reaches.
+func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
+	if p.looked == nil {
+		p.looked = map[Hash]looked{}
+	}
+	level := []Hash{h}
+	for len(level) > 0 {
+		var next []Hash
+		for len(level) > 0 {
+			k := min(len(level), lookAheadBatch)
+			sizes, recipes, err := pl.LookupForPlan(level[:k])
+			if err != nil {
+				return err
+			}
+			for _, x := range level[:k] {
+				l := looked{size: -1, recipes: recipes[x]}
+				if n, ok := sizes[x]; ok {
+					l.size = n
+				}
+				p.looked[x] = l
+				for _, r := range l.recipes {
+					for _, in := range r.Inputs {
+						if in.Ref != nil {
+							next = append(next, in.Ref.ID)
+						}
+					}
+				}
+			}
+			level = level[k:]
+		}
+		seen := map[Hash]bool{}
+		for _, x := range next {
+			if _, ok := p.looked[x]; !ok && !seen[x] {
+				seen[x] = true
+				level = append(level, x)
+			}
+		}
+	}
+	return nil
+}
+
+// lookAheadBatch bounds one LookupForPlan, under SQLite's limit on a statement's variables.
+const lookAheadBatch = 1000
+
+// lookup is h's blob size and recipes, from lookAhead's results if the store answers in batches.
+func (p *planner) lookup(h Hash) (size int64, recipes []*Recipe, err error) {
+	if pl, ok := p.a.store.(PlanLookup); ok {
+		if _, ok := p.looked[h]; !ok {
+			if err := p.lookAhead(pl, h); err != nil {
+				return 0, nil, err
+			}
+		}
+		l := p.looked[h]
+		return l.size, l.recipes, nil
+	}
+	size, err = p.a.store.BlobSize(h)
+	if errors.Is(err, ErrNotFound) {
+		size, err = -1, nil
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	recipes, err = p.a.store.Recipes(h)
+	return size, recipes, err
 }
 
 func (a *Archive) planner() *planner {
@@ -199,20 +274,18 @@ func (p *planner) plan(h Hash) (*node, error) {
 	p.path[h] = true
 	defer delete(p.path, h)
 
+	size, recipes, err := p.lookup(h)
+	if err != nil {
+		return nil, err
+	}
 	var best *node
 	var reasons []string
 	if p.without != nil && *p.without == h {
 		// planned as if deleted
 	} else if ra := p.a.heldBytes(h); ra != nil && !p.noHeld {
 		best = &node{hash: h, size: ra.Size(), held: ra, cost: float64(ra.Size()) / diskSpeed}
-	} else if size, err := p.a.store.BlobSize(h); err == nil {
+	} else if size >= 0 {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
-	} else if !errors.Is(err, ErrNotFound) {
-		return nil, err
-	}
-	recipes, err := p.a.store.Recipes(h)
-	if err != nil {
-		return nil, err
 	}
 	for _, r := range recipes {
 		n, err := p.planRecipe(r)

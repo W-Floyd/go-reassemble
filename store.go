@@ -117,6 +117,15 @@ type Store interface {
 	Refs() (map[string]Hash, error)
 }
 
+// PlanLookup is a Store that answers planning's lookups for many objects in one call: a
+// build of a container plans every member, two lookups each (8,000 members: 0.4 s, one
+// statement at a time).
+type PlanLookup interface {
+	// LookupForPlan returns, for those of hs stored as blobs, their sizes, and for those
+	// with recipes, their recipes, as BlobSize and Recipes give them.
+	LookupForPlan(hs []Hash) (sizes map[Hash]int64, recipes map[Hash][]*Recipe, err error)
+}
+
 // Batcher is a Store that can commit a group of writes at once, which is much cheaper than
 // one commit each. Archive batches each ingest, and each object a rescan or pack handles.
 // Reads inside fn see its writes; if fn fails, none of them is kept.

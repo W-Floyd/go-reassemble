@@ -628,6 +628,36 @@ func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 	return s.recipes(`SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`, h[:])
 }
 
+func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
+	sizes, recipes := map[reassemble.Hash]int64{}, map[reassemble.Hash][]*reassemble.Recipe{}
+	if len(hs) == 0 {
+		return sizes, recipes, nil
+	}
+	in := strings.Repeat("?,", len(hs)-1) + "?"
+	args := make([]any, len(hs))
+	for i, h := range hs {
+		args[i] = h[:]
+	}
+	err := s.db.rows(`SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
+		var b []byte
+		var n int64
+		if err := rows.Scan(&b, &n); err != nil {
+			return err
+		}
+		h, err := hashOf(b)
+		sizes[h] = n
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	rs, err := s.recipes(`SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args...)
+	for _, r := range rs {
+		recipes[r.Target.ID] = append(recipes[r.Target.ID], r)
+	}
+	return sizes, recipes, err
+}
+
 func (s *Store) recipes(q string, args ...any) ([]*reassemble.Recipe, error) {
 	var out []*reassemble.Recipe
 	err := s.db.rows(q, args, func(rows *sql.Rows) error {

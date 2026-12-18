@@ -90,3 +90,19 @@ Second round, `.text` alone, delta bytes (plain 266,382 and 2,257,757):
 2. Re-measure branch encoding on the inflated, split sections: `.text` is then a quarter of a
    1 MB delta, Courgette's 1.2-1.4x of it about 70 KB. Not worth two frozen ops until the
    rest is gone; ADRP pairs, x86-64 and Mach-O are still untried.
+
+## More normalization (`spike/normalize`)
+
+Writing the values that move with the layout as differences from their neighbours (invertible,
+size-preserving, on inflated sections), delta bytes:
+
+| section | pair | plain | normalized |
+|---|---|---|---|
+| `.debug_addr` | patch | 24,583 | 552 (qword deltas) |
+| `.symtab` | patch | 43,608 | 5,007 (`st_value` deltas) |
+| `.gopclntab` | patch | 211,954 | 85,003 (functab and `_func` offset fields as deltas) |
+| `.debug_addr`, `.symtab`, `.gopclntab` | minor | 45,671, 184,462, 1,981,577 | 15,504, 114,956, 1,720,018 |
+
+Tables of addresses and offsets normalize well when little changed (patch release) and little
+when much did. Not tried: `.debug_info` (348 KB: `low_pc`, `ref_addr` and unit offsets),
+`.debug_line` and `.debug_frame` addresses, ADRP/ADD pairs in `.text`, pointers in `.data`.

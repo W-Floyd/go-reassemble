@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -346,15 +347,16 @@ func (r *groupReader) ReadAt(b []byte, off int64) (int, error) {
 	return n, err
 }
 
-// leadFor is the last of cps at least ParallelLead before c, or the first.
+// leadFor is the last of cps at least ParallelLead before c, or the first. cps are in stream
+// order: a scan from the start, made for every MiB produce read, held a 42 GB stream's groups
+// up.
 func leadFor(cps []checkpoint, c checkpoint) checkpoint {
-	l := cps[0]
-	for _, b := range cps {
-		if b.Plain <= c.Plain && int64(c.Plain-b.Plain) >= ParallelLead {
-			l = b
-		}
+	if int64(c.Plain) < ParallelLead {
+		return cps[0]
 	}
-	return l
+	limit := c.Plain - uint64(ParallelLead)
+	k := sort.Search(len(cps), func(i int) bool { return cps[i].Plain > limit })
+	return cps[max(k-1, 0)]
 }
 
 // analyzeFirst analyzes the first group from the stream's start, sending first its first

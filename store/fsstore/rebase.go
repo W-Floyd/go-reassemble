@@ -100,6 +100,7 @@ func (s *Store) rebase(r reassemble.Rebase) (RebaseReport, error) {
 			if err != nil {
 				return rep, err
 			}
+			s.db.touch(rc.Target.ID)
 			if err := s.exec(`UPDATE recipes SET body = ? WHERE target = ? AND id = ?`, zenc.EncodeAll(b, nil), rc.Target.ID[:], id[:]); err != nil {
 				return rep, err
 			}

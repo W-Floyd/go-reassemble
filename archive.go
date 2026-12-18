@@ -42,8 +42,9 @@ type Archive struct {
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
 	// costliest work of ingest (a preflate rebuild, for a deflate stream).
-	heldMu sync.Mutex
-	held   map[Hash]*io.SectionReader
+	heldMu  sync.Mutex
+	held    map[Hash]*io.SectionReader
+	heldGen atomic.Uint64 // changes with held: plans made with held bytes are cached under it
 
 	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
 	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.
@@ -80,6 +81,7 @@ func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {
 		a.held = map[Hash]*io.SectionReader{}
 	}
 	a.held[h] = io.NewSectionReader(ra, 0, size)
+	a.heldGen.Add(1)
 	return true
 }
 
@@ -87,6 +89,7 @@ func (a *Archive) release(h Hash) {
 	a.heldMu.Lock()
 	defer a.heldMu.Unlock()
 	delete(a.held, h)
+	a.heldGen.Add(1)
 }
 
 func (a *Archive) heldBytes(h Hash) *io.SectionReader {
@@ -183,10 +186,25 @@ type planner struct {
 	// them: for alias workers, which outlive the proposals they are held for.
 	noHeld bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
-	looked map[Hash]looked
-	gen    Generation // the store's, when the plan began
-	cached bool       // whether the archive's lookCache serves this plan
+	looked  map[Hash]looked
+	gen     Generation // the store's, when the plan began
+	heldGen uint64     // the archive's held bytes', then
+	cached  bool       // whether the archive's lookCache serves this plan
+	begun   bool
 }
+
+// begin reads the generations a plan is made at, once.
+func (p *planner) begin() {
+	if !p.begun {
+		p.begun = true
+		p.heldGen = p.a.heldGen.Load() // before the store's: a plan cached is never newer than its key
+		p.gen, p.cached = p.a.looks.start(p.a.store)
+	}
+}
+
+// plansCached is whether whole plans are kept and reused: not for a plan as if a blob were
+// deleted, or without held bytes, which answer other questions.
+func (p *planner) plansCached() bool { return p.cached && p.without == nil && !p.noHeld }
 
 // looked is an object's blob size (-1 if not a blob) and recipes.
 type looked struct {
@@ -200,8 +218,8 @@ type looked struct {
 func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 	if p.looked == nil {
 		p.looked = map[Hash]looked{}
-		p.gen, p.cached = p.a.looks.start(p.a.store)
 	}
+	p.begin()
 	level := []Hash{h}
 	for len(level) > 0 {
 		var next []Hash
@@ -264,6 +282,12 @@ type lookCache struct {
 	m     map[Hash]*list.Element // of *lookEntry
 	lru   list.List
 	bytes int64
+	// plans are objects' own plans (planned from nothing, not beneath another), made at gen
+	// with held bytes at plansHeld: a node is immutable once planned, so concurrent builds
+	// share them. Counted in bytes, a node a few hundred; dropped all at once.
+	plans      map[Hash]*node
+	plansHeld  uint64
+	plansBytes int64
 }
 
 type lookEntry struct {
@@ -295,8 +319,52 @@ func (c *lookCache) start(st Store) (gen Generation, ok bool) {
 	if !c.valid || c.gen != gen {
 		c.gen, c.valid, c.m, c.bytes = gen, true, map[Hash]*list.Element{}, 0
 		c.lru.Init()
+		c.dropPlans()
 	}
 	return gen, true
+}
+
+func (c *lookCache) dropPlans() {
+	c.bytes -= c.plansBytes
+	c.plans, c.plansBytes = nil, 0
+}
+
+// plan is h's cached plan, made at gen with held bytes at held.
+func (c *lookCache) plan(gen Generation, held uint64, h Hash) (*node, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.gen != gen || c.plansHeld != held {
+		return nil, false
+	}
+	n, ok := c.plans[h]
+	return n, ok
+}
+
+func (c *lookCache) putPlan(gen Generation, held uint64, n *node) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.gen != gen {
+		return
+	}
+	if c.plansHeld != held {
+		c.dropPlans()
+		c.plansHeld = held
+	}
+	if c.plans == nil {
+		c.plans = map[Hash]*node{}
+	}
+	if _, dup := c.plans[n.hash]; dup {
+		return
+	}
+	k := int64(0)
+	countNodes(n, map[*node]bool{}, &k)
+	if c.bytes+k > c.max {
+		c.dropPlans() // lookups, which plans are made from, are worth more
+		return
+	}
+	c.plans[n.hash] = n
+	c.plansBytes += k
+	c.bytes += k
 }
 
 func (c *lookCache) get(gen Generation, ok bool, h Hash) (looked, bool) {
@@ -340,10 +408,22 @@ func (c *lookCache) put(gen Generation, ok bool, h Hash, l looked) {
 	}
 	c.m[h] = c.lru.PushFront(&lookEntry{h, l, n})
 	c.bytes += n
-	for c.bytes > c.max {
+	for c.bytes > c.max && c.lru.Len() > 0 {
 		old := c.lru.Remove(c.lru.Back()).(*lookEntry)
 		delete(c.m, old.h)
 		c.bytes -= old.bytes
+	}
+}
+
+// countNodes adds what n's tree holds of nodes, each once, to k.
+func countNodes(n *node, seen map[*node]bool, k *int64) {
+	if n == nil || seen[n] {
+		return
+	}
+	seen[n] = true
+	*k += 160 + 8*int64(len(n.inputs))
+	for _, c := range n.inputs {
+		countNodes(c, seen, k)
 	}
 }
 
@@ -401,6 +481,17 @@ func (p *planner) plan(h Hash) (*node, error) {
 	if n, ok := p.memo[h]; ok {
 		return n, nil
 	}
+	p.begin()
+	// Only plans made from nothing are kept or reused: beneath others, options leading back to
+	// them are skipped, so a plan made there may differ from h's own, and h's own reused there
+	// may lead back to them.
+	top := len(p.path) == 0 && p.plansCached()
+	if top {
+		if n, ok := p.a.looks.plan(p.gen, p.heldGen, h); ok {
+			p.memo[h] = n
+			return n, nil
+		}
+	}
 	if p.path[h] {
 		return nil, &UnbuildableError{h, []string{"cycle"}}
 	}
@@ -437,6 +528,9 @@ func (p *planner) plan(h Hash) (*node, error) {
 		return nil, &UnbuildableError{h, reasons}
 	}
 	p.memo[h] = best
+	if top {
+		p.a.looks.putPlan(p.gen, p.heldGen, best)
+	}
 	return best, nil
 }
 

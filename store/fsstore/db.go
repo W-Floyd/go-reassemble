@@ -72,7 +72,12 @@ type db struct {
 	verMu sync.Mutex
 	// writes counts this process's writes and batch ends: a batch's reads see its uncommitted
 	// writes, and a rollback takes them back, neither of which data_version sees.
-	writes  atomic.Uint64
+	writes atomic.Uint64
+	// dirty are the objects whose blob or recipe rows the open batch has written: their reads
+	// stay on it, to see its writes; every other object's rows read the same on rd, the batch
+	// being the only writer, so builds within an ingest read on rd too.
+	dirtyMu sync.Mutex
+	dirty   map[reassemble.Hash]bool
 	batchMu sync.Mutex
 	tx      atomic.Pointer[sql.Tx]
 	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
@@ -194,6 +199,59 @@ func (d *db) reader() querier {
 	return d.rd
 }
 
+// readerOf is where a read of only hs's blob and recipe rows goes: rd unless the open batch
+// has written one of them. Callers hold stmtMu shared.
+func (d *db) readerOf(hs []reassemble.Hash) querier {
+	tx := d.tx.Load()
+	if tx == nil {
+		return d.rd
+	}
+	d.dirtyMu.Lock()
+	defer d.dirtyMu.Unlock()
+	for _, h := range hs {
+		if d.dirty[h] {
+			return tx
+		}
+	}
+	return d.rd
+}
+
+// touch marks h's blob or recipe rows written by the open batch, before they are.
+func (d *db) touch(h reassemble.Hash) {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	if d.tx.Load() == nil {
+		return
+	}
+	d.dirtyMu.Lock()
+	if d.dirty == nil {
+		d.dirty = map[reassemble.Hash]bool{}
+	}
+	d.dirty[h] = true
+	d.dirtyMu.Unlock()
+}
+
+// clean forgets what the batch wrote, once committed or rolled back. stmtMu is held alone.
+func (d *db) clean() {
+	d.dirtyMu.Lock()
+	d.dirty = nil
+	d.dirtyMu.Unlock()
+}
+
+// rowOf is row for a read of only hs's blob and recipe rows.
+func (d *db) rowOf(hs []reassemble.Hash, q string, args []any, dest ...any) error {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	return d.readerOf(hs).QueryRowContext(ctx, q, args...).Scan(dest...)
+}
+
+// rowsOf is rows for a read of only hs's blob and recipe rows.
+func (d *db) rowsOf(hs []reassemble.Hash, q string, args []any, fn func(*sql.Rows) error) error {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	return scanRows(d.readerOf(hs), q, args, fn)
+}
+
 // init checks the file is a store, creating one with settings create if it is empty and
 // create is not nil.
 func (d *db) init(create *Settings) error {
@@ -275,7 +333,11 @@ func (d *db) rowMain(q string, args []any, dest ...any) error {
 func (d *db) rows(q string, args []any, fn func(*sql.Rows) error) error {
 	d.stmtMu.RLock()
 	defer d.stmtMu.RUnlock()
-	rows, err := d.reader().QueryContext(ctx, q, args...)
+	return scanRows(d.reader(), q, args, fn)
+}
+
+func scanRows(on querier, q string, args []any, fn func(*sql.Rows) error) error {
+	rows, err := on.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -322,6 +384,7 @@ func (s *Store) Batch(fn func() error) error {
 	} else {
 		err = tx.Commit()
 	}
+	d.clean()
 	d.writes.Add(1)
 	d.stmtMu.Unlock()
 	if err != nil {
@@ -358,6 +421,7 @@ func (s *Store) Checkpoint() error {
 		return err
 	}
 	err = tx.Commit()
+	d.clean() // committed, or, failed, the batch is over: either way rd's view is the store's
 	if err == nil {
 		var next *sql.Tx
 		if next, err = d.Begin(); err == nil {

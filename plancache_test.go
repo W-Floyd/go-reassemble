@@ -68,6 +68,14 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			y := catRecipe(t, st, []byte("Yaaaa"), reassemble.InputSpec{Data: []byte("Y")}, reassemble.RefTo(a.ID, a.Size))
+			z := catRecipe(t, st, []byte("Zaaaa"), reassemble.InputSpec{Data: []byte("Z")}, reassemble.RefTo(a.ID, a.Size))
+			buildable := func(a *reassemble.Archive, h reassemble.Hash) bool {
+				r, _, err := a.Open(ctx, h)
+				if err == nil {
+					r.Close()
+				}
+				return err == nil
+			}
 			errFail := errors.New("roll back")
 			steps := []struct {
 				name   string
@@ -85,14 +93,26 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 						return nil
 					}
 					err := b.Batch(func() error {
+						if _, err := st.PutRecipe(z); err != nil {
+							return err
+						}
+						if !buildable(fresh, z.Target.ID) {
+							t.Error("a recipe put in the batch does not plan in it")
+						}
 						if err := st.DeleteBlob(a.ID); err != nil {
 							return err
+						}
+						if buildable(fresh, x.Target.ID) {
+							t.Error("an input deleted in the batch still plans in it")
 						}
 						check(t, ctx, cached, fresh, x.Target.ID, "inside the batch")
 						return errFail
 					})
 					if !errors.Is(err, errFail) {
 						return err
+					}
+					if buildable(fresh, z.Target.ID) || !buildable(fresh, x.Target.ID) {
+						t.Error("the batch rolled back still shows in plans")
 					}
 					return nil
 				}},

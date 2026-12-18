@@ -168,7 +168,7 @@ const minSaving = 0.05
 
 func (s *Store) BlobSize(h reassemble.Hash) (int64, error) {
 	var size int64
-	err := s.db.row(`SELECT size FROM blobs WHERE id = ?`, []any{h[:]}, &size)
+	err := s.db.rowOf([]reassemble.Hash{h}, `SELECT size FROM blobs WHERE id = ?`, []any{h[:]}, &size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
 	}
@@ -189,7 +189,7 @@ func (b blob) Size() int64 { return b.size }
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 	var data []byte
 	var z, file bool
-	err := s.db.row(`SELECT zstd, data IS NULL, data FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &data)
+	err := s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL, data FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &data)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
@@ -209,7 +209,7 @@ func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 // blob held in store.db. The file is read-only: it is the store's only copy.
 func (s *Store) BlobFile(h reassemble.Hash) (path string, zstd bool, err error) {
 	var file bool
-	err = s.db.row(`SELECT zstd, data IS NULL FROM blobs WHERE id = ?`, []any{h[:]}, &zstd, &file)
+	err = s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL FROM blobs WHERE id = ?`, []any{h[:]}, &zstd, &file)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return "", false, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
@@ -259,6 +259,7 @@ func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 }
 
 func (s *Store) DeleteBlob(h reassemble.Hash) error {
+	s.db.touch(h)
 	if err := s.exec(`DELETE FROM blobs WHERE id = ?`, h[:]); err != nil {
 		return err
 	}
@@ -519,6 +520,7 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 			return err
 		}
 	}
+	s.db.touch(d.ID)
 	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z)
 }
 
@@ -557,6 +559,7 @@ func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
 	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
 		data, z = c, true
 	}
+	s.db.touch(d.ID)
 	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data)
 }
 
@@ -625,7 +628,7 @@ var (
 )
 
 func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
-	return s.recipes(`SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`, h[:])
+	return s.recipesOf([]reassemble.Hash{h}, `SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`, h[:])
 }
 
 func (s *Store) Generation() (reassemble.Generation, error) { return s.db.generation() }
@@ -640,7 +643,7 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 	for i, h := range hs {
 		args[i] = h[:]
 	}
-	err := s.db.rows(`SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
+	err := s.db.rowsOf(hs, `SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
 		var b []byte
 		var n int64
 		if err := rows.Scan(&b, &n); err != nil {
@@ -653,7 +656,7 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 	if err != nil {
 		return nil, nil, err
 	}
-	rs, err := s.recipes(`SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args...)
+	rs, err := s.recipesOf(hs, `SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args...)
 	for _, r := range rs {
 		recipes[r.Target.ID] = append(recipes[r.Target.ID], r)
 	}
@@ -661,8 +664,17 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 }
 
 func (s *Store) recipes(q string, args ...any) ([]*reassemble.Recipe, error) {
+	return s.recipesOf(nil, q, args...)
+}
+
+// recipesOf is recipes for a read of only hs's rows (nil: any rows, read as rows reads).
+func (s *Store) recipesOf(hs []reassemble.Hash, q string, args ...any) ([]*reassemble.Recipe, error) {
 	var out []*reassemble.Recipe
-	err := s.db.rows(q, args, func(rows *sql.Rows) error {
+	scan := s.db.rows
+	if hs != nil {
+		scan = func(q string, args []any, fn func(*sql.Rows) error) error { return s.db.rowsOf(hs, q, args, fn) }
+	}
+	err := scan(q, args, func(rows *sql.Rows) error {
 		var target, id, z []byte
 		if err := rows.Scan(&target, &id, &z); err != nil {
 			return err
@@ -702,6 +714,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		return id, err
 	}
 	// The first one stored keeps its meta.
+	s.db.touch(r.Target.ID)
 	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
 }
 
@@ -729,6 +742,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
+	s.db.touch(target)
 	return s.exec(`DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
 }
 

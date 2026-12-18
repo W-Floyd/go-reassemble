@@ -196,7 +196,9 @@ func checkRead(t *testing.T, ra io.ReaderAt, data []byte) {
 }
 
 // checkSizes checks that s holds exactly the blobs in want, of those sizes.
-func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64) {
+// checkSizes checks the blobs s lists are want, and that every blob read agrees, for want's
+// hashes and also of, which may be absent: in a batch, reads of what it wrote see its writes.
+func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64, of ...reassemble.Hash) {
 	t.Helper()
 	got := map[reassemble.Hash]int64{}
 	if err := s.Blobs(func(h reassemble.Hash, size int64) error { got[h] = size; return nil }); err != nil {
@@ -205,9 +207,30 @@ func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64) {
 	if !maps.Equal(got, want) {
 		t.Errorf("Blobs listed %v, want %v", got, want)
 	}
-	for h, size := range want {
-		if n, err := s.BlobSize(h); n != size || err != nil {
-			t.Errorf("BlobSize(%s) = %d, %v; want %d", h, n, err, size)
+	hs := slices.Collect(maps.Keys(want))
+	for _, h := range of {
+		if _, ok := want[h]; !ok {
+			hs = append(hs, h)
+		}
+	}
+	sizes, _, err := s.LookupForPlan(hs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hs {
+		size, ok := want[h]
+		if n, err := s.BlobSize(h); ok && (n != size || err != nil) || !ok && !errors.Is(err, reassemble.ErrNotFound) {
+			t.Errorf("BlobSize(%s) = %d, %v; want %d, present %v", h, n, err, size, ok)
+		}
+		if n, found := sizes[h]; found != ok || n != size {
+			t.Errorf("LookupForPlan(%s) = %d, %v; want %d, %v", h, n, found, size, ok)
+		}
+		b, err := s.OpenBlob(h)
+		if err == nil {
+			b.Close()
+		}
+		if (err == nil) != ok {
+			t.Errorf("OpenBlob(%s): %v; want present %v", h, err, ok)
 		}
 	}
 }
@@ -265,11 +288,11 @@ func TestBatch(t *testing.T) {
 						if err := s.DeleteBlob(d.ID); err != nil {
 							return err
 						}
-						checkSizes(t, s, map[reassemble.Hash]int64{})
+						checkSizes(t, s, map[reassemble.Hash]int64{}, d.ID)
 					}
 					if tt.adopt {
 						adopt()
-						checkSizes(t, s, map[reassemble.Hash]int64{d.ID: d.Size})
+						checkSizes(t, s, map[reassemble.Hash]int64{d.ID: d.Size}, d.ID)
 					}
 					if tt.fail {
 						return errFail
@@ -284,7 +307,7 @@ func TestBatch(t *testing.T) {
 					want[d.ID] = d.Size
 				}
 				for range 2 {
-					checkSizes(t, s, want)
+					checkSizes(t, s, want, d.ID)
 					if b, err := s.OpenBlob(d.ID); err == nil {
 						all, err := io.ReadAll(b)
 						b.Close()

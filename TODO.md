@@ -203,11 +203,6 @@ The review block above:
   blocks at 256 KiB, not seen at 64 MiB yet.
 - `preflate.PlainLimit` (1 GiB of plain text) bounded memory; now that streams are framed it
   only guards against deflate bombs. Raise it (multi-GB deflated images in zips are real).
-- Planning from cached lookups (`WithPlanCache`) still builds every node of the tree per
-  call: 75 ms for the trial's 87,000-object system-package tar, ~90 ms of a 1-byte range of a
-  zip of 8,087 files. Caching the nodes too, under the same generation, would leave the
-  choice alone. Builds during an ingest still read through its batch's one connection:
-  fsstore's read pool serves only outside a batch.
 - Range tables are recorded whenever an archive digests an object, before it is stored: a
   digest whose object is never stored (an ingest failing outside a batch) leaves its row,
   which only `Forget` removes. gc could sweep tables of hashes that are not objects.

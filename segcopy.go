@@ -32,6 +32,10 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 		}
 	}()
 	buf := make([]byte, 256<<10)
+	sizes := make([]int64, len(firsts)+1) // of firsts before each
+	for i, f := range firsts {
+		sizes[i+1] = sizes[i] + inputs[f.input].Size()
+	}
 	ahead, cur := 0, -1 // firsts opened, and the latest of them begun
 	for k, sg := range segs {
 		if err := ctx.Err(); err != nil {
@@ -40,7 +44,8 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 		for cur+1 < len(firsts) && firsts[cur+1].seg <= k {
 			cur++
 		}
-		for ; BuildAhead > 0 && ahead < len(firsts) && ahead <= cur+aheadInputs; ahead++ {
+		for ; BuildAhead > 0 && ahead < len(firsts) &&
+			aheadOK(ahead-cur, sizes[ahead]-sizes[cur+1], inputs[firsts[ahead].input].Size()); ahead++ {
 			if s := st[firsts[ahead].input]; s.r == nil && !s.done {
 				if err := s.open(env, true); err != nil {
 					return err
@@ -113,6 +118,10 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		}
 	}
 	ras := make(map[int]io.ReaderAt)
+	sizes := make([]int64, len(pieces)+1) // of pieces before each
+	for i, p := range pieces {
+		sizes[i+1] = sizes[i] + p.n
+	}
 	ahead := 0
 	for k := range pieces {
 		if err := ctx.Err(); err != nil {
@@ -143,14 +152,14 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			}
 			continue
 		} else {
-			for BuildAhead > 0 && ahead < len(pieces) && ahead <= k+aheadInputs {
+			for BuildAhead > 0 && ahead < len(pieces) && aheadOK(ahead-k, sizes[ahead]-sizes[min(ahead, k+1)], pieces[ahead].n) {
 				q := &pieces[ahead]
 				if q.r == nil && q.input >= 0 && !inputs[q.input].Stored() && reads[q.input] <= 1 {
 					r, oerr := inputs[q.input].OpenRange(q.off, q.n)
 					if oerr != nil {
 						return fmt.Errorf("input %d [%d, +%d): %w", q.input, q.off, q.n, oerr)
 					}
-					q.r = newAheadReader(r)
+					q.r = newAheadReader(r, q.n)
 				}
 				ahead++
 			}
@@ -323,7 +332,7 @@ func (s *segInput) open(env Env, ahead bool) error {
 		return err
 	}
 	if ahead {
-		r = newAheadReader(r)
+		r = newAheadReader(r, s.in.Size())
 	}
 	s.r = r
 	if len(s.saved) > 0 {

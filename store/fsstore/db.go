@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -61,6 +62,10 @@ type querier interface {
 
 type db struct {
 	*sql.DB
+	// rd serves reads while no batch is open, several at once: DB is one connection, so that
+	// a batch's reads see its writes, and concurrent builds' blob reads queued on it (8,000
+	// small blobs read 64 ahead: 1 ms each, waiting).
+	rd *sql.DB
 	batchMu sync.Mutex
 	tx      atomic.Pointer[sql.Tx]
 	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
@@ -132,7 +137,36 @@ func openDB(dir string, create *Settings) (*db, error) {
 		conn.Close()
 		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
 	}
+	// WAL lets readers run beside the writer; a smaller page cache each, there being several.
+	if d.rd, err = sql.Open("sqlite", "file:"+filepath.Join(dir, "store.db")+readPragmas); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	d.rd.SetMaxOpenConns(readConns)
+	d.rd.SetMaxIdleConns(readConns)
 	return d, nil
+}
+
+const readPragmas = "?_pragma=busy_timeout(10000)&_pragma=query_only(1)&_pragma=cache_size(-32768)"
+
+// readConns bounds rd: enough for build-ahead's concurrent blob reads.
+var readConns = min(8, runtime.GOMAXPROCS(0))
+
+func (d *db) Close() error {
+	err := d.rd.Close()
+	if cerr := d.DB.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// reader is where a read goes: the open batch, so it sees the batch's writes, else rd.
+// Callers hold stmtMu shared.
+func (d *db) reader() querier {
+	if tx := d.tx.Load(); tx != nil {
+		return tx
+	}
+	return d.rd
 }
 
 // init checks the file is a store, creating one with settings create if it is empty and
@@ -200,14 +234,14 @@ func (d *db) execCount(q string, args ...any) (int64, error) {
 func (d *db) row(q string, args []any, dest ...any) error {
 	d.stmtMu.RLock()
 	defer d.stmtMu.RUnlock()
-	return d.q().QueryRowContext(ctx, q, args...).Scan(dest...)
+	return d.reader().QueryRowContext(ctx, q, args...).Scan(dest...)
 }
 
 // rows calls fn with each row q selects, to scan.
 func (d *db) rows(q string, args []any, fn func(*sql.Rows) error) error {
 	d.stmtMu.RLock()
 	defer d.stmtMu.RUnlock()
-	rows, err := d.q().QueryContext(ctx, q, args...)
+	rows, err := d.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}

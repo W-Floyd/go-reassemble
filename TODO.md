@@ -203,14 +203,10 @@ The review block above:
   blocks at 256 KiB, not seen at 64 MiB yet.
 - `preflate.PlainLimit` (1 GiB of plain text) bounded memory; now that streams are framed it
   only guards against deflate bombs. Raise it (multi-GB deflated images in zips are real).
-- Whole builds of containers of many small members run at ~16 MB/s on 2.4 cores (a 23 MB
-  zip of 8,087 deflated files: 1.2 s), latency-bound on a serial path: 8,010 `OpenBlob`
-  calls at ~60 µs each, mostly zstd-decoding small blobs held in store.db on the caller's
-  goroutine, and fsstore's one connection serializing every statement (parallel range
-  builds used 5.5 cores and gained nothing). Decode on build-ahead's goroutines; give
-  fsstore a pool of read connections (WAL allows concurrent readers). Planning batched
-  (`PlanLookup`) still costs 0.2 s for 8,000 objects in modernc's SQLite, per `OpenRange`
-  call: the range caches should hold plans too.
+- A zip of 8,087 small deflated files now builds whole in 0.43 s (was 1.4): planning 0.2 s
+  of it, 8,000 objects through modernc's SQLite at ~23 µs each, paid again by every
+  `OpenRange` call (the range caches should hold plans). Builds during an ingest still read
+  through its batch's one connection: fsstore's read pool serves only outside a batch.
 - Range tables are recorded whenever an archive digests an object, before it is stored: a
   digest whose object is never stored (an ingest failing outside a batch) leaves its row,
   which only `Forget` removes. gc could sweep tables of hashes that are not objects.

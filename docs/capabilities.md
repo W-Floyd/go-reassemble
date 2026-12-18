@@ -13,8 +13,10 @@ same bytes forever, so every recipe naming it builds; a change that could alter 
 a new version. Analyzers (below) only propose recipes, verified by building them.
 
 - **Builds**: what its output is (its package doc).
-- **Ranged**: builds a range of its output without what comes before (resumed downloads,
-  range reads).
+- **Range read**: what reading a range of its output builds (resumed downloads, range
+  reads), and what the archive's cache keeps so the next read is cheap. "from the start":
+  the op is not Ranged, so its output is built from the start and stops once the range is
+  written, the bytes before it discarded.
 - **Random**: serves its output at offsets without writing it whole (an input read page by
   page).
 - **Decoder**: builds without knowing its output's size: a view by it is decoded in one pass.
@@ -25,19 +27,19 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Est. MB/s**: its speed until real builds are measured.
 - **Parallel**: what runs on several cores.
 
-| Op | Builds | Ranged | Random | Decoder | Layout | Invertible | Delta | Est. MB/s | Parallel |
+| Op | Builds | Range read | Random | Decoder | Layout | Invertible | Delta | Est. MB/s | Parallel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. |  |  |  |  | ✓ |  | 500 |  |
-| `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | ✓ |  |  | ✓ |  |  | 1000 |  |
-| `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. |  |  |  |  |  | holds base | 400 |  |
-| `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | ✓ |  | ✓ |  |  |  | 300 | Decode: go-rapidgzip workers |
-| `preflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, preflate-rs corrections, and the stream's frame index (Index), so that a range of the stream is rebuilt from the frames that own it. | ✓ |  |  |  |  |  | 60 |  |
-| `rankflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, go-rankflate's side information and its chunk index. | ✓ |  |  |  |  |  | 250 |  |
-| `splice@1` | Concatenated byte ranges of its inputs, and zeros. | ✓ |  |  | ✓ |  |  | 2000 |  |
-| `sqliteblob@1` | A SQLite database whose table rows carry zlib streams (https://www.sqlite.org/fileformat2.html), from the streams' plain text and the rest of the file. | ✓ | ✓ |  |  |  |  | 300 | Build: pages written on every core |
-| `zipcrypto@1` | Its input encrypted with zip's traditional PKWARE cipher, as an encrypted zip member's data is. |  |  |  |  |  |  | 300 |  |
-| `zipvfs@1` | A SQLite ZIPVFS database (each page compressed into a slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and everything else. | ✓ |  |  |  |  |  | 300 | Build: pages compressed on every core |
-| `zlib@1` | A deflate stream (raw, or zlib-wrapped) as the pinned zlib (internal/zlib) compresses its plain text with the settings in params. |  |  |  |  |  |  | 60 |  |
+| `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | from the start |  |  |  | ✓ |  | 500 |  |
+| `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | the inputs' bytes in the range, reading only the runs that cover it |  |  | ✓ |  |  | 1000 |  |
+| `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  | holds base | 400 |  |
+| `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start |  | ✓ |  |  |  | 300 | Decode: go-rapidgzip workers |
+| `preflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, preflate-rs corrections, and the stream's frame index (Index), so that a range of the stream is rebuilt from the frames that own it. | the frames owning it (4 MiB, ~18-20 ms each), resumed from the first, frames cached; a stream not position-determined, from its start |  |  |  |  |  | 60 |  |
+| `rankflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, go-rankflate's side information and its chunk index. | the chunks owning it (1 MiB, ~28 ms each), chunks cached |  |  |  |  |  | 250 |  |
+| `splice@1` | Concatenated byte ranges of its inputs, and zeros. | the inputs' bytes in the range, nothing more |  |  | ✓ |  |  | 2000 |  |
+| `sqliteblob@1` | A SQLite database whose table rows carry zlib streams (https://www.sqlite.org/fileformat2.html), from the streams' plain text and the rest of the file. | the pages in it, each with every cell cut on it made whole; plan cached | ✓ |  |  |  |  | 300 | Build: pages written on every core |
+| `zipcrypto@1` | Its input encrypted with zip's traditional PKWARE cipher, as an encrypted zip member's data is. | from the start |  |  |  |  |  | 300 |  |
+| `zipvfs@1` | A SQLite ZIPVFS database (each page compressed into a slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and everything else. | the page images in it, compressed from just their pages; plan cached |  |  |  |  |  | 300 | Build: pages compressed on every core |
+| `zlib@1` | A deflate stream (raw, or zlib-wrapped) as the pinned zlib (internal/zlib) compresses its plain text with the settings in params. | from the start |  |  |  |  |  | 60 |  |
 
 ## Analyzers
 

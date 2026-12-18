@@ -184,6 +184,10 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) RangeCost() string {
+	return "the page images in it, compressed from just their pages; plan cached"
+}
+
 func (Op) Parallel() string { return "Build: pages compressed on every core" }
 
 // Estimate: zlib -6 on every core of a small machine, pages of map data that barely compress.

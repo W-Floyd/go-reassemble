@@ -585,6 +585,10 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) RangeCost() string {
+	return "the pages in it, each with every cell cut on it made whole; plan cached"
+}
+
 func (Op) Parallel() string { return "Build: pages written on every core" }
 
 // Estimate: zlib -6 on every core of a small machine, over map rows that barely compress.

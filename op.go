@@ -74,6 +74,12 @@ type Ranged interface {
 	BuildRange(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size, off, n int64, w io.Writer) error
 }
 
+// RangeCoster is a Ranged op that says what a range read costs, and what the archive's cache
+// keeps for the next one, for docs/capabilities.md.
+type RangeCoster interface {
+	RangeCost() string
+}
+
 // Decoder is an op that can build its output without being told its size: a view by it
 // (Emitter.View) is decoded so. Decode writes the output of params over inputs to w, and
 // returns aux, if not nil, for the view's recipe to take as one more input after inputs:

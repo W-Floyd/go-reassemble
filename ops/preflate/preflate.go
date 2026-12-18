@@ -27,6 +27,10 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) RangeCost() string {
+	return "the frames owning it (4 MiB, ~18-20 ms each), resumed from the first, frames cached; a stream not position-determined, from its start"
+}
+
 // Estimate: about 70 MB/s of stream rebuilt on 16 cores (the parallel fork, every frame),
 // and nothing of a frame comes out until it is done.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 60e6} }

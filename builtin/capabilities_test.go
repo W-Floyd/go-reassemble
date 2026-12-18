@@ -32,7 +32,10 @@ func TestCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fst.Close()
-	got := capabilities(Registry(), map[string]reassemble.Store{"fsstore": fst, "memstore": memstore.New()})
+	got, undeclared := capabilities(Registry(), map[string]reassemble.Store{"fsstore": fst, "memstore": memstore.New()})
+	for _, id := range undeclared {
+		t.Errorf("%s is Ranged but says nothing of a range read's cost: implement RangeCoster", id)
+	}
 	if *updateCapabilities {
 		if err := os.WriteFile(capabilitiesFile, got, 0o644); err != nil {
 			t.Fatal(err)
@@ -45,8 +48,9 @@ func TestCapabilities(t *testing.T) {
 	}
 }
 
-func capabilities(reg *reassemble.Registry, stores map[string]reassemble.Store) []byte {
+func capabilities(reg *reassemble.Registry, stores map[string]reassemble.Store) ([]byte, []string) {
 	var b bytes.Buffer
+	var undeclared []string
 	mark := func(ok bool) string {
 		if ok {
 			return "✓"
@@ -79,8 +83,10 @@ same bytes forever, so every recipe naming it builds; a change that could alter 
 a new version. Analyzers (below) only propose recipes, verified by building them.
 
 - **Builds**: what its output is (its package doc).
-- **Ranged**: builds a range of its output without what comes before (resumed downloads,
-  range reads).
+- **Range read**: what reading a range of its output builds (resumed downloads, range
+  reads), and what the archive's cache keeps so the next read is cheap. "from the start":
+  the op is not Ranged, so its output is built from the start and stops once the range is
+  written, the bytes before it discarded.
 - **Random**: serves its output at offsets without writing it whole (an input read page by
   page).
 - **Decoder**: builds without knowing its output's size: a view by it is decoded in one pass.
@@ -92,11 +98,19 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Parallel**: what runs on several cores.
 
 `)
-	head("Op", "Builds", "Ranged", "Random", "Decoder", "Layout", "Invertible", "Delta", "Est. MB/s", "Parallel")
+	head("Op", "Builds", "Range read", "Random", "Decoder", "Layout", "Invertible", "Delta", "Est. MB/s", "Parallel")
 	ops := reg.Ops()
 	slices.SortFunc(ops, func(a, b reassemble.Op) int { return strings.Compare(a.ID().String(), b.ID().String()) })
 	for _, op := range ops {
-		_, ranged := op.(reassemble.Ranged)
+		ranged := "from the start"
+		if _, ok := op.(reassemble.Ranged); ok {
+			ranged = "✓"
+			if c, ok := op.(reassemble.RangeCoster); ok {
+				ranged = c.RangeCost()
+			} else {
+				undeclared = append(undeclared, op.ID().String())
+			}
+		}
 		_, random := op.(reassemble.Random)
 		_, dec := op.(reassemble.Decoder)
 		_, layout := op.(reassemble.Layout)
@@ -108,7 +122,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 				delta = "holds base"
 			}
 		}
-		row("`"+op.ID().String()+"`", synopsis(op, opLead), mark(ranged), mark(random), mark(dec), mark(layout), mark(inv), delta,
+		row("`"+op.ID().String()+"`", synopsis(op, opLead), ranged, mark(random), mark(dec), mark(layout), mark(inv), delta,
 			fmt.Sprintf("%.0f", op.Estimate().Throughput/1e6), parallel(op))
 	}
 
@@ -196,7 +210,7 @@ these optional interfaces when its store has them.
 		_, sized := st.(reassemble.StoredSizer)
 		row("`"+n+"`", mark(batch), mark(cp), mark(gen), mark(plan), mark(sized))
 	}
-	return b.Bytes()
+	return b.Bytes(), undeclared
 }
 
 var (

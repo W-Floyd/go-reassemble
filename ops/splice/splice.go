@@ -30,6 +30,10 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) RangeCost() string {
+	return "the inputs' bytes in the range, nothing more"
+}
+
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 2e9} }
 
 func parse(params json.RawMessage) (Params, error) {

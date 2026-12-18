@@ -25,6 +25,10 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) RangeCost() string {
+	return "the chunks owning it (1 MiB, ~28 ms each), chunks cached"
+}
+
 // Estimate: about 1 GB/s of stream rebuilt on 16 M4 cores for a stored-heavy stream, 250 MB/s
 // for gzip -9 text; the lower, until builds are measured.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 250e6} }

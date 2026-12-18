@@ -1,0 +1,16 @@
+#!/bin/sh
+# Refuses a commit whose staged Go files gofmt would change. Checks the staged content, not
+# the working tree's. Enabled by: git config core.hooksPath .githooks
+files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.go')
+[ -z "$files" ] && exit 0
+bad=""
+for f in $files; do
+	if [ -n "$(git show ":$f" | gofmt -l 2>&1)" ]; then
+		bad="$bad $f"
+	fi
+done
+if [ -n "$bad" ]; then
+	echo "pre-commit: not gofmt'd:$bad" >&2
+	echo "fix: gofmt -w$bad && git add$bad" >&2
+	exit 1
+fi

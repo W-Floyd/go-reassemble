@@ -39,6 +39,9 @@ several cores) is in [docs/capabilities.md](docs/capabilities.md), generated fro
 
 ## Build
 
+Commits are gofmt-checked by `.githooks/pre-commit`; enable it once per clone with
+`git config core.hooksPath .githooks`.
+
 preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup
 (`ops/preflate/ffi/rust-toolchain` pins the version), and on macOS Homebrew's `llvm` (to
 strip bitcode Go refuses to link). HDiffPatch and zstd are vendored C and C++ that cgo

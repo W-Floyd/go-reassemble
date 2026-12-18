@@ -88,6 +88,10 @@ type db struct {
 	// them off until it ends.
 	batching atomic.Bool
 	beginMu  sync.Mutex
+	// connMu is held by a statement on DB's one connection outside a transaction, and by
+	// begin while it takes that connection for one: begin then waits for stmtMu, which such
+	// a statement holds while it waits for the connection.
+	connMu sync.Mutex
 	tx       atomic.Pointer[sql.Tx]
 	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
 	// statement from another goroutine runs wholly inside a batch or wholly outside it,
@@ -313,13 +317,17 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 				return nil, err
 			}
 		}
+		release, held := d.onConn()
 		d.stmtMu.RLock()
 		tx := d.tx.Load()
-		if tx == nil && d.batching.Load() { // committed meanwhile
+		// Without a transaction, only on the connection with connMu, and not in a batch.
+		if tx == nil && (d.batching.Load() || !held) {
 			d.stmtMu.RUnlock()
+			release()
 			continue
 		}
 		res, err := d.q().ExecContext(ctx, q, args...)
+		release()
 		if err == nil && tx != nil && len(of) > 0 {
 			d.dirtyMu.Lock()
 			if d.dirty == nil {
@@ -336,6 +344,17 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 	}
 }
 
+// onConn holds connMu if no transaction is open, so that a statement on the connection does
+// not start as begin takes it; release lets it go. A transaction may open or end before the
+// caller takes stmtMu: it checks held against what it finds then.
+func (d *db) onConn() (release func(), held bool) {
+	if d.tx.Load() != nil {
+		return func() {}, false
+	}
+	d.connMu.Lock()
+	return d.connMu.Unlock, true
+}
+
 // begin opens the batch's transaction, waiting for the write lock as long as the busy
 // timeout allows, without holding stmtMu: reads go on meanwhile.
 func (d *db) begin() error {
@@ -344,6 +363,8 @@ func (d *db) begin() error {
 	if !d.batching.Load() || d.tx.Load() != nil {
 		return nil
 	}
+	d.connMu.Lock()
+	defer d.connMu.Unlock()
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -363,9 +384,19 @@ func (d *db) row(q string, args []any, dest ...any) error {
 
 // rowMain is row on the writer's connection: for pragmas rd's read-only connections refuse.
 func (d *db) rowMain(q string, args []any, dest ...any) error {
-	d.stmtMu.RLock()
-	defer d.stmtMu.RUnlock()
-	return d.q().QueryRowContext(ctx, q, args...).Scan(dest...)
+	for {
+		release, held := d.onConn()
+		d.stmtMu.RLock()
+		if d.tx.Load() == nil && !held { // committed meanwhile
+			d.stmtMu.RUnlock()
+			release()
+			continue
+		}
+		err := d.q().QueryRowContext(ctx, q, args...).Scan(dest...)
+		d.stmtMu.RUnlock()
+		release()
+		return err
+	}
 }
 
 // rows calls fn with each row q selects, to scan.

@@ -465,3 +465,53 @@ func TestOrphans(t *testing.T) {
 		})
 	}
 }
+
+// TestWritesBesideBatches writes outside any batch while batches begin, write and commit on
+// other goroutines: a write that took the one connection's turn as a batch began must not
+// leave the two waiting on each other.
+func TestWritesBesideBatches(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const writers = 8
+	done := make(chan error, writers+1)
+	deadline := time.Now().Add(2 * time.Second)
+	for w := range writers {
+		go func() {
+			var err error
+			for i := 0; err == nil && time.Now().Before(deadline); i++ {
+				err = s.Pin(fmt.Sprint("plain", w), []reassemble.Hash{{byte(i), byte(i >> 8)}}, time.Now().Add(time.Hour))
+			}
+			done <- err
+		}()
+	}
+	go func() {
+		var err error
+		for i := 0; err == nil && time.Now().Before(deadline); i++ {
+			err = s.Batch(func() error {
+				for j := range 4 {
+					if err := s.AddNote("batch", []string{fmt.Sprint(i, j)}); err != nil {
+						return err
+					}
+					if err := s.Checkpoint(); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		done <- err
+	}()
+	for range writers + 1 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("writes and batches waiting on each other")
+		}
+	}
+}

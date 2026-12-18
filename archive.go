@@ -69,6 +69,7 @@ type Archive struct {
 	deltaMem    *semaphore.Weighted
 	deltaBudget int64
 	probeMin    int64   // WithDeltaProbe's
+	chunkMin    int64   // WithDeltaChunks'
 	anchorCut   float64 // WithAnchorCut's
 	anchorMin   int
 	// gate admits alias work onto idle cores, shared by every ingest's alias pool alive.
@@ -141,6 +142,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithPlanCache(DefaultPlanCache)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
+	WithDeltaChunks(DefaultChunkMin)(a)
 	WithAnchorCut(DefaultAnchorCut)(a)
 	WithAnchorMin(DefaultAnchorMin)(a)
 	WithProofHold(DefaultProofHold)(a)

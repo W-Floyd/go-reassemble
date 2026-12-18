@@ -103,17 +103,32 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	if d := a.reg.Differ(); d != nil {
 		differ = d.Op().String()
 	}
+	patches := map[Hash]bool{}
 	if err := a.store.AllRecipes(func(r *Recipe) error {
 		objects[r.Target.ID] = true
 		o := st.Recipes[r.Op]
 		o.Recipes++
 		o.Bytes += r.Target.Size
 		st.Recipes[r.Op] = o
+		an := ""
+		if r.Meta != nil {
+			an = r.Meta.Analyzer
+		}
+		// A chunked delta is one delta, of its chunks' patches.
 		if r.Op == differ && len(r.Inputs) == 2 && r.Inputs[1].Ref != nil {
+			if p := r.Inputs[1].Ref; !patches[p.ID] {
+				patches[p.ID] = true
+				st.Deltas.Bytes += p.Size
+				st.Deltas.Stored += stored[p.ID]
+			}
+			if an != metaChunk {
+				st.Deltas.Count++
+				st.Deltas.Targets += r.Target.Size
+			}
+		}
+		if an == metaChunks {
 			st.Deltas.Count++
 			st.Deltas.Targets += r.Target.Size
-			st.Deltas.Bytes += r.Inputs[1].Ref.Size
-			st.Deltas.Stored += stored[r.Inputs[1].Ref.ID]
 		}
 		return nil
 	}); err != nil {

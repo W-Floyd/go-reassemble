@@ -45,6 +45,11 @@ var tunables = []tunable{
 			}
 			return reassemble.WithAnchorMin(n), nil
 		}},
+	{"delta-chunks", "pack diffs targets this size and larger in chunks, each against a window of its base placed by anchors (see reassemble.DefaultChunkMin); 0: whole", "256M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			return reassemble.WithDeltaChunks(n), err
+		}},
 	{"wide-hash", "objects this size and larger are hashed across cores, smaller ones one core each; 0: all on one core", "1G",
 		func(v string) (reassemble.Option, error) {
 			if v == "0" {

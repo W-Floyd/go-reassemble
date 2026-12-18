@@ -852,17 +852,25 @@ old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded
 
 ### Chunked deltas, placed by anchors
 
-A delta built whole reads its whole base, held in memory, for any range of its target, and a
-pair over the delta memory budget is not deltaed at all. Pack can instead cut a large target
-into chunks (1-4 MiB) and store it as a `splice@1` of `hdiffpatch@1` chunk deltas, each
-against a window of the base, a `splice@1` of base ranges, so a range builds only its chunks
-from a few MB of base, and one chunk at a time is diffed in about 25-75 MB whatever the pair's
-size. Every op is Ranged; nothing new is frozen. Windows are placed by anchors: content-defined
-points (`internal/anchors`: the least 16-byte span hash in each 16 KiB window, keyed by the
-least span hash in the 256 bytes after it), recorded per object at ingest, about 0.17% of the
-data, looked up for a target to find which objects hold its content, and where. On Go
-release pairs (spike/chunkdelta) chunked deltas cost 0-3% on binaries, 5-14% on text, found
-content moved far that position-placed windows lost, and diffed 2-3x faster in parallel.
+A delta built whole reads its whole base, held in memory, for any range of its target, and is
+diffed as one search, whose memory grows five times the base. From `DefaultChunkMin` (256
+MiB, `--tune delta-chunks`) pack instead cuts a target into 4 MiB chunks and stores it as a
+`splice@1` of `hdiffpatch@1` chunk deltas, each against a window of the base, a `splice@1` of
+base ranges (`chunkdelta.go`): a range builds only its chunks from a few MB of base, and the
+chunks diff in parallel, as many as the delta memory budget holds, each budgeted about
+270 MB whatever the pair's size. A spread sample of
+chunks is diffed first, in place of the probe. Every op is Ranged; nothing new is frozen.
+Windows are placed by anchors: content-defined points (`internal/anchors`: the least 16-byte
+span hash in each 16 KiB window, keyed by the least span hash in the 256 bytes after it),
+recorded per object by pack's signing, about 0.17% of the data. A window is ±1 chunk where
+most of the chunk's anchors found in the base say it sits, plus regions of the rest, at most
+4 chunks; a chunk with none, at its position scaled by the sizes. On Go release pairs
+(spike/chunkdelta) chunked deltas cost 0-3% on binaries, 5-14% on text, found content moved
+far that position-placed windows lost, and diffed 2-3x faster in parallel. Chunks need a base
+whose ranges read without building it whole (a blob, or Ranged ops down to blobs): against a
+whole delta every window would build it. So a target already a window's base is chunked
+whatever its size, when pack later makes it a delta, and a target whose base is a whole delta
+is diffed whole.
 Pack also drops a pair before its probe, diff and alone measurement when the base holds under
 `DefaultAnchorCut` (0.25) of the target's anchors, for a target of `DefaultAnchorMin` (16)
 anchors or more. On a trial pack (2026-12-18, 41 min on 16 workers), of 2,023 such pairs, a

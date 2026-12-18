@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -239,10 +238,15 @@ func (a *Archive) tryDelta(ctx context.Context, obj Object, peers []Hash) (bool,
 	return true, a.storeDelta(ctx, r.found)
 }
 
-// deltaFound is a delta worth storing, and the recipe building its target from it.
+// deltaFound is a delta worth storing: the recipe building its target, those it builds from
+// if chunked (chunkRecipes), in the order they can be stored, and the patches they read.
 type deltaFound struct {
-	rec   *Recipe
-	delta []byte
+	rec     *Recipe
+	parts   []*Recipe
+	heads   []Hash // parts' targets' (ingest's head index)
+	patches []heldPatch
+	base    Hash
+	size    int64 // the patches' bytes
 }
 
 // tier is how far a search got through the screening cascade.
@@ -287,13 +291,9 @@ func (a *Archive) signature(h Hash) (*minhash.Sigs, error) {
 
 // storedAnchors returns h's stored anchors, nil if none.
 func (a *Archive) storedAnchors(h Hash) (anchors.Set, error) {
-	b, err := a.store.Signature(h)
-	if err != nil || len(b) <= 2*minhash.Size {
+	_, keys, err := a.anchorPoints(h)
+	if keys == nil {
 		return nil, err
-	}
-	_, keys, err := anchors.Decode(b[2*minhash.Size:])
-	if err != nil {
-		return nil, nil
 	}
 	return anchors.SetOf(keys), nil
 }
@@ -510,7 +510,11 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	r.tier = tierEncoded
+	chunked := len(bases) == 1 && a.chunkable(d, bases[0])
 	r.weight = min(a.searchMemory(d.Size, bases), a.deltaBudget)
+	if chunked {
+		r.weight = min(a.chunkedMemory(d.Size, bases[0].size, a.buildMemory(bases[0])), a.deltaBudget)
+	}
 	if err := a.deltaMem.Acquire(ctx, r.weight); err != nil {
 		return searchResult{}, err
 	}
@@ -522,8 +526,13 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	// Timed from the memory grant, so a wait for the budget does not count.
 	start := time.Now()
 	var diffTime, anchorTime time.Duration
+	chunks := 0
 	took := func() string {
-		return fmt.Sprintf("in %.1fs (diff %.1fs, anchors %.2fs, budget %d MiB)", time.Since(start).Seconds(), diffTime.Seconds(), anchorTime.Seconds(), r.weight>>20)
+		s := fmt.Sprintf("in %.1fs (diff %.1fs, anchors %.2fs, budget %d MiB", time.Since(start).Seconds(), diffTime.Seconds(), anchorTime.Seconds(), r.weight>>20)
+		if chunks > 0 {
+			s += fmt.Sprintf(", %d chunks", chunks)
+		}
+		return s + ")"
 	}
 
 	target, free := a.alloc(d.Size)
@@ -541,22 +550,22 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	// Anchors shared with each base decide whether to diff it (WithAnchorCut), and are logged
 	// beside what the diff made of it. Stored with the signature; anchored here otherwise.
 	t := time.Now()
-	tAnchors, err := a.storedAnchors(d.ID)
+	tOffs, tKeys, err := a.anchorPoints(d.ID)
 	if err != nil {
 		return searchResult{}, err
 	}
-	if tAnchors == nil || tsig == nil && d.Size >= screenMin {
-		offs, keys := anchors.Points(target)
-		tAnchors = anchors.SetOf(keys)
+	if tKeys == nil || tsig == nil && d.Size >= screenMin {
+		tOffs, tKeys = anchors.Points(target)
 		if tsig == nil && d.Size >= screenMin {
 			// Signed for later searches by content, as pack signs what it stores.
 			s := minhash.Sum(target)
 			r.signed++
-			if err := a.putSignature(d.ID, &s, offs, keys); err != nil {
+			if err := a.putSignature(d.ID, &s, tOffs, tKeys); err != nil {
 				return searchResult{}, err
 			}
 		}
 	}
+	tAnchors := anchors.SetOf(tKeys)
 	anchorTime += time.Since(t)
 	probedOut := 0
 	var bestDelta struct {
@@ -564,6 +573,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		delta  []byte
 		params any
 	}
+	var chunkedFound *deltaFound
 	for i, n := range bases {
 		if err := ctx.Err(); err != nil {
 			return searchResult{}, err
@@ -586,21 +596,35 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			continue
 		}
 		t := time.Now()
-		bAnchors, err := a.storedAnchors(n.hash)
+		bOffs, bKeys, err := a.anchorPoints(n.hash)
 		if err != nil {
 			freeBase()
 			return searchResult{}, err
 		}
-		if bAnchors == nil {
-			bAnchors = anchors.Keys(base)
+		if bKeys == nil {
+			bOffs, bKeys = anchors.Points(base)
 		}
-		shared, total := anchors.Shared(bAnchors, tAnchors)
+		shared, total := anchors.Shared(anchors.SetOf(bKeys), tAnchors)
 		sims[n.hash] += fmt.Sprintf(", anchors %d/%d", shared, total)
 		anchorTime += time.Since(t)
 		if total >= a.anchorMin && float64(shared) < a.anchorCut*float64(total) {
 			freeBase()
 			anchoredOut++
 			a.logf("%s %s: no delta: base %s (%s) holds under %.2f of its anchors %s", d.ID, obj.Hint().Path, n.hash, sims[n.hash], a.anchorCut, took())
+			continue
+		}
+		if chunked {
+			f, err := a.diffInChunks(ctx, differ, d, n, base, target, bOffs, bKeys, tOffs, tKeys, &diffTime, &anchorTime)
+			freeBase()
+			switch {
+			case err != nil:
+				a.logf("%s: chunked delta against %s: %v", d.ID, n.hash, err)
+			case f.ratio > probeWorth:
+				probedOut++
+				a.logf("%s %s: no delta: probe against %s (%s) kept %.2f of its slices alone %s", d.ID, obj.Hint().Path, n.hash, sims[n.hash], f.ratio, took())
+			default:
+				chunkedFound, chunks = f.found, f.chunks
+			}
 			continue
 		}
 		t = time.Now()
@@ -643,7 +667,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			bestDelta.base, bestDelta.delta, bestDelta.params = n, delta, params
 		}
 	}
-	if bestDelta.delta == nil {
+	if bestDelta.delta == nil && chunkedFound == nil {
 		switch {
 		case anchoredOut == len(bases):
 			r.tier = tierAnchored
@@ -667,81 +691,133 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	if err != nil {
 		return searchResult{}, err
 	}
-	if float64(len(bestDelta.delta)) > deltaWorth*float64(alone) {
-		a.logf("%s %s: no delta: %d bytes against %s (%s), alone %d %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, sims[bestDelta.base.hash], alone, took())
+	f := chunkedFound
+	if f == nil {
+		params, err := canonicalJSON(bestDelta.params)
+		if err != nil {
+			return searchResult{}, err
+		}
+		patch := heldPatch{a.id.Sum(bestDelta.delta), bestDelta.delta}
+		f = &deltaFound{
+			rec: &Recipe{
+				Schema: SchemaVersion,
+				Target: TargetOf(d),
+				Op:     differ.Op().String(),
+				Params: params,
+				Inputs: []InputSpec{RefTo(bestDelta.base.hash, bestDelta.base.size), RefTo(patch.id, int64(len(patch.b)))},
+				Meta:   &Meta{Analyzer: metaDelta, Tool: a.tool},
+			},
+			patches: []heldPatch{patch},
+			base:    bestDelta.base.hash,
+			size:    int64(len(patch.b)),
+		}
+	}
+	if float64(f.size) > deltaWorth*float64(alone) {
+		a.logf("%s %s: no delta: %d bytes against %s (%s), alone %d %s", d.ID, obj.Hint().Path, f.size, f.base, sims[f.base], alone, took())
 		return r, nil
 	}
-	params, err := json.Marshal(bestDelta.params)
-	if err != nil {
-		return searchResult{}, err
-	}
-	if params, err = Canonical(params); err != nil {
-		return searchResult{}, err
-	}
-	deltaRef := RefTo(a.id.Sum(bestDelta.delta), int64(len(bestDelta.delta)))
-	rec := &Recipe{
-		Schema: SchemaVersion,
-		Target: TargetOf(d),
-		Op:     differ.Op().String(),
-		Params: params,
-		Inputs: []InputSpec{RefTo(bestDelta.base.hash, bestDelta.base.size), deltaRef},
-		Meta:   &Meta{Analyzer: "delta", Tool: a.tool},
-	}
-	// Checked with the delta in memory, before anything is stored.
-	held := &node{hash: deltaRef.Ref.ID, size: deltaRef.Ref.Size, held: io.NewSectionReader(bytes.NewReader(bestDelta.delta), 0, deltaRef.Ref.Size)}
-	prev, had := p.memo[held.hash]
-	p.memo[held.hash] = held
-	n, err := p.planRecipe(rec)
-	if err == nil {
-		_, err = a.run(ctx, n, io.Discard)
-	}
-	if had {
-		p.memo[held.hash] = prev
-	} else {
-		delete(p.memo, held.hash)
-	}
-	if err != nil {
-		a.logf("%s: delta against %s does not rebuild it: %v", d.ID, bestDelta.base.hash, err)
+	// Checked with the patches in memory, before anything is stored.
+	if err := a.checkFound(ctx, p, f); err != nil {
+		a.logf("%s: delta against %s does not rebuild it: %v", d.ID, f.base, err)
 		return r, nil
 	}
-	a.logf("%s %s: delta of %d bytes against %s (%s; alone %d) %s", d.ID, obj.Hint().Path, len(bestDelta.delta), bestDelta.base.hash, sims[bestDelta.base.hash], alone, took())
-	r.found = &deltaFound{rec, bestDelta.delta}
+	a.logf("%s %s: delta of %d bytes against %s (%s; alone %d) %s", d.ID, obj.Hint().Path, f.size, f.base, sims[f.base], alone, took())
+	r.found = f
 	return r, nil
 }
 
-// storeDelta stores f's delta and recipe.
+// storeDelta stores f's patches and recipes.
 func (a *Archive) storeDelta(ctx context.Context, f *deltaFound) error {
 	em := &emitter{a: a, ctx: ctx}
-	ref, err := em.Raw(bytes.NewReader(f.delta))
-	if err != nil {
+	for _, p := range f.patches {
+		ref, err := em.Raw(bytes.NewReader(p.b))
+		if err != nil {
+			return err
+		}
+		if ref.Ref.ID != p.id {
+			return fmt.Errorf("reassemble: delta stored as %s, want %s", ref.Ref.ID, p.id)
+		}
+	}
+	for i, r := range f.parts {
+		if _, err := a.putRecipe(r); err != nil {
+			return err
+		}
+		if err := a.store.AddHead(f.heads[i], r.Target.Size, r.Target.ID); err != nil {
+			return err
+		}
+	}
+	if _, err := a.putRecipe(f.rec); err != nil {
 		return err
 	}
-	if *ref.Ref != *f.rec.Inputs[1].Ref {
-		return fmt.Errorf("reassemble: delta stored as %s, want %s", ref.Ref.ID, f.rec.Inputs[1].Ref.ID)
-	}
-	if _, err = a.putRecipe(f.rec); err == nil {
-		a.observe(Delta{Target: f.rec.Target.ID, Base: f.rec.Inputs[0].Ref.ID, Size: int64(len(f.delta))})
-	}
-	return err
+	a.observe(Delta{Target: f.rec.Target.ID, Base: f.base, Size: f.size})
+	return nil
 }
 
-// deltaDepth is how many deltas deep h is: 0 for anything not built by a DeltaOp.
+// deltaDepth is how many deltas deep h is: 0 for anything not built by a DeltaOp, whole or
+// in chunks.
 func (a *Archive) deltaDepth(h Hash) int {
 	for depth := 0; depth <= maxDeltaChain; depth++ {
-		rs, err := a.store.Recipes(h)
+		b, ok, err := a.deltaBase(h)
 		if err != nil {
 			return maxDeltaChain
 		}
-		i := slices.IndexFunc(rs, func(r *Recipe) bool {
-			_, ok := a.deltaOp(r.Op)
-			return ok && len(r.Inputs) > 0 && r.Inputs[0].Ref != nil
-		})
-		if i < 0 {
+		if !ok {
 			return depth
 		}
-		h = rs[i].Inputs[0].Ref.ID
+		h = b
 	}
 	return maxDeltaChain
+}
+
+// deltaBase is the base h is a delta of, if it is one: a DeltaOp's first input, or for a
+// chunked delta (chunkRecipes), the base its chunks' windows are of.
+func (a *Archive) deltaBase(h Hash) (Hash, bool, error) {
+	rs, err := a.store.Recipes(h)
+	if err != nil {
+		return Hash{}, false, err
+	}
+	for _, r := range rs {
+		if len(r.Inputs) == 0 || r.Inputs[0].Ref == nil {
+			continue
+		}
+		if r.Meta != nil && r.Meta.Analyzer == metaChunks {
+			return a.chunkBase(r.Inputs[0].Ref.ID)
+		}
+		if _, ok := a.deltaOp(r.Op); ok {
+			return r.Inputs[0].Ref.ID, true, nil
+		}
+	}
+	return Hash{}, false, nil
+}
+
+// chunkBase is the pair's base of a chunked delta's chunk c: c is a delta of a window, or a
+// window itself, or a delta of the base whole.
+func (a *Archive) chunkBase(c Hash) (Hash, bool, error) {
+	windowOf := func(h Hash) (Hash, bool, error) {
+		rs, err := a.store.Recipes(h)
+		for _, r := range rs {
+			if r.Meta != nil && r.Meta.Analyzer == metaWindow && len(r.Inputs) == 1 && r.Inputs[0].Ref != nil {
+				return r.Inputs[0].Ref.ID, true, nil
+			}
+		}
+		return Hash{}, false, err
+	}
+	if b, ok, err := windowOf(c); ok || err != nil {
+		return b, ok, err
+	}
+	rs, err := a.store.Recipes(c)
+	if err != nil {
+		return Hash{}, false, err
+	}
+	for _, r := range rs {
+		if _, ok := a.deltaOp(r.Op); ok && len(r.Inputs) > 0 && r.Inputs[0].Ref != nil {
+			if b, ok, err := windowOf(r.Inputs[0].Ref.ID); ok || err != nil {
+				return b, ok, err
+			}
+			return r.Inputs[0].Ref.ID, true, nil
+		}
+	}
+	return Hash{}, false, nil
 }
 
 // hintKey is the path-index key for an object emitted with hint: its path's key, and its
@@ -1357,7 +1433,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 		}
 		p := a.planner()
 		p.without = &h
-		if _, err := p.plan(f.rec.Inputs[0].Ref.ID); err != nil {
+		if _, err := p.plan(f.base); err != nil {
 			a.logf("%s: keeping the blob: %v", h, err)
 			return nil
 		}
@@ -1376,7 +1452,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 		return err
 	}
 	pk.rep.Deltas++
-	pk.rep.Added += int64(len(f.delta))
+	pk.rep.Added += f.size
 	if !a.keepBlobs {
 		pk.rep.Freed += size
 	}
@@ -1459,14 +1535,7 @@ func (a *Archive) probe(differ Differ, base, target []byte) (worth bool, ratio f
 	if err != nil {
 		return false, 0, err
 	}
-	var alone int64
-	if as, ok := differ.(AloneSizer); ok {
-		alone, err = as.AloneSize(bytes.NewReader(sample), int64(len(sample)))
-	} else {
-		var b []byte
-		b, _, err = differ.Diff(nil, sample)
-		alone = int64(len(b))
-	}
+	alone, err := a.aloneSize(differ, sample)
 	if err != nil {
 		return false, 0, err
 	}

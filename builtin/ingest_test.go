@@ -1350,6 +1350,13 @@ func TestDeltas(t *testing.T) {
 	for i := 0; i < len(largeDenser); i += 30 {
 		largeDenser[i]++
 	}
+	// Ten chunks (WithDeltaChunks), a block moved far and a byte changed every 256 KiB: each
+	// chunk's window is placed by its anchors, wherever its content went.
+	big := rnd(96, 40<<20)
+	bigMoved := slices.Concat(big[:8<<20], big[12<<20:32<<20], big[8<<20:12<<20], big[32<<20:])
+	for i := 128 << 10; i < len(bigMoved); i += 256 << 10 {
+		bigMoved[i] ^= 0x5a
+	}
 	tests := []struct {
 		name     string
 		v1, v2   []byte
@@ -1374,6 +1381,7 @@ func TestDeltas(t *testing.T) {
 		numbered bool   // the paths are the numbered parts of one file (tool01, tool02): one path key
 		tiles    bool   // a directory numbered, no number in two releases (map tiles): one path and name key
 		diffs    int    // if set, the diffs against a base pack runs (-1: none)
+		chunks   bool   // targets from 8 MiB diffed in chunks (WithDeltaChunks)
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
@@ -1419,6 +1427,8 @@ func TestDeltas(t *testing.T) {
 		// Every group holds the same two objects: packed once, whichever group is first.
 		{name: "edited, by pack, the same at 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, same: true, jobs: 4, onDisk: true, encoded: 1},
 		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true},
+		{name: "big, moved and edited, by pack, in chunks", v1: big, v2: bigMoved, how: "pack", delta: 1, encoded: 1, chunks: true},
+		{name: "big, moved and edited, by pack, in chunks, on disk", v1: big, v2: bigMoved, how: "pack", delta: 1, encoded: 1, chunks: true, onDisk: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1450,6 +1460,9 @@ func TestDeltas(t *testing.T) {
 			}
 			if tt.noCut {
 				opts = append(opts, reassemble.WithAnchorCut(0))
+			}
+			if tt.chunks {
+				opts = append(opts, reassemble.WithDeltaChunks(8<<20))
 			}
 			reg := Registry()
 			var diffs atomic.Int32
@@ -1584,11 +1597,22 @@ func TestDeltas(t *testing.T) {
 					rs, _ := st.Recipes(h)
 					_, blobErr := st.BlobSize(h)
 					want := tt.delta == v+1
+					op := "hdiffpatch@1"
+					if tt.chunks {
+						op = "splice@1" // of chunks, each an hdiffpatch@1 of a window of the base
+					}
 					switch {
-					case want && (len(rs) != 1 || rs[0].Op != "hdiffpatch@1" || blobErr == nil):
-						t.Errorf("release %d's tool %d: want one delta recipe and no blob, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)
+					case want && (len(rs) != 1 || rs[0].Op != op || blobErr == nil):
+						t.Errorf("release %d's tool %d: want one %s recipe and no blob, got %d recipes, blob %v", v+1, i, op, len(rs), blobErr == nil)
 					case !want && (len(rs) != 0 || blobErr != nil):
 						t.Errorf("release %d's tool %d: want a blob and no recipe, got %d recipes, blob %v", v+1, i, len(rs), blobErr == nil)
+					}
+					// A range reads back through the delta, across a chunk's edge if it has chunks.
+					off, n := int64(len(tool)/2-100), int64(min(len(tool)/2, 4<<20+200))
+					if r, err := a.OpenRange(ctx, h, off, n); err != nil {
+						t.Errorf("release %d's tool %d: range: %v", v+1, i, err)
+					} else if got, err := io.ReadAll(r); r.Close() != nil || err != nil || !bytes.Equal(got, tool[off:off+n]) {
+						t.Errorf("release %d's tool %d: range [%d, +%d): %d bytes, %v", v+1, i, off, n, len(got), err)
 					}
 				}
 			}

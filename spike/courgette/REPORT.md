@@ -68,15 +68,22 @@ Second round, `.text` alone, delta bytes (plain 266,382 and 2,257,757):
   |---|---|
   | whole binary, hdiffpatch | 8.64 MB |
   | DWARF inflated (preflate), sections split | 0.96 MB corrections + 0.41 MB text deltas (5 sections) + the rest, ~2 MB |
+  | DWARF inflated (rankflate), sections split | 0.76 MB side information + 0.45 MB text deltas (all 7 sections) + the rest (0.58 MB), ~1.8 MB |
   | DWARF inflated (exact Go encoder, no corrections), sections split | ~1.0 MB (the inflated per-section deltas: `.text` 267 KB, `.gopclntab` 212, `.debug_info` 348, ...) |
 
-  That is 4x and 8.6x, with no disassembler; Courgette on `.text` would take about 70 KB more
+  rankflate (go-rankflate, `spike/wholesplit`) analyzes all 7 sections, K 4-16, 0 adapted chunks,
+  side information 762 KB (9% of the streams; as a delta against the old release's it is 757 KB:
+  it is entropy coded and does not delta), against preflate's 957 KB for 5. On the minor pair
+  (1.26.5 -> 1.27.4) the DWARF alone is 5.2 MB inflated and split (side 0.76 + text deltas 4.4)
+  against 13.0 MB of raw section patches.
+
+  That is 4.8x (rankflate) and 8.6x (exact encoder), with no disassembler; Courgette on `.text` would take about 70 KB more
   from the 1 MB.
 
 ## Next, in order
 
 1. An ELF analyzer: sections to a `splice@1`, and `SHF_COMPRESSED` sections through the existing
-   deflate analysis (preflate, 5 of 7 sections here) now; a Go-encoder op (`goflate@1`, one
+   deflate analysis (rankflate, all 7 sections here, ahead of preflate) now; a Go-encoder op (`goflate@1`, one
    frozen encoder per Go release that changed it) takes the rest with no corrections. The
    whole-binary delta this replaces is 8.6x worse on Go binaries; check other toolchains' output
    (gcc/clang `-gz`, zlib-compressed, already `zlib@1`) the same way.

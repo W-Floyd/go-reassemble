@@ -7,10 +7,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"debug/elf"
 	"fmt"
 	"io"
 	"os"
+
+	rf "github.com/W-Floyd/go-rankflate"
 
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -61,6 +64,7 @@ func main() {
 	}
 	fmt.Printf("sections: patches %d, covers %d\n", sum, cov)
 	inflated(fo, fn, ob, nb)
+	rankflated(fo, fn, ob, nb)
 	info, n = diff(cat1, cat2)
 	fmt.Printf("sections concatenated (%d -> %d): patch %d, covers %d, uncompressed %d\n", len(cat1), len(cat2), n, info.Covers, info.UncompressedSize)
 }
@@ -92,4 +96,42 @@ func inflated(fo, fn *elf.File, ob, nb []byte) {
 		totalDelta += d
 	}
 	fmt.Printf("compressed sections as text: corrections %d + text deltas %d = %d\n", totalCorr, totalDelta, totalCorr+totalDelta)
+}
+
+// rankflated is inflated through go-rankflate: its side information and index for the new
+// section, and the delta of its text against the old one's.
+func rankflated(fo, fn *elf.File, ob, nb []byte) {
+	const chdr = 24
+	var lastSide []byte
+	analyze := func(b []byte) ([]byte, *rf.Result, int, error) {
+		var plain, side bytes.Buffer
+		r, err := rf.AnalyzeStream(context.Background(), bytes.NewReader(b), int64(len(b)), &plain, &side, &rf.Options{Verify: true})
+		lastSide = side.Bytes()
+		return plain.Bytes(), r, side.Len(), err
+	}
+	totalSide, totalDelta, totalSideDelta := 0, 0, 0
+	for _, sn := range fn.Sections {
+		so := fo.Section(sn.Name)
+		if so == nil || sn.Flags&elf.SHF_COMPRESSED == 0 || so.Flags&elf.SHF_COMPRESSED == 0 {
+			continue
+		}
+		pn, r, side, err := analyze(nb[sn.Offset+chdr+2 : sn.Offset+sn.FileSize])
+		if err != nil {
+			fmt.Printf("  %-16s rankflate: %v\n", sn.Name, err)
+			continue
+		}
+		sideN := lastSide
+		po, _, _, err := analyze(ob[so.Offset+chdr+2 : so.Offset+so.FileSize])
+		if err != nil {
+			fmt.Printf("  %-16s rankflate (old): %v\n", sn.Name, err)
+			continue
+		}
+		_, d := diff(po, pn)
+		_, sd := diff(lastSide, sideN)
+		totalSideDelta += sd
+		fmt.Printf("  %-16s rankflate: text %9d + side %6d (%d chunks, %d adapted, K %d), side as a delta %6d; text delta %8d\n", sn.Name, len(pn), side, len(r.Index.Chunks), r.Adapted, r.Params.K, sd, d)
+		totalSide += side
+		totalDelta += d
+	}
+	fmt.Printf("compressed sections as text, rankflate: side %d (as deltas %d) + text deltas %d = %d (%d)\n", totalSide, totalSideDelta, totalDelta, totalSide+totalDelta, totalSideDelta+totalDelta)
 }

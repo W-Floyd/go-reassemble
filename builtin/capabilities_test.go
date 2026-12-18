@@ -187,6 +187,7 @@ target from the base through its op. A registry holds one.
 A store keeps the blobs, recipes, refs and records an archive works on; an archive uses
 these optional interfaces when its store has them.
 
+- **What**: what it is (its package doc).
 - **Batches**: commits a group of writes at once; **Checkpoints**: commits an open batch's
   writes so far, keeping it open.
 - **Generations**: says when blobs or recipes may have changed, by anyone, so plans' lookups
@@ -195,7 +196,7 @@ these optional interfaces when its store has them.
 - **Stored size**: says what each blob takes on disk.
 
 `)
-	head("Store", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size")
+	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size")
 	names := make([]string, 0, len(stores))
 	for n := range stores {
 		names = append(names, n)
@@ -208,7 +209,7 @@ these optional interfaces when its store has them.
 		_, gen := st.(reassemble.Generationer)
 		_, plan := st.(reassemble.PlanLookup)
 		_, sized := st.(reassemble.StoredSizer)
-		row("`"+n+"`", mark(batch), mark(cp), mark(gen), mark(plan), mark(sized))
+		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(plan), mark(sized))
 	}
 	return b.Bytes(), undeclared
 }
@@ -216,6 +217,7 @@ these optional interfaces when its store has them.
 var (
 	opLead       = regexp.MustCompile(`^Package \w+ is the \S+ op[,:]? *`)
 	analyzerLead = regexp.MustCompile(`^Package \w+ `)
+	storeLead    = regexp.MustCompile(`^Package \w+ is `)
 )
 
 // synopsis is the first sentence of the doc of v's package, without lead.

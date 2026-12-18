@@ -1,4 +1,5 @@
-// Package fsstore is a reassemble.Store in a directory:
+// Package fsstore is a reassemble.Store on disk, in a directory that several processes may
+// share. The directory holds:
 //
 //	store.db              SQLite: settings, every blob's size, small blobs' bytes, recipes, alias and path index, refs (see db.go)
 //	blobs/9f/9f2c…[.zst]  bytes of blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/zeebo/blake3"
-	lblake3 "lukechampine.com/blake3"
 )
 
 // Hash is an object's identity hash, its only address: the store's HashAlgo of its bytes.
@@ -64,15 +64,20 @@ func ParseHashAlgo(s string) (HashAlgo, error) {
 	return "", fmt.Errorf("reassemble: unknown hash %q (want blake3 or sha256)", s)
 }
 
-// New returns a hash.Hash computing a. zeebo/blake3 hashes a stream on one core: ingest
-// hashes many streams at once, and lukechampine.com/blake3's spreading each across every core
-// lost to it with cores scarce (an ingest of nested tars on 4 of 16 cores: 0.5 against 0.73
-// GB/s), while one core a stream already reaches the trial server's disk (1.9 GB/s).
-func (a HashAlgo) New() hash.Hash {
-	if a == HashSHA256 {
-		return sha256.New()
+// New returns a hash.Hash computing a, which also takes the object's table of range checks
+// (chunktree; tableOf). It hashes a stream on one core: ingest hashes many streams at once,
+// and spreading each across every core lost with cores scarce (an ingest of nested tars on 4
+// of 16 cores: 0.5 against 0.73 GB/s), while one core a stream already reaches the trial
+// server's disk (1.9 GB/s). For BLAKE3 the identity hash is the root of the table's leaves,
+// so the table costs no second pass (3.0 GB/s on one M4 core, against zeebo/blake3's 2.2).
+func (a HashAlgo) New() hash.Hash { return chunktree.New(a == HashBLAKE3, false) }
+
+// tableOf is the range-check table h took, if it is New's and the object has one.
+func tableOf(h hash.Hash) []byte {
+	if t, ok := h.(*chunktree.Hasher); ok {
+		return t.Table()
 	}
-	return blake3.New()
+	return nil
 }
 
 // Sum is a of b.
@@ -97,30 +102,43 @@ type Digests struct {
 // bytes, on a goroutine of its own, so the writer can hash something else meanwhile (a pass
 // hashes a container and its member at once).
 type Digester struct {
-	id hash.Hash
-	m  *multiHash
+	id   hash.Hash
+	m    *multiHash
+	keep func(Digests, []byte) // records the table, once
 }
 
 func NewDigester(a HashAlgo) *Digester {
 	h := a.New()
-	return &Digester{h, newMultiHash([]io.Writer{h})}
+	return &Digester{id: h, m: newMultiHash([]io.Writer{h})}
 }
 
 // DefaultWideHash is WithWideHash's default. On idle cores, BLAKE3 across cores beats one
-// core a stream at every size from 64 MiB (benchmark wide-hash: 2.1 against 12 GB/s for one
-// stream on a 16-core M4, 2.0 against 8 GB/s on the 40-core trial server), and ties only
+// core a stream at every size from 64 MiB (benchmark wide-hash, with lukechampine.com/blake3:
+// 2.1 against 12 GB/s for one stream on a 16-core M4, 2.0 against 8 GB/s on the 40-core trial
+// server; chunktree's groups across cores, 26 GB/s on the M4), and ties only
 // once every core has a stream; it lost with cores busy elsewhere (see HashAlgo.New). Size
 // stands in for how many are hashed at once: few objects this large are.
 const DefaultWideHash = 1 << 30
 
 // newDigester is NewDigester for an object of size bytes (-1 if unknown): hashed across
-// cores from WithWideHash's size.
+// cores from WithWideHash's size, and recording the object's range-check table.
 func (a *Archive) newDigester(size int64) *Digester {
-	if a.id != HashBLAKE3 || a.wideHash <= 0 || size < a.wideHash {
-		return NewDigester(a.id)
+	wide := a.id == HashBLAKE3 && a.wideHash > 0 && size >= a.wideHash
+	h := chunktree.New(a.id == HashBLAKE3, wide)
+	return &Digester{h, newMultiHash([]io.Writer{h}), a.keepTable}
+}
+
+// keepTable records the range-check table of the object d names, if it has one. The store
+// keeps the first: a table is a function of the bytes, which d names. Without one, a range
+// of the object builds it whole once to take it (OpenRange), so a failure here costs time,
+// not correctness.
+func (a *Archive) keepTable(d Digests, t []byte) {
+	if t == nil {
+		return
 	}
-	h := lblake3.New(32, nil)
-	return &Digester{h, newMultiHash([]io.Writer{h})}
+	if err := a.store.AddChunkTable(d.ID, t); err != nil {
+		a.logf("%s: range table: %v", d.ID, err)
+	}
 }
 
 func (d *Digester) Write(p []byte) (int, error) { return d.m.Write(p) }
@@ -130,6 +148,10 @@ func (d *Digester) Sum() Digests {
 	d.m.wait()
 	r := Digests{Size: d.m.n}
 	d.id.Sum(r.ID[:0])
+	if d.keep != nil {
+		d.keep(r, tableOf(d.id))
+		d.keep = nil
+	}
 	return r
 }
 

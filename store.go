@@ -79,6 +79,12 @@ type Store interface {
 	// first, ties by hash.
 	Similar(bands []uint64, limit int) ([]Hash, error)
 
+	// AddChunkTable records h's range-check table, opaque to the store. It is a function of
+	// h's bytes: adding one again is harmless, and keeps the first. Forget drops it.
+	AddChunkTable(h Hash, table []byte) error
+	// ChunkTable returns what AddChunkTable recorded for h, nil if nothing.
+	ChunkTable(h Hash) ([]byte, error)
+
 	// AddHead records that h, of size bytes, begins with bytes whose identity hash is head: its
 	// first 64 KiB, or all of it if shorter. Adding the same row twice is harmless.
 	AddHead(head Hash, size int64, h Hash) error

@@ -311,17 +311,29 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 // to the object's end; a range at or past the end gives an empty reader. Negative bounds
 // are an error.
 //
-// What it serves is not checked against the object's identity hash, which covers the whole
-// object: only a Ranged op's own correctness stands between the caller and wrong bytes.
+// What it serves is checked, in groups of 256 KiB (chunktree), against the object's range
+// table, recorded when its bytes were first hashed; in a BLAKE3 store the table is itself
+// checked against the identity hash. A group that fails is a read error, and none of its
+// bytes are served. The range is built out to whole groups, so it costs up to two groups
+// more than it serves; an object of one group is built whole and checked against its
+// identity hash. An object without a table (stored before tables were recorded, until
+// Verify gives it one) is built whole once, and checked, to take it.
 func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadCloser, error) {
 	node, err := a.planner().plan(h)
 	if err != nil {
 		return nil, err
 	}
-	return a.openRange(ctx, node, off, n)
+	if off < 0 || n < 0 {
+		return nil, fmt.Errorf("reassemble: %s: negative range [%d, +%d)", h, off, n)
+	}
+	if off >= node.size || n == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return a.checkRange(ctx, node, off, min(n, node.size-off))
 }
 
-// openRange is OpenRange for a node a planner has picked.
+// openRange is OpenRange for a node a planner has picked, unchecked: what an op reads of
+// its inputs, the output's own check covering it.
 func (a *Archive) openRange(ctx context.Context, node *node, off, n int64) (io.ReadCloser, error) {
 	if off < 0 || n < 0 {
 		return nil, fmt.Errorf("reassemble: %s: negative range [%d, +%d)", node.hash, off, n)
@@ -507,6 +519,9 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 	if err == nil {
 		err = built(n, d)
 	}
+	if err == nil { // the object as verified: objects stored before tables were get theirs here
+		a.keepTable(d, tableOf(ah.hs[0]))
+	}
 	if err != nil {
 		if _, ierr := a.exec(withInnerChecks(ctx), n, io.Discard, digestID); ierr != nil {
 			err = ierr
@@ -652,7 +667,7 @@ func built(n *node, d Digests) error {
 func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
 	var dg digestWriter = &sizeWriter{}
 	if mode == digestID {
-		dg = NewDigester(a.id)
+		dg = a.newDigester(-1)
 	}
 	mw := io.MultiWriter(w, dg)
 	if n.blob || n.held != nil {

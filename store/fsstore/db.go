@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS aliases (kind TEXT NOT NULL, digest BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (kind, digest, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS aliases_id ON aliases (id);
 CREATE TABLE IF NOT EXISTS trees (dir TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS chunktables (id BLOB PRIMARY KEY, tbl BLOB NOT NULL); -- rowid: tables run to MBs
 `
 
 // applicationID marks the file as a store ("rasm").
@@ -163,7 +164,9 @@ func (d *db) init(create *Settings) error {
 	case version < 1 || version > Format:
 		return fmt.Errorf("format %d is not supported", version)
 	}
-	return nil
+	// Every statement is IF NOT EXISTS: a table added since the store was made is created.
+	_, err := d.Exec(schema)
+	return err
 }
 
 // q is the open batch, if any, so writes inside it are visible to reads inside it. Callers
@@ -398,6 +401,19 @@ func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) erro
 		}
 	}
 	return nil
+}
+
+func (s *Store) AddChunkTable(h reassemble.Hash, t []byte) error {
+	return s.exec(`INSERT INTO chunktables VALUES (?, ?) ON CONFLICT DO NOTHING`, h[:], t)
+}
+
+func (s *Store) ChunkTable(h reassemble.Hash) ([]byte, error) {
+	var t []byte
+	err := s.db.row(`SELECT tbl FROM chunktables WHERE id = ?`, []any{h[:]}, &t)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return t, err
 }
 
 func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {

@@ -44,7 +44,8 @@ library can answer HTTP range requests and resumed downloads. `Archive.OpenRange
 `blockmap@1` (via `CopySegmentsRange`) and `preflate@2` (its frame index: a range costs the
 frames that own it, resumed from 32 KiB of plain text where the stream is
 position-determined); every other op falls back to building from its start and discarding
-the prefix. Do the remaining steps in order: each is usable alone, and every unconverted op
+the prefix. What `OpenRange` serves is checked against the object's range table. Do the
+remaining steps in order: each is usable alone, and every unconverted op
 keeps falling back.
 
 1. zipvfs and sqliteblob.
@@ -66,34 +67,14 @@ keeps falling back.
      edge cells in full. `makePlan` reads the whole skeleton; cache the plan. `Env` is
      `CreateTemp` only, so the cache is package-side keyed by (skeleton hash, params,
      size), or `Env` is extended deliberately.
-2. Verifying a range. A range cannot be checked against the whole object's identity hash:
-   a range verifier binds the stored tree to the store DB's record (the trust anchor), and
-   defends against blob swaps and corruption, not recipe tampering.
-   - With blake3 (the default `HashAlgo`, hash.go:49), use Bao-style verified streaming:
-     store an outboard tree at ingest (about 0.1% of the object at 64 KiB chunk groups)
-     and check any range against the stored root — a separately stored root, not the
-     identity hash itself (a blake3 object's identity hash is blake3(content), not the
-     tree root).
-   - With sha256, store a table of per-chunk hashes instead.
-   - Verify and serve fused from one buffer: each covering chunk is read, validated
-     against its node, then its overlap with [off, off+n) emitted from the same buffer —
-     no second unchecked read of a range. A chunk hash covers the whole chunk, so an
-     unaligned edge validates the full covering chunk.
-   - Clamp the final chunk to the object size: its length is min(chunkSize, size −
-     chunkStart) and its hash covers exactly those real bytes, not a padded buffer. An
-     empty clamped request short-circuits before any chunk is expanded or read.
-   - Record the tree or table AT INGEST, when the bytes are first available — not in the
-     alias pass (aliases are optional, so an alias-pass record would be missing for most
-     stores). Until then `OpenRange` serves unverified bytes and must say so in its doc
-     comment.
-3. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
-   per-archive LRU, bounded by bytes, of built preflate frames and of sqliteblob and zipvfs
-   plans, keyed by node hash plus frame or page, and including the op version in the key
+2. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
+   per-archive LRU, bounded by bytes, of built preflate frames, of sqliteblob and zipvfs
+   plans, and of parsed range tables (a 40 GB object's is 5 MB, its root 160k compressions), keyed by node hash plus frame or page, and including the op version in the key
    (a pre-release bump like preflate@2 must not hit a stale cache). Then a resumed
    download costs one frame, not a warm-up every time. The module has no LRU dependency:
    add one deliberately or write the ~40-line LRU. Caching is performance-only:
    correctness must hold with caches off; test both.
-4. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
+3. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
    and TestAnalyze (analyze/deflate), add the invariant: for random (off, n), including
    0, size−1, the edges of every segment and frame, and n crossing them, `OpenRange` gives
    exactly `Build`'s bytes [off, off+n). Run it with the ops' `BuildRange` used and
@@ -105,9 +86,9 @@ keeps falling back.
    (off, n), and the mutation checks:
    - dropped boundary bits;
    - a segment cut one byte short.
-   These are caught by the byte comparison against `Build`; the verification layer adds
-   detection of stored-blob corruption or swaps, not of a wrong index or lead-in.
-5. preflate@1 streams have no frame index, so their ranges still rebuild from the start.
+   These are caught by the byte comparison against `Build`, and at serve time by
+   `OpenRange`'s range table (`TestOpenRangeChecksTheBytes`).
+4. preflate@1 streams have no frame index, so their ranges still rebuild from the start.
    preflate@1 stays registered beside @2 (a rebase cannot add an input). A backfill pass
    rebuilds each once, records where each frame's output starts (the recreator would have to
    report it, through ops/preflate/ffi), and stores a preflate@2 recipe beside the @1 one.
@@ -222,6 +203,9 @@ The review block above:
   blocks at 256 KiB, not seen at 64 MiB yet.
 - `preflate.PlainLimit` (1 GiB of plain text) bounded memory; now that streams are framed it
   only guards against deflate bombs. Raise it (multi-GB deflated images in zips are real).
+- Range tables are recorded whenever an archive digests an object, before it is stored: a
+  digest whose object is never stored (an ingest failing outside a batch) leaves its row,
+  which only `Forget` removes. gc could sweep tables of hashes that are not objects.
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.

@@ -137,6 +137,7 @@ func (earlyStore) Identity() HashAlgo                        { return HashBLAKE3
 func (earlyStore) Heads(Hash, int64) ([]Hash, error)         { return nil, nil }
 func (earlyStore) AliasKinds() ([]DigestKind, error)         { return []DigestKind{KindMD5}, nil }
 func (earlyStore) OptionalAliasKinds() ([]DigestKind, error) { return nil, nil }
+func (earlyStore) AddChunkTable(Hash, []byte) error          { return nil }
 
 // What reads the top object beside ingest, the early alias read and a pending hash, reads no
 // further than ingest has until released (ingest's own work ends; the digest is asked for),

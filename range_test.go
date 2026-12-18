@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -250,6 +251,9 @@ func TestOpenRangeStopsTheBuild(t *testing.T) {
 	}
 	h := putRecipe(t, st, slowOp{}.ID(), content, json.RawMessage("{}"))
 	a := reassemble.New(st, reg)
+	if _, err := a.Verify(context.Background(), h, false); err != nil { // records its range table
+		t.Fatal(err)
+	}
 
 	written = 0
 	r, err := a.OpenRange(context.Background(), h, 1<<20, 1<<20)
@@ -299,9 +303,8 @@ func (o slowOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, 
 
 // TestOpenRangeChecksWhatWasWritten checks OpenRange errors when a Ranged op writes
 // fewer bytes than the range it promised, or more: a short write would otherwise end the
-// pipe as a clean EOF, and an over-write pass unseen. The caller must receive the range's
-// bytes and no more: an over-write is refused at the write, not reported after the bytes
-// have gone out.
+// pipe as a clean EOF, and an over-write pass unseen. The caller receives none of the group
+// the failed build was writing: a group is served only once checked, and its build ended.
 func TestOpenRangeChecksWhatWasWritten(t *testing.T) {
 	for _, delta := range []int64{-1, 1} {
 		st := memstore.New()
@@ -324,20 +327,15 @@ func TestOpenRangeChecksWhatWasWritten(t *testing.T) {
 		if !strings.Contains(err.Error(), "wrote") {
 			t.Errorf("delta %d: error %q does not say what was written", delta, err)
 		}
-		want := int64(len(content))
-		if delta < 0 {
-			want += delta
-		}
-		if int64(len(got)) != want || !bytes.Equal(got, content[:want]) {
-			t.Errorf("delta %d: caller received %d bytes %q, want the %d-byte range", delta, len(got),
-				got[:min(len(got), 16)], want)
+		if len(got) != 0 {
+			t.Errorf("delta %d: caller received %d bytes of a group whose build failed", delta, len(got))
 		}
 	}
 }
 
 // shortOp writes its object's fill bytes, but BuildRange writes its range delta bytes off,
 // instead of exactly n bytes as Ranged promises: the misbehaving build the range checks
-// must catch, and whose bytes the caller must still receive whole.
+// must catch.
 type shortOp struct {
 	delta int64
 	seed  byte // fill's seed: the op's object is fill(seed, size)
@@ -435,13 +433,8 @@ func TestOpenRangeCatchesASwallowedRefusal(t *testing.T) {
 		if !strings.Contains(err.Error(), "wrote") {
 			t.Errorf("delta %d: error %q does not say what was written", delta, err)
 		}
-		want := int64(len(content))
-		if delta < 0 {
-			want += delta
-		}
-		if int64(len(got)) != want || !bytes.Equal(got, content[:want]) {
-			t.Errorf("delta %d: caller received %d bytes %q, want the %d-byte range", delta, len(got),
-				got[:min(len(got), 16)], want)
+		if len(got) != 0 {
+			t.Errorf("delta %d: caller received %d bytes of a group whose build failed", delta, len(got))
 		}
 	}
 }
@@ -1078,5 +1071,132 @@ func TestOpenRangeRangedEqualsFallback(t *testing.T) {
 		if g := readOne(fallback, fh, off, n); !bytes.Equal(g, want) {
 			t.Errorf("fallback OpenRange([%d, +%d)): got %d bytes, want %d", off, n, len(g), len(want))
 		}
+	}
+}
+
+// flipOp is patternOp with byte at flipped in what BuildRange writes, and in what Build
+// writes too if whole: an op whose range is wrong, with the right length.
+type flipOp struct {
+	at    int64
+	whole bool
+}
+
+func (flipOp) ID() reassemble.OpID                         { return reassemble.OpID{Name: "flip", Version: 1} }
+func (flipOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1 << 30} }
+func (flipOp) Check(json.RawMessage, []int64, int64) error { return nil }
+
+func (o flipOp) write(w io.Writer, off, n int64) error {
+	return writePatternWith(func(i int64) byte {
+		if i == o.at {
+			return ^patternByte(i)
+		}
+		return patternByte(i)
+	}, w, off, n)
+}
+
+func (o flipOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, size int64, w io.Writer) error {
+	if o.whole {
+		return o.write(w, 0, size)
+	}
+	return writePattern(w, 0, size)
+}
+
+func (o flipOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
+	return o.write(w, off, n)
+}
+
+// TestOpenRangeChecksTheBytes checks OpenRange serves only bytes its range table vouches
+// for: whatever is wrong (an op's range, a stored blob, the table itself), what the caller
+// receives is a prefix of the right range ending before the first wrong group, and the read
+// fails.
+func TestOpenRangeChecksTheBytes(t *testing.T) {
+	const G = chunktree.GroupSize
+	tests := []struct {
+		name   string
+		size   int64
+		bad    int64 // the wrong byte, -1 for none
+		op     *flipOp
+		blob   bool // stored as a blob, corrupt at bad once its table is recorded
+		table  bool // its table recorded, then a leaf changed
+		noBase bool // no table recorded before the first range
+	}{
+		{name: "right", size: 3*G + 100, bad: -1, op: &flipOp{at: -1}},
+		{name: "Ranged op wrong", size: 3*G + 100, bad: 2*G + 5, op: &flipOp{at: 2*G + 5}},
+		{name: "Ranged op wrong in the last byte", size: 3*G + 100, bad: 3*G + 99, op: &flipOp{at: 3*G + 99}},
+		{name: "Ranged op wrong, one group", size: 1000, bad: 5, op: &flipOp{at: 5}},
+		{name: "stored blob corrupt", size: 3*G + 100, bad: G + 1, blob: true},
+		{name: "stored blob corrupt, one group", size: 1000, bad: 999, blob: true},
+		{name: "table changed", size: 3*G + 100, bad: -1, op: &flipOp{at: -1}, table: true},
+		{name: "no table, built wrong", size: 3*G + 100, bad: 7, op: &flipOp{at: 7, whole: true}, noBase: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := make([]byte, tt.size)
+			for i := range content {
+				content[i] = patternByte(int64(i))
+			}
+			st := memstore.New()
+			reg := reassemble.NewRegistry()
+			var h reassemble.Hash
+			if tt.blob {
+				h = st.PutBlob(content).ID
+			} else {
+				if err := reg.RegisterOp(*tt.op); err != nil {
+					t.Fatal(err)
+				}
+				h = putRecipe(t, st, tt.op.ID(), content, json.RawMessage("{}"))
+			}
+			a := reassemble.New(st, reg)
+			if !tt.noBase && tt.size > G {
+				hs := chunktree.New(true, false)
+				hs.Write(content)
+				tb := hs.Table()
+				if tt.table {
+					tb[1+32*2] ^= 1
+				}
+				if err := st.AddChunkTable(h, tb); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.blob {
+				bad := bytes.Clone(content)
+				bad[tt.bad] ^= 0xff
+				tf, _ := st.CreateBlobTemp()
+				tf.Write(bad)
+				if err := st.AdoptBlob(tf, reassemble.Digests{ID: h, Size: tt.size}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, rg := range [][2]int64{{0, 10}, {G - 1, 2}, {G + 7, G}, {2 * G, 10}, {2*G + 5, 1}, {3 * G, 100}, {0, tt.size}} {
+				off, n := rg[0], rg[1]
+				if off >= tt.size {
+					continue
+				}
+				end := min(tt.size, off+n)
+				// The first group of the range's that is wrong; past end if none.
+				wrong := end
+				switch {
+				case tt.table || tt.noBase:
+					wrong = off
+				case tt.bad >= 0 && tt.bad/G >= off/G && tt.bad/G <= (end-1)/G:
+					wrong = max(off, tt.bad/G*G)
+					if tt.size <= G {
+						wrong = off
+					}
+				}
+				var got []byte
+				r, err := a.OpenRange(context.Background(), h, off, n)
+				if err == nil {
+					got, err = io.ReadAll(r)
+					r.Close()
+				}
+				if (err != nil) != (wrong < end) {
+					t.Errorf("[%d, +%d): error %v, want one: %v", off, n, err, wrong < end)
+				}
+				if !bytes.Equal(got, content[off:wrong]) {
+					t.Errorf("[%d, +%d): received %d bytes, want the %d right ones before group %d", off, n, len(got), wrong-off, wrong/G)
+				}
+			}
+		})
 	}
 }

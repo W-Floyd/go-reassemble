@@ -33,6 +33,7 @@ import (
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
+	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -444,6 +445,12 @@ func TestIngestRebuild(t *testing.T) {
 			return s
 		}
 	}
+	tables := 0 // objects checked for a range table
+	defer func() {
+		if tables == 0 && !t.Failed() {
+			t.Error("no object large enough for a range table: the check is vacuous")
+		}
+	}()
 	for sname, newStore := range stores {
 		for _, tt := range tests {
 			t.Run(sname+"/"+tt.name, func(t *testing.T) {
@@ -585,6 +592,23 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				if stored != tt.members {
 					t.Errorf("%d of the files are stored, want %d", stored, tt.members)
+				}
+
+				// Ingest recorded the range table of every object of more than one group (Verify,
+				// below, would record a missing one).
+				sizes := map[reassemble.Hash]int64{}
+				st.Blobs(func(h reassemble.Hash, n int64) error { sizes[h] = n; return nil })
+				st.AllRecipes(func(r *reassemble.Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil })
+				for h, n := range sizes {
+					if chunktree.Groups(n) < 2 {
+						continue
+					}
+					tables++
+					if tb, err := st.ChunkTable(h); err != nil || tb == nil {
+						t.Errorf("%s (%d bytes) has no range table: %v", h, n, err)
+					} else if _, err := chunktree.Parse(tb, n, st.Identity() == reassemble.HashBLAKE3, h); err != nil {
+						t.Errorf("%s: %v", h, err)
+					}
 				}
 
 				// Once the alias step has run, every object stored, the original and each member,

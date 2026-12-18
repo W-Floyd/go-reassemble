@@ -1077,7 +1077,7 @@ hold their own ops to the same rules.
 8. **Range reads** (`Archive.OpenRange`, see below): `OpenRange`, the `Ranged` op
    interface and its `limitWriter` guard, and `Ranged` for `splice@1`,
    `blockmap@1` (through `CopySegmentsRange`) and `preflate@2` (through its frame index)
-   are built. Not built: `BuildRange` for zipvfs and sqliteblob, range verification,
+   are built, as is range verification. Not built: `BuildRange` for zipvfs and sqliteblob,
    caches.
 
 ### Range reads
@@ -1099,22 +1099,36 @@ bytes or an error, never a silent partial result.
 the build once the range has gone through. When the range arrived whole, the
 cancelled build is the op being stopped, not a failure, and is not returned.
 
-A range is not checked against the object's identity hash (a hash of the whole
-object authenticates no partial range), and verification data is not recorded
-yet: until it is, `OpenRange` serves unverified bytes and its doc says so. What
-range verification is to defend against is a stored blob that is swapped or
-corrupt, not recipe tampering. A second limitation is that the `Ranged` contract
-only counts bytes, not their content: a wrong range is caught by the whole-build
-comparison tests, not by the archive at serve time.
+What a range serves is checked against the object's range table: one leaf per 256 KiB group
+of its bytes (`internal/chunktree`), 32 bytes a group. In a BLAKE3 store a leaf is the group's
+chaining value in the object's BLAKE3 tree, so the table's root is the identity hash itself:
+a range is checked against the object's name, as a whole build is, and a wrong table, a
+corrupt or swapped blob, or an op's wrong range all fail it. (This is Bao's verified
+streaming with chunk groups, kept as a flat table of leaves rather than Bao's pre-order
+tree: half the size, and checked by rebuilding the root, 160k compressions for 40 GB.) A
+SHA-256 store has no tree to tie a table to its hash, so its leaves are plain SHA-256s,
+trusted as the store records them: they defend against blob corruption, not a tampered store.
 
-`BuildRange` is an op's word: an op that serves a range itself implements `Ranged`;
-the archive checks only the byte count and stream errors, so a range whose bytes
-are wrong is caught by testing it against `Build`, not at serve time. A range
-ending in the object's final byte needs no finish step: a deflate stream's last
-block pads itself to a byte, so the last frame's last feed completes it. A frame
-owns the bytes whose last bit it emits (an unaligned boundary byte is owned by
-the later frame, which completes it), and no byte holds more than one frame start: a
-block takes at least 10 bits.
+`OpenRange` builds the range out to whole groups and checks each before serving any of its
+bytes, from the buffer it checked, so it costs up to two groups more than it serves. The last
+group waits for the build to end, so an op that breaks its contract past the range is
+reported. An object of one group has no table: it is built whole and checked against its
+identity hash. Ops' own reads of their inputs' ranges are not checked: the output's check
+covers what they read.
+
+The table is taken as the bytes are first hashed: the identity hasher is chunktree's, which
+for BLAKE3 derives the identity hash from the leaves, so the table costs no second pass (one
+M4 core: 3.0 GB/s, against zeebo/blake3's 2.2; across cores, 26 GB/s). Every digest an
+archive takes of an object records its table (`store.AddChunkTable`), and Verify does too, so
+objects stored before tables were get them by a verify; failing that, the first range of an
+object without one builds it whole once, checked, to take it. Forget drops it with the object.
+
+`BuildRange` is an op's word: the archive checks its byte count and stream errors as it
+writes, and the range table checks its bytes. A range ending in the object's final byte
+needs no finish step: a deflate stream's last block pads itself to a byte, so the last
+frame's last feed completes it. A frame owns the bytes whose last bit it emits (an unaligned
+boundary byte is owned by the later frame, which completes it), and no byte holds more than
+one frame start: a block takes at least 10 bits.
 
 `preflate@2` is `preflate@1` with a third input, the stream's frame index: per frame, its
 starts in the plain text, the corrections and the stream (byte and bit), and the boundary
@@ -1183,11 +1197,6 @@ Its history shows what the analyzers here will hit:
 
 ## Open questions
 
-- **Range verification.** Whether the verification data is part of the store's record
-  for an object or a separate object of its own, and how `gc` keeps it (it is
-  recorded at ingest, when the bytes are first available — not in the optional
-  alias pass). The tree's root is bound to the stored record, so a recipe change
-  does not invalidate it.
 - **Deltas over 2 GiB.** `hdiffpatch@1` builds any size, but pack's in-memory diff needs
   about 6× the base in memory (10× past 2 GiB). Options: HDiffPatch's stream diff (`-s`,
   about 35 MB, patches about twice the size) for pairs over the budget, or split the image

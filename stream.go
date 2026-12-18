@@ -393,7 +393,7 @@ func (p *pass) deliver(s Span, b []byte) error {
 	}
 	if p.cur == nil {
 		p.cur = &passMember{off: s.Off, len: s.Len, entry: s.Member, final: s.Final, headBuf: make([]byte, 0, min(s.Len, headSize))}
-		p.mh = NewDigester(p.a.id)
+		p.mh = p.a.newDigester(-1)
 	}
 	m := p.cur
 	if m.headBuf != nil {
@@ -616,7 +616,7 @@ func (a *Archive) reread(src *source, m *passMember) (TempFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	dg := NewDigester(a.id)
+	dg := a.newDigester(-1)
 	_, err = io.CopyBuffer(io.MultiWriter(f, dg), io.NewSectionReader(src, m.off, m.len), make([]byte, min(m.len, passBuffer)+1))
 	if err == nil {
 		if dg.Sum().ID != m.h {

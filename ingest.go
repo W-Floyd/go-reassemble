@@ -732,7 +732,7 @@ func (a *Archive) spool(r io.Reader) (TempFile, Digests, Hash, error) {
 	if err != nil {
 		return nil, Digests{}, Hash{}, err
 	}
-	dg, hd := NewDigester(a.id), a.newHeadDigester()
+	dg, hd := a.newDigester(-1), a.newHeadDigester()
 	if _, err := io.Copy(io.MultiWriter(f, dg, hd), r); err != nil {
 		f.Discard()
 		return nil, Digests{}, Hash{}, err

@@ -26,6 +26,7 @@ type Store struct {
 	refs    map[string]reassemble.Hash
 	paths   []pathRow
 	sigs    map[reassemble.Hash][]byte
+	tables  map[reassemble.Hash][]byte
 	bands   map[uint64][]reassemble.Hash
 	heads   map[headKey][]reassemble.Hash
 	tried   map[triedKey][]string
@@ -73,6 +74,7 @@ func NewWith(id reassemble.HashAlgo) *Store {
 		index:   map[aliasKey][]aliasRow{},
 		refs:    map[string]reassemble.Hash{},
 		sigs:    map[reassemble.Hash][]byte{},
+		tables:  map[reassemble.Hash][]byte{},
 		bands:   map[uint64][]reassemble.Hash{},
 		heads:   map[headKey][]reassemble.Hash{},
 		tried:   map[triedKey][]string{},
@@ -267,6 +269,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool { return gone[v.Of] || gone[v.ID] })
 	for h := range gone {
 		delete(s.sigs, h)
+		delete(s.tables, h)
 	}
 	for k, l := range s.bands {
 		if s.bands[k] = drop(l); len(s.bands[k]) == 0 {
@@ -422,6 +425,21 @@ func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) erro
 		}
 	}
 	return nil
+}
+
+func (s *Store) AddChunkTable(h reassemble.Hash, t []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.tables[h]; !ok {
+		s.tables[h] = bytes.Clone(t)
+	}
+	return nil
+}
+
+func (s *Store) ChunkTable(h reassemble.Hash) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.tables[h]), nil
 }
 
 func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {

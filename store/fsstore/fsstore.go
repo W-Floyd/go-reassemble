@@ -690,7 +690,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
-	for _, t := range []string{"aliases", "paths", "signatures", "bands", "heads", "analyzed", "views"} {
+	for _, t := range []string{"aliases", "paths", "signatures", "bands", "heads", "analyzed", "views", "chunktables"} {
 		if err := s.exec(`DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM gone)`); err != nil {
 			return err
 		}

@@ -86,7 +86,6 @@ reassemble --store DIR aliases                 # take the alias kinds objects la
 reassemble --store DIR verify --all
 reassemble --store DIR rescan                  # decompose what older versions stored whole
 reassemble --store DIR pack                    # delta blobs against other releases' files
-                                               # (ingest makes none, unless --deltas)
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
 reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
 reassemble --store DIR recipe releases/v1

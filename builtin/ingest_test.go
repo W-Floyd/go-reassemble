@@ -936,7 +936,7 @@ func TestStreamRepicked(t *testing.T) {
 // Two releases sharing most files store the shared ones once.
 func TestIngestDedup(t *testing.T) {
 	st := memstore.New()
-	a := newArchive(t, st, Registry(), reassemble.WithDeltas(false)) // identical files only
+	a := newArchive(t, st, Registry()) // identical files only
 	ctx := context.Background()
 	v1 := corpus(1)
 	v2 := append([]file{}, v1...)
@@ -1301,7 +1301,7 @@ func TestRescan(t *testing.T) {
 }
 
 // TestDeltas ingests two releases whose bin/tool differs, and checks when one is stored as
-// a delta of the other: at ingest, by pack, or (by default) not at all.
+// a delta of the other: by pack, or (without it) not at all.
 func TestDeltas(t *testing.T) {
 	small := corpus(1)[1].data // 70 KB of random bytes: compression alone saves nothing
 	edited := slices.Concat(small[:30_000], []byte("a small edit"), small[30_100:])
@@ -1360,9 +1360,8 @@ func TestDeltas(t *testing.T) {
 	tests := []struct {
 		name     string
 		v1, v2   []byte
-		how      string // "ingest": deltas at ingest (the new release becomes a delta); "pack": by Pack (the old); "": neither
-		delta    int    // which release's tools must end up deltas, without blobs: 1, 2, or 0
-		together bool   // both releases in one ingest, whose objects are not bases for each other
+		how      string // "pack": deltas by Pack (the old release becomes one); "": none
+		delta    int    // which release's tools must end up deltas, without blobs: 1, or 0 for none
 		paths    int    // tools at this many paths a release, each its own bytes (default 1)
 		same     bool   // the same bytes at every path
 		renamed  bool   // release 2's tools at other paths: found by content alone
@@ -1383,27 +1382,22 @@ func TestDeltas(t *testing.T) {
 		diffs    int    // if set, the diffs against a base pack runs (-1: none)
 		chunks   bool   // targets from 8 MiB diffed in chunks (WithDeltaChunks)
 	}{
-		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
 		{name: "edited, by default none", v1: small, v2: edited},
-		// At ingest, a base at one path is encoded against whatever its signature says, unless
-		// the target is incompressible: random bytes here. Pack finds a signed target's bases
-		// by content alone: an unrelated one at its path is no candidate at all.
-		{name: "unrelated", v1: small, v2: unrelated, how: "ingest"},
+		// Pack finds a signed target's bases by content alone: an unrelated one at its path is
+		// no candidate at all.
 		{name: "unrelated, by pack", v1: small, v2: unrelated, how: "pack"},
 		{name: "unrelated, compressible, by pack", v1: text, v2: textOther, how: "pack"},
 		// Large targets are probed before the full diff.
 		{name: "large, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", probe: true},
 		{name: "large, edited, probed, by pack", v1: large, v2: largeEdited, how: "pack", probe: true, delta: 1, encoded: 1},
-		{name: "edited, in the same ingest", v1: small, v2: edited, how: "ingest", together: true},
-		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
 		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1, encoded: 1},
-		{name: "large, a third shared", v1: large, v2: largeHalf, how: "ingest"},
+		// Two thirds new: no delta worth storing, either way round.
+		{name: "large, a third shared, by pack", v1: large, v2: largeHalf, how: "pack", encoded: 2},
 		{name: "large, a tenth shared, by pack", v1: large, v2: largeTenth, how: "pack", anchored: 2, diffs: -1},
 		{name: "large, a tenth shared, by pack, no anchor cut", v1: large, v2: largeTenth, how: "pack", noCut: true, encoded: 2},
-		{name: "large, scattered edits", v1: large, v2: largeScattered, how: "ingest", delta: 2},
+		{name: "large, scattered edits, by pack", v1: large, v2: largeScattered, how: "pack", delta: 1, encoded: 1},
 		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1, encoded: 1},
-		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest"},
 		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack"},
 		{name: "edited, renamed, by pack", v1: small, v2: edited, how: "pack", delta: 1, renamed: true, encoded: 1},
 		{name: "large, edited, renamed, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, renamed: true, paths: 4, jobs: 4, onDisk: true, encoded: 4},
@@ -1452,9 +1446,6 @@ func TestDeltas(t *testing.T) {
 				t.Logf(format, args...)
 			}
 			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithConcurrency(max(tt.jobs, 1))}
-			if tt.how == "ingest" {
-				opts = append(opts, reassemble.WithDeltas(true))
-			}
 			if tt.probe {
 				opts = append(opts, reassemble.WithDeltaProbe(1<<20))
 			}
@@ -1507,9 +1498,6 @@ func TestDeltas(t *testing.T) {
 			}
 			var refs []reassemble.Digests
 			ingests := [][]byte{makeTar(release(0, "1.0")), makeTar(release(1, "1.1"))}
-			if tt.together {
-				ingests = [][]byte{makeTar(slices.Concat(release(0, "1.0"), release(1, "1.1")))}
-			}
 			for i, r := range ingests {
 				d, err := a.Ingest(ctx, bytes.NewReader(r), reassemble.Hint{Path: fmt.Sprintf("r%d.tar", i)})
 				if err != nil {

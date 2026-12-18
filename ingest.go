@@ -202,12 +202,8 @@ type session struct {
 	analyzers       // read only
 	notes     int64 // Archive.notes when it began, or last retried what it left opaque
 
-	mu sync.Mutex
-	// recorded are the objects this ingest found at a path. They are not delta bases for
-	// each other: numbered siblings (many/f1, many/f2) share a path key, and the search is
-	// for the same file in an earlier release.
-	recorded map[Hash]bool
-	opaque   []opaqueObject // what analysis left as blobs, for retryOpaque
+	mu     sync.Mutex
+	opaque []opaqueObject // what analysis left as blobs, for retryOpaque
 
 	idle *idlePool // nil without WithIngestAliases
 
@@ -222,7 +218,7 @@ type opaqueObject struct {
 }
 
 func (a *Archive) newSession(an analyzers) *session {
-	return &session{recorded: map[Hash]bool{}, analyzers: an, notes: a.notes.Load()}
+	return &session{analyzers: an, notes: a.notes.Load()}
 }
 
 // ancestors are the objects being decomposed above one: an object nested in itself is
@@ -279,11 +275,6 @@ func (a *Archive) analyzers() analyzers {
 
 func (a *Archive) record(s *session, hint Hint, h Hash) error {
 	s.stored.Add(1)
-	if hint.Path != "" {
-		s.mu.Lock()
-		s.recorded[h] = true
-		s.mu.Unlock()
-	}
 	return a.recordPath(hint, h)
 }
 
@@ -407,27 +398,11 @@ func (a *Archive) ingestPending(ctx context.Context, src *source, pd *pendingDig
 	return a.decomposed(ctx, obj, ok, src, d, hint, 0, s, anc)
 }
 
-// decomposed records obj, of src's bytes, decomposed if ok, else trying a delta against
-// earlier objects at its path, or else stored as it is.
+// decomposed records obj, of src's bytes, decomposed if ok, or else stored as it is.
+// Deltas are pack's, a pass of its own: at ingest they would contend with ingest's own work.
 func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
 	if ok && obj.provisional != nil {
 		return a.holdSource(src, d, obj.provisional, hint, depth, s)
-	}
-	if !ok && a.deltas && hint.Path != "" {
-		cands, err := a.pathPeers(hint, d.ID)
-		if err != nil {
-			return Digests{}, nil, err
-		}
-		s.mu.Lock()
-		cands = slices.DeleteFunc(cands, func(c Hash) bool { return s.recorded[c] })
-		s.mu.Unlock()
-		if len(cands) > deltaCandidates {
-			cands = cands[len(cands)-deltaCandidates:]
-		}
-		slices.Reverse(cands) // newest first
-		if ok, err = a.tryDelta(ctx, obj, cands); err != nil {
-			return Digests{}, nil, err
-		}
 	}
 	if !ok {
 		s.mu.Lock()

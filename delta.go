@@ -57,8 +57,7 @@ const (
 	incompressible = 0.95
 )
 
-// WithDeltaMemory bounds the memory delta searches hold at once, across concurrent ingests
-// and pack's workers (default 4 GiB), C allocations included. A pair needing more than the
+// WithDeltaMemory bounds the memory delta searches hold at once, across pack's workers (default 4 GiB), C allocations included. A pair needing more than the
 // whole budget is not encoded.
 func WithDeltaMemory(n int64) Option {
 	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, semaphore.NewWeighted(n) }
@@ -101,10 +100,6 @@ func WithAnchorCut(share float64) Option { return func(a *Archive) { a.anchorCut
 // WithAnchorMin sets the anchors a target needs before WithAnchorCut applies to it
 // (DefaultAnchorMin): a smaller one is always diffed.
 func WithAnchorMin(n int) Option { return func(a *Archive) { a.anchorMin = n } }
-
-// WithDeltas turns delta search at ingest on or off (off by default): Pack makes deltas
-// for what is stored, when there is time.
-func WithDeltas(on bool) Option { return func(a *Archive) { a.deltas = on } }
 
 // DeltaMemory is a Differ that can say about how many bytes, beyond base and target, Diff
 // holds. Delta search budgets by it; without it, by a guess.
@@ -225,17 +220,6 @@ func PathKey(path string) string {
 	}
 	parts[len(parts)-1] = b.String()
 	return strings.Join(parts, "/")
-}
-
-// tryDelta stores a recipe building obj as a delta against one of peers, objects at its
-// path, newest first, if one makes a delta small enough to be worth it. It reports whether
-// it did.
-func (a *Archive) tryDelta(ctx context.Context, obj Object, peers []Hash) (bool, error) {
-	r, err := a.searchDelta(ctx, obj, peers, nil, nil, nil, a.planner())
-	if err != nil || r.found == nil {
-		return false, err
-	}
-	return true, a.storeDelta(ctx, r.found)
 }
 
 // deltaFound is a delta worth storing: the recipe building its target, those it builds from

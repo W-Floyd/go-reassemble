@@ -884,8 +884,8 @@ Anchors also find bases. Pack's signing records each object's anchor keys in the
 (`AnchorHolders`: objects ranked by the target's keys they hold, a key more than 8 objects
 hold not counted), and content search asks it beside the minhash bands, up to 3 candidates
 each. For a target pack has signed (64 KiB and more), content search is the only source of
-bases; the target's path is only for smaller ones, which have neither signature nor anchors,
-and for ingest's own deltas. Minhash's features are 32- and 64-byte windows, which an edit every 30 bytes leaves
+bases; the target's path is only for smaller ones, which have neither signature nor anchors.
+Minhash's features are 32- and 64-byte windows, which an edit every 30 bytes leaves
 none of; anchors are made of 16-byte spans, about half of which survive (spike/baserecall:
 15 of 15 such bases found against 0). A candidate found by anchors skips minhash's floor,
 and the single base a large target is diffed against is the one either measure says holds
@@ -1109,8 +1109,8 @@ hold their own ops to the same rules.
    Content-agnostic, and it pays off on every leaf the later phases expose. Built: a path
    index (the `paths` table, keyed by `PathKey`, which turns any directory with a digit into
    `#` and runs of digits in file names into `#`), and `pack` for blobs stored whole, which
-   goes oldest first so the newest release stays whole (deltas at ingest, for files no
-   analyzer decomposes, are opt-in). Content sketches: pack signs each blob once, and finds
+   goes oldest first so the newest release stays whole (ingest makes no deltas: they
+   contended with its own work). Content sketches: pack signs each blob once, and finds
    bases beyond the same path through a band index, so a renamed file finds its earlier
    release. Three portable-ruby releases (38 MB of tar.gz) went from 29 MB
    stored to 14.8 MB; releases 2 and 3 add 1.2 MB and 0.7 MB. Not built yet:

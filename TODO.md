@@ -126,8 +126,6 @@ scoped by recipe ID. Left:
   copy); writing it straight into Go-allocated or C memory would save one copy.
 - Signatures are computed by `pack`. The alias step (aliases.go) reads every new object
   once, off the read pass: sign them there (`minhash.Hasher` takes the bytes as they stream).
-- Ingest's deltas (`--deltas`) still look only at the same path; the band index could
-  supply candidates there too.
 - Delta memory counts only delta chains in building a base (`buildMemory`); a base built
   through other ops is assumed to stream. The budget leaves out the process's own ~60 MB
   (a 48 MB pair budgeted 390 MB peaked at 464 MB RSS).

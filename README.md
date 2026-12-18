@@ -39,10 +39,12 @@ ingest writes a new object in that form as it reads it, so storing it costs one 
 preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup
 (`ops/preflate/ffi/rust-toolchain` pins the version), and on macOS Homebrew's `llvm` (to
 strip bitcode Go refuses to link). HDiffPatch and zstd are vendored C and C++ that cgo
-compiles itself, with the C and C++ compilers (`CC`, `CXX`):
+compiles itself, with the C and C++ compilers (`CC`, `CXX`). HDiffPatch links LLVM's OpenMP
+runtime, built from source: that needs git, cmake, ninja and python3, and the first build
+fetches the LLVM sources (cached under `~/.cache/reassemble`):
 
 ```
-go generate ./ops/preflate
+go generate ./ops/preflate ./internal/hdiffpatch
 go build ./cmd/reassemble
 ```
 

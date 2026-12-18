@@ -8,6 +8,8 @@ github.com/W-Floyd/go-rankflate v0.0.0-20261218143727-1cb0ca873afc h1:JyBPZxCk0P
 github.com/W-Floyd/go-rankflate v0.0.0-20261218143727-1cb0ca873afc/go.mod h1:0qkgc0CObUGfxGTs3reyDFunbkZZlctCdihzJ8NUHGk=
 github.com/W-Floyd/go-rankflate v0.0.0-20261218150106-f72b39449957 h1:7mdKnlV5c3YoXChCGXFcJ23nltu3qcA5y64d1o4ro14=
 github.com/W-Floyd/go-rankflate v0.0.0-20261218150106-f72b39449957/go.mod h1:5FYxG1UICiTNKP0fpc+EC0gR/UTXltpUDEw+JuOvbr0=
+github.com/W-Floyd/go-rankflate v0.0.0-20261218170234-31a1056a280e h1:SuJRSuK2RJeZR+mU2z0BqpyQiFtBgizlilXDCavQklE=
+github.com/W-Floyd/go-rankflate v0.0.0-20261218170234-31a1056a280e/go.mod h1:5FYxG1UICiTNKP0fpc+EC0gR/UTXltpUDEw+JuOvbr0=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261218033049-82b514e94a2c h1:QXOfM7TE0NiwSqsKY2RYHMpw3eco1qgSWNSEkXp7enw=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261218033049-82b514e94a2c/go.mod h1:Ja4ODUyMG+NPq8KmAAIkcXGmF1HVK/R6BoNozZzOKtU=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261218083427-cd8b52b317d6 h1:LZUQCOE6Co6DKA4gLkWF8n14saoQTptVvGEOOUa2iwg=

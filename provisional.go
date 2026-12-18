@@ -83,10 +83,11 @@ func (a *Archive) provisionalOf(h Hash) (*Recipe, error) {
 	return nil, nil
 }
 
-// isProvisional says whether r is a provisional recipe, which plans skip.
+// isProvisional says whether r is a provisional recipe, which plans take only while its
+// object's bytes are kept, comparing with them (execProvisional).
 func (a *Archive) isProvisional(r *Recipe) bool {
 	if a.loadProvisional() != nil {
-		return true // unknown: not built from
+		return true // unknown: treated as unproven
 	}
 	a.provMu.Lock()
 	id, ok := a.prov[r.Target.ID]

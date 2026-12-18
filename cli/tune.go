@@ -90,7 +90,7 @@ var tunables = []tunable{
 			deflate.ZlibUpTo = n
 			return nil, err
 		}},
-	{"proof-hold", "objects ingest may keep, provisional recipes stored beside them, until the aliases step proves them by a build, so as not to prove them as it analyzes (rankflate); 0: proven as analyzed", "64G",
+	{"proof-hold", "objects ingest may keep, provisional recipes stored beside them, until the aliases step proves them by a build, so as not to prove them as it analyzes (preflate, rankflate); 0: proven as analyzed", "64G",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			return reassemble.WithProofHold(n), err

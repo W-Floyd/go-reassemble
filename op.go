@@ -164,8 +164,9 @@ type Proposal struct {
 	Verified bool
 	// Provisional says the analyzer checked the proposal only in part, having been granted
 	// a hold (Emitter.HoldForProof): ingest keeps the object's bytes and stores the recipe
-	// provisional, never built from, until a full build through it proves it (the alias
-	// pass, Archive.Prove), which releases them, or drops it.
+	// provisional. Reads build through it, compared with those bytes, which a mismatch
+	// serves instead: a whole read, or reads covering every range table group, prove it and
+	// release them; a mismatch drops it.
 	Provisional bool
 }
 

@@ -850,7 +850,51 @@ old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded
   writing disassemblers. (HDiffPatch, `hdiffpatch@1`, is bsdiff's lineage: covers, then
   the new bytes as differences from the old.)
 
-Other delta ops can follow as their own versions, for files past zstd's window.
+### Chunked deltas, placed by anchors
+
+A delta built whole reads its whole base, held in memory, for any range of its target, and a
+pair over the delta memory budget is not deltaed at all. Pack can instead cut a large target
+into chunks (1-4 MiB) and store it as a `splice@1` of `hdiffpatch@1` chunk deltas, each
+against a window of the base, a `splice@1` of base ranges, so a range builds only its chunks
+from a few MB of base, and one chunk at a time is diffed in about 25-75 MB whatever the pair's
+size. Every op is Ranged; nothing new is frozen. Windows are placed by anchors: content-defined
+points (`internal/anchors`: the least 16-byte span hash in each 16 KiB window, keyed by the
+least span hash in the 256 bytes after it), recorded per object at ingest, about 0.17% of the
+data, looked up for a target to find which objects hold its content, and where. On Go
+release pairs (spike/chunkdelta) chunked deltas cost 0-3% on binaries, 5-14% on text, found
+content moved far that position-placed windows lost, and diffed 2-3x faster in parallel.
+Pack logs each pair's anchors share beside the delta it made, to decide whether anchors can
+also choose bases and reject pairs before diffing (the hopeless pairs' diffs were 14% of a
+trial pack).
+
+## Patches between releases
+
+A store holding releases A and B already holds, in its recipes, how B is built from what A
+provides: the second release of the README's example added 0.4 MB to the first's 14.3 MB. A
+patch from A to B is that difference, packed for a receiver who has A and not the store:
+
+- **Export** (`export --from A --to B`): walk B's graph as the planner would build it,
+  choosing at each object a recipe whose inputs the receiver will have, and collect what
+  remains: recipes, and the blobs no recipe makes from A (patches, preflate corrections, new
+  files). GC's walk and the planner's choice, with "what the receiver has" as a parameter.
+- **Import** (`import BUNDLE`): add those recipes and blobs to a store holding A, build B and
+  check its hash. Ops are frozen, so B comes out byte-exact on any receiver with the ops.
+- **A at the receiver.** The bundle's recipes name A's inner objects (members, plain text,
+  database rows), which the receiver gets either by ingesting A, which needs only A's bytes
+  and our analyzers, at ingest's CPU cost, or from recipes that unpack A carried in the bundle
+  (`splice@1` ranges, `inflate@1` with its index: the parent-to-child recipes of the cache
+  design), which need only A's bytes and the ops. The second keeps a receiver to building.
+
+Against a binary patcher (bsdiff, xdelta, `zstd --patch-from`) over the packages as files,
+the difference is taken inside every container the analyzers open: a member changed inside
+a gzip inside a tar is its plain text's delta, not the recompressed stream's, which a binary
+patcher sees as noise from the first changed byte. Google's archive-patcher (zip) and
+Courgette (executables) do this for one format each; here it is recursive, for every format
+decomposed. Anchors choosing bases across the whole of A, not only the same path, make the
+bundle smaller still.
+
+Measure: a trial's store growth from its second release, against `zstd --patch-from` and
+xdelta over the two packages.
 
 ## Library shape (Go)
 

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -26,6 +27,8 @@ type pair struct {
 	outcome          string  // "delta", "no delta", "probed out", or "cut": dropped by the anchors
 	ratio            float64 // the delta against the target alone; -1 if none was made
 	secs, diff, anch float64
+	saved            int64 // bytes a delta saves against the target alone
+	path, content    bool  // the base was at the target's path; content search proposed it too
 }
 
 var (
@@ -39,17 +42,18 @@ var (
 func parse(line string) (pair, bool) {
 	n := func(s string) int { v, _ := strconv.Atoi(s); return v }
 	f := func(s string) float64 { v, _ := strconv.ParseFloat(s, 64); return v }
+	path, content := strings.Contains(line, ", at its path"), strings.Contains(line, ", also by content")
 	if m := deltaLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[2]), n(m[3]), "delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7])}, true
+		return pair{n(m[2]), n(m[3]), "delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7]), int64(n(m[4]) - n(m[1])), path, content}, true
 	}
 	if m := noDeltaLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[2]), n(m[3]), "no delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7])}, true
+		return pair{n(m[2]), n(m[3]), "no delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7]), 0, path, content}, true
 	}
 	if m := probedLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[1]), n(m[2]), "probed out", -1, f(m[3]), f(m[4]), f(m[5])}, true
+		return pair{n(m[1]), n(m[2]), "probed out", -1, f(m[3]), f(m[4]), f(m[5]), 0, path, content}, true
 	}
 	if m := cutLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[1]), n(m[2]), "cut", -1, f(m[3]), f(m[4]), f(m[5])}, true
+		return pair{n(m[1]), n(m[2]), "cut", -1, f(m[3]), f(m[4]), f(m[5]), 0, path, content}, true
 	}
 	return pair{}, false
 }
@@ -101,6 +105,28 @@ func main() {
 		os.Exit(1)
 	}
 	report(pairs, small, cut, minAnchors)
+	recall(slices.Concat(pairs, small))
+}
+
+// recall says how many deltas found through the target's path content search would have
+// found too: what removing path pairing would lose. Logs from before pack marked it ("also
+// by content") have none marked.
+func recall(pairs []pair) {
+	var n, also int
+	var bytes, alsoBytes int64
+	for _, p := range pairs {
+		if p.outcome != "delta" || !p.path {
+			continue
+		}
+		n++
+		bytes += p.saved
+		if p.content {
+			also++
+			alsoBytes += p.saved
+		}
+	}
+	fmt.Printf("\nDeltas against a base at the target's path: %d, saving %.1f MB; content search proposed the same base for %d, saving %.1f MB\n",
+		n, float64(bytes)/1e6, also, float64(alsoBytes)/1e6)
 }
 
 func report(pairs, small []pair, cut, minAnchors int) {

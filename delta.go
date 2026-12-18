@@ -450,6 +450,11 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 		if c.peer {
 			sims[c.n.hash] += ", at its path"
+			// Whether content search proposed it too: the recall that would let path pairing
+			// go (scripts/anchorstats reports it).
+			if slices.Contains(found, c.n.hash) {
+				sims[c.n.hash] += ", also by content"
+			}
 		}
 	}
 	r.tier = tierEncoded

@@ -2,13 +2,22 @@
 
 ## Do now
 
-Ranked by expected time saved on map-heavy packages (JW.EUR.ccIC.001.031: a 40.8 GB map
-tar of 297 ZIPVFS databases ingested in 22 min, then its aliases ran 10+ min more). Profile
-the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimate.
+Ranked by expected time saved on the trial packages (2026-12-17/18): ingest 214 + 172 s,
+pack 2,337 s, verify 77 s, aliases 286 s; GV60 ingest 427 s, 402 s of it the 40.8 GB
+navi_*.tar.gz (analysis alone 243 s at 20 groups, after 5448200 and 6d980b8).
 
-1. Large deflate streams: measure the parallel analysis (c5b6daf, now on go-rapidgzip) on
-   the trial server, where in-order analysis was one parse thread at ~55 MB/s.
-2. Library observability and steering:
+1. preflate skipping stored blocks (fork brief): at least 56% of the navi stream is stored
+   blocks, emulated byte by byte. When it lands, bump the pin and re-time; a new op version
+   if its corrections change.
+2. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
+   pair's read, alone-size and diff times, then overlap them with the diff. 207 pairs of
+   1-100 MB took 1,477 s (14%) for deltas within 10% of alone: reject such pairs sooner.
+3. `--effort expose` for large deflate streams: store the stream whole, record its plain
+   text as a view (members found, bytes not kept), and leave preflate to `compact`.
+4. Verify: `seekableBlob.decode` (store/fsstore/seekable.go) allocates both buffers per
+   frame; the verify spent 6 of its 15 CPU minutes in the kernel, likely faults. Reuse
+   them, counted so an evicted frame still being copied is not overwritten.
+5. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
@@ -24,15 +33,14 @@ the next map package (`PROFILE='*navi_*'`) before 4-6: their order is an estimat
       leaving the store as the last commit left it.
    d. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
       with status and pause/resume.
-3. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+6. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-4. Aliases of a large streamed child are taken after its ingest, from its scratch copy
-   (pinned within `alias-pin`; past it, rebuilt): 41 GB read again for the map tar. Hash
-   it in passing instead, every kind but git-sha1/git-sha256, which need the size first.
-5. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+7. The aliases step rebuilds a large preflate object to read it: the navi tar.gz's took
+   667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
+8. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-6. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+9. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 
@@ -93,104 +101,12 @@ keeps falling back.
    rebuilds each once, records where each frame's output starts (the recreator would have to
    report it, through ops/preflate/ffi), and stores a preflate@2 recipe beside the @1 one.
 
-Findings from reviewing adfc1c3 and 3cf615d, verified against c955cc3 (2026-12-15):
-
-1. Confirmed; fixed in de5f46e. A fragmented layout costs more than not implementing BuildRange.
-   `cutSegments` merges only pieces adjacent in the input; every other piece gets its
-   own `OpenRange`, and `nodeInput.OpenRange` (archive.go:694) starts a fresh build each
-   time. `CopySegments`
-   keeps one stream per input (segcopy.go:23, `st[sg.Input]`) and spills re-reads to
-   scratch, so a blockmap over a rebuilt input with 500 fragments, a range over 200 of
-   them, is 200 builds -- worse than the non-Ranged fallback (archive.go:379), which
-   builds the output once. Memoize per input within one `CopySegmentsRange`, or drop to
-   `ReaderAt` for an input already opened more than once. This is the one that changes
-   the design.
-2. Confirmed; fixed in 077c5dc. Nothing checks that a Ranged op wrote the n bytes it promises. op.go:66
-   states the contract, but `buildRange`'s Ranged branch (archive.go:365) returns as soon
-   as `BuildRange` returns nil, so a short write ends the pipe and the reader sees a clean
-   EOF. `CopySegmentsRange` checks per piece (segcopy.go:123), but a hand-written op has
-   no such guard. Count what `w` received and error unless it is n. The count also catches
-   an over-write, which now only inflates the `taskWriter`'s progress past its total.
-3. Confirmed; fixed in 73f8568. blockmap's `BuildRange` re-reads the whole runs input
-   on every range request. `Layout` -> `resolve` -> `readRuns` (blockmap.go:216) does
-   `Open` plus `ReadAll`, so a runs input that is a built object is rebuilt in full per
-   request -- what Ranged's doc says it avoids. `buildRangeFromRuns` (blockmap.go) now
-   binary searches the runs input's `ReaderAt` and reads only the runs overlapping
-   `[off, off+n)` (`readRunAt`, `segments`); `TestBuildRangeReadsOnlyTheRunsItOverlaps`
-   checks a one-run range reads in O(log n) calls. The per-params+input cache (step 3)
-   remains for repeated ranges over a large runs input.
-4. Confirmed; fixed in 077c5dc. Correction of c955cc3 stands; its file list is incomplete. Off-by-one
-   clamp. `inlineInput.OpenRange` (archive.go:650) guards `off >= len(b)` and
-   then takes `min(off+n, len(b))`: with off > 0 and n near MaxInt64 the sum wraps and the
-   slice bounds panic. `objectInput.OpenRange` (ingest.go:1030) is fine: it takes
-   `min(n, size-off)`, never sums `off+n`, so its `SectionReader` limit is always at or
-   above `off`. Clamp the length before adding, in `inlineInput.OpenRange` and in every
-   test input sharing the pattern -- five, not two: `input` (ops/aescbc/aescbc_test.go:23),
-   `bytesInput` (ops/blockmap/blockmap_test.go:217), `onDemand`
-   (ops/blockmap/blockmap_test.go:252), `sliceInput` (range_test.go:351) and `countInput`
-   (range_test.go:374). The fix is `b[off:off+min(n, int64(len(b))-off)]`.
-5. Hardening, not a live bug; fixed in 077c5dc. `CopySegmentsRange` (segcopy.go:134) returns nil after
-   writing fewer than n bytes when the segments leave a gap. Current Layout ops cannot
-   leave one: `splice.Check` rejects `n <= 0` and enforces `total == size`
-   (splice.go:46-73), and `blockmap.Layout` tiles `[0, size)` exactly, zeros filling gaps
-   (blockmap.go:142-170). But `CopySegmentsRange` is exported: a future Layout op with a
-   gap would silently write short. It already validates off and n, so check that the
-   pieces sum to n.
-6. Confirmed, dead code; dropped in 077c5dc. The `pOff == pEnd` branch (segcopy.go:158) is unreachable: the
-   guard at :153 skips segments wholly outside the range, and `splice.Check` and
-   `blockmap.Layout` both reject n <= 0. Drop it, or support zero-length segments on
-   purpose.
-7. Confirmed, latent; fixed in 4a63bb1. `buildRange` (archive.go:361) dereferences
-   `node.recipe.Op` without the guard `runInner` gained at :523. It holds only because
-   `openRange` sends every recipe-less node to `openStored` (:336) -- the recipe-less
-   kinds are exactly `held` (archive.go:207) and `blob` (:209). Matters once a node kind
-   with no recipe can reach `buildRange`. `buildRange` now errors on a nil recipe.
-
-Checked and sound, no action:
-
-- No goroutine leak from an abandoned `pipeRange` reader: `pipeReader.Close`
-  (archive.go:718) closes the `PipeReader` -- unblocking the writer with
-  `io.ErrClosedPipe` -- then waits on `done`. Same contract as `Open`, and
-  `CopySegmentsRange` closes every piece, ahead-opened ones included, via its defer;
-  a piece whose copy fails or reads short is closed by the piece loop itself
-  (segcopy.go, `TestCopySegmentsRangeClosesPieceOnCopyError`).
-- `rangeWriter`'s slice arithmetic is correct, and its `off+n` cannot overflow:
-  `openRange` clamps first (`off < size`, `n >= 1`).
-- `cutSegments`' merge condition is safe: same input implies same `Stored()`, and
-  adjacency is tested within the input.
-- Test coverage is adequate: `TestOpenRange` over stored/cat/splice objects,
-  `TestOpenRangeStopsTheBuild`, ahead-window tests overriding `BuildAhead`, and
-  `TestOpenBigBlob` for the `runInner` fix; plus `TestOpenRangeCatchesASwallowedRefusal`,
-  `TestOpenRangeChecksWhatWasWritten`, `TestLimitWriter*` (limitwriter_test.go: offered
-  count, forwarded count, over-flag, short write, remembered downstream error),
-  `TestCopySegmentsRangeClosesPieceOnCopyError`, and
-  `TestBuildRangeReadsOnlyTheRunsItOverlaps`.
-
-Additional review of 73f8568 (branch HEAD; range code) — all fixed in 73f8568, kept
-for the record:
-
-- Fixed in 73f8568: blockmap's `BuildRange` re-read the whole runs input per range;
-  `buildRangeFromRuns` binary-searches the runs input's `ReaderAt` and reads only the
-  overlapping runs (`readRunAt`, `segments`).
-- Fixed in 73f8568: the fragmented-layout re-read (finding 1): `cutSegments` merges
-  only pieces adjacent in the input; `CopySegmentsRange` keeps one stream per input
-  and spills re-reads to scratch.
-
-The review block above:
-
-- Fixed in 73f8568: a failed or short piece copy leaked its reader (`p.r = nil` before
-  the deferred close); `CopySegmentsRange` now closes it unconditionally.
-- Fixed in 73f8568: `limitWriter` remembers the first downstream write error and
-  `verified` refuses on it, so a non-sticky writer cannot let a swallowed error pass by
-  accepting later bytes.
-- Fixed in 73f8568: blockmap finding 3 above.
-
 ## Do later
 
-- A pack with nothing new still took 116 s on the trial store: 53,617 blobs skipped at
-  ~2 ms each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
+- A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
+  each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
-  each behavior change so the trial store keeps working; `deflate` is at 7) with
+  each behavior change so the trial store keeps working; `deflate` is at 8) with
   `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and
   fixtures.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
@@ -235,6 +151,9 @@ The review block above:
 - Pairs over the delta memory budget (about 600 MB each at 4 GiB) are not encoded:
   HDiffPatch's stream diff (`hdiffpatch.DiffStream`, about 35 MB, patches about twice the
   size) could take them, or pack could run them alone over budget.
+- OpenMP's idle threads spun 754 s (5%) of the pack in `sched_yield`, with
+  `KMP_BLOCKTIME` at 1 ms; 0 slowed some diffs by half. Measure again on pack.
+- The release A ingest peaked at 8.9 GB RSS (5.2 GB on 2026-12-13): take a heap profile.
 - `hdiffpatch.Diff` holds the patch twice while it is handed to Go (C++ vector, then a Go
   copy); writing it straight into Go-allocated or C memory would save one copy.
 - Signatures are computed by `pack`. The alias step (aliases.go) reads every new object

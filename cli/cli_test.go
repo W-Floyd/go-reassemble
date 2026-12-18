@@ -139,6 +139,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "ref"}, env: map[string]string{"REASSEMBLE_TUNE": "nope=1"}, wantErr: "no tunable"},
 		{args: []string{"--store", store, "--tune", "zlib-upto=lots", "ref"}, env: map[string]string{"REASSEMBLE_TUNE": "wide-hash=1"}, wantErr: "not a size"},
 		{args: []string{"help"}, want: "--search-numeric-maxlen"},
+		// The tunables' list is made from their table.
+		{args: []string{"help"}, want: "  rankflate-from SIZE           deflate streams"},
 		{args: []string{"ingest", "--help"}, want: "--no-ref"},
 		{args: []string{}, wantErr: "usage"},
 		{args: []string{"--store", store, "ingest", "--nope"}, wantErr: "ingest: unknown flag"},

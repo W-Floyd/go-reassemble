@@ -41,7 +41,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/tree"
 )
 
-const rootLong = `reassemble stores files as the content they hold, once, and rebuilds each byte-exact
+var rootLong = `reassemble stores files as the content they hold, once, and rebuilds each byte-exact
 on demand.
 
 Every global flag may instead be set in the environment as REASSEMBLE_ and its name, upper
@@ -52,27 +52,7 @@ setting of a name wins.
 The store is --store. -j is how many objects to work on at once (default: one per CPU); a
 deflate stream holds a 64 MiB frame of it in memory at a time (all of it, up to 1 GiB, if
 one block is larger). --tune sets parameters whose best value depends on the machine:
-  wide-hash SIZE                objects of SIZE and more are hashed across cores, smaller
-                                ones one core each (default 1G; 0: all on one core)
-  alias-pin SIZE                scratch space ingest keeps of decomposed objects to take
-                                their aliases from, past which they are rebuilt for them
-                                (default 64G)
-  rebuild-sequential SIZE       a deflate stream of one frame up to SIZE is rebuilt on one
-                                thread, a larger one by a thread a core (default 1M)
-  build-ahead SIZE              memory the next parts of a file may fill, built while the
-                                current one is read (default 256M; 0: each when read)
-  preflate-workers N            groups of a deflate stream of preflate-group and more
-                                analyzed at once, each from a block boundary found as
-                                it inflates (default half the CPUs; 0: in order)
-  preflate-group SIZE           plain text a group spans, about (default 64M)
-  preflate-lead SIZE            plain text parsed before a group to warm its analysis
-                                (default 4M; at least 64K)
-  zlib-upto SIZE                deflate streams up to SIZE are tried as zlib's own, which
-                                rebuild on one core; larger go to preflate (default 256K)
-  zipvfs-hold SIZE              a ZIPVFS file is made reading its built plain database in
-                                order if the images held for their slots peak at SIZE or
-                                less, else reading it at random (default 1G; 0: at random)
---effort is how far ingest and rescan decompose: full (the default) as far as they can;
+` + tuneHelp() + `--effort is how far ingest and rescan decompose: full (the default) as far as they can;
 expose finds every real file (archives' members, streams' plain text, decryptions) but
 leaves whole what only saves space when decomposed (ZIPVFS map databases); store keeps
 files as they are. compact does later what a lesser effort left.
@@ -83,7 +63,9 @@ left). status FILE shows a running command's last progress.
 --cpuprofile writes a Go CPU profile of the command to FILE; time in preflate shows as its
 cgo calls. --debug-addr serves a running command's profiles (/debug/pprof/, samples labeled
 by analyzer and op) and its tasks (/debug/vars) at [HOST:]PORT, host 127.0.0.1 unless given:
-reach it through an SSH tunnel. Its CPU profile fails while --cpuprofile is writing one. An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
+reach it through an SSH tunnel. Its CPU profile fails while --cpuprofile is writing one.
+
+An OBJECT is a ref name, or a digest: the store's identity hash as bare hex, or
 KIND:HEX for KIND id, the store's hash (blake3 or sha256), or an alias kind (see aliases),
 or bare hex of 40, 32 or 128 digits for SHA-1, MD5 or SHA-512. @SIZE after it matches only
 objects of that size: short checksums (crc32, adler32, xxh32, crc32-bzip2, xxh64, crc64)

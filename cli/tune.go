@@ -16,7 +16,7 @@ import (
 // NAME=VALUE (or $REASSEMBLE_TUNE), measured with benchmark NAME. option gives an Archive
 // option, or nil having set a process-wide one.
 type tunable struct {
-	name, doc, def string
+	name, doc, def string // def: for --help
 	option         func(v string) (reassemble.Option, error)
 }
 
@@ -60,7 +60,7 @@ var tunables = []tunable{
 			zipvfs.MaxHeld = n
 			return nil, err
 		}},
-	{"preflate-workers", "groups of a large deflate stream analyzed at once, each from a block boundary; 0: the stream in order", strconv.Itoa(deflate.ParallelWorkers),
+	{"preflate-workers", "groups of a large deflate stream analyzed at once, each from a block boundary; 0: the stream in order", "half the CPUs",
 		func(v string) (reassemble.Option, error) {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 0 {
@@ -75,7 +75,7 @@ var tunables = []tunable{
 			deflate.ParallelGroup = n
 			return nil, err
 		}},
-	{"preflate-lead", "plain text a group's analysis parses before the group, warming up: at least preflate's 33 KiB window", "4M",
+	{"preflate-lead", "plain text a group's analysis parses before the group, warming up: at least 64K, past preflate's 33 KiB window", "4M",
 		func(v string) (reassemble.Option, error) {
 			n, err := parseSize(v)
 			if err == nil && n < 64<<10 {
@@ -96,6 +96,32 @@ var tunables = []tunable{
 			deflate.RankflateFrom = n
 			return nil, err
 		}},
+}
+
+// tuneHelp lists the tunables for --help: name, value, doc wrapped beside it, default.
+func tuneHelp() string {
+	const col, width = 32, 92
+	var b strings.Builder
+	for _, t := range tunables {
+		arg := "N"
+		if strings.ContainsAny(t.def[len(t.def)-1:], "KMG") {
+			arg = "SIZE"
+		}
+		line := fmt.Sprintf("  %s %s", t.name, arg)
+		for _, w := range strings.Fields(t.doc + " (default " + t.def + ")") {
+			switch {
+			case len(line) < col:
+				line += strings.Repeat(" ", col-len(line)) + w
+			case len(line)+1+len(w) > width:
+				b.WriteString(line + "\n")
+				line = strings.Repeat(" ", col) + w
+			default:
+				line += " " + w
+			}
+		}
+		b.WriteString(line + "\n")
+	}
+	return b.String()
 }
 
 // parseTune reads NAME=VALUE pairs, comma-separated, into the options they set; a later

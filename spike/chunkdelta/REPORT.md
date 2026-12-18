@@ -34,6 +34,23 @@ would let pack take pairs over its budget). Diffing every chunk against the whol
 re-indexes it each time: 16 s and +9.5 GB on the tar. A range read builds its chunks from about
 3 MB of base for a 1 MiB chunk, 11 MB for 4 MiB, rather than the whole base.
 
+**content-defined** (the alternative: an analyzer cutting each object at FastCDC boundaries,
+pack then deltaing chunk against chunk, each against the one base chunk holding most of its
+matches): 1 MiB / 4 MiB average.
+
+| | whole | anchored | content-defined |
+|---|---|---|---|
+| go | 0.95 MB | 0.98 / 0.97 | 2.74 / 1.38 |
+| compile | 0.74 MB | 0.74 / 0.75 | 1.72 / 2.62 |
+| src tar | 0.25 MB | 0.29 / 0.26 | 0.44 / 0.34 |
+| compile, moved | 0.00 MB | 0.00 / 0.00 | 0.30 / 1.17 |
+| src tar, moved | 0.00 MB | 0.01 / 0.00 | 0.92 / 0.62 |
+
+A chunk's content near its edges lies in the neighbouring base chunks, which a delta against
+one chunk cannot see: 40-270% larger. Its gain, chunks identical across releases stored once,
+hardly showed: none in the binaries (changes run through them), 5 of 110 in the tar. Against
+a base chunk and its neighbours it would come back towards anchored, a window again.
+
 Open: pairs from the trial, whose sqliteblob content moves far; content-defined chunk
 boundaries (FastCDC), so chunks line up across releases; pack bounding the chunks diffed at
 once by memory.

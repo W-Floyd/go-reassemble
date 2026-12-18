@@ -89,7 +89,8 @@ func pair(basePath, targetPath string) error {
 		mib := chunk >> 20
 		ways = append(ways,
 			way{fmt.Sprintf("%d MiB, window ±1, parallel", mib), chunk, 1, true},
-			way{fmt.Sprintf("%d MiB, anchored, parallel", mib), chunk, anchored, true})
+			way{fmt.Sprintf("%d MiB, anchored, parallel", mib), chunk, anchored, true},
+			way{fmt.Sprintf("%d MiB avg, content-defined", mib), chunk, cdc, true})
 	}
 	for _, w := range ways {
 		mode := "serial"
@@ -130,13 +131,53 @@ func one(basePath, targetPath, name string, chunk, margin int, parallel bool) er
 	}
 	t0 := time.Now()
 	var ms []match
-	if margin == matched || margin == anchored {
+	if margin == matched || margin == anchored || margin == cdc {
 		ms = matches(base, target)
 	}
 	index := time.Since(t0)
 	var ps []*piece
 	fellBack := 0
-	for off := 0; off < len(target); off += chunk {
+	same, alone := 0, 0
+	if margin == cdc {
+		// Each target chunk against the base chunk holding most of its matches, standing
+		// in for pack's signature search; one the base holds as is costs nothing.
+		bcuts := cuts(base, chunk)
+		held := map[string]bool{}
+		for i := range bcuts {
+			held[string(base[bstart(bcuts, i):bcuts[i]])] = true
+		}
+		tcuts := cuts(target, chunk)
+		for i := range tcuts {
+			off, end := bstart(tcuts, i), tcuts[i]
+			if held[string(target[off:end])] {
+				same++
+				continue
+			}
+			votes := map[int]int{}
+			lo := sort.Search(len(ms), func(i int) bool { return ms[i].t >= off })
+			for _, m := range ms[lo:] {
+				if m.t >= end {
+					break
+				}
+				votes[sort.SearchInts(bcuts, m.b+1)]++
+			}
+			p := &piece{off: off, end: end}
+			best, n := -1, 0
+			for k, v := range votes {
+				if v > n || v == n && k < best {
+					best, n = k, v
+				}
+			}
+			if best >= 0 {
+				p.regions = [][2]int{{bstart(bcuts, best), bcuts[best]}}
+				p.win = base[p.regions[0][0]:p.regions[0][1]]
+			} else {
+				alone++
+			}
+			ps = append(ps, p)
+		}
+	}
+	for off := 0; margin != cdc && off < len(target); off += chunk {
 		p := &piece{off: off, end: min(off+chunk, len(target))}
 		window := func(m int) [][2]int {
 			c := int(int64(off) * int64(len(base)) / int64(max(len(target), 1)))
@@ -213,8 +254,11 @@ func one(basePath, targetPath, name string, chunk, margin int, parallel bool) er
 		total += len(p.patch)
 		read += len(win)
 	}
-	n := len(ps)
+	n := max(len(ps), 1)
 	extra := ""
+	if margin == cdc {
+		extra = fmt.Sprintf(", %d more held as is, %d stored alone", same, alone)
+	}
 	if margin == matched || margin == anchored {
 		extra = fmt.Sprintf(", matching %.2fs, %.1f regions a chunk, %d fell back", index.Seconds(), float64(regions)/float64(n), fellBack)
 	}
@@ -241,6 +285,7 @@ func mb(n int64) float64 { return float64(n) / 1e6 }
 const (
 	matched  = -2
 	anchored = -3
+	cdc      = -4 // base and target cut at content-defined boundaries, chunk the average
 )
 
 const (
@@ -416,3 +461,52 @@ func anchoredRegions(ms []match, off, end, chunk, baseLen int) [][2]int {
 	}
 	return merged
 }
+
+// cuts returns the ends of b's content-defined chunks of about avg bytes (FastCDC: a gear
+// hash, a stricter mask before avg than after, chunks between avg/4 and avg*4).
+func cuts(b []byte, avg int) []int {
+	lb := bits.Len(uint(avg)) - 1
+	maskS, maskL := ^uint64(0)<<(64-(lb+2)), ^uint64(0)<<(64-(lb-2))
+	var out []int
+	for at := 0; at < len(b); {
+		n := min(len(b)-at, avg*4)
+		end := n
+		if n > avg/4 {
+			var h uint64
+			i := avg / 4
+			for ; i < min(avg, n); i++ {
+				h = h<<1 + gear[b[at+i]]
+				if h&maskS == 0 {
+					end = i + 1
+					goto cut
+				}
+			}
+			for ; i < n; i++ {
+				h = h<<1 + gear[b[at+i]]
+				if h&maskL == 0 {
+					end = i + 1
+					goto cut
+				}
+			}
+		}
+	cut:
+		at += end
+		out = append(out, at)
+	}
+	return out
+}
+
+func bstart(cuts []int, i int) int {
+	if i == 0 {
+		return 0
+	}
+	return cuts[i-1]
+}
+
+var gear = func() (t [256]uint64) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for i := range t {
+		t[i] = r.Uint64()
+	}
+	return
+}()

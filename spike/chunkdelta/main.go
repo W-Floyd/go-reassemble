@@ -581,7 +581,7 @@ func keyStats(basePath, targetPath string) error {
 			next := 64
 			for i := 0; i+anchors.Key <= len(b); i++ {
 				h = h<<shift + gear[b[i]]
-				if i >= next && h>>(64-anchors.Bits) == 0 {
+				if i >= next && h>>(64-gearBits) == 0 {
 					out = append(out, i)
 					next = i + anchors.Key
 				}
@@ -590,12 +590,17 @@ func keyStats(basePath, targetPath string) error {
 		}
 	}
 	ps := []picker{
-		{"gear 64 B, exact key", func(b []byte) []int { o, _ := anchors.Points(b); return o }, true},
-		{"gear 64 B", func(b []byte) []int { o, _ := anchors.Points(b); return o }, false},
+		{"gear 64 B, exact key", gearShift(1), true},
+		{"gear 64 B", gearShift(1), false},
 		{"gear 32 B", gearShift(2), false},
 		{"gear 16 B", gearShift(4), false},
 		{"winnow 16 B, 16 KiB", winnow(16, 16<<10), false},
 		{"winnow 16 B, 24 KiB", winnow(16, 24<<10), false},
+	}
+	{
+		t0 := time.Now()
+		s, n := anchors.Shared(anchors.Keys(base), anchors.Keys(target))
+		fmt.Printf("  %-22s %5d of %5d held (%5.1f%%), %.2fs\n", "internal/anchors", s, n, 100*float64(s)/float64(max(n, 1)), time.Since(t0).Seconds())
 	}
 	for _, p := range ps {
 		t0 := time.Now()
@@ -654,3 +659,5 @@ func winnow(k, w int) func(b []byte) []int {
 		return out
 	}
 }
+
+const gearBits = 13 // a gear point about every 2^13 bytes

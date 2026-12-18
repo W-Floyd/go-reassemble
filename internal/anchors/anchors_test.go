@@ -18,26 +18,32 @@ func text(seed uint64, n int) []byte {
 	return b
 }
 
-// TestPoints: content anchors at the same points, with the same keys, wherever it sits, and
-// the points never change (stored keys would depend on them).
+// TestPoints: content anchors at the same points, with the same keys, wherever it sits and
+// through a few changed bytes; and the points never change (stored keys would depend on them).
 func TestPoints(t *testing.T) {
 	body := text(1, 1<<20)
 	tests := []struct {
 		name   string
 		b      []byte
-		shared float64 // at least this share of body's keys found in b
+		shared float64 // at least this share of b's keys found in body's (0: none; -1: any)
+		points int     // exactly this many points, or 0 for any
 	}{
-		{"itself", body, 1},
-		{"shifted by a prefix", append(text(2, 12345), body...), 0.99},
-		{"a byte changed every 64 KiB", edit(body, 64<<10), 0.9},
-		{"unrelated", text(3, 1<<20), 0},
+		{"itself", body, 1, 0},
+		{"shifted by a prefix", append(text(2, 12345), body...), 0.99, 0},
+		{"a byte changed every 64 KiB", edit(body, 64<<10), 0.9, 0},
+		{"a byte changed every 4 KiB", edit(body, 4<<10), 0.6, 0},
+		{"shorter than a window: its least span", body[:10<<10], -1, 1},
+		{"unrelated", text(3, 1<<20), 0, 0},
 	}
 	base := Keys(body)
 	for _, tt := range tests {
-		shared, total := Shared(Keys(tt.b), base)
+		shared, total := Shared(base, Keys(tt.b))
 		got := float64(shared) / float64(total)
-		if got < tt.shared || tt.shared == 0 && shared != 0 {
+		if tt.shared >= 0 && (got < tt.shared || tt.shared == 0 && shared != 0) {
 			t.Errorf("%s: %d of %d keys shared, want at least %.2f", tt.name, shared, total, tt.shared)
+		}
+		if o, _ := Points(tt.b); tt.points != 0 && len(o) != tt.points {
+			t.Errorf("%s: %d points, want %d", tt.name, len(o), tt.points)
 		}
 	}
 	offs, keys := Points(body)
@@ -56,7 +62,7 @@ func TestPoints(t *testing.T) {
 	}
 }
 
-const pinned = "62e5d53bf558f4ab"
+const pinned = "c3a986b7b9e3b321"
 
 func edit(b []byte, every int) []byte {
 	c := bytes.Clone(b)
@@ -64,4 +70,12 @@ func edit(b []byte, every int) []byte {
 		c[i] ^= 0xff
 	}
 	return c
+}
+
+func BenchmarkPoints(b *testing.B) {
+	data := text(4, 64<<20)
+	b.SetBytes(int64(len(data)))
+	for b.Loop() {
+		Points(data)
+	}
 }

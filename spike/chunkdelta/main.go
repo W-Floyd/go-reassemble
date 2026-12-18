@@ -27,8 +27,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
-
+	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 )
 
@@ -91,7 +90,7 @@ func pair(basePath, targetPath string) error {
 		mib := chunk >> 20
 		ways = append(ways,
 			way{fmt.Sprintf("%d MiB, anchored, parallel", mib), chunk, anchored, true},
-			way{fmt.Sprintf("%d MiB, anchors, parallel", mib), chunk, anchors, true})
+			way{fmt.Sprintf("%d MiB, anchors, parallel", mib), chunk, anchored2, true})
 	}
 	for _, w := range ways {
 		mode := "serial"
@@ -136,7 +135,7 @@ func one(basePath, targetPath, name string, chunk, margin int, parallel bool) er
 	switch margin {
 	case matched, anchored, cdc:
 		ms = matches(base, target)
-	case anchors:
+	case anchored2:
 		ms, nb, nt = anchorMatches(base, target)
 	}
 	index := time.Since(t0)
@@ -189,7 +188,7 @@ func one(basePath, targetPath, name string, chunk, margin int, parallel bool) er
 			return [][2]int{{max(0, c-m*chunk), min(len(base), c+chunk+m*chunk)}}
 		}
 		switch {
-		case margin == anchored || margin == anchors:
+		case margin == anchored || margin == anchored2:
 			if p.regions = anchoredRegions(ms, p.off, p.end, chunk, len(base)); p.regions == nil {
 				p.regions = window(1)
 				fellBack++
@@ -264,7 +263,7 @@ func one(basePath, targetPath, name string, chunk, margin int, parallel bool) er
 	if margin == cdc {
 		extra = fmt.Sprintf(", %d more held as is, %d stored alone", same, alone)
 	}
-	if margin == anchors {
+	if margin == anchored2 {
 		extra = fmt.Sprintf(", anchors %d base (a %.2f MB table) + %d target in %.2fs, %d matched, %.1f regions a chunk, %d fell back",
 			nb, mb(int64(nb*16)), nt, index.Seconds(), len(ms), float64(regions)/float64(n), fellBack)
 	} else if margin == matched || margin == anchored {
@@ -291,44 +290,22 @@ func mb(n int64) float64 { return float64(n) / 1e6 }
 // anchored, against a window of ±1 chunk where most of its matches say it sits in the base,
 // and the regions of matches elsewhere.
 const (
-	matched  = -2
-	anchored = -3
-	cdc      = -4 // base and target cut at content-defined boundaries, chunk the average
-	anchors  = -5 // anchored, its matches from content-defined anchors as a store would index them
+	matched   = -2
+	anchored  = -3
+	cdc       = -4 // base and target cut at content-defined boundaries, chunk the average
+	anchored2 = -5 // anchored, its matches from content-defined anchors as a store would index them
 )
-
-const (
-	anchorBits = 13  // an anchor about every 2^13 bytes
-	anchorKey  = 256 // bytes after an anchor its key hashes
-)
-
-// anchorPoints returns b's anchors: offsets where a gear hash's top anchorBits bits are zero,
-// at least anchorKey apart (a run of one byte would otherwise anchor at every offset), each
-// with the xxhash of the anchorKey bytes from it.
-func anchorPoints(b []byte) (offs []int, keys []uint64) {
-	var h uint64
-	next := 64
-	for i := 0; i+anchorKey <= len(b); i++ {
-		h = h<<1 + gear[b[i]]
-		if i >= next && h>>(64-anchorBits) == 0 {
-			offs = append(offs, i)
-			keys = append(keys, xxhash.Sum64(b[i:i+anchorKey]))
-			next = i + anchorKey
-		}
-	}
-	return offs, keys
-}
 
 // anchorMatches indexes base's anchors and looks up target's: a match where a key recurs.
 func anchorMatches(base, target []byte) ([]match, int, int) {
-	bo, bk := anchorPoints(base)
+	bo, bk := anchors.Points(base)
 	idx := make(map[uint64]int, len(bk))
 	for i, k := range bk {
 		if _, ok := idx[k]; !ok {
 			idx[k] = bo[i]
 		}
 	}
-	to, tk := anchorPoints(target)
+	to, tk := anchors.Points(target)
 	var ms []match
 	for i, k := range tk {
 		if b, ok := idx[k]; ok {

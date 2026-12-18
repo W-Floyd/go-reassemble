@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 )
 
@@ -423,9 +424,9 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	}
 	// Timed from the memory grant, so a wait for the budget does not count.
 	start := time.Now()
-	var diffTime time.Duration
+	var diffTime, anchorTime time.Duration
 	took := func() string {
-		return fmt.Sprintf("in %.1fs (diff %.1fs, budget %d MiB)", time.Since(start).Seconds(), diffTime.Seconds(), r.weight>>20)
+		return fmt.Sprintf("in %.1fs (diff %.1fs, anchors %.2fs, budget %d MiB)", time.Since(start).Seconds(), diffTime.Seconds(), anchorTime.Seconds(), r.weight>>20)
 	}
 
 	target, free := a.alloc(d.Size)
@@ -440,6 +441,11 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	if err := read(); err != nil {
 		return searchResult{}, err
 	}
+	// Anchors shared with each base, logged beside what the diff made of it: measuring how
+	// well they predict a delta, to choose bases and reject pairs by them before diffing.
+	t := time.Now()
+	tAnchors := anchors.Keys(target)
+	anchorTime += time.Since(t)
 	if tsig == nil && d.Size >= screenMin {
 		// Signed for later searches by content, as pack signs what it stores.
 		s := minhash.Sum(target)
@@ -476,6 +482,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			continue
 		}
 		t := time.Now()
+		shared, total := anchors.Shared(anchors.Keys(base), tAnchors)
+		sims[n.hash] += fmt.Sprintf(", anchors %d/%d", shared, total)
+		anchorTime += time.Since(t)
+		t = time.Now()
 		if d.Size >= a.probeMin {
 			worth, ratio, err := a.probe(differ, base, target)
 			diffTime += time.Since(t)

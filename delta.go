@@ -232,7 +232,7 @@ func PathKey(path string) string {
 // path, newest first, if one makes a delta small enough to be worth it. It reports whether
 // it did.
 func (a *Archive) tryDelta(ctx context.Context, obj Object, peers []Hash) (bool, error) {
-	r, err := a.searchDelta(ctx, obj, peers, nil, nil, a.planner())
+	r, err := a.searchDelta(ctx, obj, peers, nil, nil, nil, a.planner())
 	if err != nil || r.found == nil {
 		return false, err
 	}
@@ -352,8 +352,9 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 // tie), a smaller one against all. Tier 2: a target from probeMin is probed (probe). Tier
 // 3: the full diff, stored if under deltaWorth of the target alone. (A cheap stream diff at
 // tier 2 turned related pairs away: see docs/plan.md.)
-// via names the search that found each of found, for the log.
-func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, p *planner) (r searchResult, err error) {
+// via names the search that found each of found, and atPath the objects at the target's path,
+// for the log.
+func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, atPath map[Hash]bool, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := obj.Digests()
 	r.conclusive = true
@@ -501,7 +502,11 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 				sims[c.n.hash] += ", also by " + v
 			}
 		} else if v := via[c.n.hash]; v != "" {
-			sims[c.n.hash] += ", by " + v
+			if atPath[c.n.hash] { // the path would have found it too
+				sims[c.n.hash] += ", at its path, also by " + v
+			} else {
+				sims[c.n.hash] += ", by " + v
+			}
 		}
 	}
 	r.tier = tierEncoded
@@ -1227,7 +1232,17 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	}
 	p := a.planner()
 	p.without = &h
-	peers := a.packCandidates(p, h, pk.peers(h), deltaCandidates)
+	// Content search finds bases for what it can see (signed objects: screenMin and more);
+	// the path, only for what it cannot. The path's candidates are still noted, to log
+	// whether it would have found the base content search chose.
+	var peers []Hash
+	atPath := map[Hash]bool{}
+	for _, x := range pk.peers(h) {
+		atPath[x] = true
+	}
+	if size < screenMin {
+		peers = a.packCandidates(p, h, pk.peers(h), deltaCandidates)
+	}
 	similar := a.packCandidates(p, h, pk.similar[h], len(pk.similar[h]))
 	cands := slices.Concat(peers, similar)
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
@@ -1264,7 +1279,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	if err != nil {
 		return err
 	}
-	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], atPath, p)
 	bl.Close()
 	pk.mu.Lock()
 	pk.rep.Signed += r.signed

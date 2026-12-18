@@ -11,8 +11,10 @@ pack's ready queue by critical path (it ended on one 940 MB diff with 15 workers
 verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 402 s of it one
 40.8 GB tar.gz (analysis alone 243 s at 20 groups).
 
-1. Run the trial again with those, and read anchorstats' recall: of the deltas found by path,
-   how many the anchor index and the minhash bands also found (whether path pairing can go).
+1. Run the trial again with those. Pack now finds a signed target's bases by content alone
+   (the anchor index and minhash bands), the path only for targets under 64 KiB: compare its
+   deltas (count, bytes saved; anchorstats says which the path would have found too) with
+   the 2026-12-18 run's, made by path and bands.
 2. Re-time that third release with preflate-rs bceb911 (pinned in 2e97f43), which skips stored
    blocks rather than hashing them byte by byte: +36% analysis, +53% recreation on a stream 73%
    stored, corrections unchanged. At least 56% of its 40.8 GB stream is stored blocks.

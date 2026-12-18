@@ -59,8 +59,11 @@ func (pk *packer) predict(h Hash, size int64) (packClass, int64, []Hash) {
 	if rs, err := a.store.Recipes(h); err != nil || len(rs) > 0 {
 		return classSkip, 0, nil
 	}
-	peers := pk.peers(h)
-	peers = peers[:min(len(peers), deltaCandidates)]
+	var peers []Hash
+	if size < screenMin { // as pack.blob: the path only for what content search cannot see
+		peers = pk.peers(h)
+		peers = peers[:min(len(peers), deltaCandidates)]
+	}
 	cands := slices.Concat(peers, pk.similar[h])
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
 	cands = slices.Compact(cands)

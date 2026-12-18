@@ -7,9 +7,9 @@ pack 2,337 s, verify 77 s, aliases 286 s; a third release's ingest 427 s, 402 s
 of it one 40.8 GB tar.gz (analysis alone 243 s at 20 groups, with resumed analysis's lead
 found by binary search and its last checks behind their workers).
 
-1. preflate skipping stored blocks (fork brief): at least 56% of that 40.8 GB stream is stored
-   blocks, emulated byte by byte. When it lands, bump the pin and re-time; a new op version
-   if its corrections change.
+1. Re-time the trial with preflate-rs bceb911 (pinned in 2e97f43), which skips stored blocks
+   rather than hashing them byte by byte: +36% analysis, +53% recreation on a stream 73%
+   stored, corrections unchanged. At least 56% of that 40.8 GB stream is stored blocks.
 2. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
    pair's read, alone-size and diff times, then overlap them with the diff. 207 pairs of
    1-100 MB took 1,477 s (14%) for deltas within 10% of alone: reject such pairs sooner.

@@ -66,6 +66,17 @@ func (a *Analyzer) Warm(data []byte) (int, error) {
 	return int(consumed), nil
 }
 
+// Finish waits for the checks of the chunks analyzed so far, which run behind the analysis:
+// a Range stopping before the stream's end must Finish before its last chunk is trusted.
+// Ending the stream waits for them already.
+func (a *Analyzer) Finish() error {
+	var e C.pf_buf
+	if C.pf_analyzer_finish(a.a, &e) != 0 {
+		return errors.New("preflate: " + string(take(e)))
+	}
+	return nil
+}
+
 // SkipBits is how far into the byte after the stream analyzed so far a has read.
 func (a *Analyzer) SkipBits() uint { return uint(C.pf_analyzer_skip_bits(a.a)) }
 
@@ -73,7 +84,7 @@ func (a *Analyzer) SkipBits() uint { return uint(C.pf_analyzer_skip_bits(a.a)) }
 // bits into byte end (end < 0: to the stream's end), appending its frames to frames and its
 // plain text to plain, and, if starts is not nil, where each frame starts to *starts: Plain
 // and Corr counted from what this call writes, Byte from r's start. It returns where it
-// stopped and whether the stream ended there.
+// stopped and whether the stream ended there; stopping before the end, Finish.
 func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frames, plain io.Writer, starts *[]Frame) (int64, bool, error) {
 	var plainN, corrN int64
 	limit := size
@@ -85,11 +96,6 @@ func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frame
 	buf := make([]byte, window)
 	for {
 		if end >= 0 && n == end && a.SkipBits() == skip {
-			// The last chunk's check runs behind; only ending the stream waits for it.
-			var e C.pf_buf
-			if C.pf_analyzer_finish(a.a, &e) != 0 {
-				return n, false, errors.New("preflate: " + string(take(e)))
-			}
 			return n, false, nil
 		}
 		if n >= limit {

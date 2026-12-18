@@ -62,6 +62,33 @@ type result struct {
 	sum    []byte
 	n      int64
 	err    error
+	check  <-chan error // the last chunk's check, still running when the worker moved on
+}
+
+// checks finish groups' last checks behind their workers, which move on to the next group
+// meanwhile: waiting held 1.6 of 20 workers idle on a 42 GB stream. Each pending check holds
+// its analyzer, so at most cap(sem) are.
+type checks struct {
+	sem chan struct{}
+	wg  sync.WaitGroup
+}
+
+// behind frees a, after its last check unless r failed, and gives r that check's outcome.
+func (c *checks) behind(a *preflate.Analyzer, r result) result {
+	if r.err != nil {
+		a.Free()
+		return r
+	}
+	c.sem <- struct{}{}
+	out := make(chan error, 1)
+	r.check = out
+	c.wg.Go(func() {
+		err := a.Finish()
+		a.Free()
+		<-c.sem
+		out <- err
+	})
+	return r
 }
 
 // firstParams is the first group's answer: its first chunk's parameters, or none.
@@ -124,11 +151,12 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		close(fready)
 	}()
 	var wg sync.WaitGroup
+	chk := &checks{sem: make(chan struct{}, ParallelWorkers)}
 	for range ParallelWorkers {
 		wg.Go(func() {
 			for g := range groups {
 				if g.i == 0 {
-					slot(0) <- analyzeFirst(ctx, prog.reader(obj, g), size, g, first)
+					slot(0) <- analyzeFirst(ctx, prog.reader(obj, g), size, g, first, chk)
 					continue
 				}
 				<-fready
@@ -136,7 +164,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 					slot(g.i) <- result{err: fmt.Errorf("group %d: no parameters from the first", g.i)}
 					continue
 				}
-				slot(g.i) <- analyzeResumed(ctx, prog.reader(obj, g), size, g, fp.p)
+				slot(g.i) <- analyzeResumed(ctx, prog.reader(obj, g), size, g, fp.p, chk)
 			}
 		})
 	}
@@ -162,6 +190,11 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 			case <-ctx.Done():
 				aerr = ctx.Err()
 				continue
+			}
+			if r.err == nil && r.check != nil {
+				if err := <-r.check; err != nil {
+					r.err = fmt.Errorf("group %d: %w", g.i, err)
+				}
 			}
 			switch {
 			case r.err != nil:
@@ -197,6 +230,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	<-cdone
 	cancel() // lets a worker waiting on parameters that never came give up
 	wg.Wait()
+	chk.wg.Wait()
 	<-fready
 	if fp.ok {
 		fp.p.Free()
@@ -361,9 +395,8 @@ func leadFor(cps []checkpoint, c checkpoint) checkpoint {
 
 // analyzeFirst analyzes the first group from the stream's start, sending first its first
 // chunk's parameters as soon as they are known, or none if it never gets that far.
-func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, first chan<- firstParams) result {
+func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, first chan<- firstParams, chk *checks) result {
 	a := preflate.NewAnalyzer(true, false)
-	defer a.Free()
 	var frames bytes.Buffer
 	plain := &paramsWriter{h: reassemble.HashBLAKE3.New(), a: a, first: first}
 	end, skip := int64(g.end.Bit/8), uint(g.end.Bit%8)
@@ -379,7 +412,7 @@ func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, fi
 	if err == nil && g.last && !done {
 		err = errors.New("deflate: the stream did not end")
 	}
-	return result{frames: frames.Bytes(), starts: starts, sum: plain.h.Sum(nil), n: n, err: err}
+	return chk.behind(a, result{frames: frames.Bytes(), starts: starts, sum: plain.h.Sum(nil), n: n, err: err})
 }
 
 // paramsWriter hashes plain text and, once the analyzer has parameters (after its first
@@ -402,12 +435,17 @@ func (w *paramsWriter) Write(p []byte) (int, error) {
 }
 
 // analyzeResumed analyzes a group after the first: warmed from its lead, then to its end.
-func analyzeResumed(ctx context.Context, obj io.ReaderAt, size int64, g *group, p preflate.Params) result {
+func analyzeResumed(ctx context.Context, obj io.ReaderAt, size int64, g *group, p preflate.Params, chk *checks) result {
 	if err := ctx.Err(); err != nil {
 		return result{err: err}
 	}
 	a := preflate.Resume(p, true, false, g.dict, g.lead.Plain, uint(g.lead.Bit%8))
-	defer a.Free()
+	handed := false
+	defer func() {
+		if !handed {
+			a.Free()
+		}
+	}()
 	leadByte, startByte := int64(g.lead.Bit/8), int64(g.start.Bit/8)
 	lead := make([]byte, startByte+int64(min(g.start.Bit%8, 1))-leadByte)
 	if _, err := obj.ReadAt(lead, leadByte); err != nil && err != io.EOF {
@@ -434,5 +472,6 @@ func analyzeResumed(ctx context.Context, obj io.ReaderAt, size int64, g *group, 
 	if err != nil {
 		err = fmt.Errorf("group %d: %w", g.i, err)
 	}
-	return result{frames: frames.Bytes(), starts: starts, sum: h.Sum(nil), n: n, err: err}
+	handed = true
+	return chk.behind(a, result{frames: frames.Bytes(), starts: starts, sum: h.Sum(nil), n: n, err: err})
 }

@@ -16,7 +16,7 @@ crate-type = ["staticlib"]
 # does; Go's level 9 emits one), and resume analysis at a block boundary, validator included,
 # for chunks analyzed at once (same corrections), and resume recreation at any chunk of a
 # position-determined stream. The golden fixtures hold preflate@1 to this output.
-preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "4a13b14f0214654129a43d8f39ddb1d870bcbf37" }
+preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "9db679e1767454b7ae45535bb6a422388f5d8a2e" }
 
 [profile.release]
 panic = "unwind"

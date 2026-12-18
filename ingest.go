@@ -323,6 +323,12 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		return d, nil, err
 	}
 	ok, err := a.Exists(d.ID)
+	if err == nil && ok {
+		var circular bool
+		if circular, err = a.builtThrough(d.ID, anc); err == nil && circular {
+			return a.adoptSource(src, d, hint, depth, s)
+		}
+	}
 	if err != nil || ok {
 		if err == nil {
 			a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Existing: true})
@@ -354,6 +360,28 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		return Digests{}, nil, err
 	}
 	return a.decomposed(ctx, obj, ok, src, d, hint, depth, s, anc)
+}
+
+// builtThrough reports whether h, stored without its bytes, is built only from an object
+// being decomposed above it, as a view decoded from that object is: the recipe the object
+// gets would need itself, so h's bytes, here, are kept.
+func (a *Archive) builtThrough(h Hash, anc *ancestors) (bool, error) {
+	if anc == nil {
+		return false, nil
+	}
+	if _, err := a.store.BlobSize(h); !errors.Is(err, ErrNotFound) {
+		return false, err
+	}
+	rs, err := a.store.Recipes(h)
+	if err != nil || len(rs) == 0 {
+		return false, err
+	}
+	for _, r := range rs {
+		if !slices.ContainsFunc(r.Inputs, func(in InputSpec) bool { return in.Ref != nil && anc.has(Digests{ID: in.Ref.ID, Size: in.Ref.Size}) }) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // ingestPending is ingestSource for a top object whose head is not stored, so probably new:
@@ -966,62 +994,100 @@ func (e *emitter) View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, 
 	if e.obj == nil {
 		return InputSpec{}, errors.New("reassemble: a view needs an object being analyzed")
 	}
-	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
-	if src != nil {
-		src.Discard() // nothing is proven or built from a view
-	}
-	if err != nil {
-		return InputSpec{}, err
-	}
-	in := RefTo(d.ID, d.Size)
-	if op != (OpID{}) {
-		if err := e.decodable(d, op, params); err != nil {
+	var d Digests
+	if op == (OpID{}) {
+		var src *source
+		var err error
+		d, src, err = e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
+		if src != nil {
+			src.Discard() // nothing is proven or built from a view
+		}
+		if err != nil {
+			return InputSpec{}, err
+		}
+	} else {
+		if r != nil {
+			return InputSpec{}, fmt.Errorf("reassemble: view %s: the archive decodes a view by %s; pass no reader", hint.Path, op)
+		}
+		var err error
+		if d, err = e.decode(hint, op, params); err != nil {
 			return InputSpec{}, fmt.Errorf("reassemble: view %s: %w", hint.Path, err)
 		}
 		e.mu.Lock()
 		e.decoded = append(e.decoded, d.ID)
 		e.mu.Unlock()
 	}
-	return in, e.a.store.AddView(View{Of: e.obj.Digests().ID, ID: d.ID, Name: hint.Path, By: e.by})
+	return RefTo(d.ID, d.Size), e.a.store.AddView(View{Of: e.obj.Digests().ID, ID: d.ID, Name: hint.Path, By: e.by})
 }
 
-// decodable stores the recipe op(params) of the object being analyzed for view d, once a
-// build of it from the object's bytes gives d.
-func (e *emitter) decodable(d Digests, op OpID, params any) error {
+// decode ingests op(params) of the object being analyzed, as op's Decode writes it, and
+// stores that recipe for it: what Decode wrote is the op's output, so no build checks it.
+func (e *emitter) decode(hint Hint, op OpID, params any) (Digests, error) {
 	o, ok := e.a.reg.Op(op)
 	if !ok {
-		return fmt.Errorf("op %s is not registered", op)
+		return Digests{}, fmt.Errorf("op %s is not registered", op)
+	}
+	dec, ok := o.(Decoder)
+	if !ok {
+		return Digests{}, fmt.Errorf("op %s is not a Decoder", op)
 	}
 	p, err := json.Marshal(params)
 	if err != nil {
-		return err
+		return Digests{}, err
 	}
 	if p, err = Canonical(p); err != nil {
-		return err
+		return Digests{}, err
 	}
 	od := e.obj.Digests()
-	if err := o.Check(p, []int64{od.Size}, d.Size); err != nil {
-		return err
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	type decoded struct {
+		aux []byte
+		err error
 	}
-	h := e.a.id.New()
-	cw := &countWriter{w: h}
-	if err := o.Build(e.ctx, e.a, p, []Input{objectInput{e.obj}}, d.Size, cw); err != nil {
-		return err
+	done := make(chan decoded, 1)
+	pr, pw := io.Pipe()
+	go func() {
+		aux, err := dec.Decode(ctx, e.a, p, []Input{objectInput{e.obj}}, pw)
+		pw.CloseWithError(err)
+		done <- decoded{aux, err}
+	}()
+	d, src, err := e.a.ingest(ctx, pr, hint, e.depth, e.s, e.anc)
+	if src != nil {
+		src.Discard()
 	}
-	var got Hash
-	copy(got[:], h.Sum(nil))
-	if got != d.ID || cw.n != d.Size {
-		return fmt.Errorf("%s built %d bytes, not the view", op, cw.n)
+	pr.Close() // a Decode still writing, ingest having stopped short, fails
+	if err != nil {
+		cancel()
+		<-done
+		return d, err
+	}
+	res := <-done
+	if res.err != nil {
+		return d, res.err
+	}
+	inputs, sizes := []InputSpec{RefTo(od.ID, od.Size)}, []int64{od.Size}
+	if res.aux != nil {
+		var aux InputSpec
+		if len(res.aux) <= MaxInline {
+			aux = InputSpec{Data: res.aux}
+		} else if aux, err = e.Raw(bytes.NewReader(res.aux)); err != nil {
+			return d, err
+		}
+		inputs, sizes = append(inputs, aux), append(sizes, int64(len(res.aux)))
+	}
+	if err := o.Check(p, sizes, d.Size); err != nil {
+		return d, err
 	}
 	_, err = e.a.putRecipe(&Recipe{
 		Schema: SchemaVersion,
 		Target: TargetOf(d),
 		Op:     op.String(),
 		Params: p,
-		Inputs: []InputSpec{RefTo(od.ID, od.Size)},
+		Inputs: inputs,
 		Meta:   &Meta{Analyzer: e.by, Tool: e.a.tool, Created: e.a.now().UTC().Format(time.RFC3339)},
 	})
-	return err
+	return d, err
 }
 
 // views has v give its views of obj, whose recipe rec it has stored. A view that fails is

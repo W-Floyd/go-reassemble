@@ -74,6 +74,15 @@ type Ranged interface {
 	BuildRange(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size, off, n int64, w io.Writer) error
 }
 
+// Decoder is an op that can build its output without being told its size: a view by it
+// (Emitter.View) is decoded so. Decode writes the output of params over inputs to w, and
+// returns aux, if not nil, for the view's recipe to take as one more input after inputs:
+// an index its later builds read ranges by. Build of those inputs must give what Decode
+// wrote.
+type Decoder interface {
+	Decode(ctx context.Context, env Env, params json.RawMessage, inputs []Input, w io.Writer) (aux []byte, err error)
+}
+
 // Hint is what a parent knows about a child it emits.
 type Hint struct {
 	Path string // its name in the container
@@ -116,13 +125,14 @@ type Emitter interface {
 	// Raw stores r as an object without analyzing it, for bytes such as headers that only
 	// make sense to the container.
 	Raw(r io.Reader) (InputSpec, error)
-	// View ingests r as an object, analyzing it in turn, and records it as a view of the
-	// object being analyzed: content derived from it, as a decoder for a format we cannot
-	// encode gives. hint.Path names it. The object is never built from a view.
+	// View records content derived from the object being analyzed, as a decoder for a format
+	// we cannot encode gives, as a view of it, ingested and analyzed in turn. hint.Path names
+	// it. The object is never built from a view.
 	//
-	// With op, the view is also given the recipe op(params) of the object alone, checked
-	// here by building it, and its bytes are not kept: it is decoded again when read. Without
-	// (a zero OpID), its bytes are stored and it is the analyzer's word, recorded with its ID.
+	// With op, a Decoder, r must be nil: the archive decodes the object by op(params) itself,
+	// in one pass, so the view's recipe is the op's own output and needs no build to check.
+	// Its bytes are not kept: it is decoded again when read. Without (a zero OpID), r is the
+	// view, its bytes are stored, and it is the analyzer's word, recorded with its ID.
 	// Views are found by Lookup like any object and kept while their object is. An analyzer
 	// may give views and a proposal, or views and leave the object opaque.
 	View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, error)

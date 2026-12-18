@@ -36,6 +36,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -1934,11 +1935,13 @@ func (d lossyDecoder) Analyze(_ context.Context, obj reassemble.Object, emit rea
 	for i := range buf {
 		buf[i] &= 0x7f
 	}
-	op := lossyOp{}.ID()
+	var err error
 	if d.bare {
-		op = reassemble.OpID{}
+		_, err = emit.View(bytes.NewReader(buf), reassemble.Hint{Path: "decoded"}, reassemble.OpID{}, nil)
+	} else {
+		_, err = emit.View(nil, reassemble.Hint{Path: "decoded"}, lossyOp{}.ID(), struct{}{})
 	}
-	if _, err := emit.View(bytes.NewReader(buf), reassemble.Hint{Path: "decoded"}, op, struct{}{}); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return nil, errors.New("lossy: no encoder, kept opaque")
@@ -1968,6 +1971,10 @@ func (lossyOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, in 
 	return err
 }
 
+func (o lossyOp) Decode(ctx context.Context, env reassemble.Env, p json.RawMessage, in []reassemble.Input, w io.Writer) ([]byte, error) {
+	return nil, o.Build(ctx, env, p, in, in[0].Size()-int64(len("LOSSY\n")), w)
+}
+
 // viewedTar is the tar analyzer giving a view of each archive it decomposes, its first
 // viewedHead bytes by headOp, as a Viewer: tar streams at the top level.
 type viewedTar struct{ tarana.Analyzer }
@@ -1976,7 +1983,7 @@ const viewedHead = 100
 
 func (viewedTar) ID() reassemble.OpID { return reassemble.OpID{Name: "viewedtar", Version: 1} }
 func (viewedTar) Views(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) error {
-	_, err := emit.View(io.NewSectionReader(obj, 0, viewedHead), reassemble.Hint{Path: "head"}, headOp{}.ID(), struct{}{})
+	_, err := emit.View(nil, reassemble.Hint{Path: "head"}, headOp{}.ID(), struct{}{})
 	return err
 }
 
@@ -1994,6 +2001,25 @@ func (headOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, in [
 	defer r.Close()
 	_, err = io.CopyN(w, r, size)
 	return err
+}
+
+func (o headOp) Decode(ctx context.Context, env reassemble.Env, p json.RawMessage, in []reassemble.Input, w io.Writer) ([]byte, error) {
+	return nil, o.Build(ctx, env, p, in, viewedHead, w)
+}
+
+// inflateViewer leaves a gzip (Go's: a 10-byte header, an 8-byte trailer) opaque, its
+// plain text a view decoded by inflate@1, for compact to decompose.
+type inflateViewer struct{}
+
+func (inflateViewer) ID() reassemble.OpID { return reassemble.OpID{Name: "inflateview", Version: 1} }
+func (inflateViewer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
+	return size > 18 && bytes.HasPrefix(head, []byte{0x1f, 0x8b, 8, 0})
+}
+func (inflateViewer) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	if _, err := emit.View(nil, reassemble.Hint{Path: "plain"}, inflate.ID, inflate.Params{Offset: 10, Length: obj.Size() - 18}); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("inflateview: left for compact")
 }
 
 // TestViews checks that a view is found from either end, reads back, is kept while its
@@ -2016,6 +2042,8 @@ func TestViews(t *testing.T) {
 		bare     bool // no decode op: the view's bytes are kept
 		streamed bool // viewedTar on a tar, streamed: its view comes once the pass is done
 		nested   bool // that tar inside another: analyzed in place, its view after its recipe
+		inflate  bool // a gzip left opaque, its plain text a view by inflate@1, indexed
+		compact  bool // then rescanned with the gzip analyzers: the view becomes the stream's input
 	}{
 		{name: "ingest"},
 		{name: "ingest, on disk", onDisk: true},
@@ -2025,7 +2053,18 @@ func TestViews(t *testing.T) {
 		{name: "streamed", streamed: true},
 		{name: "streamed, on disk", onDisk: true, streamed: true},
 		{name: "nested", nested: true},
+		{name: "inflate", inflate: true},
+		{name: "inflate, on disk", onDisk: true, inflate: true},
+		{name: "inflate, then compact", inflate: true, compact: true},
+		{name: "inflate, then compact, on disk", onDisk: true, inflate: true, compact: true},
 	}
+	defer func(s int) { inflate.Spacing = s }(inflate.Spacing)
+	inflate.Spacing = 64 << 10 // several points in a small view
+	plain := rnd(95, 1<<20) // letters: random words leave Go's deflate past preflate's limit
+	for i, c := range plain {
+		plain[i] = "abcdefghij \n"[c%12]
+	}
+	gz := makeGzip(plain)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var st reassemble.Store = memstore.New()
@@ -2042,6 +2081,9 @@ func TestViews(t *testing.T) {
 			input := &orig
 			if tt.streamed || tt.nested {
 				orig, view, name, by, an = archive, archive[:viewedHead], "head", "viewedtar@1", viewedTar{}
+			}
+			if tt.inflate {
+				orig, view, name, by, an = gz, plain, "plain", "inflateview@1", inflateViewer{}
 			}
 			origID, viewID := ref(orig).Ref.ID, ref(view).Ref.ID
 			if tt.nested {
@@ -2060,6 +2102,13 @@ func TestViews(t *testing.T) {
 			reg := with
 			if tt.rescan {
 				reg = Registry()
+			}
+			if tt.inflate { // nothing else that opens a gzip
+				reg = reassemble.NewRegistry()
+				for _, op := range Ops() {
+					reg.RegisterOp(op)
+				}
+				reg.RegisterAnalyzer(an, 1)
 			}
 			ctx := context.Background()
 			var mu sync.Mutex
@@ -2091,6 +2140,29 @@ func TestViews(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tt.inflate {
+				rs, _ := st.Recipes(viewID)
+				if len(rs) != 1 || len(rs[0].Inputs) != 2 {
+					t.Fatalf("the view's recipes: %v; want one inflate@1 with an index", rs)
+				}
+			}
+			if tt.compact {
+				if err := a.ReleasePins(); err != nil {
+					t.Fatal(err)
+				}
+				a = newArchive(t, st, with, reassemble.WithLog(t.Logf))
+				if _, err := a.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+				stream := ref(gz[10 : len(gz)-8]).Ref.ID
+				rs, _ := st.Recipes(stream)
+				if !slices.ContainsFunc(rs, func(r *reassemble.Recipe) bool { return r.Op == "preflate@1" }) {
+					t.Errorf("the deflate stream's recipes: %v; want preflate@1", rs)
+				}
+				if _, err := st.BlobSize(stream); err == nil {
+					t.Error("the deflate stream's bytes are still stored")
+				}
+			}
 			want := []reassemble.View{{Of: origID, ID: viewID, Name: name, By: by}}
 			for name, vs := range map[string]func() ([]reassemble.View, error){
 				"views of the object": func() ([]reassemble.View, error) { return a.Views(origID) },
@@ -2100,15 +2172,18 @@ func TestViews(t *testing.T) {
 					t.Errorf("%s: %v, %v; want %v", name, got, err, want)
 				}
 			}
-			if _, err := st.BlobSize(viewID); (err == nil) != tt.bare {
-				t.Errorf("the view's bytes stored: %v; want %v", err == nil, tt.bare)
+			// Compacted, the view is an input of the stream within the object: kept, or each
+			// would need the other.
+			if _, err := st.BlobSize(viewID); (err == nil) != (tt.bare || tt.compact) {
+				t.Errorf("the view's bytes stored: %v; want %v", err == nil, tt.bare || tt.compact)
 			}
 			var vb bytes.Buffer
 			if err := a.Build(ctx, viewID, &vb); err != nil || !bytes.Equal(vb.Bytes(), view) {
 				t.Fatalf("the view does not read back (%v)", err)
 			}
+			optest.RandomRanges(t, a, viewID, view, 1, 20)
 			rs, _ := st.Recipes(origID)
-			if (len(rs) != 0) != (tt.streamed || tt.nested) {
+			if (len(rs) != 0) != (tt.streamed || tt.nested || tt.compact) {
 				t.Errorf("the object has %d recipes; a view must not make one", len(rs))
 			}
 			for _, r := range rs {

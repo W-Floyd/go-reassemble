@@ -1,0 +1,22 @@
+{
+  "inputs": [
+    {
+      "id": "f3bd720091fe9d61d2d8dd405575e72e8147304fe2b4ee0692be514010605b6d",
+      "size": 134449
+    },
+    {
+      "id": "92ed3dcdfe0249e99a2621245c2b7a02b0903b3af2f72c7a4d817c20456c4bab",
+      "size": 28907
+    }
+  ],
+  "op": "inflate@1",
+  "params": {
+    "length": 134449,
+    "offset": 0
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+    "size": 1000000
+  }
+}

@@ -208,8 +208,10 @@ zlib at level 6 or 9, so this covers it with a recipe of a few dozen bytes. gzip
 setting reproduces. Spiked in `spike/preflate` (preflate-rs linked statically): 0.54% of
 the compressed size across 1,479 real streams.
 
-**`inflate@1`**: the unpack direction. `inputs: [source]`, `params: { "offset": n,
-"length": n }`; output is the raw deflate stream at that range of `source`, decompressed.
+**`inflate@1`**: the unpack direction. `inputs: [source]` or `[source, index]`, `params:
+{ "offset": n, "length": n }`; output is the raw deflate stream at that range of `source`,
+decompressed. The index, a go-rapidgzip GZIDX file with sparse windows that its `Decode`
+writes, lets a range decode from the nearest point before it.
 A zip member's file is `inflate@1(zip)` at the member's data range, with no intermediate
 object. Decode ops like this (and `zstd-decode`, `xz-decode`, `aes-decrypt` later) are
 easy to freeze: the format fixes their output, so any correct decoder gives the same
@@ -513,9 +515,9 @@ should be too, rather than only through the forward chain. Ingest gives each chi
 pinned parent an extra recipe from the parent, beside its own:
 - a member of an uncompressed container: `splice@1` with one segment, the member's range
   of the parent;
-- a deflate stream's content: `inflate@2(parent, index)`. The second input is the stream's
+- a deflate stream's content: `inflate@1(parent, index)`. The second input is the stream's
   go-rapidgzip index (sparse windows: go-reassemble is the index's only reader), recorded
-  by the decode that analysis already does. inflate@2 is `Ranged`: a range decodes from its
+  by the decode that analysis already does. inflate@1 is `Ranged`: a range decodes from its
   nearest index point.
 
 Both ops are `Ranged`, so a file in a tar in a pinned gzip reads by decoding just its range.
@@ -531,8 +533,8 @@ Pins count against the cache budget like `cache pin`'s.
 **Order of work.**
 1. `CachePolicy` with Pin and Defer, Effort as a policy, pin records, `cache ls/pin/unpin`.
    A minimal `cache/`: pinned copies only, no eviction.
-2. `inflate@2` with an index input and `BuildRange`. Ingest keeps the index from its decode,
-   and records the parent-to-child recipes for children of pinned parents.
+2. Ingest records the parent-to-child recipes for children of pinned parents, keeping the
+   index from its decode (`inflate@1` takes one, and an `inflate@1` view gets it already).
 3. `compact` computes deferred forward recipes; `cache unpin` checks buildability.
 4. Value-based eviction of unpinned copies, as above.
 

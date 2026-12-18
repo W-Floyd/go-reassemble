@@ -98,11 +98,20 @@ var (
 	fixRuns          = []blockmap.Run{{Block: 1, Input: 1, InputBlock: 0, Count: 3}, {Block: 6, Input: 2, InputBlock: 0, Count: 2}}
 )
 
+// fixZlib6 is fixFrames by internal/zlib at -6, raw: regenerated, its test pinning it by hash.
+func fixZlib6() []byte {
+	b, err := izlib.Deflate(nil, fixFrames, izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -290,10 +299,7 @@ func fixtures(t *testing.T) []fixture {
 		}
 		return corr, x.Encode()
 	}
-	zlib6Frames, err := izlib.Deflate(nil, fixFrames, izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8})
-	if err != nil {
-		t.Fatal(err)
-	}
+	zlib6Frames := fixZlib6()
 	zlib1Frames, err := izlib.Deflate(nil, fixFrames, izlib.Params{Level: 1, WindowBits: -15, MemLevel: 8})
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +317,14 @@ func fixtures(t *testing.T) []fixture {
 			t.Fatalf("%d chunks, want several", len(res.Index.Chunks))
 		}
 		return side.Bytes(), res.Index.Encode()
+	}
+	// inflate@1 with the index its Decode writes, points every 64 KiB.
+	spacing := inflate.Spacing
+	inflate.Spacing = 64 << 10
+	ixZ, err := inflate.Op{}.Decode(context.Background(), nil, json.RawMessage(fmt.Sprintf(`{"offset":0,"length":%d}`, len(zlib6Frames))), []reassemble.Input{bytesInput(zlib6Frames)}, io.Discard)
+	inflate.Spacing = spacing
+	if err != nil || ixZ == nil {
+		t.Fatalf("index: %d bytes, %v", len(ixZ), err)
 	}
 	sideZ, rxZ := rankflated(zlib6Frames)
 	sideZ1, rxZ1 := rankflated(zlib1Frames)
@@ -332,6 +346,7 @@ func fixtures(t *testing.T) []fixture {
 		{"hd-no-base", recipe(ID("hdiffpatch", 1), struct{}{}, ref(empty), ref(hdNoBase)), [][]byte{empty, hdNoBase}, fixText, false},
 		{"range-with-trailing", recipe(ID("inflate", 1), inflate.Params{Offset: 7, Length: int64(len(text6)) + 5}, ref(ranged)), [][]byte{ranged}, fixText, false},
 		{"stored-blocks", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(a0))}, ref(a0)), [][]byte{a0}, a, false},
+		{"zlib-6-indexed", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(zlib6Frames))}, ref(zlib6Frames), ref(ixZ)), [][]byte{zlib6Frames, ixZ}, fixFrames, false},
 		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6), reassemble.InputSpec{Data: idx6}), [][]byte{fixText, corr6}, text6, true},
 		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty), reassemble.InputSpec{Data: idxEmpty}), [][]byte{empty, corrEmpty}, empty6, true},
 		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames), reassemble.InputSpec{Data: idxFrames}), [][]byte{fixText, corrFrames}, text6Blocks, true},
@@ -891,4 +906,15 @@ func infoZipMember(tb testing.TB, password string, plain []byte) []byte {
 		tb.Fatal(err)
 	}
 	return b[off : off+int64(z.File[0].CompressedSize64)]
+}
+
+// bytesInput is an op input held in memory.
+type bytesInput []byte
+
+func (b bytesInput) Size() int64                    { return int64(len(b)) }
+func (b bytesInput) Open() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(b)), nil }
+func (b bytesInput) ReaderAt() (io.ReaderAt, error) { return bytes.NewReader(b), nil }
+func (b bytesInput) Stored() bool                   { return true }
+func (b bytesInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	return io.NopCloser(io.NewSectionReader(bytes.NewReader(b), off, max(0, min(n, int64(len(b))-off)))), nil
 }

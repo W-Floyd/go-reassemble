@@ -150,9 +150,12 @@ A format that can be decoded but not encoded again (lossy, or encrypted for a ke
 re-encrypt it) stays stored whole, but an analyzer can still give what it decodes as a view:
 `emit.View(r, hint, op, params)`. The view is ingested and analyzed like a child, found by
 `lookup`, listed by `views OBJECT`, and kept while its object is, but no recipe builds the
-object from it. With a registered decode op, the view is given the recipe `op(object)`, checked
-by building it, and its bytes are not kept: a read decodes it again. With none, its bytes are
-stored. An analyzer that decomposes its object and also has views of it implements `Viewer`,
+object from it. With a registered decode op (a `Decoder`), r is nil: the archive decodes the
+object itself, in one pass, and gives the view the recipe `op(object)`, plus any index the
+decode wrote (`inflate@1`'s lets a range read start near it); its bytes are not kept, so a
+read decodes it again. With none, r is the view and its bytes are stored. Should `compact`
+later decompose the object into a recipe that reads the view, the view's bytes are kept then:
+each would otherwise need the other. An analyzer that decomposes its object and also has views of it implements `Viewer`,
 called once its recipe is stored: a streamed container's views come after its one pass.
 
 ## Compatibility

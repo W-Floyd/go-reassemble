@@ -36,6 +36,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -636,6 +637,16 @@ func TestIngestRebuild(t *testing.T) {
 					} else if _, err := chunktree.Parse(tb, n, st.Identity() == reassemble.HashBLAKE3, h); err != nil {
 						t.Errorf("%s: %v", h, err)
 					}
+				}
+				// Any range reads as the original's bytes there: through ops' BuildRange with the
+				// range cache (each archive kept across its ranges, so later ones hit it) and
+				// without, and through builds from the start.
+				for _, ra := range []*reassemble.Archive{
+					reassemble.New(st, reg),
+					reassemble.New(st, reg, reassemble.WithRangeCache(0)),
+					reassemble.New(st, optest.Unranged(reg), reassemble.WithRangeCache(0)),
+				} {
+					optest.RandomRanges(t, ra, d.ID, tt.data, 1, 16)
 				}
 
 				// Once the alias step has run, every object stored, the original and each member,

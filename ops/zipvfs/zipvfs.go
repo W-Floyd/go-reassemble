@@ -22,6 +22,7 @@ import (
 	"io"
 	"runtime"
 	"slices"
+	"sort"
 	"sync"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -598,4 +599,142 @@ type result struct {
 	img  []byte
 	ends []int64
 	err  error
+}
+
+// planned is what Plan made of a residue: the pieces, where each starts in the file, and
+// the residue they copy from.
+type planned struct {
+	h   Header
+	ps  []Piece
+	at  []int64 // ps[i] starts at at[i]
+	res []byte
+}
+
+// planOf is the plan for a range read: kept in cache, made from the residue once.
+func planOf(cache reassemble.Cache, p Params, residue reassemble.Input, size int64) (*planned, error) {
+	if cache != nil {
+		if v, ok := cache.Get("plan"); ok {
+			return v.(*planned), nil
+		}
+	}
+	if residue.Size() > MaxResidue {
+		return nil, fmt.Errorf("residue of %d bytes", residue.Size())
+	}
+	rr, err := residue.Open()
+	if err != nil {
+		return nil, err
+	}
+	res, err := io.ReadAll(rr)
+	rr.Close()
+	if err != nil {
+		return nil, err
+	}
+	h, ps, err := Plan(p, res, size)
+	if err != nil {
+		return nil, err
+	}
+	pl := &planned{h: h, ps: ps, at: make([]int64, len(ps)), res: res}
+	var at int64
+	for i, pc := range ps {
+		pl.at[i] = at
+		at += pc.Len
+	}
+	if at != size {
+		return nil, fmt.Errorf("the layout is %d bytes, the file %d", at, size)
+	}
+	if cache != nil {
+		cache.Put("plan", pl, int64(len(res))+int64(len(ps))*32)
+	}
+	return pl, nil
+}
+
+// BuildRange writes the pieces overlapping [off, off+n): residue pieces from the residue,
+// page images compressed from just the pages they hold, read from the plain database a run
+// of adjacent pages at a time. With a Cache, the plan is made once.
+func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	p, err := parse(params)
+	if err != nil {
+		return err
+	}
+	cache, _ := reassemble.CacheOf(env)
+	pl, err := planOf(cache, p, inputs[1], size)
+	if err != nil {
+		return err
+	}
+	if inputs[0].Size() != pl.h.Size {
+		return fmt.Errorf("plain database of %d bytes, the header says %d", inputs[0].Size(), pl.h.Size)
+	}
+	if n == 0 {
+		return nil
+	}
+	first := sort.Search(len(pl.ps), func(i int) bool { return pl.at[i]+pl.ps[i].Len > off })
+	last := first
+	for last < len(pl.ps) && pl.at[last] < off+n {
+		last++
+	}
+	pieces := pl.ps[first:last]
+	// The pages the range needs, read in runs of adjacent ones.
+	var want []int64
+	for _, pc := range pieces {
+		if pc.Page > 0 {
+			want = append(want, pc.Page)
+		}
+	}
+	slices.Sort(want)
+	want = slices.Compact(want)
+	ps := int64(pl.h.PageSize)
+	pages := make(map[int64][]byte, len(want))
+	for i := 0; i < len(want); {
+		j := i + 1
+		for j < len(want) && want[j] == want[j-1]+1 {
+			j++
+		}
+		b, err := readRange(inputs[0], (want[i]-1)*ps, int64(j-i)*ps)
+		if err != nil {
+			return err
+		}
+		for k := i; k < j; k++ {
+			pages[want[k]] = b[int64(k-i)*ps : int64(k-i+1)*ps]
+		}
+		i = j
+	}
+	var z *Compressor
+	if len(want) > 0 {
+		if z, err = NewCompressor(p.Params); err != nil {
+			return err
+		}
+		defer z.Close()
+	}
+	for i, pc := range pieces {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var b []byte
+		if pc.Page == 0 {
+			b = pl.res[pc.From : pc.From+pc.Len]
+		} else if b, err = z.Compress(nil, pages[pc.Page]); err != nil {
+			return err
+		} else if int64(len(b)) != pc.Len {
+			return fmt.Errorf("page %d compresses to %d bytes, its image was %d", pc.Page, len(b), pc.Len)
+		}
+		start := pl.at[first+i]
+		lo, hi := max(off, start)-start, min(off+n, start+pc.Len)-start
+		if _, err := w.Write(b[lo:hi]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readRange(in reassemble.Input, off, n int64) ([]byte, error) {
+	r, err := in.OpenRange(off, n)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return nil, fmt.Errorf("reading [%d, +%d): %w", off, n, err)
+	}
+	return b, nil
 }

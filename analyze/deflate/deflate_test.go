@@ -20,6 +20,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/builtin"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -148,19 +149,10 @@ func TestAnalyze(t *testing.T) {
 			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), tt.data) {
 				t.Fatalf("rebuild: %v", err)
 			}
-			// Ranges rebuild from the frames that own them (preflate@1's index), on every path.
-			size := int64(len(tt.data))
-			for _, rg := range [][2]int64{{0, 1}, {size - 1, 1}, {size / 2, 1000}, {size / 3, size / 3}, {size * 3 / 4, size / 4}} {
-				r, err := a.OpenRange(ctx, d.ID, rg[0], rg[1])
-				if err != nil {
-					t.Fatal(err)
-				}
-				b, err := io.ReadAll(r)
-				r.Close()
-				if err != nil || !bytes.Equal(b, tt.data[rg[0]:rg[0]+rg[1]]) {
-					t.Fatalf("range [%d, +%d): %d bytes, %v", rg[0], rg[1], len(b), err)
-				}
-			}
+			// Ranges rebuild from the frames and chunks that own them (the index), on every path:
+			// with the range cache, which later ranges find frames in, and without.
+			optest.RandomRanges(t, a, d.ID, tt.data, 1, 24)
+			optest.RandomRanges(t, reassemble.New(st, builtin.Registry(), reassemble.WithRangeCache(0)), d.ID, tt.data, 2, 24)
 			var ops []string
 			var idx reassemble.InputSpec // preflate@1's index, of a streamSize-byte stream
 			var streamSize int64

@@ -49,56 +49,20 @@ found by binary search and its last checks behind their workers).
 
 ## Ranged builds
 
-Goal: serve bytes [off, off+n) of an object without building everything before it, so that a
-library can answer HTTP range requests and resumed downloads. `Archive.OpenRange` and the
-`Ranged` interface are built and merged (c678f1e), as are `BuildRange` for `splice@1`,
-`blockmap@1` (via `CopySegmentsRange`) and `preflate@1` (its frame index: a range costs the
-frames that own it, resumed from 32 KiB of plain text where the stream is
-position-determined); every other op falls back to building from its start and discarding
-the prefix. What `OpenRange` serves is checked against the object's range table. Do the
-remaining steps in order: each is usable alone, and every unconverted op
-keeps falling back.
+`Archive.OpenRange` serves bytes [off, off+n) of an object without building what comes before
+it. Ranged: `splice@1`, `blockmap@1`, `preflate@1` and `rankflate@1` (frames and chunks from
+their indexes), `zipvfs@1` (only the pages a range's images hold) and `sqliteblob@1` (page by
+page, a range paying for its edge cells whole). A per-archive LRU (`WithRangeCache`, 256 MiB)
+keeps parsed range tables, preflate frames, rankflate chunks and zipvfs/sqliteblob plans,
+scoped by recipe ID. Left:
 
-1. zipvfs and sqliteblob.
-   - zipvfs: map [off, off+n) of the file to its pieces and page images, and ask the plain
-     database (input 0) only for the pages those images hold. Build reads the whole
-     residue (small) and derives `Plan(p, residue, size)` from it alone — Header +
-     pieces in file order, each piece's output offset the sum of preceding lengths
-     (Walk puts the header+map in the first residue piece). Residue pieces
-     (`Page==0`) copy from the residue; page pieces ask the plain input via
-     `OpenRange((Page-1)*PageSize, PageSize)` per page, merging adjacent pages, and
-     recompress each page with the params (check `len(image) == p.Len`). Keep Build's
-     plain-size check: `inputs[0].Size() == h.Size`. The plain database is not
-     necessarily a stored blob — Build streams a held input and uses `ReaderAt` past
-     `MaxHeld` (1 GiB) — so read through the input's range API, not a stored-blob
-     assumption. Building the plan reads every piece's header; cache it (step 3).
-   - sqliteblob: `Op.ReaderAt` already reconstructs page by page (`makePlan`,
-     `cell.first`..`cell.last`, `plan.cuts`); `BuildRange` delegates to it and copies
-     [off, off+n) — a page needs every cell overlapping it, so a range pays for its
-     edge cells in full. `makePlan` reads the whole skeleton; cache the plan. `Env` is
-     `CreateTemp` only, so the cache is package-side keyed by (skeleton hash, params,
-     size), or `Env` is extended deliberately.
-2. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
-   per-archive LRU, bounded by bytes, of built preflate frames, of sqliteblob and zipvfs
-   plans, and of parsed range tables (a 40 GB object's is 5 MB, its root 160k compressions), keyed by node hash plus frame or page, and including the op version in the key
-   (a new op version must not hit a stale cache). Then a resumed
-   download costs one frame, not a warm-up every time. The module has no LRU dependency:
-   add one deliberately or write the ~40-line LRU. Caching is performance-only:
-   correctness must hold with caches off; test both.
-3. Tests, as rows of existing tables. In TestIngestRebuild (builtin/ingest_test.go:317)
-   and TestAnalyze (analyze/deflate), add the invariant: for random (off, n), including
-   0, size−1, the edges of every segment and frame, and n crossing them, `OpenRange` gives
-   exactly `Build`'s bytes [off, off+n). Run it with the ops' `BuildRange` used and
-   bypassed. The core-API half is covered: `TestOpenRangeRandomInvariant` and
-   `TestOpenRangeRangedEqualsFallback` (range_test.go). preflate@1 is covered by
-   `TestRebuildFrom` (ops/preflate: every frame edge, resumable or not), five ranges per
-   path in TestAnalyze, and `optest.Golden`'s range check of every Ranged fixture; frame
-   ownership off by one and a wrong first byte fail them. Left: TestIngestRebuild, random
-   (off, n), and the mutation checks:
-   - dropped boundary bits;
-   - a segment cut one byte short.
-   These are caught by the byte comparison against `Build`, and at serve time by
-   `OpenRange`'s range table (`TestOpenRangeChecksTheBytes`).
+1. Mutation tests as rows: dropped boundary bits, a segment cut one byte short. Done by hand
+   for the caches and the new BuildRanges (each caught by `optest.RandomRanges`), not kept.
+2. sqliteblob edge cells: a range rebuilds every cell with a cut on its pages, and the next
+   range rebuilds the same edge cells. Keep made cells in the cache.
+3. preflate frames are up to 64 MiB of plain text: the first read of a frame rebuilds it
+   whole (~180 ms for 48 MiB), and random reads over more frames than the cache holds pay that
+   each time. rankflate's 1 MiB chunks pay ~28 ms.
 
 ## Do later
 

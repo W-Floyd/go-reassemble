@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 
 	rf "github.com/W-Floyd/go-rankflate"
 
@@ -59,15 +60,39 @@ func (Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessage,
 }
 
 // BuildRange rebuilds the chunks owning [off, off+n), after the 32 KiB of plain text before
-// the first.
-func (Op) BuildRange(ctx context.Context, _ reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
-	x, err := readIndex(inputs, size)
+// the first. With a Cache (a range read through an archive), chunks rebuilt are kept, and
+// those kept serve later ranges without a rebuild.
+func (Op) BuildRange(ctx context.Context, env reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	cache, _ := reassemble.CacheOf(env)
+	x, err := cachedIndex(cache, inputs, size)
 	if err != nil || n == 0 {
 		return err
 	}
 	cs := x.Chunks
 	owner := func(b int64) int { return sort.Search(len(cs), func(i int) bool { return cs[i].Byte > b }) - 1 }
+	end := func(i int) int64 {
+		if i+1 < len(cs) {
+			return cs[i+1].Byte
+		}
+		return x.End
+	}
 	from, to := owner(off), owner(off+n-1)+1
+	at := off // the next byte the range wants
+	for ; cache != nil && from < to; from++ {
+		v, ok := cache.Get(chunkKey(from))
+		if !ok {
+			break
+		}
+		b := v.([]byte)
+		lo, hi := at-cs[from].Byte, min(int64(len(b)), off+n-cs[from].Byte)
+		if _, err := w.Write(b[lo:hi]); err != nil {
+			return err
+		}
+		at = cs[from].Byte + hi
+	}
+	if from == to {
+		return nil
+	}
 	c := cs[from]
 	plainEnd, sideEnd := x.Plain, x.Side
 	if to < len(cs) {
@@ -90,14 +115,63 @@ func (Op) BuildRange(ctx context.Context, _ reassemble.Env, _ json.RawMessage, i
 		return err
 	}
 	defer side.Close()
-	win := &clip{w: w, skip: off - c.Byte, n: n}
-	if err := rf.RebuildChunks(ctx, &x, from, to, window, plain, side, win, nil); err != nil {
+	win := &clip{w: w, skip: at - c.Byte, n: off + n - at}
+	var out io.Writer = win
+	if cache != nil {
+		out = &chunkKeeper{w: win, cache: cache, chunk: from, last: to - 1, at: c.Byte, end: end}
+	}
+	if err := rf.RebuildChunks(ctx, &x, from, to, window, plain, side, out, nil); err != nil {
 		return err
 	}
 	if win.n != 0 {
 		return fmt.Errorf("rebuilt %d bytes short of [%d, +%d)", win.n, off, n)
 	}
 	return nil
+}
+
+func chunkKey(i int) string { return "chunk/" + strconv.Itoa(i) }
+
+// chunkKeeper passes what a rebuild writes on to w, and keeps each whole chunk in cache as it
+// completes.
+type chunkKeeper struct {
+	w           io.Writer
+	cache       reassemble.Cache
+	chunk, last int
+	at          int64 // the stream's byte the current chunk starts at
+	end         func(i int) int64
+	buf         []byte
+}
+
+func (k *chunkKeeper) Write(p []byte) (int, error) {
+	if _, err := k.w.Write(p); err != nil {
+		return 0, err
+	}
+	for q := p; len(q) > 0 && k.chunk <= k.last; {
+		size := k.end(k.chunk) - k.at
+		take := min(int64(len(q)), size-int64(len(k.buf)))
+		k.buf = append(k.buf, q[:take]...)
+		q = q[take:]
+		if int64(len(k.buf)) == size {
+			k.cache.Put(chunkKey(k.chunk), k.buf, size)
+			k.buf, k.at = nil, k.at+size
+			k.chunk++
+		}
+	}
+	return len(p), nil
+}
+
+// cachedIndex is readIndex, kept in cache.
+func cachedIndex(cache reassemble.Cache, inputs []reassemble.Input, size int64) (rf.Index, error) {
+	if cache != nil {
+		if v, ok := cache.Get("index"); ok {
+			return v.(rf.Index), nil
+		}
+	}
+	x, err := readIndex(inputs, size)
+	if err == nil && cache != nil {
+		cache.Put("index", x, int64(len(x.Chunks))*64+64)
+	}
+	return x, err
 }
 
 // readIndex parses the index input of a size-byte stream and checks it against the other

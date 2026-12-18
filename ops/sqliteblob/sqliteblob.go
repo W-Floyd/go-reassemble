@@ -1069,7 +1069,7 @@ func (pl *plan) write(ctx context.Context, w io.Writer, skel io.ReaderAt, skelSi
 // ReaderAt serves the database page by page, as a zipvfs file rebuilt from it reads it:
 // each page is made when read, a cell compressed on the first read of a page it lies in and
 // dropped after the last, so nothing is written whole.
-func (Op) ReaderAt(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64) (io.ReaderAt, func() error, error) {
+func (Op) ReaderAt(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64) (io.ReaderAt, func() error, error) {
 	p, err := parse(params)
 	if err != nil {
 		return nil, nil, err
@@ -1078,7 +1078,8 @@ func (Op) ReaderAt(ctx context.Context, _ reassemble.Env, params json.RawMessage
 	if err != nil {
 		return nil, nil, err
 	}
-	pl, err := makePlan(p, skel, inputs[1].Size(), size)
+	cache, _ := reassemble.CacheOf(env)
+	pl, err := planOf(cache, p, skel, inputs[1].Size(), size)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1245,4 +1246,30 @@ func (r *random) release() error {
 			return nil
 		}
 	}
+}
+
+// planOf is makePlan, kept in cache: it walks the whole skeleton.
+func planOf(cache reassemble.Cache, p Params, skel io.ReaderAt, skelSize, size int64) (*plan, error) {
+	if cache != nil {
+		if v, ok := cache.Get("plan"); ok {
+			return v.(*plan), nil
+		}
+	}
+	pl, err := makePlan(p, skel, skelSize, size)
+	if err == nil && cache != nil {
+		cache.Put("plan", pl, int64(len(pl.pages))*24+int64(len(pl.cells))*48+int64(len(pl.refs))*4)
+	}
+	return pl, err
+}
+
+// BuildRange writes [off, off+n) as ReaderAt reads it, a page at a time: a page needs every
+// cell with a cut on it, so a range pays for its edge cells whole. With a Cache, the plan
+// is made once.
+func (o Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	ra, release, err := o.ReaderAt(ctx, env, params, inputs, size)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(w, io.NewSectionReader(ra, off, n))
+	return errors.Join(err, release())
 }

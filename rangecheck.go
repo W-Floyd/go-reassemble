@@ -100,6 +100,10 @@ func (a *Archive) provingRange(ctx context.Context, node *node, off, n int64) (_
 // object stored before tables were recorded is built whole once, checked as Verify checks
 // it, to take its table.
 func (a *Archive) leaves(ctx context.Context, node *node) ([][32]byte, error) {
+	key := "leaves/" + node.hash.String()
+	if v, ok := a.cache.Get(key); ok {
+		return v.([][32]byte), nil
+	}
 	t, err := a.store.ChunkTable(node.hash)
 	if err != nil {
 		return nil, err
@@ -122,6 +126,9 @@ func (a *Archive) leaves(ctx context.Context, node *node) ([][32]byte, error) {
 	leaves, err := chunktree.Parse(t, node.size, a.id == HashBLAKE3, node.hash)
 	if err != nil {
 		return nil, fmt.Errorf("reassemble: %s: %w", node.hash, err)
+	}
+	if a.cache.max > 0 {
+		a.cache.Put(key, leaves, int64(len(leaves))*32)
 	}
 	return leaves, nil
 }

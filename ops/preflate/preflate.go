@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -91,15 +92,40 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 
 // BuildRange rebuilds the frames owning [off, off+n), from the one owning off resumed after
 // the 32 KiB of plain text before it; a stream that is not position-determined is rebuilt
-// from its start, still only through the last frame the range needs.
-func (Op) BuildRange(ctx context.Context, _ reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
-	x, err := readIndex(inputs[2], size)
+// from its start, still only through the last frame the range needs. With a Cache (a range
+// read through an archive), frames rebuilt are kept, and those kept serve later ranges
+// without a rebuild.
+func (Op) BuildRange(ctx context.Context, env reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	cache, _ := reassemble.CacheOf(env)
+	x, err := cachedIndex(cache, inputs[2], size)
 	if err != nil || n == 0 {
 		return err
 	}
 	fs := x.Frames
 	owner := func(b int64) int { return sort.Search(len(fs), func(i int) bool { return fs[i].Byte > b }) - 1 }
+	end := func(i int) int64 {
+		if i+1 < len(fs) {
+			return fs[i+1].Byte
+		}
+		return size
+	}
 	k, m := owner(off), owner(off+n-1)
+	at := off // the next byte the range wants
+	for ; cache != nil && k <= m; k++ {
+		v, ok := cache.Get(frameKey(k))
+		if !ok {
+			break
+		}
+		b := v.([]byte)
+		from, to := at-fs[k].Byte, min(int64(len(b)), off+n-fs[k].Byte)
+		if _, err := w.Write(b[from:to]); err != nil {
+			return err
+		}
+		at = fs[k].Byte + to
+	}
+	if k > m {
+		return nil
+	}
 	if !x.Resumable {
 		k = 0
 	}
@@ -111,7 +137,7 @@ func (Op) BuildRange(ctx context.Context, _ reassemble.Env, _ json.RawMessage, i
 	if plainEnd > inputs[0].Size() || corrEnd > inputs[1].Size() || f.Plain > plainEnd || f.Corr > corrEnd {
 		return fmt.Errorf("frame index reaches past its inputs")
 	}
-	first, err := readFirstRecord(inputs[1], fs)
+	first, err := cachedFirst(cache, inputs[1], fs)
 	if err != nil {
 		return err
 	}
@@ -132,14 +158,87 @@ func (Op) BuildRange(ctx context.Context, _ reassemble.Env, _ json.RawMessage, i
 		return err
 	}
 	defer corr.Close()
-	win := &window{w: w, skip: off - f.Byte, n: n}
-	if _, err := RebuildFrom(first, lead, f, plain, corr, win); err != nil {
+	left := off + n - at
+	var out io.Writer = &window{w: w, skip: at - f.Byte, n: left}
+	win := out.(*window)
+	if cache != nil {
+		out = &frameKeeper{w: win, cache: cache, frame: k, last: m, at: f.Byte, end: end}
+	}
+	if _, err := RebuildFrom(first, lead, f, plain, corr, out); err != nil {
 		return err
 	}
 	if win.n != 0 {
 		return fmt.Errorf("rebuilt %d bytes short of [%d, +%d)", win.n, off, n)
 	}
 	return nil
+}
+
+func frameKey(i int) string { return "frame/" + strconv.Itoa(i) }
+
+// maxKeptFrame bounds the frames a range read keeps: one is held whole while it is rebuilt.
+const maxKeptFrame = 2 * ChunkPlain
+
+// frameKeeper passes what a rebuild writes on to w, and keeps each whole frame in cache as
+// it completes.
+type frameKeeper struct {
+	w           io.Writer
+	cache       reassemble.Cache
+	frame, last int
+	at          int64 // the stream's byte the current frame starts at
+	got         int64 // of the current frame
+	end         func(i int) int64
+	buf         []byte
+}
+
+func (k *frameKeeper) Write(p []byte) (int, error) {
+	if _, err := k.w.Write(p); err != nil {
+		return 0, err
+	}
+	for q := p; len(q) > 0 && k.frame <= k.last; {
+		size := k.end(k.frame) - k.at
+		take := min(int64(len(q)), size-k.got)
+		if size <= maxKeptFrame {
+			k.buf = append(k.buf, q[:take]...)
+		}
+		k.got += take
+		q = q[take:]
+		if k.got == size {
+			if size <= maxKeptFrame {
+				k.cache.Put(frameKey(k.frame), k.buf, size)
+			}
+			k.buf, k.at, k.got = nil, k.at+size, 0
+			k.frame++
+		}
+	}
+	return len(p), nil
+}
+
+// cachedIndex is readIndex, kept in cache.
+func cachedIndex(cache reassemble.Cache, in reassemble.Input, size int64) (Index, error) {
+	if cache != nil {
+		if v, ok := cache.Get("index"); ok {
+			return v.(Index), nil
+		}
+	}
+	x, err := readIndex(in, size)
+	if err == nil && cache != nil {
+		cache.Put("index", x, int64(len(x.Frames))*64+64)
+	}
+	return x, err
+}
+
+// cachedFirst is readFirstRecord, kept in cache.
+func cachedFirst(cache reassemble.Cache, in reassemble.Input, fs []Frame) ([]byte, error) {
+	if cache != nil {
+		if v, ok := cache.Get("first"); ok {
+			return v.([]byte), nil
+		}
+	}
+	b, err := readFirstRecord(in, fs)
+	if err == nil && cache != nil {
+		cache.Put("first", b, int64(len(b)))
+	}
+	return b, err
 }
 
 // readIndex parses the index input of a size-byte stream.

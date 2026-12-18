@@ -40,7 +40,8 @@ type Archive struct {
 	ingestAliases bool
 	ingestProofs  bool
 
-	pins pins // what GC must keep for this archive's work in progress (pins.go)
+	pins  pins // what GC must keep for this archive's work in progress (pins.go)
+	cache lru  // kept between range reads (WithRangeCache)
 
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
@@ -139,6 +140,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
 	WithProofHold(DefaultProofHold)(a)
+	WithRangeCache(DefaultRangeCache)(a)
 	WithIngestProofs(true)(a)
 	for _, o := range opts {
 		o(a)
@@ -824,7 +826,7 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		inputs := a.inputsOf(ctx, node)
 		var err error
 		pprof.Do(ctx, pprof.Labels("op", node.recipe.Op), func(ctx context.Context) {
-			err = rg.BuildRange(ctx, a, node.recipe.Params, inputs, node.size, off, n, lim)
+			err = rg.BuildRange(ctx, a.rangeEnvOf(node), node.recipe.Params, inputs, node.size, off, n, lim)
 		})
 		if cerr := closeInputs(inputs); err == nil {
 			err = cerr

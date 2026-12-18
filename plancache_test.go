@@ -1,0 +1,142 @@
+package reassemble_test
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+// lookCounter counts LookupForPlan calls, passing on what the archive's cache needs.
+type lookCounter struct {
+	reassemble.Store
+	n atomic.Int64
+}
+
+func (c *lookCounter) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
+	c.n.Add(1)
+	return c.Store.(reassemble.PlanLookup).LookupForPlan(hs)
+}
+
+func (c *lookCounter) Generation() (reassemble.Generation, error) {
+	return c.Store.(reassemble.Generationer).Generation()
+}
+
+// TestPlanCacheFollowsTheStore changes a store step by step, through the archive's store,
+// another store open on the same directory (another process, to SQLite), and a batch rolled
+// back, and after each step plans as an archive keeping no lookups does: a cached lookup is
+// never served past a change.
+func TestPlanCacheFollowsTheStore(t *testing.T) {
+	ctx := context.Background()
+	stores := []struct {
+		name string
+		open func(t *testing.T) (st, other reassemble.Store)
+	}{
+		{"memstore", func(*testing.T) (reassemble.Store, reassemble.Store) { st := memstore.New(); return st, st }},
+		{"fsstore", func(t *testing.T) (reassemble.Store, reassemble.Store) {
+			dir := t.TempDir()
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, err := fsstore.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { other.Close(); st.Close() })
+			return st, other
+		}},
+	}
+	for _, s := range stores {
+		t.Run(s.name, func(t *testing.T) {
+			st, other := s.open(t)
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(catOp{}); err != nil {
+				t.Fatal(err)
+			}
+			lc := &lookCounter{Store: st}
+			cached := reassemble.New(lc, reg)
+			fresh := reassemble.New(st, reg, reassemble.WithPlanCache(0))
+
+			a := putBlob(t, st, []byte("aaaa"))
+			x := catRecipe(t, st, []byte("Xaaaa"), reassemble.InputSpec{Data: []byte("X")}, reassemble.RefTo(a.ID, a.Size))
+			if _, err := st.PutRecipe(x); err != nil {
+				t.Fatal(err)
+			}
+			y := catRecipe(t, st, []byte("Yaaaa"), reassemble.InputSpec{Data: []byte("Y")}, reassemble.RefTo(a.ID, a.Size))
+			errFail := errors.New("roll back")
+			steps := []struct {
+				name   string
+				change func(t *testing.T) error
+			}{
+				{"as stored", func(*testing.T) error { return nil }},
+				{"input blob deleted", func(*testing.T) error { return st.DeleteBlob(a.ID) }},
+				{"input blob stored again", func(t *testing.T) error { putBlob(t, st, []byte("aaaa")); return nil }},
+				{"deleted by another process", func(*testing.T) error { return other.DeleteBlob(a.ID) }},
+				{"stored by another process", func(t *testing.T) error { putBlob(t, other, []byte("aaaa")); return nil }},
+				{"recipe added by another process", func(*testing.T) error { _, err := other.PutRecipe(y); return err }},
+				{"deleted in a batch rolled back", func(t *testing.T) error {
+					b, ok := st.(reassemble.Batcher)
+					if !ok {
+						return nil
+					}
+					err := b.Batch(func() error {
+						if err := st.DeleteBlob(a.ID); err != nil {
+							return err
+						}
+						check(t, ctx, cached, fresh, x.Target.ID, "inside the batch")
+						return errFail
+					})
+					if !errors.Is(err, errFail) {
+						return err
+					}
+					return nil
+				}},
+			}
+			for _, step := range steps {
+				if err := step.change(t); err != nil {
+					t.Fatalf("%s: %v", step.name, err)
+				}
+				for _, h := range []reassemble.Hash{x.Target.ID, y.Target.ID} {
+					check(t, ctx, cached, fresh, h, step.name)
+				}
+			}
+
+			// Preloaded, an object plans with no lookups until the store changes.
+			if err := cached.Preload(ctx, x.Target.ID, y.Target.ID); err != nil {
+				t.Fatal(err)
+			}
+			n := lc.n.Load()
+			for _, h := range []reassemble.Hash{x.Target.ID, y.Target.ID} {
+				r, _, err := cached.Open(ctx, h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Close()
+			}
+			if got := lc.n.Load() - n; got != 0 {
+				t.Errorf("preloaded objects planned with %d lookups, want none", got)
+			}
+		})
+	}
+}
+
+// check plans h in both archives: buildable in one and not the other means the cached one
+// planned from what the store no longer says.
+func check(t *testing.T, ctx context.Context, cached, fresh *reassemble.Archive, h reassemble.Hash, step string) {
+	t.Helper()
+	open := func(a *reassemble.Archive) error {
+		r, _, err := a.Open(ctx, h)
+		if err == nil {
+			r.Close()
+		}
+		return err
+	}
+	if c, f := open(cached), open(fresh); (c == nil) != (f == nil) {
+		t.Errorf("%s: %s plans with error %v, fresh %v", step, h, c, f)
+	}
+}

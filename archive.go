@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ type Archive struct {
 	observer    func(Event) // WithObserver
 	progressMin int64       // WithProgressMin
 	tasks       tasks       // work in flight, for Tasks and Status
+	looks       lookCache   // planning's lookups, kept between plans
 
 	ingestAliases bool
 
@@ -118,6 +120,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithWideHash(DefaultWideHash)(a)
 	WithAliasPin(DefaultAliasPin)(a)
 	WithProgressMin(DefaultProgressMin)(a)
+	WithPlanCache(DefaultPlanCache)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
 	for _, o := range opts {
@@ -181,6 +184,8 @@ type planner struct {
 	noHeld bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked map[Hash]looked
+	gen    Generation // the store's, when the plan began
+	cached bool       // whether the archive's lookCache serves this plan
 }
 
 // looked is an object's blob size (-1 if not a blob) and recipes.
@@ -191,41 +196,169 @@ type looked struct {
 
 // lookAhead fetches, a level of the recipe graph at a time, the blob sizes and recipes of
 // every object planning h will visit: plan tries every recipe of every object it reaches.
+// What the archive's cache holds is not fetched again.
 func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 	if p.looked == nil {
 		p.looked = map[Hash]looked{}
+		p.gen, p.cached = p.a.looks.start(p.a.store)
 	}
 	level := []Hash{h}
 	for len(level) > 0 {
 		var next []Hash
-		for len(level) > 0 {
-			k := min(len(level), lookAheadBatch)
-			sizes, recipes, err := pl.LookupForPlan(level[:k])
+		children := func(l looked) {
+			for _, r := range l.recipes {
+				for _, in := range r.Inputs {
+					if in.Ref != nil {
+						next = append(next, in.Ref.ID)
+					}
+				}
+			}
+		}
+		var ask []Hash
+		for _, x := range level {
+			if l, ok := p.a.looks.get(p.gen, p.cached, x); ok {
+				p.looked[x] = l
+				children(l)
+			} else {
+				ask = append(ask, x)
+			}
+		}
+		for len(ask) > 0 {
+			k := min(len(ask), lookAheadBatch)
+			sizes, recipes, err := pl.LookupForPlan(ask[:k])
 			if err != nil {
 				return err
 			}
-			for _, x := range level[:k] {
+			for _, x := range ask[:k] {
 				l := looked{size: -1, recipes: recipes[x]}
 				if n, ok := sizes[x]; ok {
 					l.size = n
 				}
 				p.looked[x] = l
-				for _, r := range l.recipes {
-					for _, in := range r.Inputs {
-						if in.Ref != nil {
-							next = append(next, in.Ref.ID)
-						}
-					}
-				}
+				p.a.looks.put(p.gen, p.cached, x, l)
+				children(l)
 			}
-			level = level[k:]
+			ask = ask[k:]
 		}
+		level = level[:0]
 		seen := map[Hash]bool{}
 		for _, x := range next {
 			if _, ok := p.looked[x]; !ok && !seen[x] {
 				seen[x] = true
 				level = append(level, x)
 			}
+		}
+	}
+	return nil
+}
+
+// lookCache keeps planning's lookups from one plan to the next while the store's generation
+// stands, least recently used dropped past max bytes: a range of a tar of 87,000 objects
+// otherwise planned for 1 s before building a byte. Its entries are the store's answers,
+// so a plan made from them is the plan a fresh lookup would give.
+type lookCache struct {
+	mu    sync.Mutex
+	max   int64 // WithPlanCache's
+	gen   Generation
+	valid bool
+	m     map[Hash]*list.Element // of *lookEntry
+	lru   list.List
+	bytes int64
+}
+
+type lookEntry struct {
+	h     Hash
+	l     looked
+	bytes int64
+}
+
+// DefaultPlanCache is WithPlanCache's default.
+const DefaultPlanCache = 256 << 20
+
+// WithPlanCache bounds the memory the archive keeps planning's lookups in (DefaultPlanCache;
+// 0: none kept), for stores that report their generation (Generationer).
+func WithPlanCache(bytes int64) Option { return func(a *Archive) { a.looks.max = bytes } }
+
+// start reads the store's generation for a plan, emptying the cache if it has changed. ok is
+// false if nothing is to be cached or read from it.
+func (c *lookCache) start(st Store) (gen Generation, ok bool) {
+	g, isGen := st.(Generationer)
+	if !isGen || c.max <= 0 {
+		return gen, false
+	}
+	gen, err := g.Generation()
+	if err != nil {
+		return gen, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.gen != gen {
+		c.gen, c.valid, c.m, c.bytes = gen, true, map[Hash]*list.Element{}, 0
+		c.lru.Init()
+	}
+	return gen, true
+}
+
+func (c *lookCache) get(gen Generation, ok bool, h Hash) (looked, bool) {
+	if !ok {
+		return looked{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.gen != gen {
+		return looked{}, false
+	}
+	e, hit := c.m[h]
+	if !hit {
+		return looked{}, false
+	}
+	c.lru.MoveToFront(e)
+	return e.Value.(*lookEntry).l, true
+}
+
+// put keeps what was looked up at gen, read after it: if the cache has moved on to another
+// generation since, it is dropped.
+func (c *lookCache) put(gen Generation, ok bool, h Hash, l looked) {
+	if !ok {
+		return
+	}
+	n := int64(96)
+	for _, r := range l.recipes {
+		n += 256 + int64(len(r.Op)+len(r.Params)) + 96*int64(len(r.Inputs))
+		for _, in := range r.Inputs {
+			n += int64(len(in.Data))
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.gen != gen || n > c.max {
+		return
+	}
+	if e, dup := c.m[h]; dup {
+		c.lru.MoveToFront(e)
+		return
+	}
+	c.m[h] = c.lru.PushFront(&lookEntry{h, l, n})
+	c.bytes += n
+	for c.bytes > c.max {
+		old := c.lru.Remove(c.lru.Back()).(*lookEntry)
+		delete(c.m, old.h)
+		c.bytes -= old.bytes
+	}
+}
+
+// Preload plans each of hs, keeping their lookups in the archive's cache (WithPlanCache) for
+// the opens and ranges after it, until the store changes: so that a server's first request
+// does not plan from the store. Without a cache, or with a store that does not report its
+// generation, it only checks they can be built.
+func (a *Archive) Preload(ctx context.Context, hs ...Hash) error {
+	p := a.planner()
+	for _, h := range hs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := p.plan(h); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -117,6 +117,16 @@ type Store interface {
 	Refs() (map[string]Hash, error)
 }
 
+// Generation identifies a state of a store's blobs and recipes: equal generations, equal
+// answers to BlobSize, Recipes and LookupForPlan.
+type Generation [2]uint64
+
+// Generationer is a Store that says when its blobs or recipes may have changed, by anyone:
+// an archive then keeps its lookups for planning from one plan to the next.
+type Generationer interface {
+	Generation() (Generation, error)
+}
+
 // PlanLookup is a Store that answers planning's lookups for many objects in one call: a
 // build of a container plans every member, two lookups each (8,000 members: 0.4 s, one
 // statement at a time).

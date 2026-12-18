@@ -204,6 +204,21 @@ func (r *Recipe) ID() (Hash, error) {
 
 // DecodeRecipe parses and validates a recipe, rejecting unknown fields.
 func DecodeRecipe(b []byte) (*Recipe, error) {
+	r, err := DecodeStoredRecipe(b)
+	if err != nil {
+		return nil, err
+	}
+	p, err := Canonical(r.Params)
+	if err != nil {
+		return nil, err
+	}
+	r.Params = p
+	return r, nil
+}
+
+// DecodeStoredRecipe is DecodeRecipe for a store's own encoding (Encode's), whose params
+// are canonical already.
+func DecodeStoredRecipe(b []byte) (*Recipe, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	var r Recipe
@@ -213,10 +228,5 @@ func DecodeRecipe(b []byte) (*Recipe, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	p, err := Canonical(r.Params)
-	if err != nil {
-		return nil, err
-	}
-	r.Params = p
 	return &r, nil
 }

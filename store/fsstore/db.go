@@ -66,6 +66,13 @@ type db struct {
 	// a batch's reads see its writes, and concurrent builds' blob reads queued on it (8,000
 	// small blobs read 64 ahead: 1 ms each, waiting).
 	rd *sql.DB
+	// ver is a connection of rd's kept for PRAGMA data_version, which counts commits by
+	// other connections, this process's writer included, as seen from that one connection.
+	ver   *sql.Conn
+	verMu sync.Mutex
+	// writes counts this process's writes and batch ends: a batch's reads see its uncommitted
+	// writes, and a rollback takes them back, neither of which data_version sees.
+	writes  atomic.Uint64
 	batchMu sync.Mutex
 	tx      atomic.Pointer[sql.Tx]
 	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
@@ -142,17 +149,35 @@ func openDB(dir string, create *Settings) (*db, error) {
 		conn.Close()
 		return nil, err
 	}
-	d.rd.SetMaxOpenConns(readConns)
-	d.rd.SetMaxIdleConns(readConns)
+	d.rd.SetMaxOpenConns(readConns + 1)
+	d.rd.SetMaxIdleConns(readConns + 1)
+	if d.ver, err = d.rd.Conn(ctx); err != nil {
+		d.Close()
+		return nil, err
+	}
 	return d, nil
+}
+
+// generation changes whenever what reads see may have.
+func (d *db) generation() (reassemble.Generation, error) {
+	d.verMu.Lock()
+	defer d.verMu.Unlock()
+	var v uint64
+	if err := d.ver.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&v); err != nil {
+		return reassemble.Generation{}, err
+	}
+	return reassemble.Generation{v, d.writes.Load()}, nil
 }
 
 const readPragmas = "?_pragma=busy_timeout(10000)&_pragma=query_only(1)&_pragma=cache_size(-32768)"
 
-// readConns bounds rd: enough for build-ahead's concurrent blob reads.
+// readConns bounds rd's reads, ver aside: enough for build-ahead's concurrent blob reads.
 var readConns = min(8, runtime.GOMAXPROCS(0))
 
 func (d *db) Close() error {
+	if d.ver != nil {
+		d.ver.Close()
+	}
 	err := d.rd.Close()
 	if cerr := d.DB.Close(); err == nil {
 		err = cerr
@@ -215,6 +240,7 @@ func (d *db) q() querier {
 func (d *db) exec(q string, args ...any) error {
 	d.stmtMu.RLock()
 	defer d.stmtMu.RUnlock()
+	defer d.writes.Add(1)
 	_, err := d.q().ExecContext(ctx, q, args...)
 	return err
 }
@@ -223,6 +249,7 @@ func (d *db) exec(q string, args ...any) error {
 func (d *db) execCount(q string, args ...any) (int64, error) {
 	d.stmtMu.RLock()
 	defer d.stmtMu.RUnlock()
+	defer d.writes.Add(1)
 	res, err := d.q().ExecContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
@@ -235,6 +262,13 @@ func (d *db) row(q string, args []any, dest ...any) error {
 	d.stmtMu.RLock()
 	defer d.stmtMu.RUnlock()
 	return d.reader().QueryRowContext(ctx, q, args...).Scan(dest...)
+}
+
+// rowMain is row on the writer's connection: for pragmas rd's read-only connections refuse.
+func (d *db) rowMain(q string, args []any, dest ...any) error {
+	d.stmtMu.RLock()
+	defer d.stmtMu.RUnlock()
+	return d.q().QueryRowContext(ctx, q, args...).Scan(dest...)
 }
 
 // rows calls fn with each row q selects, to scan.
@@ -288,6 +322,7 @@ func (s *Store) Batch(fn func() error) error {
 	} else {
 		err = tx.Commit()
 	}
+	d.writes.Add(1)
 	d.stmtMu.Unlock()
 	if err != nil {
 		return err
@@ -347,7 +382,7 @@ func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 	// yet durable. One another process's reader holds back is not complete, and the files
 	// stay, rowless: they only waste space.
 	var busy, logged, done int
-	if err := s.db.row(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done); err != nil {
+	if err := s.db.rowMain(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done); err != nil {
 		return err
 	}
 	if busy != 0 || done < logged {

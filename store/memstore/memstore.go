@@ -10,11 +10,13 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
 type Store struct {
+	gen     atomic.Uint64 // writes that change what LookupForPlan returns
 	id      reassemble.HashAlgo
 	mu      sync.Mutex
 	blobs   map[reassemble.Hash][]byte
@@ -86,6 +88,7 @@ func (s *Store) Identity() reassemble.HashAlgo { return s.id }
 
 // PutBlob stores b, for setting up tests.
 func (s *Store) PutBlob(b []byte) reassemble.Digests {
+	defer s.gen.Add(1)
 	d := s.id.Digests(b)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -143,6 +146,7 @@ func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{}, 
 func (s *Store) CreateBlobTemp() (reassemble.TempFile, error) { return s.CreateTemp() }
 
 func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
+	defer s.gen.Add(1)
 	f, ok := tf.(*tempFile)
 	if !ok {
 		return fmt.Errorf("memstore: %T is not this store's temporary file", tf)
@@ -156,6 +160,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 }
 
 func (s *Store) DeleteBlob(h reassemble.Hash) error {
+	defer s.gen.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.blobs, h)
@@ -209,6 +214,10 @@ func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 	return out, nil
 }
 
+func (s *Store) Generation() (reassemble.Generation, error) {
+	return reassemble.Generation{s.gen.Load()}, nil
+}
+
 func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
 	sizes, recipes := map[reassemble.Hash]int64{}, map[reassemble.Hash][]*reassemble.Recipe{}
 	for _, h := range hs {
@@ -223,6 +232,7 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 }
 
 func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
+	defer s.gen.Add(1)
 	id, err := r.ID()
 	if err != nil {
 		return id, err
@@ -249,6 +259,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
+	defer s.gen.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if m := s.recipes[target]; m != nil {

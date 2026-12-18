@@ -628,6 +628,8 @@ func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 	return s.recipes(`SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`, h[:])
 }
 
+func (s *Store) Generation() (reassemble.Generation, error) { return s.db.generation() }
+
 func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
 	sizes, recipes := map[reassemble.Hash]int64{}, map[reassemble.Hash][]*reassemble.Recipe{}
 	if len(hs) == 0 {
@@ -677,17 +679,15 @@ func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
 	}
-	r, err := reassemble.DecodeRecipe(b)
+	// Stored as PutRecipe encoded it: canonical, under its ID. Rechecking both on every read
+	// was half of planning's decoding (22 µs a recipe); the encoding's stability is held by
+	// ops.lock and the compat fixtures.
+	r, err := reassemble.DecodeStoredRecipe(b)
 	if err != nil {
 		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
 	}
 	if !bytes.Equal(r.Target.ID[:], target) {
 		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.ID, target)
-	}
-	// The ID it was stored under; a mismatch means the canonical encoding, which is as
-	// frozen as any op, has changed.
-	if got, err := r.ID(); err != nil || !bytes.Equal(got[:], id) {
-		return nil, fmt.Errorf("fsstore: recipe %x now has ID %s (%v)", id, got, err)
 	}
 	return r, nil
 }

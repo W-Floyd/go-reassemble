@@ -1,8 +1,11 @@
 package reassemble
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -225,4 +228,83 @@ func (a *Archive) Prove(ctx context.Context) (AliasReport, error) {
 		}
 	}
 	return a.aliases(ctx, sizes, nil, false)
+}
+
+// errDiverged stops a provisional build at the first chunk unlike the kept bytes.
+var errDiverged = errors.New("reassemble: differs from the bytes kept for it")
+
+// execProvisional builds n through its provisional recipe, each chunk compared with the bytes
+// kept for it before it is passed on: what is written is always n's bytes. Built whole and
+// alike, with n's identity, the recipe is proven and the bytes go; unlike, or failing, the
+// rest is served from them and the recipe is dropped. A reader stopping early settles
+// nothing.
+func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
+	plain := *n
+	plain.provisional = false
+	kept, err := a.store.OpenBlob(n.hash)
+	if errors.Is(err, ErrNotFound) { // settled since it was planned: proven
+		return a.exec(ctx, &plain, w, mode)
+	}
+	if err != nil {
+		return Digests{}, err
+	}
+	defer kept.Close()
+	var dg digestWriter = &sizeWriter{}
+	if mode == digestID {
+		dg = a.newDigester(-1)
+	}
+	kw := &keptWriter{out: io.MultiWriter(w, dg), kept: kept}
+	d, err := a.exec(ctx, &plain, kw, digestID)
+	if kw.werr != nil { // the reader's failure, not the recipe's
+		return Digests{}, kw.werr
+	}
+	if ctx.Err() != nil {
+		return Digests{}, ctx.Err()
+	}
+	if err == nil && kw.off == n.size {
+		err = built(n, d)
+		if err != nil { // alike, so the kept bytes are not n's: neither is trusted
+			return Digests{}, err
+		}
+		if serr := a.settle(n.recipe, true, nil); serr != nil {
+			return Digests{}, serr
+		}
+		return dg.Sum(), nil
+	}
+	if err == nil {
+		err = fmt.Errorf("built %d bytes, want %d", kw.off, n.size)
+	}
+	if _, cerr := io.Copy(kw.out, io.NewSectionReader(kept, kw.off, n.size-kw.off)); cerr != nil {
+		return Digests{}, cerr
+	}
+	if serr := a.settle(n.recipe, false, err); serr != nil {
+		return Digests{}, serr
+	}
+	return dg.Sum(), nil
+}
+
+// keptWriter passes on what is written while it matches kept from the start, and stops at
+// the first write that does not.
+type keptWriter struct {
+	out  io.Writer
+	kept io.ReaderAt
+	off  int64 // matched and passed on
+	buf  []byte
+	werr error // out's
+}
+
+func (k *keptWriter) Write(p []byte) (int, error) {
+	if cap(k.buf) < len(p) {
+		k.buf = make([]byte, len(p))
+	}
+	b := k.buf[:len(p)]
+	if n, _ := k.kept.ReadAt(b, k.off); n != len(p) || !bytes.Equal(b, p) {
+		return 0, errDiverged
+	}
+	if _, err := k.out.Write(p); err != nil {
+		k.werr = err
+		return 0, err
+	}
+	k.off += int64(len(p))
+	return len(p), nil
 }

@@ -3,6 +3,7 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"slices"
 	"testing"
 
@@ -17,7 +18,8 @@ import (
 func TestProvisional(t *testing.T) {
 	a, b := bytes.Repeat([]byte("a"), 100), bytes.Repeat([]byte("b"), 68)
 	obj := slices.Concat([]byte("OBJ head"), a, b)
-	propose := func(head string, ask, provisional bool) func(reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	// propose builds the object from head, a, and tail, with b's length.
+	propose := func(head string, tail []byte, ask, provisional bool) func(reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
 		return func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 			held := ask && emit.HoldForProof(o.Size())
 			h, err := emit.Data([]byte(head))
@@ -29,7 +31,7 @@ func TestProvisional(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			ib, err := emit.Child(bytes.NewReader(b), reassemble.Hint{})
+			ib, err := emit.Child(bytes.NewReader(tail), reassemble.Hint{})
 			if err != nil {
 				return nil, err
 			}
@@ -43,16 +45,19 @@ func TestProvisional(t *testing.T) {
 		propose func(reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error)
 		// held: the recipe stored provisional, bytes kept; stored: a recipe after the proof
 		held, stored bool
-		verify       bool // proven by Verify, not Prove
+		by           string // what proves it: Prove, Verify, or a whole read (Build)
 	}{
-		{"held, then proven", 1 << 20, propose("OBJ head", true, false), true, true, false},
-		{"held, then disproven", 1 << 20, propose("OBJ HEAD", true, false), true, false, false},
-		{"held, then proven by verify", 1 << 20, propose("OBJ head", true, false), true, true, true},
-		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", true, false), true, false, true},
-		{"no hold: checked at ingest", 0, propose("OBJ head", true, false), false, true, false},
-		{"no hold: refused at ingest", 0, propose("OBJ HEAD", true, false), false, false, false},
-		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", true, false), false, false, false},
-		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", false, true), false, false, false},
+		{"held, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove"},
+		{"held, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove"},
+		{"held, then proven by verify", 1 << 20, propose("OBJ head", b, true, false), true, true, "verify"},
+		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "verify"},
+		{"held, then proven by a read", 1 << 20, propose("OBJ head", b, true, false), true, true, "read"},
+		{"held, then disproven by a read", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "read"},
+		{"held, then disproven partway by a read", 1 << 20, propose("OBJ head", bytes.Repeat([]byte("c"), 68), true, false), true, false, "read"},
+		{"no hold: checked at ingest", 0, propose("OBJ head", b, true, false), false, true, "prove"},
+		{"no hold: refused at ingest", 0, propose("OBJ HEAD", b, true, false), false, false, "prove"},
+		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", b, true, false), false, false, "prove"},
+		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", b, false, true), false, false, "prove"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -85,13 +90,25 @@ func TestProvisional(t *testing.T) {
 			if tt.held && (recipes != 1 || !blob) {
 				t.Errorf("after ingest: %d recipes, blob %v; want the recipe and the bytes kept", recipes, blob)
 			}
-			read("after ingest")
-			if tt.verify {
-				// Verified through the recipe, even when it is disproven on the way.
+			// A range is read from the bytes kept, proving nothing.
+			if r, err := arc.OpenRange(ctx, d.ID, 10, 50); err != nil {
+				t.Fatal(err)
+			} else if b, err := io.ReadAll(r); err != nil || !bytes.Equal(b, obj[10:60]) {
+				t.Errorf("range: %q, %v", b, err)
+			} else {
+				r.Close()
+			}
+			if r2, b2 := state(); r2 != recipes || b2 != blob {
+				t.Errorf("after a range: %d recipes, blob %v; want them unchanged", r2, b2)
+			}
+			switch tt.by {
+			case "read": // the bytes right, even when the recipe is disproven on the way
+				read("the proving read")
+			case "verify":
 				if _, err := arc.Verify(ctx, d.ID, false); err != nil {
 					t.Errorf("verify: %v", err)
 				}
-			} else {
+			default:
 				rep, err := arc.Prove(ctx)
 				if err != nil {
 					t.Fatal(err)

@@ -53,7 +53,7 @@ func TestRebuildFrom(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var plain bytes.Buffer
-			corr, x, n, err := StreamIndexed(bytes.NewReader(tt.data), int64(len(tt.data)), 256<<10, &plain, maxFrameCorrections)
+			corr, x, n, err := StreamIndexed(bytes.NewReader(tt.data), int64(len(tt.data)), 256<<10, &plain, maxFrameCorrections, true)
 			if err != nil || n != int64(len(tt.data)) {
 				t.Fatalf("analysis: %d of %d bytes: %v", n, len(tt.data), err)
 			}

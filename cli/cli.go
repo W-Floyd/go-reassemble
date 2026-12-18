@@ -553,7 +553,10 @@ func (c *command) aliases() *cobra.Command {
 		Long: `Compute the alias kinds objects lack, optional ones included, -j objects at once, each
 read once (none for objects decomposing made up, such as a database's decompressed pages).
 Ingest waits only for the store's kinds; it hashes the optional ones while its own work
-runs, and gives them up when it ends, for this to finish.
+runs, and gives them up when it ends, for this to finish. Last, it builds each provisional
+recipe (one ingest stored unproven, keeping its object's bytes: --tune proof-hold) and
+compares it with its object: proven, the bytes kept for it are released; disproven, the
+recipe is dropped and the bytes stay.
 
 --kinds and --optional first set the store's kinds: a comma list, "all" or "none", of sha256
 sha1 md5 sha512 git-sha1 git-sha256 s3-8m s3-16m dropbox crc32 adler32 xxh64 xxh32 crc64
@@ -597,8 +600,8 @@ func (c *command) computeAliases(args []string, kinds, optional string, verbose 
 		}
 	}
 	rep, err := a.Aliases(c.ctx)
-	fmt.Fprintf(c.stdout, "%d objects read (%d bytes), %d aliases added, %d failed, %s\n",
-		rep.Objects, rep.Bytes, rep.Added, rep.Failed, rep.Elapsed.Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d objects read (%d bytes), %d aliases added, %d failed, %d provisional recipes proven, %d disproven, %s\n",
+		rep.Objects, rep.Bytes, rep.Added, rep.Failed, rep.Proven, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
 	return err
 }
 

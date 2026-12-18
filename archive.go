@@ -43,9 +43,15 @@ type Archive struct {
 	// verified: building a child again from the recipe just verified for it repeats the
 	// costliest work of ingest (a preflate rebuild, for a deflate stream).
 	opsNoted sync.Map // ops noted in the store by this archive (putRecipe)
-	heldMu   sync.Mutex
-	held     map[Hash]*io.SectionReader
-	heldGen  atomic.Uint64 // changes with held: plans made with held bytes are cached under it
+	// Provisional recipes (provisional.go): target to recipe ID, loaded once; the bytes
+	// kept for them, and the most that may be.
+	provMu    sync.Mutex
+	prov      map[Hash]Hash
+	provHeld  atomic.Int64
+	proofHold int64
+	heldMu    sync.Mutex
+	held      map[Hash]*io.SectionReader
+	heldGen   atomic.Uint64 // changes with held: plans made with held bytes are cached under it
 
 	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
 	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.
@@ -127,6 +133,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithPlanCache(DefaultPlanCache)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
+	WithProofHold(DefaultProofHold)(a)
 	for _, o := range opts {
 		o(a)
 	}
@@ -513,6 +520,10 @@ func (p *planner) plan(h Hash) (*node, error) {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
 	}
 	for _, r := range recipes {
+		if p.a.isProvisional(r) {
+			reasons = append(reasons, r.Op+": provisional")
+			continue
+		}
 		n, err := p.planRecipe(r)
 		if err != nil {
 			reasons = append(reasons, err.Error())

@@ -102,6 +102,8 @@ type Store interface {
 	Note(ns string) ([]string, error)
 	// AddNote records values under ns; recording one already there changes nothing.
 	AddNote(ns string, values []string) error
+	// DeleteNote removes value from ns; one not there changes nothing.
+	DeleteNote(ns, value string) error
 
 	// AddView records v; recording one already there changes nothing.
 	AddView(v View) error

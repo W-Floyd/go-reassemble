@@ -377,6 +377,9 @@ func (a *Archive) ingestPending(ctx context.Context, src *source, pd *pendingDig
 // decomposed records obj, of src's bytes, decomposed if ok, else trying a delta against
 // earlier objects at its path, or else stored as it is.
 func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
+	if ok && obj.provisional != nil {
+		return a.holdSource(src, d, obj.provisional, hint, depth, s)
+	}
 	if !ok && a.deltas && hint.Path != "" {
 		cands, err := a.pathPeers(hint, d.ID)
 		if err != nil {
@@ -493,8 +496,11 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			}
 			continue
 		}
-		if _, err := a.putRecipe(rec); err != nil {
-			return false, err
+		// A provisional one is stored with the object's bytes (decomposed).
+		if fo, ok := obj.(*fileObject); !ok || fo.provisional != rec {
+			if _, err := a.putRecipe(rec); err != nil {
+				return false, err
+			}
 		}
 		d := obj.Digests()
 		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op})
@@ -527,6 +533,14 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	em.wait()
 	cancel()
 	em.ctx = nil
+	reserved := em.reserved
+	em.reserved = 0
+	held := false
+	defer func() {
+		if !held {
+			a.releaseHold(reserved)
+		}
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -555,6 +569,17 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	}
 	if !a.rebuildAll {
 		if op, ok := a.reg.Op(p.Op); ok {
+			if fo, isFile := obj.(*fileObject); p.Provisional && reserved > 0 && isFile {
+				sizes := make([]int64, len(inputs))
+				for i, in := range inputs {
+					sizes[i] = in.Size()
+				}
+				if err := op.Check(rec.Params, sizes, d.Size); err != nil {
+					return nil, err
+				}
+				fo.provisional, held = rec, true
+				return rec, nil
+			}
 			if p.Verified {
 				sizes := make([]int64, len(inputs))
 				for i, in := range inputs {
@@ -774,6 +799,8 @@ type fileObject struct {
 	d       Digests // its ID unknown while pending
 	pending *pendingDigest
 	hint    Hint
+	// provisional is the recipe proposed for it, if Provisional: stored with its bytes.
+	provisional *Recipe
 }
 
 func (o *fileObject) ReadAt(p []byte, off int64) (int, error) { return o.src.ReadAt(p, off) }
@@ -808,11 +835,25 @@ type emitter struct {
 	obj    Object // the object it is analyzing, which views are of
 	// decoded are views given a recipe from obj, whose blobs go once obj's analysis ends.
 	decoded []Hash
+	// reserved is the proof hold granted the analyzer running (HoldForProof).
+	reserved int64
 
 	mu      sync.Mutex
 	held    []heldFile
 	origins map[Hash][]origin // where children were read from, to prove the proposal
 	pending sync.WaitGroup    // ChildAsync children not yet done
+}
+
+// HoldForProof grants a hold only to an object ingest reads, which it can keep as a blob.
+func (e *emitter) HoldForProof(size int64) bool {
+	if e.reserved > 0 { // asked again, by a second way of analyzing it
+		return size <= e.reserved
+	}
+	if _, ok := e.obj.(*fileObject); !ok || !e.a.reserveHold(size) {
+		return false
+	}
+	e.reserved = size
+	return true
 }
 
 type heldFile struct {

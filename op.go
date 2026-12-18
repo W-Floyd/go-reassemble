@@ -144,6 +144,10 @@ type Emitter interface {
 	Remember(ns string, values ...string) error
 	// Recall returns what Remember recorded under ns, in no particular order.
 	Recall(ns string) ([]string, error)
+	// HoldForProof reserves keeping the object's bytes, size of them, until a later full
+	// build proves a Provisional proposal: true if granted, and the analyzer may skip
+	// proving it now. Ungranted, or for a proposal not Provisional, nothing is kept.
+	HoldForProof(size int64) bool
 }
 
 // Proposal is an analyzer's claim of how its object is built. The archive builds and
@@ -158,6 +162,11 @@ type Proposal struct {
 	// WithRebuildAll): for an op as costly as preflate, checking frames as analysis makes
 	// them overlaps what a build after would add. Set it only on that proof.
 	Verified bool
+	// Provisional says the analyzer checked the proposal only in part, having been granted
+	// a hold (Emitter.HoldForProof): ingest keeps the object's bytes and stores the recipe
+	// provisional, never built from, until a full build through it proves it (the alias
+	// pass, Archive.Prove), which releases them, or drops it.
+	Provisional bool
 }
 
 // Analyzer proposes how an object is built from parts. Analyzers are not frozen: their

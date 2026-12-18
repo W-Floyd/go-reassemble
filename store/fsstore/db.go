@@ -623,6 +623,10 @@ func (s *Store) AddNote(ns string, values []string) error {
 	return nil
 }
 
+func (s *Store) DeleteNote(ns, v string) error {
+	return s.exec(`DELETE FROM notes WHERE ns = ? AND val = ?`, ns, v)
+}
+
 func joinKinds(ks []reassemble.DigestKind) string {
 	ss := make([]string, len(ks))
 	for i, k := range ks {

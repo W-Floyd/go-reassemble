@@ -97,10 +97,10 @@ func StreamVerified(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCo
 	return corrections, n, err
 }
 
-// StreamIndexed is StreamVerified that also returns the stream's frame index (preflate@2's
-// third input).
-func StreamIndexed(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int) (corrections []byte, x Index, n int64, err error) {
-	corrections, starts, n, err := stream(r, size, chunk, plain, maxCorrections, true)
+// StreamIndexed is Stream, verified as StreamVerified if verify, that also returns the
+// stream's frame index (preflate@2's third input).
+func StreamIndexed(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int, verify bool) (corrections []byte, x Index, n int64, err error) {
+	corrections, starts, n, err := stream(r, size, chunk, plain, maxCorrections, verify)
 	if err != nil {
 		return nil, x, n, err
 	}

@@ -282,7 +282,7 @@ func fixtures(t *testing.T) []fixture {
 	// preflate@2: the same, with the frame index; zlib -6's stream is position-determined, so
 	// its ranges resume mid-stream, and zlib -1's is not.
 	indexed := func(stream []byte, chunk int, resumable bool) ([]byte, []byte) {
-		corr, x, _, err := preflate.StreamIndexed(bytes.NewReader(stream), int64(len(stream)), chunk, io.Discard, 1<<30)
+		corr, x, _, err := preflate.StreamIndexed(bytes.NewReader(stream), int64(len(stream)), chunk, io.Discard, 1<<30, true)
 		if err != nil {
 			t.Fatal(err)
 		}

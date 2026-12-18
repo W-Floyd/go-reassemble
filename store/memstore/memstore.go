@@ -556,6 +556,13 @@ func (s *Store) Note(ns string) ([]string, error) {
 	return slices.Clone(s.notes[ns]), nil
 }
 
+func (s *Store) DeleteNote(ns, v string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notes[ns] = slices.DeleteFunc(s.notes[ns], func(x string) bool { return x == v })
+	return nil
+}
+
 func (s *Store) AddNote(ns string, values []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

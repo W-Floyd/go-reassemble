@@ -90,6 +90,11 @@ var tunables = []tunable{
 			deflate.ZlibUpTo = n
 			return nil, err
 		}},
+	{"proof-hold", "objects ingest may keep, provisional recipes stored beside them, until the aliases step proves them by a build, so as not to prove them as it analyzes (rankflate); 0: proven as analyzed", "64G",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			return reassemble.WithProofHold(n), err
+		}},
 	{"rankflate-from", "deflate streams this size and larger go to rankflate first, preflate if it fails; 0: none", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

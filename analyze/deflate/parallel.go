@@ -69,8 +69,9 @@ type result struct {
 // meanwhile: waiting held 1.6 of 20 workers idle on a 42 GB stream. Each pending check holds
 // its analyzer, so at most cap(sem) are.
 type checks struct {
-	sem chan struct{}
-	wg  sync.WaitGroup
+	sem    chan struct{}
+	wg     sync.WaitGroup
+	verify bool // the analyzers recompress and compare each chunk
 }
 
 // behind frees a, after its last check unless r failed, and gives r that check's outcome.
@@ -102,7 +103,7 @@ type firstParams struct {
 // analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
 // order; each group's plain text must hash as the child's does over the same range.
 // It also returns how many groups were analyzed and matched.
-func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
+func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, verify bool) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
 	size := obj.Size()
 	// Boundaries arrive during Read, on produce's goroutine, never past the plain text read.
 	var cps []checkpoint
@@ -151,7 +152,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		close(fready)
 	}()
 	var wg sync.WaitGroup
-	chk := &checks{sem: make(chan struct{}, ParallelWorkers)}
+	chk := &checks{sem: make(chan struct{}, ParallelWorkers), verify: verify}
 	for range ParallelWorkers {
 		wg.Go(func() {
 			for g := range groups {
@@ -396,7 +397,7 @@ func leadFor(cps []checkpoint, c checkpoint) checkpoint {
 // analyzeFirst analyzes the first group from the stream's start, sending first its first
 // chunk's parameters as soon as they are known, or none if it never gets that far.
 func analyzeFirst(ctx context.Context, obj io.ReaderAt, size int64, g *group, first chan<- firstParams, chk *checks) result {
-	a := preflate.NewAnalyzer(true, false)
+	a := preflate.NewAnalyzer(chk.verify, false)
 	var frames bytes.Buffer
 	plain := &paramsWriter{h: reassemble.HashBLAKE3.New(), a: a, first: first}
 	end, skip := int64(g.end.Bit/8), uint(g.end.Bit%8)
@@ -439,7 +440,7 @@ func analyzeResumed(ctx context.Context, obj io.ReaderAt, size int64, g *group, 
 	if err := ctx.Err(); err != nil {
 		return result{err: err}
 	}
-	a := preflate.Resume(p, true, false, g.dict, g.lead.Plain, uint(g.lead.Bit%8))
+	a := preflate.Resume(p, chk.verify, false, g.dict, g.lead.Plain, uint(g.lead.Bit%8))
 	handed := false
 	defer func() {
 		if !handed {

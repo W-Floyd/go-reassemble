@@ -15,7 +15,10 @@ type AliasReport struct {
 	Bytes   int64 // their bytes
 	Added   int   // alias rows recorded
 	Failed  int   // objects that could not be read; the error names the first
-	Elapsed time.Duration
+	// Provisional recipes settled by the builds: proven, their objects' kept bytes
+	// released; disproven, dropped, the bytes kept.
+	Proven, Disproven int
+	Elapsed           time.Duration
 }
 
 // aliasBatch is how many objects' aliases are committed at once.
@@ -72,11 +75,12 @@ func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]
 }
 
 type aliasResult struct {
-	h    Hash
-	size int64
-	as   []Alias
-	read bool
-	err  error
+	h                 Hash
+	size              int64
+	as                []Alias
+	read              bool
+	proven, disproven bool // a provisional recipe for h, by this build
+	err               error
 }
 
 // aliasKinds is the store's kinds, and the optional ones not among them, less the identity.
@@ -92,26 +96,57 @@ func (a *Archive) aliasKinds() (kinds, optional []DigestKind, err error) {
 	return kinds, optional, nil
 }
 
+// aliases takes sizes' objects' aliases, then proves those with provisional recipes, synthetic
+// ones included (with no aliases taken): last, so that builds of the rest read the bytes
+// kept for them rather than building them too.
 func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[Hash]io.ReaderAt, optional bool) (AliasReport, error) {
 	start := time.Now()
-	var rep AliasReport
 	syn, err := a.syntheticSet()
 	if err != nil {
-		return rep, err
-	}
-	for h := range syn {
-		delete(sizes, h)
+		return AliasReport{}, err
 	}
 	kinds, opt, err := a.aliasKinds()
 	if err != nil {
-		return rep, err
+		return AliasReport{}, err
 	}
 	if optional {
 		kinds = append(kinds, opt...)
 	}
-	if len(kinds) == 0 {
-		return rep, nil
+	prov, err := a.provisionalIn(sizes)
+	if err != nil {
+		return AliasReport{}, err
 	}
+	for h := range syn {
+		delete(sizes, h)
+	}
+	var rep AliasReport
+	if len(kinds) > 0 {
+		if rep, err = a.aliasPass(ctx, "aliases", sizes, known, func(Hash) []DigestKind { return kinds }); err != nil {
+			return rep, err
+		}
+	}
+	if len(prov) > 0 {
+		p, err := a.aliasPass(ctx, "proving", prov, nil, func(h Hash) []DigestKind {
+			if syn[h] {
+				return nil
+			}
+			return kinds
+		})
+		rep.Objects, rep.Bytes, rep.Added, rep.Failed = rep.Objects+p.Objects, rep.Bytes+p.Bytes, rep.Added+p.Added, rep.Failed+p.Failed
+		rep.Proven, rep.Disproven = p.Proven, p.Disproven
+		if err != nil {
+			rep.Elapsed = time.Since(start)
+			return rep, err
+		}
+	}
+	rep.Elapsed = time.Since(start)
+	return rep, nil
+}
+
+// aliasPass reads sizes' objects, each for the kinds kindsOf gives, logging progress as verb.
+func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int64, known map[Hash]io.ReaderAt, kindsOf func(Hash) []DigestKind) (AliasReport, error) {
+	start := time.Now()
+	var rep AliasReport
 	var prog *progress // reported if large enough to take a while
 	var total int64
 	for _, n := range sizes {
@@ -122,7 +157,7 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 		for h := range sizes {
 			ids = append(ids, h)
 		}
-		prog = newProgress(a, "aliases", ids, sizes)
+		prog = newProgress(a, verb, ids, sizes)
 		defer prog.stop()
 		ctx = context.WithValue(ctx, taskKey{}, prog.task)
 	}
@@ -135,7 +170,7 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 		wg.Go(func() {
 			for h := range work {
 				prog.begin(h)
-				results <- a.aliasOne(ctx, h, sizes[h], kinds, known[h], nil, nil)
+				results <- a.aliasOne(ctx, h, sizes[h], kindsOf(h), known[h], nil, nil)
 				prog.end(h)
 			}
 		})
@@ -173,6 +208,12 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 		return err
 	}
 	for r := range results {
+		if r.proven {
+			rep.Proven++
+		}
+		if r.disproven {
+			rep.Disproven++
+		}
 		switch {
 		case r.err != nil:
 			rep.Failed++
@@ -219,7 +260,13 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	missing := slices.DeleteFunc(slices.Clone(drop.keep(kinds)), func(k DigestKind) bool {
 		return slices.ContainsFunc(have, func(x Alias) bool { return x.Kind == k })
 	})
-	if len(missing) == 0 {
+	// A provisional recipe is proven by this build, through it, not the bytes kept for it.
+	prov, err := a.provisionalOf(h)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	if len(missing) == 0 && prov == nil {
 		return r
 	}
 	want := Digests{h, size}
@@ -236,7 +283,7 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		}
 		return ah, w, done, err
 	}
-	if known != nil {
+	if known != nil && prov == nil {
 		ah, w, done, err := hasher()
 		if err != nil {
 			r.err = err
@@ -251,26 +298,46 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	}
 	p := a.planner()
 	p.noHeld = gate != nil
-	n, err := p.plan(h)
-	if err != nil {
-		r.err = err
-		return r
+	var n *node
+	if prov != nil {
+		n, err = p.planRecipe(prov)
+	} else {
+		n, err = p.plan(h)
 	}
-	ah, w, done, err := hasher()
-	if err != nil {
-		r.err = err
-		return r
-	}
-	_, err = a.exec(ctx, n, w, digestNone)
-	done()
-	d, as := ah.Sum()
 	if err == nil {
-		err = built(n, d)
+		var ah *aliasHasher
+		var w io.Writer
+		var done func()
+		if ah, w, done, err = hasher(); err != nil {
+			r.err = err
+			return r
+		}
+		_, err = a.exec(ctx, n, w, digestNone)
+		done()
+		var d Digests
+		d, r.as = ah.Sum()
+		if err == nil {
+			err = built(n, d)
+		}
+		if err == nil && d != want {
+			err = fmt.Errorf("built %d bytes, want %d", d.Size, size)
+		}
 	}
-	if err == nil && d != want {
-		err = fmt.Errorf("built %d bytes, want %d", d.Size, size)
+	if prov != nil && ctx.Err() == nil {
+		// Its aliases come from the bytes kept, if the build failed.
+		proven := err == nil
+		if serr := a.settle(prov, proven, err); serr != nil {
+			r.err = serr
+			return r
+		}
+		r.proven, r.disproven = proven, !proven
+		if !proven {
+			rr := a.aliasOne(ctx, h, size, kinds, known, gate, drop)
+			rr.disproven = true
+			return rr
+		}
 	}
-	r.as, r.read, r.err = as, err == nil, err
+	r.read, r.err = err == nil, err
 	return r
 }
 

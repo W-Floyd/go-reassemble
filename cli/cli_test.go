@@ -218,7 +218,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "gc"}, want: "0 unreferenced objects"},
 		{args: []string{"--store", store, "ingest", "--no-ref", loose}, want: "loose.bin"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
-		{args: []string{"--store", store, "aliases"}, want: "1 objects read (3000 bytes), 15 aliases added, 0 failed"},
+		{args: []string{"--store", store, "aliases"}, want: "1 objects read (3000 bytes), 15 aliases added, 0 failed, 0 provisional recipes proven"},
 		{args: []string{"--store", store, "aliases"}, want: "0 objects read"},
 		{args: []string{"--store", store, "gc", "--dry-run", "--prune-recipes"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) would be removed"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, want: "loose "},

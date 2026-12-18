@@ -222,7 +222,8 @@ func printStats(w io.Writer, s reassemble.Stats) {
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "gc          would sweep %d objects, %s of blobs\n", s.GC.Swept, gb(s.GC.Freed))
-	fmt.Fprintf(w, "backlog     %d blobs pack has not been through, %d objects lacking aliases\n", s.Unpacked, s.NoAliases)
+	fmt.Fprintf(w, "backlog     %d blobs pack has not been through, %d objects lacking aliases, %d provisional recipes (%s kept for them)\n",
+		s.Unpacked, s.NoAliases, s.Provisional, gb(s.ProvisionalHeld))
 	ops := make([]string, 0, len(s.Recipes))
 	for op := range s.Recipes {
 		ops = append(ops, op)

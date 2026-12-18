@@ -41,6 +41,13 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	var aerr error
 	done := make(chan struct{})
 	prog := new(rf.Progress)
+	// Held, the stream's bytes stay until the alias pass's rebuild proves the recipe, so no
+	// chunk is rebuilt here; else every one is, Verify alone checking the parse.
+	held := emit.HoldForProof(size)
+	sample := 1
+	if held {
+		sample = 0
+	}
 	// Its inflate reads the stream well ahead of the analysis: report the analysis.
 	go func() {
 		t := time.NewTicker(time.Second)
@@ -58,10 +65,8 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 		defer close(done)
 		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
 			ChunkSize: RankflateChunk,
-			// Every chunk rebuilt here, the stream need not be before its original is dropped:
-			// Verify alone checks the parse, not the rebuild.
 			Verify:       true,
-			VerifySample: 1,
+			VerifySample: sample,
 			MaxSide:      maxCorrections,
 			MaxChunk:     rankflateMaxChunk,
 			Progress:     prog,
@@ -102,7 +107,7 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	}
 	reassemble.LogOf(ctx).Info("deflate: rankflate", "object", obj.Hint().Path, "size", size, "plain", res.Index.Plain,
 		"side", res.Index.Side, "chunks", len(res.Index.Chunks), "stored", res.Stored, "params", fmt.Sprint(res.Params))
-	return &reassemble.Proposal{Op: rankflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, s, xi}, Verified: true}, nil
+	return &reassemble.Proposal{Op: rankflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, s, xi}, Verified: !held, Provisional: held}, nil
 }
 
 // capped fails a write past n bytes: a deflate bomb stops rather than filling the store.

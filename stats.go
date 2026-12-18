@@ -23,6 +23,10 @@ type Stats struct {
 	// never been through it: pack's backlog. NoAliases are objects other than synthetic ones
 	// still lacking their aliases: the alias step's backlog.
 	Unpacked, NoAliases int
+	// Provisional recipes, unproven, and the bytes kept for them until the aliases step
+	// proves them.
+	Provisional     int
+	ProvisionalHeld int64
 }
 
 // OpStats is what recipes of one op build.
@@ -160,6 +164,13 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 			st.Unpacked++
 		}
 	}
+	if err := a.loadProvisional(); err != nil {
+		return st, err
+	}
+	a.provMu.Lock()
+	st.Provisional = len(a.prov)
+	a.provMu.Unlock()
+	st.ProvisionalHeld = a.provHeld.Load()
 	if st.GC, err = a.GC(ctx, GCOptions{DryRun: true}); err != nil {
 		return st, err
 	}

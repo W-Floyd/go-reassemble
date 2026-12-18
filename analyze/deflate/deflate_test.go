@@ -58,25 +58,29 @@ func TestAnalyze(t *testing.T) {
 		op         string // the deflate stream's recipe
 		parallel   bool
 		rankflate  bool
+		noHold     bool // WithProofHold(0): a stream proven as it is analyzed
 	}{
-		{"stream", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@2", false, false},
-		{"split", 0, goGzip(gzip.DefaultCompression), "preflate@2", false, false},
-		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", false, false},
-		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@2", false, false},
-		{"parallel", 0, goGzip(gzip.DefaultCompression), "preflate@2", true, false},
-		{"parallel, best", 0, goGzip(gzip.BestCompression), "preflate@2", true, false},
-		{"parallel, fastest", 0, goGzip(gzip.BestSpeed), "preflate@2", true, false},
-		{"parallel, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", true, false},
-		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1", false, false},
-		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1", false, false},
-		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", false, false},
-		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@2", false, false},
-		{"parallel, position-determined", 0, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", true, false},
-		{"rankflate", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@2", false, true},
-		{"rankflate, best", 1 << 62, goGzip(gzip.BestCompression), "rankflate@2", false, true},
-		{"rankflate, fastest", 1 << 62, goGzip(gzip.BestSpeed), "rankflate@2", false, true},
-		{"rankflate, stored blocks", 1 << 62, goGzip(gzip.NoCompression), "rankflate@2", false, true},
-		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@2", false, true},
+		{"stream", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@2", false, false, false},
+		{"split", 0, goGzip(gzip.DefaultCompression), "preflate@2", false, false, false},
+		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", false, false, false},
+		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@2", false, false, false},
+		{"parallel", 0, goGzip(gzip.DefaultCompression), "preflate@2", true, false, false},
+		{"parallel, best", 0, goGzip(gzip.BestCompression), "preflate@2", true, false, false},
+		{"parallel, fastest", 0, goGzip(gzip.BestSpeed), "preflate@2", true, false, false},
+		{"parallel, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", true, false, false},
+		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1", false, false, false},
+		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1", false, false, false},
+		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", false, false, false},
+		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@2", false, false, false},
+		{"parallel, position-determined", 0, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", true, false, false},
+		{"rankflate", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@2", false, true, false},
+		{"rankflate, best", 1 << 62, goGzip(gzip.BestCompression), "rankflate@2", false, true, false},
+		{"rankflate, fastest", 1 << 62, goGzip(gzip.BestSpeed), "rankflate@2", false, true, false},
+		{"rankflate, stored blocks", 1 << 62, goGzip(gzip.NoCompression), "rankflate@2", false, true, false},
+		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@2", false, true, false},
+		{"rankflate, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@2", false, true, true},
+		{"stream, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@2", false, false, true},
+		{"parallel, proven as analyzed", 0, goGzip(gzip.DefaultCompression), "preflate@2", true, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetSplitAbove(tt.splitAbove)()
@@ -113,11 +117,24 @@ func TestAnalyze(t *testing.T) {
 					mu.Unlock()
 				}
 			}
-			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(logf), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
+			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithObserver(obs), reassemble.WithProgressMin(0)}
+			if tt.noHold {
+				opts = append(opts, reassemble.WithProofHold(0))
+			}
+			a := reassemble.New(st, builtin.Registry(), opts...)
 			ctx := context.Background()
 			d, err := a.Ingest(ctx, bytes.NewReader(gz.Bytes()), reassemble.Hint{Path: "x.gz"})
 			if err != nil {
 				t.Fatal(err)
+			}
+			// Held, a preflate or rankflate stream's recipe is provisional until a build proves
+			// it; what follows reads it through the recipe.
+			rep, err := a.Prove(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if held := tt.op != "zlib@1" && !tt.noHold; rep.Proven != map[bool]int{true: 1}[held] || rep.Disproven != 0 {
+				t.Errorf("proofs: %d proven, %d disproven; want 1 if held (%v)", rep.Proven, rep.Disproven, held)
 			}
 			dg := reassemble.NewDigester(reassemble.DefaultHash)
 			dg.Write(text.Bytes())

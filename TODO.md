@@ -2,18 +2,25 @@
 
 ## Do now
 
-Ranked by expected time saved on the trial packages (2026-12-17/18): ingest 214 + 172 s,
-pack 2,337 s, verify 77 s, aliases 286 s; a third release's ingest 427 s, 402 s
-of it one 40.8 GB tar.gz (analysis alone 243 s at 20 groups, with resumed analysis's lead
-found by binary search and its last checks behind their workers).
+Ranked by expected time saved on the trial packages (2026-12-18, logs-20261218-143832, a
+fresh store): ingest 213 + 120 s, pack 2,466 s (26.9 GB peak at --mem 32G), pack again 24 s,
+verify 57 s, aliases 357 s; the store 28.0 GB for 90.0 GB of input, the second release adding
+~3.6 GB net. Not yet in that binary: stored anchors (pack anchored every pair, 14% of its pair
+time), the anchor cut (0.25: ~3 min of pack's wall time), the anchor index for finding bases,
+pack's ready queue by critical path (it ended on one 940 MB diff with 15 workers idle),
+verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 402 s of it one
+40.8 GB tar.gz (analysis alone 243 s at 20 groups).
 
-1. Re-time the trial with preflate-rs bceb911 (pinned in 2e97f43), which skips stored blocks
-   rather than hashing them byte by byte: +36% analysis, +53% recreation on a stream 73%
-   stored, corrections unchanged. At least 56% of that 40.8 GB stream is stored blocks.
-2. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
-   pair's read, alone-size and diff times, then overlap them with the diff. 207 pairs of
-   1-100 MB took 1,477 s (14%) for deltas within 10% of alone: reject such pairs sooner.
-3. Library observability and steering:
+1. Run the trial again with those, and read anchorstats' recall: of the deltas found by path,
+   how many the anchor index and the minhash bands also found (whether path pairing can go).
+2. Re-time that third release with preflate-rs bceb911 (pinned in 2e97f43), which skips stored
+   blocks rather than hashing them byte by byte: +36% analysis, +53% recreation on a stream 73%
+   stored, corrections unchanged. At least 56% of its 40.8 GB stream is stored blocks.
+3. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
+   pair's read, alone-size and diff times, then overlap them with the diff. (Rejecting
+   hopeless pairs sooner is the anchor cut.)
+4. Aliases took 357 s, from 286 s, reading 164 GB in 54,270 objects: find out why.
+5. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
@@ -31,14 +38,14 @@ found by binary search and its last checks behind their workers).
    write lock between commits, so writers queue (up to 10 min) rather than fail. Within one
    process, batches still run one at a time (`fsstore.Batch`'s batchMu): a pack waits out
    an ingest in the same process.
-4. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+6. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-5. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
+7. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
    667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
-6. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+8. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-7. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+9. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

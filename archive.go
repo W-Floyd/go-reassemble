@@ -171,6 +171,8 @@ type node struct {
 	op     Op
 	inputs []*node // nil where the recipe's input is inline
 	cost   float64 // estimated seconds
+	// provisional: built through a provisional recipe, its hash checked to settle it
+	provisional bool
 }
 
 // UnbuildableError says why no option for an object could be used.
@@ -193,6 +195,9 @@ type planner struct {
 	// noHeld plans without bytes an ingest holds, which it may discard while a build reads
 	// them: for alias workers, which outlive the proposals they are held for.
 	noHeld bool
+	// prove plans provisional recipes in place of the bytes kept for their objects, to
+	// prove them (Verify).
+	prove bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked  map[Hash]looked
 	gen     Generation // the store's, when the plan began
@@ -212,7 +217,9 @@ func (p *planner) begin() {
 
 // plansCached is whether whole plans are kept and reused: not for a plan as if a blob were
 // deleted, or without held bytes, which answer other questions.
-func (p *planner) plansCached() bool { return p.cached && p.without == nil && !p.noHeld }
+func (p *planner) plansCached() bool {
+	return p.cached && p.without == nil && !p.noHeld && !p.prove
+}
 
 // looked is an object's blob size (-1 if not a blob) and recipes.
 type looked struct {
@@ -506,6 +513,17 @@ func (p *planner) plan(h Hash) (*node, error) {
 	p.path[h] = true
 	defer delete(p.path, h)
 
+	if p.prove {
+		if prov, err := p.a.provisionalOf(h); err != nil {
+			return nil, err
+		} else if prov != nil {
+			if n, err := p.planRecipe(prov); err == nil {
+				n.provisional = true
+				p.memo[h] = n
+				return n, nil
+			}
+		}
+	}
 	size, recipes, err := p.lookup(h)
 	if err != nil {
 		return nil, err
@@ -807,11 +825,37 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 // recorded for it, which only an alias recorded wrong could fail once the identity matches.
 // On a mismatch it builds h again checking every object built on the way, to name the first
 // that is wrong.
+//
+// Objects with provisional recipes are built through them, each checked and its recipe
+// settled (Archive.Prove); one disproven, h is built again from the bytes kept for it.
 func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
-	n, err := a.planner().plan(h)
+	p := a.planner()
+	p.prove = true
+	n, err := p.plan(h)
 	if err != nil {
 		return Digests{}, err
 	}
+	d, err := a.verify(ctx, h, n, aliases)
+	if err != nil && hasProvisional(n) && ctx.Err() == nil {
+		if n, err2 := a.planner().plan(h); err2 == nil {
+			return a.verify(ctx, h, n, aliases)
+		}
+	}
+	return d, err
+}
+
+func hasProvisional(n *node) bool {
+	if n == nil {
+		return false
+	}
+	if n.provisional {
+		return true
+	}
+	return slices.ContainsFunc(n.inputs, hasProvisional)
+}
+
+func (a *Archive) verify(ctx context.Context, h Hash, n *node, aliases bool) (Digests, error) {
+	var err error
 	var rows []Alias
 	if aliases {
 		if rows, err = a.store.Aliases(h); err != nil {
@@ -830,6 +874,11 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 	d, got := ah.Sum()
 	if err == nil {
 		err = built(n, d)
+	}
+	if n.provisional && ctx.Err() == nil {
+		if serr := a.settle(n.recipe, err == nil, err); serr != nil {
+			return d, serr
+		}
 	}
 	if err == nil { // the object as verified: objects stored before tables were get theirs here
 		a.keepTable(d, tableOf(ah.hs[0]))
@@ -870,6 +919,20 @@ func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
 		defer t.End()
 		w = &taskWriter{w: w, t: t}
 	}
+	if n.provisional {
+		ew := &errWriter{w: w}
+		d, err := a.exec(ctx, n, ew, digestID)
+		if err == nil {
+			err = built(n, d)
+		}
+		// A failure to pass bytes on is the reader's, not the recipe's.
+		if ew.err == nil && ctx.Err() == nil {
+			if serr := a.settle(n.recipe, err == nil, err); serr != nil {
+				return serr
+			}
+		}
+		return err
+	}
 	if innerChecks(ctx) {
 		_, err := a.run(ctx, n, w)
 		return err
@@ -879,6 +942,20 @@ func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
 		err = fmt.Errorf("reassemble: built %d bytes for %s, want %d", d.Size, n.hash, n.size)
 	}
 	return err
+}
+
+// errWriter remembers w's first error.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) Write(b []byte) (int, error) {
+	n, err := e.w.Write(b)
+	if err != nil && e.err == nil {
+		e.err = err
+	}
+	return n, err
 }
 
 type innerChecksKey struct{}

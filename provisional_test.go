@@ -43,13 +43,16 @@ func TestProvisional(t *testing.T) {
 		propose func(reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error)
 		// held: the recipe stored provisional, bytes kept; stored: a recipe after the proof
 		held, stored bool
+		verify       bool // proven by Verify, not Prove
 	}{
-		{"held, then proven", 1 << 20, propose("OBJ head", true, false), true, true},
-		{"held, then disproven", 1 << 20, propose("OBJ HEAD", true, false), true, false},
-		{"no hold: checked at ingest", 0, propose("OBJ head", true, false), false, true},
-		{"no hold: refused at ingest", 0, propose("OBJ HEAD", true, false), false, false},
-		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", true, false), false, false},
-		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", false, true), false, false},
+		{"held, then proven", 1 << 20, propose("OBJ head", true, false), true, true, false},
+		{"held, then disproven", 1 << 20, propose("OBJ HEAD", true, false), true, false, false},
+		{"held, then proven by verify", 1 << 20, propose("OBJ head", true, false), true, true, true},
+		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", true, false), true, false, true},
+		{"no hold: checked at ingest", 0, propose("OBJ head", true, false), false, true, false},
+		{"no hold: refused at ingest", 0, propose("OBJ HEAD", true, false), false, false, false},
+		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", true, false), false, false, false},
+		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", false, true), false, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -83,15 +86,22 @@ func TestProvisional(t *testing.T) {
 				t.Errorf("after ingest: %d recipes, blob %v; want the recipe and the bytes kept", recipes, blob)
 			}
 			read("after ingest")
-			rep, err := arc.Prove(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := tt.held && tt.stored; rep.Proven != map[bool]int{true: 1}[want] {
-				t.Errorf("proven %d, want %v", rep.Proven, want)
-			}
-			if want := tt.held && !tt.stored; rep.Disproven != map[bool]int{true: 1}[want] {
-				t.Errorf("disproven %d, want %v", rep.Disproven, want)
+			if tt.verify {
+				// Verified through the recipe, even when it is disproven on the way.
+				if _, err := arc.Verify(ctx, d.ID, false); err != nil {
+					t.Errorf("verify: %v", err)
+				}
+			} else {
+				rep, err := arc.Prove(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := tt.held && tt.stored; rep.Proven != map[bool]int{true: 1}[want] {
+					t.Errorf("proven %d, want %v", rep.Proven, want)
+				}
+				if want := tt.held && !tt.stored; rep.Disproven != map[bool]int{true: 1}[want] {
+					t.Errorf("disproven %d, want %v", rep.Disproven, want)
+				}
 			}
 			recipes, blob = state()
 			if (recipes == 1) != tt.stored || blob == tt.stored {
@@ -120,4 +130,3 @@ func TestProvisionalNoteAlone(t *testing.T) {
 		t.Errorf("notes left: %v", notes)
 	}
 }
-

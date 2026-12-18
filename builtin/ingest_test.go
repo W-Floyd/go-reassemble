@@ -492,7 +492,7 @@ func TestIngestRebuild(t *testing.T) {
 					}
 					t.Logf(format, args...)
 				}
-				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf))
+				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf), reassemble.WithProofHold(0))
 				if n := passes.Load(); n != int64(tt.passes) {
 					t.Errorf("%d objects stored from one pass, want %d", n, tt.passes)
 				}
@@ -529,27 +529,46 @@ func TestIngestRebuild(t *testing.T) {
 				// Ingested any other way, the store is the same: children one at a time, not
 				// streamed, streamed and built as well as proven, with aliases taken as
 				// objects are stored, which leaves ingest's alias step nothing to do, with every
-				// object hashed across cores, or with the top object hashed as it is decomposed.
+				// object hashed across cores, with the top object hashed as it is decomposed,
+				// or with deflate streams held for their proofs once they are proven.
 				for _, other := range []struct {
 					name    string
 					reg     *reassemble.Registry
 					opt     reassemble.Option
 					aliased bool // in a store of the row's kind
+					held    bool // proof hold left at its default, then proven
 				}{
-					{"one at a time", reg, reassemble.WithConcurrency(1), false},
-					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false},
-					{"rebuilt", reg, reassemble.WithRebuildAll(true), false},
-					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true},
-					{"hashed across cores", reg, reassemble.WithWideHash(1), false},
+					{"one at a time", reg, reassemble.WithConcurrency(1), false, false},
+					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false, false},
+					{"rebuilt", reg, reassemble.WithRebuildAll(true), false, false},
+					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true, false},
+					{"hashed across cores", reg, reassemble.WithWideHash(1), false, false},
 					// Reported, as a large object is: a new top object is hashed as it is
 					// decomposed, not before.
-					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false},
+					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false, false},
+					{"held, then proven", reg, reassemble.WithLog(t.Logf), false, true},
 				} {
 					var o reassemble.Store = memstore.NewWith(st.Identity())
 					if other.aliased {
 						o = newStore(t)
 					}
-					oa, od, _, _ := ingest(o, other.reg, other.opt, reassemble.WithLog(t.Logf))
+					hold := reassemble.WithProofHold(0)
+					if other.held {
+						hold = reassemble.WithProofHold(reassemble.DefaultProofHold)
+					}
+					oa, od, _, _ := ingest(o, other.reg, other.opt, hold, reassemble.WithLog(t.Logf))
+					if other.held {
+						streams := 0 // what the hold applies to
+						st.AllRecipes(func(r *reassemble.Recipe) error {
+							if r.Op == "preflate@2" || r.Op == "rankflate@2" {
+								streams++
+							}
+							return nil
+						})
+						if rep, err := oa.Prove(ctx); err != nil || rep.Disproven != 0 || rep.Proven != streams {
+							t.Errorf("%s: %d proven, %d disproven, %v; want %d proven", other.name, rep.Proven, rep.Disproven, err, streams)
+						}
+					}
 					if got, want := storeShape(t, st), storeShape(t, o); !slices.Equal(got, want) {
 						t.Errorf("stored %v, %s %v", got, other.name, want)
 					}

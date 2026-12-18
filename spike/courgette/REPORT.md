@@ -11,6 +11,12 @@ sites aligned between releases (unique ±2-word context, longest increasing subs
 one between anchors), their label pairs voted, a new label takes its paired old label's index,
 the rest a free index in address order. ADRP/ADD/LDR, data pointers, x86 and Mach-O are not done.
 
+Second round, after reading Zucchini's source: B.cond, CBZ/CBNZ and TBZ/TBNZ as sites too (its
+Immd14/19/26), an equivalence-map aligner as its `CreateEquivalenceMap` does it (token views with
+branches as label-carrying tokens, seed-and-extend regions in place of its suffix array, sites
+paired at the same local offset, labelled by weight, searched again with the labels, twice), and
+`-near N`, which leaves branches within N bytes as they are.
+
 Pairs: `cmd/compile` built for linux/arm64 by Go toolchains (35 MB, 11.5 MB of `.text`, 322k
 sites, 82k labels). Delta bytes:
 
@@ -21,11 +27,27 @@ sites, 82k labels). Delta bytes:
 
 (1.27.2 builds the same bytes as 1.27.3.) Whole binaries encoded: 1.01x and 1.02x.
 
+Second round, `.text` alone, delta bytes (plain 266,382 and 2,257,757):
+
+| encoding | patch pair | minor pair |
+|---|---|---|
+| B/BL, context aligner | 195,574 (1.36x) | 1,951,678 (1.16x) |
+| B/BL, equivalence aligner | 196,069 (1.36x) | 1,973,223 (1.14x) |
+| all four kinds, either aligner | 198,741 (1.34x) | 2,192,592 (1.03x) / 2,265,144 (1.00x) |
+| all four kinds, `-near 65536`, context | 196,008 (1.36x) | 1,853,093 (1.22x) |
+
 ## Findings
 
 - **Numbering by address rank gains nothing**: an insertion shifts every later index. Only the
   adjusted numbering helps, and only where alignment holds: 99.7% of new labels paired on the
   patch pair, 46% across a minor release.
+- **The Zucchini aligner does not beat the cheap one** here: 318k of 322k sites pair either way,
+  and on the minor pair the equivalences pair more sites (186k against 141k) but label no more
+  of the targets (38.8k against 37.3k of 82k). The unpaired rest are new or changed functions.
+- **Encoding every branch hurts**: B.cond, CBZ and TBZ mostly stay inside a function, so their
+  displacement is already the same in the next release; as labels they only add entries
+  (270k against 82k) and the minor pair falls to 1.00-1.03x. Leaving branches within 64 KiB
+  raw (`-near`) recovers it and passes the B/BL-only result, 1.16x to 1.22x.
 - **Branches are 1.2-1.4x of `.text`**, not an order of magnitude: what remains is mostly
   ADRP page/offset pairs and data addresses (not touched), and real code changes.
 - **The larger effect is not Courgette**: delta of each ELF section against the same-named old
@@ -34,6 +56,8 @@ sites, 82k labels). Delta bytes:
   section order and gaps do not change; 9.85 of 11.45 MB of `.text` differs in place, since a
   small early insertion shifts the rest). An ELF analyzer cutting sections into a `splice@1`
   would let pack delta each against its counterpart.
+
+Whole-binary, through the plain delta, every variant is 1.00-1.03x.
 
 ## Next, in order
 

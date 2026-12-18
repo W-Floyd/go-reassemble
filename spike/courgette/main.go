@@ -1,13 +1,20 @@
-// courgette measures Courgette's idea on this project's differ: replace every branch target in
-// an executable with an index into a table of labels, number the new binary's labels to match
-// the old one's ("adjustment"), and delta the two encoded programs instead of the binaries.
-// Only AArch64 ELF (B and BL, 26-bit pc-relative words in executable sections) so far.
+// courgette measures Courgette's and Zucchini's idea on this project's differ: replace every
+// branch target in an executable with an index into a table of labels, number the new
+// binary's labels to match the old one's ("adjustment"), and delta the two encoded programs
+// instead of the binaries. AArch64 ELF only: B/BL (26 bits), B.cond and CBZ/CBNZ (19), TBZ/TBNZ
+// (14), pc-relative words in executable sections.
 //
-// For each pair it prints hdiffpatch's delta of the plain binaries and of the encoded programs
-// (labels numbered by address rank, and adjusted), and checks that assembling each program
-// gives the binary back byte for byte.
+// Two ways to pair old and new branch sites, hence labels:
+//   - context: sites whose five surrounding words (branches masked) are unique in both.
+//   - equivalence: Zucchini's. Find similar regions of old and new by matching their token
+//     streams (each branch a token carrying its label), pair the sites inside them at the same
+//     local offset, label the pairs, and search again with the labels.
 //
-//	go run ./spike/courgette OLD NEW [OLD NEW ...]
+// For each pair it prints hdiffpatch's delta of the plain binaries, of the executable sections
+// alone, and of the encoded programs, and checks that assembling each program gives the binary
+// back byte for byte.
+//
+//	go run ./spike/courgette [-26] [-near BYTES] OLD NEW [OLD NEW ...]    # -26: B/BL only
 package main
 
 import (
@@ -24,16 +31,37 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 )
 
-const (
-	opMask = 0xFC000000 // B is 0x14000000, BL is 0x94000000
-	immMsk = 0x03FFFFFF
-)
+// kind is a branch encoding: a word is one when w&mask == pat; its displacement is the
+// signed field of bits at shift, in words.
+type kind struct {
+	mask, pat   uint32
+	shift, bits uint
+}
 
-func isBranch(w uint32) bool { return w&opMask == 0x14000000 || w&opMask == 0x94000000 }
+var allKinds = []kind{
+	{0x7C000000, 0x14000000, 0, 26}, // B, BL
+	{0xFF000010, 0x54000000, 5, 19}, // B.cond
+	{0x7E000000, 0x34000000, 5, 19}, // CBZ, CBNZ
+	{0x7E000000, 0x36000000, 5, 14}, // TBZ, TBNZ
+}
 
-// site is a branch word: its file offset, its address, and the address it targets.
+var kinds = allKinds
+
+func (k kind) field() uint32 { return (1<<k.bits - 1) << k.shift }
+
+func kindOf(w uint32) int {
+	for i, k := range kinds {
+		if w&k.mask == k.pat {
+			return i
+		}
+	}
+	return -1
+}
+
+// site is a branch word: its file offset, kind, address, and the address it targets.
 type site struct {
 	off    int
+	kind   int
 	pc     uint64
 	target uint64
 }
@@ -61,34 +89,53 @@ func regions(bin []byte) ([]region, error) {
 	return rs, nil
 }
 
-// scan finds every word that decodes as B or BL. On a masked image the targets are zero.
-func scan(bin []byte, rs []region) []site {
+// near is the displacement, in bytes, up to which a branch keeps its bytes as they are: its
+// target moves with it, so the displacement is the same in the next release. 0 encodes every
+// branch. A zero displacement is always encoded, so that a masked image says which words are
+// sites: those whose field is zero.
+var near int64
+
+// scan finds the branches to encode. With masked, bin is an encoded image, whose sites are the
+// branch words with a zero field, their targets all their own.
+func scan(bin []byte, rs []region, masked bool) []site {
 	var out []site
 	for _, r := range rs {
 		for o := r.off; o+4 <= r.off+r.size; o += 4 {
 			w := binary.LittleEndian.Uint32(bin[o:])
-			if !isBranch(w) {
+			ki := kindOf(w)
+			if ki < 0 {
 				continue
 			}
-			imm := int64(int32(w<<6) >> 6)
+			k := kinds[ki]
+			imm := int64(int32((w>>k.shift)<<(32-k.bits)) >> (32 - k.bits))
+			if masked && w&k.field() != 0 || !masked && imm != 0 && abs(imm*4) <= near {
+				continue
+			}
 			pc := r.addr + uint64(o-r.off)
-			out = append(out, site{o, pc, pc + uint64(imm*4)})
+			out = append(out, site{o, ki, pc, pc + uint64(imm*4)})
 		}
 	}
 	return out
+}
+
+func abs(x int64) int64 {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 func mask(bin []byte, sites []site) []byte {
 	m := slices.Clone(bin)
 	for _, s := range sites {
 		w := binary.LittleEndian.Uint32(m[s.off:])
-		binary.LittleEndian.PutUint32(m[s.off:], w&^immMsk)
+		binary.LittleEndian.PutUint32(m[s.off:], w&^kinds[s.kind].field())
 	}
 	return m
 }
 
-// program is an executable as Courgette encodes it: the image with branch immediates zeroed,
-// each site's label index, and the labels' addresses by index.
+// program is an executable as Courgette encodes it: the image with branch displacements
+// zeroed, each site's label index, and the labels' addresses by index.
 type program struct {
 	image  []byte
 	sites  []site
@@ -102,19 +149,17 @@ func (p *program) bytes() []byte {
 	for _, i := range p.index {
 		b.Write(binary.LittleEndian.AppendUint32(nil, i))
 	}
-	tab := 0
 	prev := uint64(0)
 	var tb []byte
 	for _, a := range p.labels {
 		tb = binary.AppendVarint(tb, int64(a-prev))
 		prev = a
-		tab++
 	}
 	b.Write(tb)
 	var t [32]byte
 	binary.LittleEndian.PutUint64(t[0:], uint64(len(p.image)))
 	binary.LittleEndian.PutUint64(t[8:], uint64(len(p.index)))
-	binary.LittleEndian.PutUint64(t[16:], uint64(tab))
+	binary.LittleEndian.PutUint64(t[16:], uint64(len(p.labels)))
 	binary.LittleEndian.PutUint64(t[24:], uint64(len(tb)))
 	b.Write(t[:])
 	return b.Bytes()
@@ -145,15 +190,16 @@ func assemble(prog []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sites := scan(img, rs)
+	sites := scan(img, rs, true)
 	if len(sites) != ns {
 		return nil, fmt.Errorf("sites %d, want %d", len(sites), ns)
 	}
 	for i, s := range sites {
 		l := labels[binary.LittleEndian.Uint32(idx[4*i:])]
+		k := kinds[s.kind]
 		imm := (int64(l) - int64(s.pc)) / 4
 		w := binary.LittleEndian.Uint32(img[s.off:])
-		binary.LittleEndian.PutUint32(img[s.off:], w|uint32(imm)&immMsk)
+		binary.LittleEndian.PutUint32(img[s.off:], w|(uint32(imm)<<k.shift)&k.field())
 	}
 	return img, nil
 }
@@ -173,7 +219,7 @@ func uniqueSorted(sites []site) []uint64 {
 
 // plain numbers labels by address rank.
 func plain(bin []byte, rs []region) (*program, []byte) {
-	sites := scan(bin, rs)
+	sites := scan(bin, rs, false)
 	labels := uniqueSorted(sites)
 	rank := make(map[uint64]uint32, len(labels))
 	for i, a := range labels {
@@ -186,17 +232,20 @@ func plain(bin []byte, rs []region) (*program, []byte) {
 	return p, p.bytes()
 }
 
+// pair says old site o and new site n are the same reference, with weight w.
+type pair struct{ o, n, w int }
+
 // context keys a site by the masked words around it, so the same call in two releases
 // matches whatever its target.
-func context(bin []byte, rs []region, s site) uint64 {
+func context(bin []byte, s site) uint64 {
 	h := fnv.New64a()
 	for d := -2; d <= 2; d++ {
 		o := s.off + 4*d
 		var w uint32
 		if o >= 0 && o+4 <= len(bin) {
 			w = binary.LittleEndian.Uint32(bin[o:])
-			if isBranch(w) {
-				w &^= immMsk
+			if ki := kindOf(w); ki >= 0 {
+				w &^= kinds[ki].field()
 			}
 		}
 		binary.Write(h, binary.LittleEndian, w)
@@ -204,18 +253,18 @@ func context(bin []byte, rs []region, s site) uint64 {
 	return h.Sum64()
 }
 
-// align pairs old sites with new ones: sites whose context is unique in both, kept in order
-// (longest increasing subsequence), then the sites between two anchors one for one when
-// their counts agree.
-func align(oldBin []byte, oldSites []site, newBin []byte, newSites []site, rsO, rsN []region) [][2]int {
+// alignContext pairs sites whose context is unique in both, kept in order (longest
+// increasing subsequence), then the sites between two anchors one for one when their counts
+// agree.
+func alignContext(oldBin []byte, oldSites []site, newBin []byte, newSites []site) []pair {
 	ko := map[uint64][]int{}
 	for i, s := range oldSites {
-		k := context(oldBin, rsO, s)
+		k := context(oldBin, s)
 		ko[k] = append(ko[k], i)
 	}
 	kn := map[uint64][]int{}
 	for i, s := range newSites {
-		k := context(newBin, rsN, s)
+		k := context(newBin, s)
 		kn[k] = append(kn[k], i)
 	}
 	var cand [][2]int
@@ -225,23 +274,19 @@ func align(oldBin []byte, oldSites []site, newBin []byte, newSites []site, rsO, 
 		}
 	}
 	sort.Slice(cand, func(i, j int) bool { return cand[i][0] < cand[j][0] })
-	// longest increasing subsequence on the new index
-	tails := []int{}
+	var tails []int
 	prev := make([]int, len(cand))
-	pos := make([]int, 0)
 	for i, c := range cand {
 		j := sort.Search(len(tails), func(j int) bool { return cand[tails[j]][1] >= c[1] })
+		prev[i] = -1
 		if j > 0 {
 			prev[i] = tails[j-1]
-		} else {
-			prev[i] = -1
 		}
 		if j == len(tails) {
 			tails = append(tails, i)
 		} else {
 			tails[j] = i
 		}
-		_ = pos
 	}
 	var anchors [][2]int
 	if len(tails) > 0 {
@@ -250,15 +295,18 @@ func align(oldBin []byte, oldSites []site, newBin []byte, newSites []site, rsO, 
 		}
 		slices.Reverse(anchors)
 	}
-	pairs := slices.Clone(anchors)
-	prevA := [2]int{-1, -1}
+	var pairs []pair
+	for _, a := range anchors {
+		pairs = append(pairs, pair{a[0], a[1], 1})
+	}
 	fill := func(a, b [2]int) {
 		if b[0]-a[0] == b[1]-a[1] {
 			for d := 1; d < b[0]-a[0]; d++ {
-				pairs = append(pairs, [2]int{a[0] + d, a[1] + d})
+				pairs = append(pairs, pair{a[0] + d, a[1] + d, 1})
 			}
 		}
 	}
+	prevA := [2]int{-1, -1}
 	for _, a := range anchors {
 		fill(prevA, a)
 		prevA = a
@@ -267,22 +315,217 @@ func align(oldBin []byte, oldSites []site, newBin []byte, newSites []site, rsO, 
 	return pairs
 }
 
-// adjusted numbers the new binary's labels from the old one's: a label that the aligned sites
-// pair with an old label takes its index; the others take an index no pair claims, in address
+// view is an image's encoded view: a token per word, a branch's carrying its target's label.
+type view struct {
+	tok       []uint64
+	siteOfTok []int32
+}
+
+func makeView(bin []byte, rs []region, sites []site, lab map[uint64]uint32) view {
+	var v view
+	j := 0
+	for _, r := range rs {
+		for o := r.off; o+4 <= r.off+r.size; o += 4 {
+			w := binary.LittleEndian.Uint32(bin[o:])
+			if j < len(sites) && sites[j].off == o {
+				s := sites[j]
+				v.tok = append(v.tok, uint64(w&^kinds[s.kind].field())|uint64(lab[s.target])<<32)
+				v.siteOfTok = append(v.siteOfTok, int32(j))
+				j++
+			} else {
+				v.tok = append(v.tok, uint64(w))
+				v.siteOfTok = append(v.siteOfTok, -1)
+			}
+		}
+	}
+	return v
+}
+
+// eq is a region of the new view that resembles one of the old, from token src to dst.
+type eq struct{ src, dst, n int }
+
+const (
+	seedLen   = 12
+	missPts   = 2
+	dropLimit = 32
+	backLimit = 1 << 14
+)
+
+func seedHash(t []uint64) uint64 {
+	h := uint64(14695981039346656037)
+	for _, x := range t {
+		h = (h ^ x) * 1099511628211
+		h ^= h >> 29
+	}
+	return h
+}
+
+// extend walks from (o, n) in direction d while the tokens mostly agree, and says how far the
+// best-scoring prefix reaches and what it scored.
+func extend(ot, nt []uint64, o, n, d, limit int) (length, best int) {
+	s := 0
+	for j := 0; j < limit; j++ {
+		po, pn := o+d*j, n+d*j
+		if po < 0 || pn < 0 || po >= len(ot) || pn >= len(nt) {
+			break
+		}
+		if ot[po] == nt[pn] {
+			s++
+			if s > best {
+				best, length = s, j+1
+			}
+		} else {
+			s -= missPts
+			if s <= best-dropLimit || s < -dropLimit {
+				break
+			}
+		}
+	}
+	return length, best
+}
+
+// findEquivalences greedily covers the new view, in order, with the old regions it matches
+// best: seeds of seedLen equal tokens (the first and last of each in old), extended both ways
+// through small differences.
+func findEquivalences(old, new view) []eq {
+	index := make(map[uint64][2]int32, len(old.tok))
+	for p := 0; p+seedLen <= len(old.tok); p++ {
+		h := seedHash(old.tok[p : p+seedLen])
+		if e, ok := index[h]; ok {
+			e[1] = int32(p)
+			index[h] = e
+		} else {
+			index[h] = [2]int32{int32(p), int32(p)}
+		}
+	}
+	var out []eq
+	end := 0
+	for i := 0; i+seedLen <= len(new.tok); {
+		e, ok := index[seedHash(new.tok[i:i+seedLen])]
+		if !ok {
+			i++
+			continue
+		}
+		bestScore := 0
+		var best eq
+		for _, p := range [2]int32{e[0], e[1]} {
+			if !slices.Equal(old.tok[p:int(p)+seedLen], new.tok[i:i+seedLen]) {
+				continue
+			}
+			fl, fs := extend(old.tok, new.tok, int(p), i, 1, len(new.tok))
+			bl, bs := extend(old.tok, new.tok, int(p)-1, i-1, -1, min(backLimit, i-end))
+			if fl < seedLen {
+				continue
+			}
+			if sc := fs + bs; sc > bestScore {
+				bestScore = sc
+				best = eq{int(p) - bl, i - bl, fl + bl}
+			}
+		}
+		if bestScore == 0 {
+			i++
+			continue
+		}
+		out = append(out, best)
+		end = best.dst + best.n
+		i = end
+	}
+	return out
+}
+
+// pairsOf pairs the sites inside each equivalence at the same local offset.
+func pairsOf(eqs []eq, old, new view) []pair {
+	var ps []pair
+	for _, e := range eqs {
+		for t := e.dst; t < e.dst+e.n; t++ {
+			ns := new.siteOfTok[t]
+			if ns < 0 {
+				continue
+			}
+			if os := old.siteOfTok[e.src+t-e.dst]; os >= 0 {
+				ps = append(ps, pair{int(os), int(ns), e.n})
+			}
+		}
+	}
+	return ps
+}
+
+// strong turns pairs into labels: each target pair at its best weight, matched one to one by
+// weight, those that reach min.
+func strong(ps []pair, oldSites, newSites []site, min int) (oldLab, newLab map[uint64]uint32) {
+	type key struct{ o, n uint64 }
+	best := map[key]int{}
+	for _, p := range ps {
+		k := key{oldSites[p.o].target, newSites[p.n].target}
+		best[k] = max(best[k], p.w)
+	}
+	type kw struct {
+		key
+		w int
+	}
+	var all []kw
+	for k, w := range best {
+		if w >= min {
+			all = append(all, kw{k, w})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].w != all[j].w {
+			return all[i].w > all[j].w
+		}
+		if all[i].o != all[j].o {
+			return all[i].o < all[j].o
+		}
+		return all[i].n < all[j].n
+	})
+	oldLab, newLab = map[uint64]uint32{}, map[uint64]uint32{}
+	next := uint32(1)
+	for _, a := range all {
+		if oldLab[a.o] != 0 || newLab[a.n] != 0 {
+			continue
+		}
+		oldLab[a.o], newLab[a.n] = next, next
+		next++
+	}
+	return
+}
+
+const (
+	equivIterations = 2
+	minLabelWeight  = 64
+)
+
+// alignEquivalence is Zucchini's loop: equivalences from the views with no labels, labels from
+// the pairs they give, equivalences again from the views with those labels.
+func alignEquivalence(oldBin []byte, oldSites []site, rsO []region, newBin []byte, newSites []site, rsN []region) []pair {
+	var oldLab, newLab map[uint64]uint32
+	var ps []pair
+	for it := 0; it < equivIterations; it++ {
+		ov := makeView(oldBin, rsO, oldSites, oldLab)
+		nv := makeView(newBin, rsN, newSites, newLab)
+		ps = pairsOf(findEquivalences(ov, nv), ov, nv)
+		if it+1 < equivIterations {
+			oldLab, newLab = strong(ps, oldSites, newSites, minLabelWeight)
+		}
+	}
+	return ps
+}
+
+// adjusted numbers the new binary's labels from the old one's: a label that the pairs match
+// with an old label takes its index; the others take an index no pair claims, in address
 // order, or a new one past the end.
-func adjusted(oldBin []byte, oldSites []site, newBin []byte, rsO, rsN []region) (*program, []byte, int, int) {
-	newSites := scan(newBin, rsN)
+func adjusted(oldSites []site, newBin []byte, rsN []region, pairs []pair) (*program, []byte, int, int) {
+	newSites := scan(newBin, rsN, false)
 	oldLabels := uniqueSorted(oldSites)
 	newLabels := uniqueSorted(newSites)
 	oldRank := make(map[uint64]int, len(oldLabels))
 	for i, a := range oldLabels {
 		oldRank[a] = i
 	}
-	pairs := align(oldBin, oldSites, newBin, newSites, rsO, rsN)
 	type pr struct{ o, n uint64 }
 	votes := map[pr]int{}
 	for _, p := range pairs {
-		votes[pr{oldSites[p[0]].target, newSites[p[1]].target}]++
+		votes[pr{oldSites[p.o].target, newSites[p.n].target}] += p.w
 	}
 	type vote struct {
 		pr
@@ -315,7 +558,6 @@ func adjusted(oldBin []byte, oldSites []site, newBin []byte, rsO, rsN []region) 
 		idxOf[v.n] = r
 	}
 	paired := len(idxOf)
-	// the rest in address order take the next free index after the last one assigned
 	next := len(oldLabels)
 	last := -1
 	for _, a := range newLabels {
@@ -327,7 +569,6 @@ func adjusted(oldBin []byte, oldSites []site, newBin []byte, rsO, rsN []region) 
 		for j < len(oldLabels) && taken[j] {
 			j++
 		}
-		// only a free index before the next paired label keeps the order
 		if j < len(oldLabels) {
 			taken[j] = true
 			idxOf[a] = j
@@ -361,7 +602,7 @@ func delta(old, new []byte) (int, time.Duration, error) {
 	return len(d), time.Since(t), err
 }
 
-// sections prints, per ELF section, the delta of the new one against the old one of that name.
+// sections prints, per large ELF section, the delta of the new one against the old one of that name.
 func sections(oldBin, newBin []byte) error {
 	fo, err := elf.NewFile(bytes.NewReader(oldBin))
 	if err != nil {
@@ -382,13 +623,46 @@ func sections(oldBin, newBin []byte) error {
 		if err != nil {
 			return err
 		}
-		diff := 0
-		for i := 0; i < min(len(a), len(b)); i++ {
-			if a[i] != b[i] {
-				diff++
-			}
+		fmt.Printf("  section %-14s %9d -> %9d bytes, delta %8d\n", sn.Name, len(a), len(b), n)
+	}
+	return nil
+}
+
+// encoding is the new program under one way of numbering its labels.
+type encoding struct {
+	name string
+	prog []byte
+}
+
+func encodings(oldBin []byte, po *program, rsO []region, newBin []byte, rsN []region, verbose bool) []encoding {
+	_, ranked := plain(newBin, rsN)
+	newSites := scan(newBin, rsN, false)
+	out := []encoding{{"ranked labels", ranked}}
+	for _, m := range []struct {
+		name  string
+		align func() []pair
+	}{
+		{"adjusted, context", func() []pair { return alignContext(oldBin, po.sites, newBin, newSites) }},
+		{"adjusted, equivalences", func() []pair { return alignEquivalence(oldBin, po.sites, rsO, newBin, newSites, rsN) }},
+	} {
+		t := time.Now()
+		ps := m.align()
+		_, prog, paired, nl := adjusted(po.sites, newBin, rsN, ps)
+		if verbose {
+			fmt.Printf("  %s: %v; %d site pairs, %d of %d new labels take an old one's index\n", m.name, time.Since(t).Round(time.Millisecond), len(ps), paired, nl)
 		}
-		fmt.Printf("  section %-14s %9d -> %9d bytes, %9d differ in place, delta %8d\n", sn.Name, len(a), len(b), diff, n)
+		out = append(out, encoding{m.name, prog})
+	}
+	return out
+}
+
+func report(whole int, oldProg []byte, encs []encoding) error {
+	for _, e := range encs {
+		n, dt, err := delta(oldProg, e.prog)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("  %-24s %9d (%v)  %.2fx\n", e.name, n, dt.Round(10*time.Millisecond), float64(whole)/float64(n))
 	}
 	return nil
 }
@@ -411,47 +685,36 @@ func run(oldPath, newPath string) error {
 		return err
 	}
 	fmt.Printf("%s -> %s: %d -> %d bytes\n", oldPath, newPath, len(oldBin), len(newBin))
-	t := time.Now()
 	po, oldProg := plain(oldBin, rsO)
-	pn, newPlain := plain(newBin, rsN)
-	fmt.Printf("  disassemble both: %v; %d and %d sites, %d and %d labels\n", time.Since(t).Round(time.Millisecond), len(po.sites), len(pn.sites), len(po.labels), len(pn.labels))
-	t = time.Now()
-	pa, newAdj, paired, nl := adjusted(oldBin, po.sites, newBin, rsO, rsN)
-	fmt.Printf("  adjust: %v; %d of %d new labels take an old one's index (table %d entries)\n", time.Since(t).Round(time.Millisecond), paired, nl, len(pa.labels))
-	for _, c := range []struct {
-		name string
-		prog []byte
-		bin  []byte
-	}{{"plain", newPlain, newBin}, {"adjusted", newAdj, newBin}, {"old", oldProg, oldBin}} {
-		got, err := assemble(c.prog)
-		if err != nil || !bytes.Equal(got, c.bin) {
-			return fmt.Errorf("%s program does not assemble to its binary (%v)", c.name, err)
-		}
-	}
+	pn, _ := plain(newBin, rsN)
+	fmt.Printf("  %d and %d sites, %d and %d labels\n", len(po.sites), len(pn.sites), len(po.labels), len(pn.labels))
 	if err := sections(oldBin, newBin); err != nil {
 		return err
+	}
+	encs := encodings(oldBin, po, rsO, newBin, rsN, true)
+	for _, e := range append([]encoding{{"old", oldProg}}, encs...) {
+		bin := newBin
+		if e.name == "old" {
+			bin = oldBin
+		}
+		got, err := assemble(e.prog)
+		if err != nil || !bytes.Equal(got, bin) {
+			return fmt.Errorf("%s program does not assemble to its binary (%v)", e.name, err)
+		}
 	}
 	whole, dt, err := delta(oldBin, newBin)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("  binaries:              %9d (%v)\n", whole, dt.Round(10*time.Millisecond))
-	for _, c := range []struct {
-		name string
-		prog []byte
-	}{{"programs, ranked labels:", newPlain}, {"programs, adjusted:      ", newAdj}} {
-		n, dt, err := delta(oldProg, c.prog)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("  %s %9d (%v)  %.2fx\n", c.name, n, dt.Round(10*time.Millisecond), float64(whole)/float64(n))
+	fmt.Printf("  binaries:                %9d (%v)\n", whole, dt.Round(10*time.Millisecond))
+	if err := report(whole, oldProg, encs); err != nil {
+		return err
 	}
-	_ = pa
 	return textOnly(oldBin, newBin, rsO, rsN)
 }
 
 // textOnly repeats the comparison on the executable sections alone, concatenated, which a
-// whole-file delta may be handicapped against (see the section deltas above).
+// whole-file delta is handicapped against (see the section deltas above).
 func textOnly(oldBin, newBin []byte, rsO, rsN []region) error {
 	cut := func(bin []byte, rs []region) ([]byte, []region) {
 		var out []byte
@@ -469,30 +732,26 @@ func textOnly(oldBin, newBin []byte, rsO, rsN []region) error {
 		return err
 	}
 	po, oldProg := plain(ot, ors)
-	_, newPlain := plain(nt, nrs)
-	_, newAdj, _, _ := adjusted(ot, po.sites, nt, ors, nrs)
-	fmt.Printf("  executable sections alone (%d -> %d bytes): plain %d", len(ot), len(nt), whole)
-	for _, c := range []struct {
-		name string
-		prog []byte
-	}{{"ranked", newPlain}, {"adjusted", newAdj}} {
-		n, _, err := delta(oldProg, c.prog)
-		if err != nil {
-			return err
-		}
-		fmt.Printf(", %s %d (%.2fx)", c.name, n, float64(whole)/float64(n))
-	}
-	fmt.Println()
-	return nil
+	fmt.Printf("  executable sections alone (%d -> %d bytes), plain delta %d:\n", len(ot), len(nt), whole)
+	return report(whole, oldProg, encodings(ot, po, ors, nt, nrs, false))
 }
 
 func main() {
-	if len(os.Args) < 3 || len(os.Args)%2 != 1 {
-		fmt.Fprintln(os.Stderr, "usage: courgette OLD NEW [OLD NEW ...]")
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "-26" {
+		kinds = allKinds[:1]
+		args = args[1:]
+	}
+	if len(args) > 1 && args[0] == "-near" {
+		fmt.Sscan(args[1], &near)
+		args = args[2:]
+	}
+	if len(args) < 2 || len(args)%2 != 0 {
+		fmt.Fprintln(os.Stderr, "usage: courgette [-26] [-near BYTES] OLD NEW [OLD NEW ...]")
 		os.Exit(2)
 	}
-	for i := 1; i+1 < len(os.Args); i += 2 {
-		if err := run(os.Args[i], os.Args[i+1]); err != nil {
+	for i := 0; i+1 < len(args); i += 2 {
+		if err := run(args[i], args[i+1]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

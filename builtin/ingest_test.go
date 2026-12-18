@@ -33,6 +33,7 @@ import (
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
+	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
@@ -1506,6 +1507,7 @@ func TestDeltas(t *testing.T) {
 				s2.W64[0], s2.W64[1] = s1.W64[0], s1.W64[1]
 				for v, s := range []minhash.Sigs{s1, s2} {
 					b, _ := s.MarshalBinary()
+					b = append(b, anchors.Encode(anchors.Points(tools[v][0]))...) // as pack signs
 					if err := st.AddSignature(ref(tools[v][0]).Ref.ID, b, s.BandKeys()); err != nil {
 						t.Fatal(err)
 					}
@@ -1517,6 +1519,21 @@ func TestDeltas(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Logf("pack: %+v", rep)
+				// Pack signs what it may screen with its anchors too, from the same read.
+				for v := range tools {
+					for _, tool := range tools[v] {
+						if len(tool) < 64<<10 {
+							continue
+						}
+						b, err := st.Signature(ref(tool).Ref.ID)
+						if err != nil || len(b) <= 2*minhash.Size {
+							t.Fatalf("release %d's tool: a signature of %d bytes, %v", v+1, len(b), err)
+						}
+						if offs, _, err := anchors.Decode(b[2*minhash.Size:]); err != nil || len(offs) == 0 {
+							t.Errorf("release %d's tool: %d anchors stored, %v", v+1, len(offs), err)
+						}
+					}
+				}
 				deltas := 0
 				if tt.delta != 0 {
 					deltas = len(tools[0])

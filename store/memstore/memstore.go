@@ -447,9 +447,6 @@ func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
 func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.sigs[h]; ok {
-		return nil
-	}
 	s.sigs[h] = bytes.Clone(sig)
 	for _, b := range bands {
 		if !slices.Contains(s.bands[b], h) {

@@ -256,25 +256,42 @@ type searchResult struct {
 	weight     int64 // memory budgeted for the encode
 }
 
-// signature returns h's stored signatures, nil if none (or stale, from another format).
+// An object's stored signature is its minhash signatures, for finding objects like it, then
+// its anchors (anchors.Encode), for how much of a target a base holds: both from the one read
+// of its bytes pack's signing makes.
+
+// signature returns h's stored minhash signatures, nil if none (or stale, from another format).
 func (a *Archive) signature(h Hash) (*minhash.Sigs, error) {
 	b, err := a.store.Signature(h)
-	if err != nil || b == nil {
+	if err != nil || len(b) <= 2*minhash.Size {
 		return nil, err
 	}
 	s := new(minhash.Sigs)
-	if s.UnmarshalBinary(b) != nil {
+	if s.UnmarshalBinary(b[:2*minhash.Size]) != nil {
 		return nil, nil
 	}
 	return s, nil
 }
 
-func (a *Archive) putSignature(h Hash, s *minhash.Sigs) error {
+// storedAnchors returns h's stored anchors, nil if none.
+func (a *Archive) storedAnchors(h Hash) (anchors.Set, error) {
+	b, err := a.store.Signature(h)
+	if err != nil || len(b) <= 2*minhash.Size {
+		return nil, err
+	}
+	_, keys, err := anchors.Decode(b[2*minhash.Size:])
+	if err != nil {
+		return nil, nil
+	}
+	return anchors.SetOf(keys), nil
+}
+
+func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint64) error {
 	b, err := s.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	return a.store.AddSignature(h, b, s.BandKeys())
+	return a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys())
 }
 
 // fits is whether a base of b bytes is worth trying for a target of t, by size alone.
@@ -464,19 +481,26 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	if err := read(); err != nil {
 		return searchResult{}, err
 	}
-	// Anchors shared with each base, logged beside what the diff made of it: measuring how
-	// well they predict a delta, to choose bases and reject pairs by them before diffing.
+	// Anchors shared with each base decide whether to diff it (WithAnchorCut), and are logged
+	// beside what the diff made of it. Stored with the signature; anchored here otherwise.
 	t := time.Now()
-	tAnchors := anchors.Keys(target)
-	anchorTime += time.Since(t)
-	if tsig == nil && d.Size >= screenMin {
-		// Signed for later searches by content, as pack signs what it stores.
-		s := minhash.Sum(target)
-		r.signed++
-		if err := a.putSignature(d.ID, &s); err != nil {
-			return searchResult{}, err
+	tAnchors, err := a.storedAnchors(d.ID)
+	if err != nil {
+		return searchResult{}, err
+	}
+	if tAnchors == nil || tsig == nil && d.Size >= screenMin {
+		offs, keys := anchors.Points(target)
+		tAnchors = anchors.SetOf(keys)
+		if tsig == nil && d.Size >= screenMin {
+			// Signed for later searches by content, as pack signs what it stores.
+			s := minhash.Sum(target)
+			r.signed++
+			if err := a.putSignature(d.ID, &s, offs, keys); err != nil {
+				return searchResult{}, err
+			}
 		}
 	}
+	anchorTime += time.Since(t)
 	probedOut, anchoredOut := 0, 0
 	var bestDelta struct {
 		base   *node
@@ -505,7 +529,15 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			continue
 		}
 		t := time.Now()
-		shared, total := anchors.Shared(anchors.Keys(base), tAnchors)
+		bAnchors, err := a.storedAnchors(n.hash)
+		if err != nil {
+			freeBase()
+			return searchResult{}, err
+		}
+		if bAnchors == nil {
+			bAnchors = anchors.Keys(base)
+		}
+		shared, total := anchors.Shared(bAnchors, tAnchors)
 		sims[n.hash] += fmt.Sprintf(", anchors %d/%d", shared, total)
 		anchorTime += time.Since(t)
 		if total >= a.anchorMin && float64(shared) < a.anchorCut*float64(total) {
@@ -844,8 +876,10 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 		}
 	}
 	type signed struct {
-		h   Hash
-		sig minhash.Sigs
+		h    Hash
+		sig  minhash.Sigs
+		offs []int
+		keys []uint64
 	}
 	var prog *progress
 	if len(todo) > 0 {
@@ -876,15 +910,16 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 					return err
 				}
 				prog.begin(h)
-				m := minhash.New()
-				_, err = io.Copy(m, bl)
+				m, as := minhash.New(), new(anchors.Stream)
+				_, err = io.Copy(io.MultiWriter(m, as), bl)
 				bl.Close()
 				prog.end(h)
 				if err != nil {
 					return err
 				}
+				offs, keys := as.Finish()
 				select {
-				case out <- signed{h, m.Sum()}:
+				case out <- signed{h, m.Sum(), offs, keys}:
 				case <-gctx.Done():
 					return gctx.Err()
 				}
@@ -898,7 +933,7 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 		put := func() error {
 			err := a.batch(func() error {
 				for _, s := range batch {
-					if err := a.putSignature(s.h, &s.sig); err != nil {
+					if err := a.putSignature(s.h, &s.sig, s.offs, s.keys); err != nil {
 						return err
 					}
 				}

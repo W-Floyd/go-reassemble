@@ -576,7 +576,7 @@ func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
 }
 
 func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) error {
-	if err := s.exec(`INSERT INTO signatures VALUES (?, ?) ON CONFLICT DO NOTHING`, h[:], sig); err != nil {
+	if err := s.exec(`INSERT INTO signatures VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET sig = excluded.sig`, h[:], sig); err != nil {
 		return err
 	}
 	for _, b := range bands {

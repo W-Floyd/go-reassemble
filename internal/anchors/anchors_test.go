@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -77,5 +78,42 @@ func BenchmarkPoints(b *testing.B) {
 	b.SetBytes(int64(len(data)))
 	for b.Loop() {
 		Points(data)
+	}
+}
+
+// TestEncode: points come back as written, and Stream finds Points' whatever the writes'
+// sizes.
+func TestEncode(t *testing.T) {
+	body := text(5, 3<<20)
+	offs, keys := Points(body)
+	if len(offs) < 100 {
+		t.Fatalf("%d points", len(offs))
+	}
+	for _, piece := range []int{1, 7, 4096, 1 << 20} {
+		s := new(Stream)
+		for b := body; len(b) > 0; b = b[min(piece, len(b)):] {
+			s.Write(b[:min(piece, len(b))])
+		}
+		so, sk := s.Finish()
+		if !slices.Equal(so, offs) || !slices.Equal(sk, keys) {
+			t.Errorf("written %d bytes at a time: %d points, not Points' %d", piece, len(so), len(offs))
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		offs []int
+		keys []uint64
+	}{{"none", nil, nil}, {"the text's", offs, keys}} {
+		b := Encode(tt.offs, tt.keys)
+		o, k, err := Decode(b)
+		if err != nil || !slices.Equal(o, tt.offs) || !slices.Equal(k, tt.keys) {
+			t.Errorf("%s: decoded %d points, %v", tt.name, len(o), err)
+		}
+		if _, _, err := Decode(b[:len(b)-1]); len(b) > 1 && err == nil {
+			t.Errorf("%s: a truncated encoding decodes", tt.name)
+		}
+	}
+	if per := float64(len(Encode(offs, keys))) / float64(len(body)); per > 0.002 {
+		t.Errorf("anchors take %.4f of the bytes, want under 0.002", per)
 	}
 }

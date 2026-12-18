@@ -4,7 +4,11 @@
 // few changed bytes near them, as a binary's shifted addresses are.
 package anchors
 
-import "math/bits"
+import (
+	"encoding/binary"
+	"errors"
+	"math/bits"
+)
 
 const (
 	// Span is the bytes a rolling hash covers: points and keys are made of span hashes.
@@ -22,87 +26,123 @@ const (
 
 const ring = 32 << 10 // span hashes kept: at least Window+Key, a power of two
 
-// Points returns b's points and their keys, holding a fixed ring of span hashes whatever b's
-// size. b shorter than Window, or with no candidate in any window, has one point, its least
-// span, if b is at least Key long.
+// Points returns b's points and their keys. b shorter than Window, or with no candidate in
+// any window, has one point, its least span, if b is at least Key long.
 func Points(b []byte) (offs []int, keys []uint64) {
-	if len(b) < Key {
-		return nil, nil
+	s := new(Stream)
+	s.Write(b)
+	return s.Finish()
+}
+
+// Stream finds the points of bytes written to it, in any pieces, holding a fixed ring of
+// span hashes whatever their total.
+type Stream struct {
+	n       int // bytes written
+	h       uint64
+	tail    [Span]byte // the last Span bytes, at their offset mod Span
+	hs      [ring]uint64
+	dq      [ring]int // candidates in the window, their hashes increasing, dq[head%ring] least
+	head    int
+	dqTail  int
+	last    int
+	pending []int // points whose key's spans are not all hashed yet
+	least   uint64
+	leastAt int
+	leastK  uint64 // the least span's key, once hashed: the fallback point
+	leastOK bool
+	offs    []int
+	keys    []uint64
+}
+
+// Only a hash under cut can be a window's least, bar about 1 window in 3,000 (e^-8): most
+// positions skip the deque.
+const cut = ^uint64(0) / (Window / 8)
+
+func (s *Stream) Write(b []byte) (int, error) {
+	if s.n == 0 {
+		s.last, s.least = -1, ^uint64(0)
 	}
-	n := len(b) - Span + 1
-	var hs [ring]uint64
-	// Only a hash under cut can be a window's least, bar about 1 window in 3,000 (e^-8):
-	// most positions skip the deque.
-	const cut = ^uint64(0) / (Window / 8)
-	var dq [ring]int // candidates in the window, their hashes increasing, dq[head%ring] least
-	head, tail := 0, 0
-	last := -1
-	var pending []int // points whose key's spans are not all hashed yet
-	least, leastAt := ^uint64(0), 0
-	emit := func(i int) {
-		if head == tail {
-			return
-		}
-		p := dq[head&(ring-1)]
-		if p == last || p+Key > len(b) {
-			return
-		}
-		if np := len(offs) + len(pending); np > 0 && p < lastPoint(offs, pending)+Key {
-			return
-		}
-		last = p
-		pending = append(pending, p)
-	}
-	finish := func(i int) {
-		for len(pending) > 0 && i >= pending[0]+Key-Span {
-			p := pending[0]
-			pending = pending[1:]
-			k := ^uint64(0)
-			for j := p; j <= p+Key-Span; j++ {
-				k = min(k, hs[j&(ring-1)])
+	// The hot state in locals, written back at the end.
+	n, h, least, head, dqTail := s.n, s.h, s.least, s.head, s.dqTail
+	hs, dq, tail := &s.hs, &s.dq, &s.tail
+	for _, c := range b {
+		out := tail[n%Span]
+		tail[n%Span] = c
+		n++
+		i := n - Span // the span ending at this byte
+		switch {
+		case i < 0:
+			continue
+		case i == 0:
+			for j := range Span {
+				h ^= bits.RotateLeft64(table[tail[j]], Span-1-j)
 			}
-			offs, keys = append(offs, p), append(keys, k)
+		default:
+			h = bits.RotateLeft64(h, 1) ^ bits.RotateLeft64(table[out], Span) ^ table[c]
 		}
-	}
-	var h uint64
-	for j, c := range b[:Span] {
-		h ^= bits.RotateLeft64(table[c], Span-1-j)
-	}
-	for i := 0; ; i++ {
 		m := mix(h)
 		hs[i&(ring-1)] = m
 		if m < least {
-			least, leastAt = m, i
+			least, s.leastAt, s.leastOK = m, i, false
 		}
 		changed := false
-		if head != tail && dq[head&(ring-1)] <= i-Window {
+		if head != dqTail && dq[head&(ring-1)] <= i-Window {
 			head++
 			changed = true
 		}
 		if m < cut {
-			for tail != head && hs[dq[(tail-1)&(ring-1)]&(ring-1)] > m {
-				tail--
+			for dqTail != head && hs[dq[(dqTail-1)&(ring-1)]&(ring-1)] > m {
+				dqTail--
 			}
-			dq[tail&(ring-1)] = i
-			tail++
+			dq[dqTail&(ring-1)] = i
+			dqTail++
 			changed = true
 		}
-		if i >= Window-1 && (changed || i == Window-1) {
-			emit(i)
+		// Rare: a candidate moved, the first window filled, or a point or the fallback's key
+		// is due.
+		if changed || i == Window-1 || len(s.pending) > 0 || !s.leastOK {
+			s.head, s.dqTail = head, dqTail
+			s.rare(i, changed)
 		}
-		if len(pending) > 0 {
-			finish(i)
-		}
-		if i == n-1 {
-			break
-		}
-		h = bits.RotateLeft64(h, 1) ^ bits.RotateLeft64(table[b[i]], Span) ^ table[b[i+Span]]
 	}
-	if len(offs)+len(pending) == 0 && leastAt+Key <= len(b) {
-		pending = append(pending, leastAt)
+	s.n, s.h, s.least, s.head, s.dqTail = n, h, least, head, dqTail
+	return len(b), nil
+}
+
+// rare is span i's work that most spans skip.
+func (s *Stream) rare(i int, changed bool) {
+	if !s.leastOK && i == s.leastAt+Key-Span {
+		s.leastK, s.leastOK = s.keyOf(s.leastAt), true
 	}
-	finish(n - 1)
-	return offs, keys
+	if i >= Window-1 && (changed || i == Window-1) && s.head != s.dqTail {
+		p := s.dq[s.head&(ring-1)]
+		if p != s.last && (len(s.offs)+len(s.pending) == 0 || p >= lastPoint(s.offs, s.pending)+Key) {
+			s.last = p
+			s.pending = append(s.pending, p)
+		}
+	}
+	for len(s.pending) > 0 && i >= s.pending[0]+Key-Span {
+		p := s.pending[0]
+		s.pending = s.pending[1:]
+		s.offs, s.keys = append(s.offs, p), append(s.keys, s.keyOf(p))
+	}
+}
+
+// keyOf is the least span hash of the Key bytes from p, all hashed and still in the ring.
+func (s *Stream) keyOf(p int) uint64 {
+	k := ^uint64(0)
+	for j := p; j <= p+Key-Span; j++ {
+		k = min(k, s.hs[j&(ring-1)])
+	}
+	return k
+}
+
+// Finish returns the points: those whose key's Key bytes were all written.
+func (s *Stream) Finish() (offs []int, keys []uint64) {
+	if len(s.offs) == 0 && s.leastOK {
+		return []int{s.leastAt}, []uint64{s.leastK}
+	}
+	return s.offs, s.keys
 }
 
 func lastPoint(offs, pending []int) int {
@@ -117,11 +157,7 @@ type Set map[uint64]struct{}
 
 func Keys(b []byte) Set {
 	_, keys := Points(b)
-	s := make(Set, len(keys))
-	for _, k := range keys {
-		s[k] = struct{}{}
-	}
-	return s
+	return SetOf(keys)
 }
 
 // Shared counts the keys of target found in base, of target's.
@@ -155,3 +191,48 @@ var table = func() (t [256]uint64) {
 	}
 	return
 }()
+
+// Encode packs points as a signature stores them: their count, then each offset's gap from the
+// one before and each key, as uvarints and 8 little-endian bytes.
+func Encode(offs []int, keys []uint64) []byte {
+	b := binary.AppendUvarint(nil, uint64(len(offs)))
+	prev := 0
+	for i, o := range offs {
+		b = binary.AppendUvarint(b, uint64(o-prev))
+		b = binary.LittleEndian.AppendUint64(b, keys[i])
+		prev = o
+	}
+	return b
+}
+
+// Decode reads what Encode wrote.
+func Decode(b []byte) (offs []int, keys []uint64, err error) {
+	n, k := binary.Uvarint(b)
+	if k <= 0 || n > uint64(len(b)) {
+		return nil, nil, errors.New("anchors: a bad count")
+	}
+	b = b[k:]
+	prev := 0
+	for range n {
+		gap, k := binary.Uvarint(b)
+		if k <= 0 || len(b) < k+8 {
+			return nil, nil, errors.New("anchors: truncated")
+		}
+		prev += int(gap)
+		offs, keys = append(offs, prev), append(keys, binary.LittleEndian.Uint64(b[k:]))
+		b = b[k+8:]
+	}
+	if len(b) != 0 {
+		return nil, nil, errors.New("anchors: bytes past the points")
+	}
+	return offs, keys, nil
+}
+
+// SetOf is keys as a Set.
+func SetOf(keys []uint64) Set {
+	s := make(Set, len(keys))
+	for _, k := range keys {
+		s[k] = struct{}{}
+	}
+	return s
+}

@@ -76,8 +76,8 @@ type Store interface {
 	PathRows(fn func(key string, h Hash) error) error
 
 	// AddSignature records h's content signature, opaque to the store, and the band keys an
-	// object with a similar one shares. A signature is a function of h's bytes: adding one
-	// again is harmless, and keeps the first.
+	// object with a similar one shares. A signature is a function of h's bytes and its
+	// format: adding one again replaces it, so a stale format's is renewed.
 	AddSignature(h Hash, sig []byte, bands []uint64) error
 	// Signature returns what AddSignature recorded for h, nil if nothing.
 	Signature(h Hash) ([]byte, error)

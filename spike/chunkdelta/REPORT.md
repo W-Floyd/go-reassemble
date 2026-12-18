@@ -51,6 +51,16 @@ one chunk cannot see: 40-270% larger. Its gain, chunks identical across releases
 hardly showed: none in the binaries (changes run through them), 5 of 110 in the tar. Against
 a base chunk and its neighbours it would come back towards anchored, a window again.
 
+**anchors**: anchored, its matches found as a store would index them, without reading the
+base: content-defined anchors (a gear hash's top 13 bits zero, at least 256 bytes apart,
+about one per 9 KB), each keyed by the xxhash of the 256 bytes from it, recorded per object as
+(key, object, offset), 16 bytes. Delta sizes are anchored's to the hundredth of a MB on every
+pair; the table is 0.17% of the data (0.24 MB for the 141 MB tar, ~70 MB for a 40 GB
+release); anchoring both sides runs at ~1 GB/s (0.16 s for the tar pair). Fewer chunks fall
+back with no match than with 1 KiB blocks (the go binary: 1 against 3): 32-41% of a binary's
+anchors survive a release, enough to agree on a shift. The base need not be the pair's: any
+object whose anchors a target's match places its window.
+
 Open: pairs from the trial, whose sqliteblob content moves far; content-defined chunk
 boundaries (FastCDC), so chunks line up across releases; pack bounding the chunks diffed at
 once by memory.

@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 )
@@ -157,15 +158,12 @@ func (a *Archive) holdSource(src *source, d Digests, rec *Recipe, hint Hint, dep
 		return d, nil, err
 	}
 	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
-	// Proven by the ingest's alias pool, on idle cores, if it takes aliases.
 	if hint.Synthetic {
 		if err := a.markSynthetic(d.ID); err != nil {
 			return d, nil, err
 		}
-		s.aliases.addProof(d)
-	} else if depth > 0 {
-		s.aliases.add(d, nil, nil)
 	}
+	s.idle.addProof(d, hint.Synthetic) // WithIngestProofs
 	return d, nil, a.record(s, hint, d.ID)
 }
 
@@ -279,19 +277,38 @@ func mergeRuns(runs [][2]int64) [][2]int64 {
 	return out
 }
 
+// ProveReport counts provisional recipes settled.
+type ProveReport struct {
+	Proven, Disproven int
+	Released          int64 // bytes kept for the proven ones, released
+	Elapsed           time.Duration
+}
+
+func (r *ProveReport) add(a aliasResult) {
+	if a.proven {
+		r.Proven++
+		r.Released += a.size
+	}
+	if a.disproven {
+		r.Disproven++
+	}
+}
+
 // Prove builds each provisional recipe and settles it, taking the aliases the store lacks
 // from the same build, so it costs about what the alias step would have spent building
 // those objects anyway.
 //
 // It is background work, like Aliases: nothing waits on it, and it only decides when the
-// bytes kept for provisional recipes (Stats.ProvisionalHeld) are released. Run it when the
-// machine is otherwise idle, as the CLI's compact does. The alias passes (Aliases,
-// AliasesFrom, and an ingest's WithIngestAliases on idle cores) prove what they reach, and
-// so does every whole read of an object (Build, Open, Verify) and ranges covering every
-// group of one.
-func (a *Archive) Prove(ctx context.Context) (AliasReport, error) {
+// bytes kept for provisional recipes (Stats.ProvisionalHeld) are released. An ingest proves
+// its own on idle cores (WithIngestProofs, on by default), so it is left what an ingest
+// without them, or cut short, stored; run it when the machine is otherwise idle, as the
+// CLI's compact does. The alias passes (Aliases, AliasesFrom) prove what they reach, and so
+// does every whole read of an object (Build, Open, Verify) and ranges covering every group
+// of one.
+func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
+	start := time.Now()
 	if err := a.loadProvisional(); err != nil {
-		return AliasReport{}, err
+		return ProveReport{}, err
 	}
 	a.provMu.Lock()
 	sizes := map[Hash]int64{}
@@ -303,7 +320,7 @@ func (a *Archive) Prove(ctx context.Context) (AliasReport, error) {
 	for h := range sizes {
 		rec, err := a.provisionalOf(h)
 		if err != nil {
-			return AliasReport{}, err
+			return ProveReport{}, err
 		}
 		if rec == nil {
 			gone = append(gone, h)
@@ -319,10 +336,25 @@ func (a *Archive) Prove(ctx context.Context) (AliasReport, error) {
 		delete(a.prov, h)
 		a.provMu.Unlock()
 		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
-			return AliasReport{}, err
+			return ProveReport{}, err
 		}
 	}
-	return a.aliases(ctx, sizes, nil, false)
+	syn, err := a.syntheticSet()
+	if err != nil {
+		return ProveReport{}, err
+	}
+	kinds, _, err := a.aliasKinds()
+	if err != nil {
+		return ProveReport{}, err
+	}
+	rep, err := a.aliasPass(ctx, "proving", sizes, nil, func(h Hash) []DigestKind {
+		if syn[h] {
+			return nil
+		}
+		return kinds
+	})
+	rep.Proofs.Elapsed = time.Since(start)
+	return rep.Proofs, err
 }
 
 // errDiverged stops a provisional build at the first chunk unlike the kept bytes.

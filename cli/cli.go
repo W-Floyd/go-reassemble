@@ -443,12 +443,14 @@ func (c *command) rebase(st *fsstore.Store) error {
 
 func (c *command) ingest() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "ingest (--ref NAME | --no-ref) [--keep-blobs] [--deltas] [--aliases] [-v] FILE...",
+		Use:   "ingest (--ref NAME | --no-ref) [--keep-blobs] [--deltas] [--aliases] [--no-prove] [-v] FILE...",
 		Short: "store and decompose files",
 		Long: `Store and decompose files; prints each one's identity hash. --deltas: also make deltas,
 which pack makes otherwise. --aliases: also compute the aliases of what it stores as it
 stores it, on cores ingest leaves idle, waiting for the store's alias kinds (none by default);
-the aliases command computes them otherwise.`,
+the aliases command computes them otherwise. Provisional recipes (--tune proof-hold) are
+proven on the same idle cores, their kept bytes released before it returns; --no-prove
+leaves them for compact, the aliases step, or a read.`,
 	}
 	f := cmd.Flags()
 	ref := f.String("ref", "", "the ref to name the file by")
@@ -456,8 +458,10 @@ the aliases command computes them otherwise.`,
 	keep := f.Bool("keep-blobs", false, "keep decomposed objects' blobs too")
 	deltas := f.Bool("deltas", false, "also make deltas")
 	aliases := f.Bool("aliases", false, "also compute aliases, on idle cores")
+	noProve := f.Bool("no-prove", false, "leave provisional recipes unproven, their bytes kept")
 	verbose := f.BoolP("verbose", "v", false, "log progress")
 	cmd.RunE = c.run(func(args []string) error {
+		c.tuned = append(c.tuned, reassemble.WithIngestProofs(!*noProve))
 		if len(args) == 0 || (*ref != "" && len(args) != 1) {
 			return usageError{"ingest takes files, and --ref only with one"}
 		}
@@ -601,7 +605,7 @@ func (c *command) computeAliases(args []string, kinds, optional string, verbose 
 	}
 	rep, err := a.Aliases(c.ctx)
 	fmt.Fprintf(c.stdout, "%d objects read (%d bytes), %d aliases added, %d failed, %d provisional recipes proven, %d disproven, %s\n",
-		rep.Objects, rep.Bytes, rep.Added, rep.Failed, rep.Proven, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
+		rep.Objects, rep.Bytes, rep.Added, rep.Failed, rep.Proofs.Proven, rep.Proofs.Disproven, rep.Elapsed.Round(time.Millisecond))
 	return err
 }
 
@@ -918,7 +922,7 @@ func (c *command) proveRecipes(verbose bool) error {
 		return err
 	}
 	rep, err := a.Prove(c.ctx)
-	fmt.Fprintf(c.stdout, "%d provisional recipes proven, %d disproven, %s\n", rep.Proven, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d provisional recipes proven (%d bytes released), %d disproven, %s\n", rep.Proven, rep.Released, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
 	return err
 }
 

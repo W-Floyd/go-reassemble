@@ -38,6 +38,7 @@ type Archive struct {
 	looks       lookCache   // planning's lookups, kept between plans
 
 	ingestAliases bool
+	ingestProofs  bool
 
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
@@ -135,6 +136,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
 	WithProofHold(DefaultProofHold)(a)
+	WithIngestProofs(true)(a)
 	for _, o := range opts {
 		o(a)
 	}

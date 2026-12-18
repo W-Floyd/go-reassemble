@@ -77,7 +77,8 @@ func TestProvisional(t *testing.T) {
 					t.Fatal(err)
 				}
 				st := memstore.NewWith(id)
-				arc := reassemble.New(st, reg, reassemble.WithLog(t.Logf), reassemble.WithProofHold(tt.hold))
+				// Left provisional by the ingest, for what follows to prove.
+			arc := reassemble.New(st, reg, reassemble.WithLog(t.Logf), reassemble.WithProofHold(tt.hold), reassemble.WithIngestProofs(false))
 				d, err := arc.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{})
 				if err != nil {
 					t.Fatal(err)
@@ -237,7 +238,7 @@ func TestProvisionalInput(t *testing.T) {
 				}
 			}
 			st := memstore.New()
-			arc := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+			arc := reassemble.New(st, reg, reassemble.WithLog(t.Logf), reassemble.WithIngestProofs(false))
 			d, err := arc.Ingest(ctx, bytes.NewReader(parent), reassemble.Hint{})
 			if err != nil {
 				t.Fatal(err)

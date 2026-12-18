@@ -80,15 +80,15 @@ func (a *Archive) checkpoints() (stop func() error) {
 // SHA-256, one core's work) overlaps the next one's read rather than holding it up.
 func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d Digests, wait func() error, err error) {
 	actx, cancel := context.WithCancel(ctx)
-	var pool *aliasPool
+	var pool *idlePool
 	var src *source
 	err = a.batch(func() error {
 		var err error
-		if pool, err = a.startAliases(actx, hint.Path); err != nil {
+		if pool, err = a.startIdle(actx, hint.Path); err != nil {
 			return err
 		}
 		s := a.newSession(a.analyzers())
-		s.aliases = pool
+		s.idle = pool
 		ictx := ctx
 		if sec, ok := inPlace(r); ok {
 			r = sec // inPlace leaves r at its end
@@ -173,7 +173,7 @@ func (a *Archive) retryOpaque(ctx context.Context, s *session) error {
 				continue
 			}
 			sub := a.newSession(ans)
-			sub.aliases = s.aliases
+			sub.idle = s.idle
 			ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
 			if err != nil {
 				return err
@@ -207,7 +207,7 @@ type session struct {
 	recorded map[Hash]bool
 	opaque   []opaqueObject // what analysis left as blobs, for retryOpaque
 
-	aliases *aliasPool // nil without WithIngestAliases
+	idle *idlePool // nil without WithIngestAliases
 
 	top    *streamProgress // the top object's, if its size is known
 	topRaw io.ReaderAt     // its bytes, read without counting as progress
@@ -325,7 +325,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		if err == nil && !hint.Synthetic {
 			var was bool
 			if was, err = a.foundReal(d.ID); was && depth > 0 { // Ingest takes the top object's last
-				s.aliases.add(d, nil, nil)
+				s.idle.add(d, nil, nil)
 			}
 		}
 		if err == nil {
@@ -411,9 +411,9 @@ func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src 
 		if err := a.markSynthetic(d.ID); err != nil {
 			return d, nil, err
 		}
-	} else if depth > 0 && s.aliases != nil {
+	} else if depth > 0 && s.idle != nil {
 		known, pin := a.lasting(src, anc)
-		s.aliases.add(d, known, pin)
+		s.idle.add(d, known, pin)
 	}
 	return d, src, a.record(s, hint, d.ID)
 }
@@ -433,7 +433,7 @@ func (a *Archive) adoptSource(src *source, d Digests, hint Hint, depth int, s *s
 			return d, nil, err
 		}
 	} else if depth > 0 { // Ingest takes the top object's last
-		s.aliases.add(d, nil, nil)
+		s.idle.add(d, nil, nil)
 	}
 	return d, nil, a.record(s, hint, d.ID)
 }

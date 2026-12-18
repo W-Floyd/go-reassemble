@@ -17,6 +17,12 @@ import (
 // hashed too while the ingest's own work runs, and given up when it ends.
 func WithIngestAliases(on bool) Option { return func(a *Archive) { a.ingestAliases = on } }
 
+// WithIngestProofs has Ingest prove the provisional recipes it stores (on by default): each
+// built through its recipe on the same idle cores as WithIngestAliases' work, its kept bytes
+// released before Ingest returns. Off, ingest ends sooner, and they wait for Prove, a whole
+// read, or an alias pass.
+func WithIngestProofs(on bool) Option { return func(a *Archive) { a.ingestProofs = on } }
+
 // DefaultAliasPin bounds the scratch copies of decomposed objects kept for the alias
 // workers to read instead of building the objects again, across every pool alive: scratch
 // disk, not memory. Past it they are built: a map tar's 41 GB of plain text, over the
@@ -26,15 +32,17 @@ const DefaultAliasPin = 64 << 30
 // WithAliasPin sets the scratch space the alias workers may hold (DefaultAliasPin).
 func WithAliasPin(n int64) Option { return func(a *Archive) { a.aliasPin = n } }
 
-// aliasPool is one ingest's alias workers.
-type aliasPool struct {
-	a     *Archive
-	ctx   context.Context
-	kinds []DigestKind // optional ones last
-	drop  *aliasDrop
-	task  *Task // the pool's: bytes queued, and taken
-	gate  *idleGate
-	wg    sync.WaitGroup
+// idlePool is one ingest's work done on cores it leaves idle: aliases (WithIngestAliases) and
+// proofs (WithIngestProofs). An object that needs both is built once for them.
+type idlePool struct {
+	a      *Archive
+	ctx    context.Context
+	kinds  []DigestKind // optional ones last; none without WithIngestAliases
+	proofs bool
+	drop   *aliasDrop
+	task   *Task // the pool's: bytes queued, and taken
+	gate   *idleGate
+	wg     sync.WaitGroup
 
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -43,6 +51,7 @@ type aliasPool struct {
 	closed  bool
 	pending []aliasResult
 	rep     AliasReport
+	proved  ProveReport
 	left    int // queued when ingest's own work ended
 
 	top *earlyRead
@@ -63,8 +72,8 @@ type earlyRead struct {
 // With top, it reads no further than ingest has, until ingest's own work ends: just behind
 // it, what it reads is likely still in the page cache, which for a 40 GB map tar.gz was
 // half the file's size. Behind a hash pass at disk speed it still falls back to disk.
-func (p *aliasPool) early(sec *io.SectionReader, top *streamProgress) error {
-	if p == nil {
+func (p *idlePool) early(sec *io.SectionReader, top *streamProgress) error {
+	if p == nil || len(p.kinds) == 0 {
 		return nil
 	}
 	hd := p.a.newHeadDigester()
@@ -112,32 +121,34 @@ func (p *aliasPool) early(sec *io.SectionReader, top *streamProgress) error {
 const earlyPoll = 10 * time.Millisecond
 
 type aliasItem struct {
-	h     Hash
-	size  int64
-	known io.ReaderAt // nil: read from the store
-	pin   *source     // what known reads, pinned; nil if it lasts
-	proof bool        // only its provisional recipe proven: a synthetic object takes no aliases
+	h         Hash
+	size      int64
+	known     io.ReaderAt // nil: read from the store
+	pin       *source     // what known reads, pinned; nil if it lasts
+	proof     bool        // its provisional recipe proven by the build
+	synthetic bool        // no aliases taken
 }
 
-// startAliases starts s's alias workers, if the archive takes aliases at ingest and the
+// startIdle starts s's alias workers, if the archive takes aliases at ingest and the
 // store has kinds to take. Their task, a top one named name, lasts until finish: it may
 // outlast the ingest's.
-func (a *Archive) startAliases(ctx context.Context, name string) (*aliasPool, error) {
-	if !a.ingestAliases {
-		return nil, nil
+func (a *Archive) startIdle(ctx context.Context, name string) (*idlePool, error) {
+	proofs := a.ingestProofs && a.proofHold > 0
+	var kinds, optional []DigestKind
+	if a.ingestAliases {
+		var err error
+		if kinds, optional, err = a.aliasKinds(); err != nil {
+			return nil, err
+		}
 	}
-	kinds, optional, err := a.aliasKinds()
-	if err != nil {
-		return nil, err
-	}
-	if len(kinds)+len(optional) == 0 {
+	if len(kinds)+len(optional) == 0 && !proofs {
 		return nil, nil
 	}
 	drop := &aliasDrop{optional: map[DigestKind]bool{}}
 	for _, k := range optional {
 		drop.optional[k] = true
 	}
-	p := &aliasPool{a: a, kinds: append(kinds, optional...), drop: drop, gate: a.gateStart(), seen: map[Hash]bool{}}
+	p := &idlePool{a: a, kinds: append(kinds, optional...), proofs: proofs, drop: drop, gate: a.gateStart(), seen: map[Hash]bool{}}
 	p.ctx, p.task = a.withTask(context.WithValue(ctx, taskKey{}, nil), "aliases", name, 0)
 	p.cond = sync.NewCond(&p.mu)
 	for range a.jobs {
@@ -149,8 +160,8 @@ func (a *Archive) startAliases(ctx context.Context, name string) (*aliasPool, er
 // add queues d, to be read from known if that is not nil and can still be read then: pin,
 // if not nil, is the scratch copy known is read from, pinned so that it outlives the
 // ingest's use of it until it is read; otherwise known lasts until finish.
-func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
-	if p == nil {
+func (p *idlePool) add(d Digests, known io.ReaderAt, pin *source) {
+	if p == nil || len(p.kinds) == 0 {
 		return
 	}
 	p.mu.Lock()
@@ -174,10 +185,10 @@ func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
 	p.cond.Signal()
 }
 
-// addProof queues d, a synthetic object with a provisional recipe, to be proven on idle
-// cores as the rest of the pool's work is.
-func (p *aliasPool) addProof(d Digests) {
-	if p == nil {
+// addProof queues d, an object with a provisional recipe, to be proven on idle cores, its
+// aliases taken from the same build unless it is synthetic.
+func (p *idlePool) addProof(d Digests, synthetic bool) {
+	if p == nil || !p.proofs {
 		return
 	}
 	p.mu.Lock()
@@ -187,11 +198,11 @@ func (p *aliasPool) addProof(d Digests) {
 	}
 	p.seen[d.ID] = true
 	p.task.grow(d.Size)
-	p.queue = append(p.queue, aliasItem{h: d.ID, size: d.Size, proof: true})
+	p.queue = append(p.queue, aliasItem{h: d.ID, size: d.Size, proof: true, synthetic: synthetic})
 	p.cond.Signal()
 }
 
-func (p *aliasPool) work() {
+func (p *idlePool) work() {
 	for {
 		p.mu.Lock()
 		for len(p.queue) == 0 && !p.closed {
@@ -210,15 +221,19 @@ func (p *aliasPool) work() {
 
 // ownWorkEnded gives up the optional kinds: what is hashing them stops, and nothing more
 // starts on them.
-func (p *aliasPool) ownWorkEnded() {
+func (p *idlePool) ownWorkEnded() {
 	if p != nil {
 		p.drop.dropped.Store(true)
 	}
 }
 
-func (p *aliasPool) take(it aliasItem) aliasResult {
+func (p *idlePool) take(it aliasItem) aliasResult {
 	if it.proof {
-		return p.a.aliasOne(p.ctx, it.h, it.size, nil, nil, p.gate, p.drop)
+		kinds := p.kinds
+		if it.synthetic {
+			kinds = nil
+		}
+		return p.a.aliasOne(p.ctx, it.h, it.size, kinds, nil, p.gate, p.drop)
 	}
 	if it.pin == nil {
 		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
@@ -234,10 +249,11 @@ func (p *aliasPool) take(it aliasItem) aliasResult {
 	return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
 }
 
-func (p *aliasPool) record(r aliasResult) {
+func (p *idlePool) record(r aliasResult) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.task.Add(r.size)
+	p.proved.add(r)
 	switch {
 	case r.err != nil && p.ctx.Err() != nil:
 		// the ingest failed
@@ -257,7 +273,7 @@ func (p *aliasPool) record(r aliasResult) {
 
 // flush records the aliases computed. They join the ingest's batch, and commit with the
 // objects they are of. p.mu is held.
-func (p *aliasPool) flush() {
+func (p *idlePool) flush() {
 	for _, r := range p.pending {
 		if err := p.a.store.AddAliases(r.h, r.size, r.as); err != nil {
 			p.rep.Failed++
@@ -270,7 +286,7 @@ func (p *aliasPool) flush() {
 // finish takes top, read from known if that is not nil, and waits for the workers to take
 // everything queued, with every core theirs now that ingest's own work is done. top is nil
 // if the ingest failed.
-func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
+func (p *idlePool) finish(top *Digests, known io.ReaderAt) {
 	if p == nil {
 		return
 	}
@@ -279,7 +295,7 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 	p.mu.Lock()
 	p.left = len(p.queue)
 	p.mu.Unlock()
-	if top != nil {
+	if top != nil && len(p.kinds) > 0 {
 		if e := p.top; e != nil {
 			<-e.done
 			if e.err == nil && e.d == *top {
@@ -305,12 +321,12 @@ func (p *aliasPool) finish(top *Digests, known io.ReaderAt) {
 	if top == nil && p.rep.Objects == 0 && p.rep.Failed == 0 {
 		return // a rescan group that stored nothing: one line per group would drown the log
 	}
-	p.a.logf("aliases of %d objects (%d bytes) during ingest, %d failed; %d queued at its end, done %s after",
-		p.rep.Objects, p.rep.Bytes, p.rep.Failed, p.left, time.Since(end).Round(time.Millisecond))
+	p.a.logf("aliases of %d objects (%d bytes) during ingest, %d failed; %d provisional recipes proven (%d bytes released), %d disproven; %d queued at its end, done %s after",
+		p.rep.Objects, p.rep.Bytes, p.rep.Failed, p.proved.Proven, p.proved.Released, p.proved.Disproven, p.left, time.Since(end).Round(time.Millisecond))
 }
 
 // lacking keeps of r's aliases those of kinds its object has no row of.
-func (p *aliasPool) lacking(r aliasResult) aliasResult {
+func (p *idlePool) lacking(r aliasResult) aliasResult {
 	have, err := p.a.store.Aliases(r.h)
 	if err != nil {
 		r.err = err

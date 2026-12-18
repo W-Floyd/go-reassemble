@@ -537,18 +537,21 @@ func TestIngestRebuild(t *testing.T) {
 					opt     reassemble.Option
 					aliased bool // in a store of the row's kind
 					held    bool // proof hold left at its default, then proven
+					later   bool // proven after the ingest, not by it
 				}{
-					{"one at a time", reg, reassemble.WithConcurrency(1), false, false},
-					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false, false},
-					{"rebuilt", reg, reassemble.WithRebuildAll(true), false, false},
-					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true, false},
-					{"hashed across cores", reg, reassemble.WithWideHash(1), false, false},
+					{"one at a time", reg, reassemble.WithConcurrency(1), false, false, false},
+					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false, false, false},
+					{"rebuilt", reg, reassemble.WithRebuildAll(true), false, false, false},
+					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true, false, false},
+					{"hashed across cores", reg, reassemble.WithWideHash(1), false, false, false},
 					// Reported, as a large object is: a new top object is hashed as it is
 					// decomposed, not before.
-					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false, false},
-					{"held, then proven", reg, reassemble.WithLog(t.Logf), false, true},
-					// The ingest's alias pool proves them on idle cores, leaving Prove nothing.
-					{"held, proven at ingest", reg, reassemble.WithIngestAliases(true), true, true},
+					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false, false, false},
+					{"held, then proven", reg, reassemble.WithIngestProofs(false), false, true, true},
+					// The ingest proves them on idle cores, leaving Prove nothing: alone, and
+					// from the builds that take aliases.
+					{"held, proven at ingest", reg, reassemble.WithLog(t.Logf), false, true, false},
+					{"held, proven with aliases at ingest", reg, reassemble.WithIngestAliases(true), true, true, false},
 				} {
 					var o reassemble.Store = memstore.NewWith(st.Identity())
 					if other.aliased {
@@ -567,7 +570,7 @@ func TestIngestRebuild(t *testing.T) {
 							}
 							return nil
 						})
-						if other.aliased {
+						if !other.later {
 							streams = 0
 						}
 						if rep, err := oa.Prove(ctx); err != nil || rep.Disproven != 0 || rep.Proven != streams {

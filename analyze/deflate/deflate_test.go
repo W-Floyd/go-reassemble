@@ -117,7 +117,7 @@ func TestAnalyze(t *testing.T) {
 					mu.Unlock()
 				}
 			}
-			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithObserver(obs), reassemble.WithProgressMin(0)}
+			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithIngestProofs(false)}
 			if tt.noHold {
 				opts = append(opts, reassemble.WithProofHold(0))
 			}

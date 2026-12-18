@@ -15,10 +15,10 @@ type AliasReport struct {
 	Bytes   int64 // their bytes
 	Added   int   // alias rows recorded
 	Failed  int   // objects that could not be read; the error names the first
-	// Provisional recipes settled by the builds: proven, their objects' kept bytes
-	// released; disproven, dropped, the bytes kept.
-	Proven, Disproven int
-	Elapsed           time.Duration
+	// Provisional recipes the builds settled (Archive.Prove): an object built for its
+	// aliases is built through its provisional recipe, proving it.
+	Proofs  ProveReport
+	Elapsed time.Duration
 }
 
 // aliasBatch is how many objects' aliases are committed at once.
@@ -133,7 +133,7 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 			return kinds
 		})
 		rep.Objects, rep.Bytes, rep.Added, rep.Failed = rep.Objects+p.Objects, rep.Bytes+p.Bytes, rep.Added+p.Added, rep.Failed+p.Failed
-		rep.Proven, rep.Disproven = p.Proven, p.Disproven
+		rep.Proofs = p.Proofs
 		if err != nil {
 			rep.Elapsed = time.Since(start)
 			return rep, err
@@ -208,12 +208,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 		return err
 	}
 	for r := range results {
-		if r.proven {
-			rep.Proven++
-		}
-		if r.disproven {
-			rep.Disproven++
-		}
+		rep.Proofs.add(r)
 		switch {
 		case r.err != nil:
 			rep.Failed++

@@ -93,12 +93,12 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	for _, b := range todo {
 		sizes[b.h] = b.size
 	}
-	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(b blob, prog *progress, pool *aliasPool) error {
+	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(b blob, prog *progress, pool *idlePool) error {
 		if rs, err := a.store.Recipes(b.h); err != nil || len(rs) > 0 {
 			return err // decomposed earlier in this rescan, inside another
 		}
 		s := a.newSession(ans)
-		s.aliases = pool
+		s.idle = pool
 		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], s, prog)
 		if err != nil {
 			return err
@@ -174,7 +174,7 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 	for _, j := range todo {
 		sizes[j.h] = tgt[j.h].Size
 	}
-	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress, pool *aliasPool) error {
+	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress, pool *idlePool) error {
 		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog, pool)
 		if err == nil {
 			prog.mix.outcome(j.h, ok)
@@ -193,7 +193,7 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 // group: a batch holds the store to itself, so separate ones would run one after another,
 // and a commit per group keeps an interrupted rescan's work. With WithIngestAliases, the
 // objects a group stores get their aliases as ingest's do, read while they are at hand.
-func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(T, *progress, *aliasPool) error) error {
+func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(T, *progress, *idlePool) error) error {
 	if len(items) == 0 {
 		return ctx.Err()
 	}
@@ -211,7 +211,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 		err := a.batch(func() error {
 			actx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			pool, err := a.startAliases(actx, verb)
+			pool, err := a.startIdle(actx, verb)
 			if err != nil {
 				return err
 			}
@@ -248,7 +248,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
 // recipe they propose beside the ones it already has.
-func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *aliasPool) (bool, error) {
+func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *idlePool) (bool, error) {
 	f, err := a.store.CreateTemp()
 	if err != nil {
 		return false, err
@@ -259,7 +259,7 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 	}
 	obj := &tempObject{prog.readerAt(h, f), target.Digests(), hint}
 	s := a.newSession(sub)
-	s.aliases = pool
+	s.idle = pool
 	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 }
 

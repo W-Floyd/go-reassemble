@@ -202,7 +202,7 @@ func TestEarlyFollows(t *testing.T) {
 				release = pd.get
 				wait = pd.get
 			} else {
-				p, err := a.startAliases(context.Background(), "x")
+				p, err := a.startIdle(context.Background(), "x")
 				if err != nil {
 					t.Fatal(err)
 				}

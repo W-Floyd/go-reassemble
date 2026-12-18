@@ -65,7 +65,7 @@ func TestAliases(t *testing.T) {
 				if err := reg.RegisterOp(catOp{}); err != nil {
 					t.Fatal(err)
 				}
-				a := reassemble.New(st, reg)
+				a := newArchive(t, st, reg)
 				ctx := context.Background()
 				// sha256 is no alias in a SHA-256 store: it is the identity.
 				perObject := 2
@@ -177,7 +177,7 @@ func TestAliasesFrom(t *testing.T) {
 			if known == "other bytes" {
 				b = []byte("leaf?")
 			}
-			rep, err := reassemble.New(st, reg).AliasesFrom(context.Background(), []reassemble.Hash{top.Target.ID},
+			rep, err := newArchive(t, st, reg).AliasesFrom(context.Background(), []reassemble.Hash{top.Target.ID},
 				map[reassemble.Hash]io.ReaderAt{top.Target.ID: bytes.NewReader(b)})
 			if err != nil || rep.Objects != 2 {
 				t.Fatalf("%+v, %v; want 2 objects", rep, err)

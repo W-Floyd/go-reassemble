@@ -122,7 +122,7 @@ func TestAnalyze(t *testing.T) {
 			if tt.noHold {
 				opts = append(opts, reassemble.WithProofHold(0))
 			}
-			a := reassemble.New(st, builtin.Registry(), opts...)
+			a := newArchive(t, st, builtin.Registry(), opts...)
 			ctx := context.Background()
 			d, err := a.Ingest(ctx, bytes.NewReader(gz.Bytes()), reassemble.Hint{Path: "x.gz"})
 			if err != nil {
@@ -152,7 +152,7 @@ func TestAnalyze(t *testing.T) {
 			// Ranges rebuild from the frames and chunks that own them (the index), on every path:
 			// with the range cache, which later ranges find frames in, and without.
 			optest.RandomRanges(t, a, d.ID, tt.data, 1, 24)
-			optest.RandomRanges(t, reassemble.New(st, builtin.Registry(), reassemble.WithRangeCache(0)), d.ID, tt.data, 2, 24)
+			optest.RandomRanges(t, newArchive(t, st, builtin.Registry(), reassemble.WithRangeCache(0)), d.ID, tt.data, 2, 24)
 			var ops []string
 			var idx reassemble.InputSpec // preflate@1's index, of a streamSize-byte stream
 			var streamSize int64
@@ -231,7 +231,7 @@ func TestAnalyze(t *testing.T) {
 				ends = append(ends, n)
 				emu.Unlock()
 			}
-			if _, err := reassemble.New(memstore.New(), builtin.Registry()).Ingest(ctx, bytes.NewReader(raw), reassemble.Hint{Path: "x", Kind: deflate.Kind, End: end}); err != nil {
+			if _, err := newArchive(t, memstore.New(), builtin.Registry()).Ingest(ctx, bytes.NewReader(raw), reassemble.Hint{Path: "x", Kind: deflate.Kind, End: end}); err != nil {
 				t.Fatal(err)
 			}
 			if want := int64(len(raw) - 8); len(ends) == 0 || slices.ContainsFunc(ends, func(n int64) bool { return n != want }) {
@@ -239,4 +239,11 @@ func TestAnalyze(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newArchive is reassemble.New, closed when tb ends.
+func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) *reassemble.Archive {
+	a := reassemble.New(st, reg, opts...)
+	tb.Cleanup(func() { a.Close() })
+	return a
 }

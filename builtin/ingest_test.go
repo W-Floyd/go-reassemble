@@ -468,7 +468,7 @@ func TestIngestRebuild(t *testing.T) {
 				var passes atomic.Int64 // of the row's data
 				ingest := func(st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) (*reassemble.Archive, reassemble.Digests, int64, int64) {
 					cs := &scratchCounter{Store: st}
-					a := reassemble.New(cs, reg, opts...)
+					a := newArchive(t, cs, reg, opts...)
 					hint := reassemble.Hint{}
 					if tt.before != nil {
 						if _, err := a.Ingest(ctx, bytes.NewReader(tt.before), reassemble.Hint{Path: "release1.tar"}); err != nil {
@@ -518,7 +518,7 @@ func TestIngestRebuild(t *testing.T) {
 				}
 				var got bytes.Buffer
 				built := &scratchCounter{Store: st}
-				if err := reassemble.New(built, reg).Build(ctx, d.ID, &got); err != nil {
+				if err := newArchive(t, built, reg).Build(ctx, d.ID, &got); err != nil {
 					t.Fatal(err)
 				}
 				if !bytes.Equal(got.Bytes(), tt.data) {
@@ -639,13 +639,15 @@ func TestIngestRebuild(t *testing.T) {
 					}
 				}
 				// Any range reads as the original's bytes there: through ops' BuildRange with the
-				// range cache (each archive kept across its ranges, so later ones hit it) and
-				// without, and through builds from the start.
-				for _, ra := range []*reassemble.Archive{
-					reassemble.New(st, reg),
-					reassemble.New(st, reg, reassemble.WithRangeCache(0)),
-					reassemble.New(st, optest.Unranged(reg), reassemble.WithRangeCache(0)),
-				} {
+				// range cache (each archive kept across its ranges, so later ones hit it), and, in
+				// one kind of store (neither depends on it), without the cache and through builds
+				// from the start.
+				ras := []*reassemble.Archive{newArchive(t, st, reg)}
+				if sname == "fs/"+string(reassemble.HashBLAKE3) {
+					ras = append(ras, newArchive(t, st, reg, reassemble.WithRangeCache(0)),
+						newArchive(t, st, optest.Unranged(reg), reassemble.WithRangeCache(0)))
+				}
+				for _, ra := range ras {
 					optest.RandomRanges(t, ra, d.ID, tt.data, 1, 16)
 				}
 
@@ -892,7 +894,7 @@ func TestStreamRepicked(t *testing.T) {
 	ctx := context.Background()
 	st := memstore.New()
 	var repicked atomic.Bool
-	a := reassemble.New(st, reg, reassemble.WithLog(func(format string, args ...any) {
+	a := newArchive(t, st, reg, reassemble.WithLog(func(format string, args ...any) {
 		if strings.Contains(format, "not the analyzer for") {
 			repicked.Store(true)
 		}
@@ -932,7 +934,7 @@ func TestStreamRepicked(t *testing.T) {
 // Two releases sharing most files store the shared ones once.
 func TestIngestDedup(t *testing.T) {
 	st := memstore.New()
-	a := reassemble.New(st, Registry(), reassemble.WithDeltas(false)) // identical files only
+	a := newArchive(t, st, Registry(), reassemble.WithDeltas(false)) // identical files only
 	ctx := context.Background()
 	v1 := corpus(1)
 	v2 := append([]file{}, v1...)
@@ -987,7 +989,7 @@ func TestEffort(t *testing.T) {
 		t.Run(tt.effort.String(), func(t *testing.T) {
 			st := memstore.New()
 			ctx := context.Background()
-			d, err := reassemble.New(st, Registry(), reassemble.WithEffort(tt.effort)).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar"})
+			d, err := newArchive(t, st, Registry(), reassemble.WithEffort(tt.effort)).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -995,7 +997,7 @@ func TestEffort(t *testing.T) {
 			if whole(d.ID) != tt.top || (!tt.top && whole(db) != tt.dbWhole) {
 				t.Errorf("after ingest: tar whole %v, database whole %v; want %v, %v", whole(d.ID), whole(db), tt.top, tt.dbWhole)
 			}
-			a := reassemble.New(st, Registry())
+			a := newArchive(t, st, Registry())
 			rep, err := a.Rescan(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -1090,7 +1092,7 @@ func TestObserver(t *testing.T) {
 			var logBuf bytes.Buffer
 			var logMu sync.Mutex
 			logger := slog.New(slog.NewJSONHandler(lockedWriter{&logMu, &logBuf}, nil))
-			a = reassemble.New(st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithLogger(logger), reassemble.WithIngestAliases(true))
+			a = newArchive(t, st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithLogger(logger), reassemble.WithIngestAliases(true))
 			ctx := context.Background()
 			var refs []reassemble.Digests
 			for i, in := range tt.inputs {
@@ -1252,7 +1254,7 @@ func TestRescan(t *testing.T) {
 	var ds []reassemble.Digests
 	for seed := range uint64(2) {
 		data := makeGzip(makeTar(corpus(seed + 1)))
-		d, err := reassemble.New(st, old).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar.gz"})
+		d, err := newArchive(t, st, old).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar.gz"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1261,10 +1263,10 @@ func TestRescan(t *testing.T) {
 		}
 		datas, ds = append(datas, data), append(ds, d)
 	}
-	if rep, err := reassemble.New(st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
+	if rep, err := newArchive(t, st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
 		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
 	}
-	a := reassemble.New(st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithIngestAliases(true))
+	a := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithIngestAliases(true))
 	rep, err := a.Rescan(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1434,7 +1436,7 @@ func TestDeltas(t *testing.T) {
 				reg = reg.Clone()
 				reg.SetDiffer(countingDiffer{reg.Differ(), &diffs})
 			}
-			a := reassemble.New(st, reg, opts...)
+			a := newArchive(t, st, reg, opts...)
 			ctx := context.Background()
 			// tools[v][i] is release v+1's tool at path i.
 			var tools [2][][]byte
@@ -1648,12 +1650,12 @@ func TestDecrypt(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			a := reassemble.New(st, ingestReg, reassemble.WithLog(t.Logf))
+			a := newArchive(t, st, ingestReg, reassemble.WithLog(t.Logf))
 			d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			a = reassemble.New(st, withKeys, reassemble.WithLog(t.Logf))
+			a = newArchive(t, st, withKeys, reassemble.WithLog(t.Logf))
 			if tt.rescan {
 				if _, err := a.Rescan(ctx); err != nil {
 					t.Fatal(err)
@@ -1726,7 +1728,7 @@ func TestSearchPassword(t *testing.T) {
 			if err := reg.ReplaceAnalyzer(za); err != nil {
 				t.Fatal(err)
 			}
-			a := reassemble.New(memstore.New(), reg, reassemble.WithLog(t.Logf))
+			a := newArchive(t, memstore.New(), reg, reassemble.WithLog(t.Logf))
 			ctx := context.Background()
 			d, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{})
 			if err != nil {
@@ -1758,7 +1760,7 @@ func TestRememberPassword(t *testing.T) {
 		if err := reg.ReplaceAnalyzer(za); err != nil {
 			t.Fatal(err)
 		}
-		return reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+		return newArchive(t, st, reg, reassemble.WithLog(t.Logf))
 	}
 	ctx := context.Background()
 	has := func(a *reassemble.Archive, b []byte) bool {
@@ -1787,7 +1789,7 @@ func TestRememberPassword(t *testing.T) {
 		if err := reg.ReplaceAnalyzer(za); err != nil {
 			t.Fatal(err)
 		}
-		a := reassemble.New(st, reg, reassemble.WithLog(t.Logf), reassemble.WithConcurrency(1))
+		a := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithConcurrency(1))
 		data := makeCryptZip([]file{{"big.bin", big}, {"small.bin", small}}, pw, zip.Store)
 		if _, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{}); err != nil {
 			t.Fatal(err)
@@ -2070,7 +2072,7 @@ func TestViews(t *testing.T) {
 				}
 				t.Logf(format, args...)
 			}
-			a := reassemble.New(st, reg, reassemble.WithLog(logf))
+			a := newArchive(t, st, reg, reassemble.WithLog(logf))
 			if _, err := a.Ingest(ctx, bytes.NewReader(*input), reassemble.Hint{Path: "data"}); err != nil {
 				t.Fatal(err)
 			}
@@ -2084,7 +2086,7 @@ func TestViews(t *testing.T) {
 				if err := a.ReleasePins(); err != nil {
 					t.Fatal(err)
 				}
-				a = reassemble.New(st, with, reassemble.WithLog(t.Logf))
+				a = newArchive(t, st, with, reassemble.WithLog(t.Logf))
 				if _, err := a.Rescan(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -2185,7 +2187,7 @@ func TestInjectKey(t *testing.T) {
 			}
 			st := memstore.New()
 			ctx := context.Background()
-			a := reassemble.New(st, reg, opts...)
+			a := newArchive(t, st, reg, opts...)
 			d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
 			if err != nil {
 				t.Fatal(err)

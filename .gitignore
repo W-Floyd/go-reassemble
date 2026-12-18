@@ -13,7 +13,7 @@
 /dist
 
 # Local scripts and their output, never committed.
-/scratch/
+/_scratch/
 
 # Written by internal/hdiffpatch/omp/build.sh.
 /internal/hdiffpatch/omp/target/

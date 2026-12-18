@@ -353,7 +353,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 // it ends, so what its archives stored need not stay pinned for one to be set.
 func (c *command) closeStore() {
 	for _, a := range c.archives {
-		if err := a.ReleasePins(); err != nil {
+		if err := errors.Join(a.ReleasePins(), a.Close()); err != nil {
 			fmt.Fprintf(c.stderr, "reassemble: %v\n", err)
 		}
 	}

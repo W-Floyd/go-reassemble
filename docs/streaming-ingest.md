@@ -5,7 +5,7 @@ tar, cpio and zip; a child read from a pipe (a decompressor's output) is streame
 spooled (section 7). A zip's entries (name, mode, kind) are in the central directory, after the
 members: its streamer fills in the entries it reported once it has read the directory, which
 ingest reads when Stream returns.
-Measured with `scratch/readamp`: a new tar, the same tar again, and a tar with one member
+Measured with `_scratch/readamp`: a new tar, the same tar again, and a tar with one member
 changed are each read once; a change past a member's first 64 KiB costs one re-read of it.
 The pass takes the store's identity hash alone (BLAKE3 by default): aliases are taken by the
 alias step, during ingest on cores it leaves idle (section 6). The container's hash runs on a goroutine of its own beside each member's,
@@ -17,7 +17,7 @@ BLAKE3, against 0.4 to 0.8 GB/s when the pass took SHA-256, SHA-1 and MD5).
 Ingest names every object by reading it, then analyzes it with random access, then verifies
 the analyzer's recipe by rebuilding it. For a container read from a slow source those are
 separate passes over the same bytes. Measured with a counting reader around the source
-(`scratch/readamp`, after e7267f3):
+(`_scratch/readamp`, after e7267f3):
 
 | ingest of | source bytes read |
 |---|---|
@@ -150,7 +150,7 @@ the cost of the second pass. Reads of a compressed temp, by analysis of a member
 out to be a container, go through a frame cache shared by every seekable reader open (twice
 GOMAXPROCS frames), so members hashed concurrently from one copy decode each frame about once.
 
-Measured with `scratch/ingestbench` on an M4 (16 cores, files in the page cache):
+Measured with `_scratch/ingestbench` on an M4 (16 cores, files in the page cache):
 
 | ingest of | before: wall, CPU, written | after |
 |---|---|---|
@@ -188,7 +188,7 @@ time, and a large object's hashes share as many goroutines as it was granted. Sl
 were not enough: on an M4 two spinning goroutines beside a preflate-bound ingest that averaged
 12 of 16 cores slowed it 10 to 20%, and a gate admitting on average idleness slowed it ~10%.
 
-Measured with `scratch/ingestbench`, GODEBUG=cpu.sha2=off (SHA-256 as slow as the server's),
+Measured with `_scratch/ingestbench`, GODEBUG=cpu.sha2=off (SHA-256 as slow as the server's),
 on an M4; "after" is the old order, AliasesFrom once ingest returns:
 
 | ingest of | ingest alone | aliases after | with workers: ingest's own work, then the rest |

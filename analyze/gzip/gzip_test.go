@@ -51,7 +51,7 @@ func TestGuessedStream(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := memstore.New()
-			a := reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
+			a := newArchive(t, st, builtin.Registry(), reassemble.WithLog(t.Logf))
 			ctx := context.Background()
 			if tt.pre != nil {
 				if _, err := a.Ingest(ctx, bytes.NewReader(tt.pre), reassemble.Hint{Path: "pre.gz"}); err != nil {
@@ -82,4 +82,11 @@ func TestGuessedStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newArchive is reassemble.New, closed when tb ends.
+func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) *reassemble.Archive {
+	a := reassemble.New(st, reg, opts...)
+	tb.Cleanup(func() { a.Close() })
+	return a
 }

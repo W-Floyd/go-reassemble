@@ -90,7 +90,8 @@ Writes commit every second and wait their turn for the write lock (up to 10 minu
 than fail. GC keeps what work in progress has pinned in the store: an ingest's objects until
 it ends and for 10 minutes after (`WithPinLinger`), time to set its ref, and objects open
 for reading. A reader whose plan names a blob that pack or compact has since replaced goes
-on through the recipe that replaced it.
+on through the recipe that replaced it. An archive renews its pins until `Close`; pins it
+leaves expire on their own, or at once with `ReleasePins` once the refs are set.
 
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
 the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). Zip

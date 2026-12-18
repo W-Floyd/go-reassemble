@@ -197,7 +197,7 @@ func TestProve(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := memstore.New()
-			arc := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+			arc := newArchive(t, st, reg, reassemble.WithLog(t.Logf))
 			d, err := arc.Ingest(context.Background(), bytes.NewReader(obj), reassemble.Hint{})
 			if err != nil {
 				t.Fatal(err)

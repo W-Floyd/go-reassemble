@@ -53,7 +53,7 @@ func TestVerifyNamesBroken(t *testing.T) {
 					t.Skipf("store refuses the changed leaf: %v", err)
 				}
 			}
-			a := reassemble.New(st, reg)
+			a := newArchive(t, st, reg)
 			for _, aliases := range []bool{false, true} {
 				_, err := a.Verify(context.Background(), top.Target.ID, aliases)
 				switch want := map[string]string{"inner": inner.Target.ID.String()}[tt.wantIn]; {

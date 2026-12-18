@@ -55,7 +55,7 @@ func benchmarkRangeReads(b *testing.B, gz []byte, op string) {
 		b.Fatal(err)
 	}
 	defer st.Close()
-	a := reassemble.New(st, Registry())
+	a := newArchive(b, st, Registry())
 	d, err := a.Ingest(ctx, bytes.NewReader(gz), reassemble.Hint{Path: "big.gz"})
 	if err != nil {
 		b.Fatal(err)
@@ -84,7 +84,7 @@ func benchmarkRangeReads(b *testing.B, gz []byte, op string) {
 	for _, c := range []struct {
 		name string
 		a    *reassemble.Archive
-	}{{"cached", reassemble.New(st, Registry())}, {"uncached", reassemble.New(st, Registry(), reassemble.WithRangeCache(0))}} {
+	}{{"cached", newArchive(b, st, Registry())}, {"uncached", newArchive(b, st, Registry(), reassemble.WithRangeCache(0))}} {
 		b.Run("sequential/"+c.name, func(b *testing.B) {
 			for i := range b.N {
 				read(b, c.a, int64(i)%pieces*piece)
@@ -97,4 +97,11 @@ func benchmarkRangeReads(b *testing.B, gz []byte, op string) {
 			}
 		})
 	}
+}
+
+// newArchive is reassemble.New, closed when tb ends.
+func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) *reassemble.Archive {
+	a := reassemble.New(st, reg, opts...)
+	tb.Cleanup(func() { a.Close() })
+	return a
 }

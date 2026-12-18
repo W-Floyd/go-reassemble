@@ -118,6 +118,7 @@ func checkRanges(reg *reassemble.Registry, caseDir string, src Source, r *Result
 		return err
 	}
 	a := reassemble.New(st, reg)
+	defer a.Close()
 	ranges := [][2]int64{{0, 1}, {size - 1, 1}, {size / 3, size / 3}}
 	for i := int64(1); i < 16; i++ {
 		ranges = append(ranges, [2]int64{i * size / 16, min(2, size-i*size/16)})
@@ -151,7 +152,9 @@ func Build(reg *reassemble.Registry, caseDir string, src Source) (*Result, error
 		return nil, err
 	}
 	var out bytes.Buffer
-	got, err := reassemble.New(st, reg).BuildRecipe(context.Background(), r, &out)
+	a := reassemble.New(st, reg)
+	defer a.Close()
+	got, err := a.BuildRecipe(context.Background(), r, &out)
 	return &Result{r, got, out.Bytes()}, err
 }
 
@@ -209,7 +212,9 @@ func WriteFixture(reg *reassemble.Registry, dir, name string, r *reassemble.Reci
 	for _, in := range inputs {
 		st.PutBlob(in)
 	}
-	got, err := reassemble.New(st, reg).BuildRecipe(context.Background(), r, io.Discard)
+	a := reassemble.New(st, reg)
+	defer a.Close()
+	got, err := a.BuildRecipe(context.Background(), r, io.Discard)
 	if err != nil {
 		return err
 	}

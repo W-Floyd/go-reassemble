@@ -5,7 +5,7 @@
 identity hash alone, and the alias step (`reassemble aliases`, the end of `ingest` unless
 `-no-aliases`) takes every other kind into one `aliases` table. Measured locally (Apple M4
 Max, 16 cores, `GODEBUG=cpu.sha2=off` to mimic the trial server, a page-cached 512 MiB tar
-of 64 noise members, `scratch/hashpass`):
+of 64 noise members, `_scratch/hashpass`):
 
 | | before (SHA-256, SHA-1, MD5 on the pass) | BLAKE3 store | SHA-256 store |
 |---|---|---|---|
@@ -140,7 +140,7 @@ and leaves the read pass if deferred. Verify's hashing drops to a few percent.
 - The alias step runs at the end of each CLI ingest, on what it reached, reading the file
   just ingested instead of building it; `ingest -no-aliases` skips it, and `aliases` runs
   it over the whole store.
-- `zeebo` over `lukechampine`, in the real pass (`scratch/hashpass`, an ingest of 16 inner
+- `zeebo` over `lukechampine`, in the real pass (`_scratch/hashpass`, an ingest of 16 inner
   tars of 16 members each, children ingested concurrently): with all 16 cores, lukechampine
   was faster (1.3 against 1.0 GB/s new, 8 against 2 GB/s again, page-cached); held to 4
   cores, it lost (0.45 to 0.54 against 0.73 GB/s new, and erratic re-ingest), spreading

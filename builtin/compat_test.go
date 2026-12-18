@@ -650,7 +650,7 @@ func TestHistoricalStores(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer st.Close()
-			a := reassemble.New(st, Registry())
+			a := newArchive(t, st, Registry())
 			if err := a.CheckOps(); err != nil {
 				t.Errorf("check ops: %v", err)
 			}
@@ -696,7 +696,7 @@ func writeStore(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := reassemble.New(st, Registry(), reassemble.WithTool("go-reassemble historical store"))
+	a := newArchive(t, st, Registry(), reassemble.WithTool("go-reassemble historical store"))
 	want := map[string]string{}
 	for name, data := range storeCorpus() {
 		d, err := a.Ingest(context.Background(), bytes.NewReader(data), reassemble.Hint{Path: name})
@@ -752,7 +752,7 @@ func FuzzIngest(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		st := memstore.New()
-		a := reassemble.New(st, reg)
+		a := newArchive(t, st, reg)
 		ctx := context.Background()
 		d, err := a.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{})
 		if err != nil {

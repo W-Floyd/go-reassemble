@@ -30,7 +30,7 @@ func TestOpenRange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a := reassemble.New(st, reg)
+	a := newArchive(t, st, reg)
 
 	// No two fixtures may share content: identical hashes would let one path stand in for
 	// another — the planner picks the cheapest plan for a hash, so a shared fixture could
@@ -250,7 +250,7 @@ func TestOpenRangeStopsTheBuild(t *testing.T) {
 		content[i] = byte(i)
 	}
 	h := putRecipe(t, st, slowOp{}.ID(), content, json.RawMessage("{}"))
-	a := reassemble.New(st, reg)
+	a := newArchive(t, st, reg)
 	if _, err := a.Verify(context.Background(), h, false); err != nil { // records its range table
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestOpenRangeChecksWhatWasWritten(t *testing.T) {
 		}
 		content := fill(9, 300)
 		h := putRecipe(t, st, shortOp{delta: delta, seed: 9}.ID(), content, json.RawMessage("{}"))
-		a := reassemble.New(st, reg)
+		a := newArchive(t, st, reg)
 		r, err := a.OpenRange(context.Background(), h, 0, int64(len(content)))
 		if err != nil {
 			t.Fatal(err)
@@ -420,7 +420,7 @@ func TestOpenRangeCatchesASwallowedRefusal(t *testing.T) {
 		}
 		content := fill(9, 300)
 		h := putRecipe(t, st, swallowOp{delta: delta, seed: 9}.ID(), content, json.RawMessage("{}"))
-		a := reassemble.New(st, reg)
+		a := newArchive(t, st, reg)
 		r, err := a.OpenRange(context.Background(), h, 0, int64(len(content)))
 		if err != nil {
 			t.Fatal(err)
@@ -850,7 +850,7 @@ func TestOpenBigBlob(t *testing.T) {
 		big[i] = byte(i * 7)
 	}
 	h := st.PutBlob(big).ID
-	a := reassemble.New(st, reassemble.NewRegistry())
+	a := newArchive(t, st, reassemble.NewRegistry())
 	r, size, err := a.Open(context.Background(), h)
 	if err != nil {
 		t.Fatal(err)
@@ -902,7 +902,7 @@ func TestOpenRangeRandomInvariant(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a := reassemble.New(st, reg)
+	a := newArchive(t, st, reg)
 
 	// stored: a prime-length blob, so no segment size below divides it.
 	blob := make([]byte, 100_001)
@@ -1032,7 +1032,7 @@ func TestOpenRangeRangedEqualsFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		h := putRecipe(t, st, op.ID(), content, json.RawMessage("{}"))
-		return reassemble.New(st, reg), h
+		return newArchive(t, st, reg), h
 	}
 	ranged, rh := mkArchive(patternOp{})
 	fallback, fh := mkArchive(plainPatternOp{})
@@ -1146,7 +1146,7 @@ func TestOpenRangeChecksTheBytes(t *testing.T) {
 				}
 				h = putRecipe(t, st, tt.op.ID(), content, json.RawMessage("{}"))
 			}
-			a := reassemble.New(st, reg)
+			a := newArchive(t, st, reg)
 			if !tt.noBase && tt.size > G {
 				hs := chunktree.New(true, false)
 				hs.Write(content)

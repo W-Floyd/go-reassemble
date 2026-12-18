@@ -3,8 +3,10 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -95,7 +97,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 		}
 		collect := func(t *testing.T, st reassemble.Store) {
 			t.Helper()
-			if _, err := reassemble.New(st, reg(gateAna{}), reassemble.WithLog(t.Logf)).GC(ctx, reassemble.GCOptions{}); err != nil {
+			if _, err := newArchive(t, st, reg(gateAna{}), reassemble.WithLog(t.Logf)).GC(ctx, reassemble.GCOptions{}); err != nil {
 				t.Errorf("gc: %v", err)
 			}
 		}
@@ -111,7 +113,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 			st, other := sto.open(t)
 			obj := append([]byte("GATE"), noise(1, 64<<10)...)
 			var a *reassemble.Archive
-			a = reassemble.New(st, reg(gateAna{stored: func() {
+			a = newArchive(t, st, reg(gateAna{stored: func() {
 				// What the ingest has stored so far is committed, as a short batch would.
 				if c, ok := st.(reassemble.Checkpointer); ok {
 					if err := c.Checkpoint(); err != nil {
@@ -135,7 +137,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 		t.Run(sto.name+"/ingest beside an ingest", func(t *testing.T) {
 			st, other := sto.open(t)
 			first := noise(7, 32<<10)
-			b := reassemble.New(other, reg(gateAna{}), reassemble.WithLog(t.Logf))
+			b := newArchive(t, other, reg(gateAna{}), reassemble.WithLog(t.Logf))
 			d0, err := b.Ingest(ctx, bytes.NewReader(first), reassemble.Hint{})
 			if err != nil {
 				t.Fatal(err)
@@ -143,7 +145,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 			obj := append([]byte("GATE"), noise(8, 64<<10)...)
 			second := noise(9, 32<<10)
 			var took time.Duration
-			a := reassemble.New(st, reg(gateAna{stored: func() {
+			a := newArchive(t, st, reg(gateAna{stored: func() {
 				start := time.Now()
 				d, err := b.Ingest(ctx, bytes.NewReader(second), reassemble.Hint{})
 				if err == nil {
@@ -168,7 +170,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 		t.Run(sto.name+"/ingest, before its ref", func(t *testing.T) {
 			st, other := sto.open(t)
 			obj := noise(2, 32<<10)
-			a := reassemble.New(st, reg(gateAna{}), reassemble.WithLog(t.Logf))
+			a := newArchive(t, st, reg(gateAna{}), reassemble.WithLog(t.Logf))
 			// Stored once, unreferenced, then ingested again: found, so nothing is written.
 			for range 2 {
 				if _, err := a.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{Path: "plain.bin"}); err != nil {
@@ -197,7 +199,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 			if err := st.SetRef("r", r.Target.ID); err != nil {
 				t.Fatal(err)
 			}
-			a := reassemble.New(st, reg(gateAna{}), reassemble.WithLog(t.Logf))
+			a := newArchive(t, st, reg(gateAna{}), reassemble.WithLog(t.Logf))
 			rc, _, err := a.Open(ctx, r.Target.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -234,7 +236,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 				if _, err := st.PutRecipe(r); err != nil {
 					t.Fatal(err)
 				}
-				a := reassemble.New(st, reg(gateAna{}), reassemble.WithLog(t.Logf))
+				a := newArchive(t, st, reg(gateAna{}), reassemble.WithLog(t.Logf))
 				var rc io.ReadCloser
 				var err error
 				if ranged {
@@ -268,5 +270,118 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestFirstOpenStallsNoOne has another process hold the store's write lock while a reader
+// opens an object for the first time, which must wait to pin it: a read of an object already
+// pinned does not wait with it, and a second reader of the waiting object waits for its pin.
+func TestFirstOpenStallsNoOne(t *testing.T) {
+	dir := t.TempDir()
+	st, err := fsstore.Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := fsstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close(); other.Close() })
+	x, y := noise(10, 64<<10), noise(11, 64<<10)
+	dx, dy := putBlob(t, st, x), putBlob(t, st, y)
+	a := newArchive(t, st, reassemble.NewRegistry())
+	ctx := context.Background()
+	read := func(h reassemble.Hash, want []byte) error {
+		r, err := a.OpenRange(ctx, h, 0, int64(len(want)))
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		got, err := io.ReadAll(r)
+		if err == nil && !bytes.Equal(got, want) {
+			err = errors.New("wrong bytes")
+		}
+		return err
+	}
+	if err := read(dy.ID, y); err != nil { // y's pin is written, and lingers
+		t.Fatal(err)
+	}
+
+	locked, unlock := make(chan struct{}), make(chan struct{})
+	held := make(chan error, 1)
+	go func() {
+		held <- other.Batch(func() error {
+			if err := other.AddNote("test", []string{"held"}); err != nil {
+				return err
+			}
+			close(locked)
+			<-unlock
+			return nil
+		})
+	}()
+	<-locked
+	firsts := make(chan error, 2)
+	for range 2 { // two readers of x: both wait for its pin
+		go func() { firsts <- read(dx.ID, x) }()
+	}
+	time.Sleep(100 * time.Millisecond) // the first open is waiting for the lock
+	done := make(chan error, 1)
+	go func() { done <- read(dy.ID, y) }()
+	waited := false
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a read of a pinned object waited for another object's first open")
+		waited = true
+	}
+	select {
+	case err := <-firsts:
+		t.Errorf("x read before its pin was written: %v", err)
+	default:
+	}
+	close(unlock)
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-firsts; err != nil {
+			t.Error(err)
+		}
+	}
+	if waited {
+		if err := <-done; err != nil {
+			t.Errorf("y's read: %v", err)
+		}
+	}
+	pinned, err := other.Pinned(time.Now())
+	if err != nil || !slices.Contains(pinned, dx.ID) {
+		t.Errorf("x is not pinned: %v, %v", pinned, err)
+	}
+}
+
+// TestCloseStopsRenewer has a read start the archive's pin renewer: Close stops it, and the
+// archive starts no other, so nothing touches the store once it is closed.
+func TestCloseStopsRenewer(t *testing.T) {
+	st := memstore.New()
+	d := putBlob(t, st, noise(12, 1000))
+	a := reassemble.New(st, reassemble.NewRegistry())
+	ctx := context.Background()
+	if err := a.Build(ctx, d.ID, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !reassemble.Renewing(a) {
+		t.Fatal("no renewer after a read")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Build(ctx, d.ID, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if reassemble.Renewing(a) {
+		t.Error("a renewer after Close")
 	}
 }

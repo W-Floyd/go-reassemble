@@ -59,8 +59,8 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			lc := &lookCounter{Store: st}
-			cached := reassemble.New(lc, reg)
-			fresh := reassemble.New(st, reg, reassemble.WithPlanCache(0))
+			cached := newArchive(t, lc, reg)
+			fresh := newArchive(t, st, reg, reassemble.WithPlanCache(0))
 
 			a := putBlob(t, st, []byte("aaaa"))
 			x := catRecipe(t, st, []byte("Xaaaa"), reassemble.InputSpec{Data: []byte("X")}, reassemble.RefTo(a.ID, a.Size))

@@ -98,7 +98,7 @@ func TestRescanNewerVersion(t *testing.T) {
 	if err := reg.RegisterAnalyzer(pkgAna{version: 1, parts: 1}, 10); err != nil {
 		t.Fatal(err)
 	}
-	a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+	a := newArchive(t, st, reg, reassemble.WithLog(t.Logf))
 	d, err := a.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{Path: "pkg.bin"})
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +115,7 @@ func TestRescanNewerVersion(t *testing.T) {
 	if err := reg2.RegisterAnalyzer(pkgAna{version: 2, parts: 2}, 11); err != nil {
 		t.Fatal(err)
 	}
-	a2 := reassemble.New(st, reg2, reassemble.WithLog(t.Logf))
+	a2 := newArchive(t, st, reg2, reassemble.WithLog(t.Logf))
 
 	rep, err := a2.Rescan(ctx)
 	if err != nil {

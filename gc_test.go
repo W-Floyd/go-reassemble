@@ -119,7 +119,7 @@ func TestPruneRecipes(t *testing.T) {
 			if err := st.SetRef("obj", target); err != nil {
 				t.Fatal(err)
 			}
-			a := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+			a := newArchive(t, st, reg, reassemble.WithLog(t.Logf))
 			rep, err := a.GC(context.Background(), reassemble.GCOptions{PruneRecipes: true})
 			if err != nil {
 				t.Fatal(err)
@@ -269,7 +269,7 @@ func TestGC(t *testing.T) {
 				if err := reg.RegisterOp(catOp{}); err != nil {
 					t.Fatal(err)
 				}
-				a := reassemble.New(s.st, reg, reassemble.WithLog(t.Logf))
+				a := newArchive(t, s.st, reg, reassemble.WithLog(t.Logf))
 				ctx := context.Background()
 				rep, err := a.GC(ctx, tt.opts)
 				if err != nil {

@@ -1,0 +1,39 @@
+# Chunked deltas
+
+Can pack store a delta-stored object so that a range of it builds without the whole base and
+the whole patch? Cut the target into chunks, diff each against part of the base, and record
+the object as a `splice@1` of `hdiffpatch@1` chunk deltas, each over a `splice@1` of the base
+ranges it was diffed against: every op Ranged, no new op, no format change.
+
+Pairs (2026-12-18): Go 1.27.3 -> 1.27.4 on darwin/arm64, `bin/go` (16 MB), `compile` (27 MB),
+a tar of `src/` (141 MB, files sorted); and two synthetic pairs, `compile` and the tar with a
+4 MiB block moved from a fifth of the way in to four fifths and a byte changed every 256 KiB
+(`-move`), for content that moved far. Delta sizes, 1 MiB / 4 MiB chunks:
+
+| | whole | window ±1 | matched | anchored |
+|---|---|---|---|---|
+| go | 0.95 MB | 0.98 / 0.97 | 2.69 / 3.72 | 0.98 / 0.97 |
+| compile | 0.74 MB | 0.74 / 0.75 | 3.02 / 3.59 | 0.74 / 0.75 |
+| src tar | 0.25 MB | 0.29 / 0.26 | 0.29 / 0.26 | 0.29 / 0.26 |
+| compile, moved | 0.00 MB | 5.06 / 1.02 | 0.00 / 0.00 | 0.00 / 0.00 |
+| src tar, moved | 0.00 MB | 19.86 / 1.06 | 0.01 / 0.00 | 0.01 / 0.00 |
+
+- **window ±1**: the base around the chunk's position, scaled by the sizes. Fails content
+  that moved.
+- **matched**: the base regions whose 1 KiB blocks (rolling buzhash over every target offset)
+  recur in the chunk, joined. Finds moved content, but few blocks of a binary recur exactly
+  (shifted addresses touch most), so its regions are too small for hdiffpatch's approximate
+  matches: 3-4x larger on binaries.
+- **anchored**: matches only place the window: ±1 chunk where the most matches say the chunk
+  sits (their commonest shift), plus regions of matches elsewhere. Best of both.
+
+Diffed in parallel (a chunk a thread), chunks take 0.04-0.36 s against 0.35-0.66 s for the
+whole delta, plus 0.03-0.33 s of matching; peak memory grows with the chunks diffed at once
+(+180-650 MB over the inputs here; one at a time +25-75 MB, whatever the pair's size, which
+would let pack take pairs over its budget). Diffing every chunk against the whole base
+re-indexes it each time: 16 s and +9.5 GB on the tar. A range read builds its chunks from about
+3 MB of base for a 1 MiB chunk, 11 MB for 4 MiB, rather than the whole base.
+
+Open: pairs from the trial, whose sqliteblob content moves far; content-defined chunk
+boundaries (FastCDC), so chunks line up across releases; pack bounding the chunks diffed at
+once by memory.

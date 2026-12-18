@@ -1,0 +1,418 @@
+// chunkdelta measures pack's deltas cut into chunks, so a range of a delta-stored object
+// builds only the chunks it covers: the object as a splice@1 of hdiffpatch@1 chunk deltas.
+// For each base/target pair it compares one delta of the whole target with chunked deltas,
+// each chunk diffed against the whole base or against a window of it around the chunk's
+// position (scaled by the sizes), whose build then reads only that window, or against the
+// base regions a rolling hash matches the chunk's content to, joined (a splice@1 of the
+// base, so still read by range), which follows content that moved. Chunks are diffed
+// one after another on every thread, or at once on a thread each. Each way runs in a child
+// process, so its peak memory is its own.
+//
+//	go run ./spike/chunkdelta BASE TARGET [BASE TARGET ...]
+//	go run ./spike/chunkdelta -move IN OUT   # OUT: IN with a 4 MiB block moved far, a few bytes edited
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"math/bits"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"runtime"
+	"slices"
+	"sort"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
+)
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 3 && args[0] == "-move" {
+		if err := move(args[1], args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) == 7 && args[0] == "-one" {
+		if err := one(args[1], args[2], args[3], atoi(args[4]), atoi(args[5]), args[6] == "parallel"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) == 0 || len(args)%2 != 0 {
+		fmt.Fprintln(os.Stderr, "usage: chunkdelta BASE TARGET [BASE TARGET ...]")
+		os.Exit(2)
+	}
+	for i := 0; i < len(args); i += 2 {
+		if err := pair(args[i], args[i+1]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+func pair(basePath, targetPath string) error {
+	bs, err := os.Stat(basePath)
+	if err != nil {
+		return err
+	}
+	ts, err := os.Stat(targetPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("== %s -> %s: base %.1f MB, target %.1f MB\n", basePath, targetPath, mb(bs.Size()), mb(ts.Size()))
+	type way struct {
+		name          string
+		chunk, margin int
+		parallel      bool
+	}
+	ways := []way{{"whole", 0, -1, false}}
+	for _, chunk := range []int{1 << 20, 4 << 20} {
+		if int64(chunk) >= ts.Size() {
+			continue
+		}
+		mib := chunk >> 20
+		ways = append(ways,
+			way{fmt.Sprintf("%d MiB, window ±1, parallel", mib), chunk, 1, true},
+			way{fmt.Sprintf("%d MiB, anchored, parallel", mib), chunk, anchored, true})
+	}
+	for _, w := range ways {
+		mode := "serial"
+		if w.parallel {
+			mode = "parallel"
+		}
+		cmd := exec.Command(os.Args[0], "-one", basePath, targetPath, w.name, strconv.Itoa(w.chunk), strconv.Itoa(w.margin), mode)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s: %w", w.name, err)
+		}
+	}
+	return nil
+}
+
+// one diffs target in chunks of chunk bytes (0: whole), each against base or, with margin
+// >= 0, the base window [c - margin*chunk, c + chunk + margin*chunk) where c is the chunk's
+// offset scaled into the base; then builds each chunk from its patch and checks it.
+func one(basePath, targetPath, name string, chunk, margin int, parallel bool) error {
+	base, err := os.ReadFile(basePath)
+	if err != nil {
+		return err
+	}
+	target, err := os.ReadFile(targetPath)
+	if err != nil {
+		return err
+	}
+	loaded := maxRSS()
+	if chunk == 0 {
+		chunk = len(target)
+	}
+	type piece struct {
+		off, end int
+		regions  [][2]int // the base ranges the chunk is diffed against, joined
+		win      []byte
+		patch    []byte
+		err      error
+	}
+	t0 := time.Now()
+	var ms []match
+	if margin == matched || margin == anchored {
+		ms = matches(base, target)
+	}
+	index := time.Since(t0)
+	var ps []*piece
+	fellBack := 0
+	for off := 0; off < len(target); off += chunk {
+		p := &piece{off: off, end: min(off+chunk, len(target))}
+		window := func(m int) [][2]int {
+			c := int(int64(off) * int64(len(base)) / int64(max(len(target), 1)))
+			return [][2]int{{max(0, c-m*chunk), min(len(base), c+chunk+m*chunk)}}
+		}
+		switch {
+		case margin == anchored:
+			if p.regions = anchoredRegions(ms, p.off, p.end, chunk, len(base)); p.regions == nil {
+				p.regions = window(1)
+				fellBack++
+			}
+		case margin == matched:
+			if p.regions = regionsOf(ms, p.off, p.end, len(base)); p.regions == nil {
+				p.regions = window(1)
+				fellBack++
+			}
+		case margin >= 0:
+			p.regions = window(margin)
+		default:
+			p.regions = [][2]int{{0, len(base)}}
+		}
+		if len(p.regions) == 1 {
+			p.win = base[p.regions[0][0]:p.regions[0][1]]
+		} else {
+			for _, r := range p.regions {
+				p.win = append(p.win, base[r[0]:r[1]]...)
+			}
+		}
+		ps = append(ps, p)
+	}
+	diff := func(p *piece, threads int) {
+		p.patch, p.err = hdiffpatch.Diff(p.win, target[p.off:p.end], threads)
+	}
+	t0 = time.Now()
+	if parallel {
+		var wg sync.WaitGroup
+		next := make(chan *piece)
+		for range runtime.NumCPU() {
+			wg.Go(func() {
+				for p := range next {
+					diff(p, 1)
+				}
+			})
+		}
+		for _, p := range ps {
+			next <- p
+		}
+		close(next)
+		wg.Wait()
+	} else {
+		for _, p := range ps {
+			diff(p, runtime.NumCPU())
+		}
+	}
+	took := time.Since(t0)
+	peak := maxRSS()
+	var total, read, regions int
+	var build time.Duration
+	for _, p := range ps {
+		if p.err != nil {
+			return fmt.Errorf("%s at %d: %w", name, p.off, p.err)
+		}
+		win := p.win
+		regions += len(p.regions)
+		var out bytes.Buffer
+		t := time.Now()
+		if _, err := hdiffpatch.Patch(bytes.NewReader(win), int64(len(win)), bytes.NewReader(p.patch), int64(len(p.patch)), int64(p.end-p.off), &out); err != nil {
+			return fmt.Errorf("%s at %d: patch: %w", name, p.off, err)
+		}
+		build += time.Since(t)
+		if !bytes.Equal(out.Bytes(), target[p.off:p.end]) {
+			return fmt.Errorf("%s at %d: the chunk does not rebuild", name, p.off)
+		}
+		total += len(p.patch)
+		read += len(win)
+	}
+	n := len(ps)
+	extra := ""
+	if margin == matched || margin == anchored {
+		extra = fmt.Sprintf(", matching %.2fs, %.1f regions a chunk, %d fell back", index.Seconds(), float64(regions)/float64(n), fellBack)
+	}
+	fmt.Printf("  %-30s %8.2f MB  diff %6.2fs  peak %6.0f MB (+%5.0f MB over the inputs)  chunk build %6.1f ms, reads %6.1f MB of base  [%d chunks%s]\n",
+		name, mb(int64(total)), took.Seconds(), mb(peak), mb(peak-loaded), float64(build.Microseconds())/1000/float64(n), mb(int64(read/n)), n, extra)
+	return nil
+}
+
+// maxRSS is the process's peak resident set so far, in bytes.
+func maxRSS() int64 {
+	var ru syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	if runtime.GOOS == "darwin" {
+		return ru.Maxrss
+	}
+	return ru.Maxrss << 10
+}
+
+func mb(n int64) float64 { return float64(n) / 1e6 }
+
+// matched, as a margin, diffs each chunk against the base regions matches finds for it;
+// anchored, against a window of ±1 chunk where most of its matches say it sits in the base,
+// and the regions of matches elsewhere.
+const (
+	matched  = -2
+	anchored = -3
+)
+
+const (
+	block    = 1 << 10  // bytes a match covers
+	joinGap  = 64 << 10 // matches closer than this in the base are one region
+	pad      = 32 << 10 // a region reaches this far past its first and last match
+	maxShare = 3        // a chunk's regions total at most this many times its length
+)
+
+type match struct{ t, b int } // a block at base offset b recurs at target offset t
+
+// matches finds blocks of base, at multiples of block, recurring anywhere in target, by a
+// rolling hash over every target offset: after a match the next is looked for a block on.
+func matches(base, target []byte) []match {
+	idx := make(map[uint64]int32, len(base)/block)
+	for b := 0; b+block <= len(base); b += block {
+		h := buzhash(base[b : b+block])
+		if _, ok := idx[h]; !ok {
+			idx[h] = int32(b)
+		}
+	}
+	var ms []match
+	if len(target) < block {
+		return ms
+	}
+	h := buzhash(target[:block])
+	next := 0
+	for t := 0; ; t++ {
+		if t >= next {
+			if b, ok := idx[h]; ok && bytes.Equal(base[b:int(b)+block], target[t:t+block]) {
+				ms = append(ms, match{t, int(b)})
+				next = t + block
+			}
+		}
+		if t+block >= len(target) {
+			return ms
+		}
+		h = bits.RotateLeft64(h, 1) ^ bits.RotateLeft64(table[target[t]], block%64) ^ table[target[t+block]]
+	}
+}
+
+// regionsOf joins the base offsets matched in [off, end) into regions, padded, keeping the
+// best matched up to maxShare times the chunk, in base order; nil if nothing matched.
+func regionsOf(ms []match, off, end, baseLen int) [][2]int {
+	lo := sort.Search(len(ms), func(i int) bool { return ms[i].t >= off })
+	var bs []int
+	for _, m := range ms[lo:] {
+		if m.t >= end {
+			break
+		}
+		bs = append(bs, m.b)
+	}
+	if len(bs) == 0 {
+		return nil
+	}
+	slices.Sort(bs)
+	type region struct{ lo, hi, n int }
+	var rs []region
+	for _, b := range bs {
+		if k := len(rs) - 1; k >= 0 && b-rs[k].hi <= joinGap {
+			rs[k].hi, rs[k].n = b+block, rs[k].n+1
+			continue
+		}
+		rs = append(rs, region{b, b + block, 1})
+	}
+	slices.SortFunc(rs, func(a, b region) int { return b.n - a.n })
+	var out [][2]int
+	total := 0
+	for _, r := range rs {
+		lo, hi := max(0, r.lo-pad), min(baseLen, r.hi+pad)
+		if total > 0 && total+hi-lo > maxShare*(end-off) {
+			break
+		}
+		out = append(out, [2]int{lo, hi})
+		total += hi - lo
+	}
+	slices.SortFunc(out, func(a, b [2]int) int { return a[0] - b[0] })
+	merged := out[:1]
+	for _, r := range out[1:] { // padding can make neighbours overlap
+		if k := len(merged) - 1; r[0] <= merged[k][1] {
+			merged[k][1] = max(merged[k][1], r[1])
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+var table = func() (t [256]uint64) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range t {
+		t[i] = r.Uint64()
+	}
+	return
+}()
+
+func buzhash(b []byte) uint64 {
+	var h uint64
+	for i, c := range b {
+		h ^= bits.RotateLeft64(table[c], len(b)-1-i)
+	}
+	return h
+}
+
+// move writes in with a 4 MiB block from a fifth of the way in moved to four fifths, and a
+// byte changed every 256 KiB: content that moved far, as between releases of a database.
+func move(in, out string) error {
+	b, err := os.ReadFile(in)
+	if err != nil {
+		return err
+	}
+	const n = 4 << 20
+	from, to := len(b)/5, len(b)*4/5
+	if to+n > len(b) || from+n > to {
+		return fmt.Errorf("%s: %d bytes, too small to move 4 MiB far", in, len(b))
+	}
+	blk := slices.Clone(b[from : from+n])
+	rest := slices.Concat(b[:from], b[from+n:])
+	t := slices.Concat(rest[:to-n], blk, rest[to-n:])
+	for i := 128 << 10; i < len(t); i += 256 << 10 {
+		t[i] ^= 0x5a
+	}
+	return os.WriteFile(out, t, 0o644)
+}
+
+// anchoredRegions groups the chunk's matches by shift (base offset less target offset): the
+// largest group places a window of ±chunk around the chunk's span shifted so; the others,
+// padded, are added while the whole stays under (maxShare+1) chunks. nil if nothing matched.
+func anchoredRegions(ms []match, off, end, chunk, baseLen int) [][2]int {
+	lo := sort.Search(len(ms), func(i int) bool { return ms[i].t >= off })
+	var in []match
+	for _, m := range ms[lo:] {
+		if m.t >= end {
+			break
+		}
+		in = append(in, m)
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	slices.SortFunc(in, func(a, b match) int { return (a.b - a.t) - (b.b - b.t) })
+	type group struct{ shift, n, bLo, bHi int }
+	var gs []group
+	for _, m := range in {
+		d := m.b - m.t
+		if k := len(gs) - 1; k >= 0 && d-gs[k].shift <= joinGap {
+			gs[k].n++
+			gs[k].bLo, gs[k].bHi = min(gs[k].bLo, m.b), max(gs[k].bHi, m.b+block)
+			continue
+		}
+		gs = append(gs, group{d, 1, m.b, m.b + block})
+	}
+	slices.SortFunc(gs, func(a, b group) int { return b.n - a.n })
+	top := gs[0]
+	out := [][2]int{{max(0, off+top.shift-chunk), min(baseLen, end+top.shift+chunk)}}
+	total := out[0][1] - out[0][0]
+	for _, g := range gs[1:] {
+		r := [2]int{max(0, g.bLo-pad), min(baseLen, g.bHi+pad)}
+		if total+r[1]-r[0] > (maxShare+1)*(end-off) {
+			break
+		}
+		out = append(out, r)
+		total += r[1] - r[0]
+	}
+	slices.SortFunc(out, func(a, b [2]int) int { return a[0] - b[0] })
+	merged := out[:1]
+	for _, r := range out[1:] {
+		if k := len(merged) - 1; r[0] <= merged[k][1] {
+			merged[k][1] = max(merged[k][1], r[1])
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}

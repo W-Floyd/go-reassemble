@@ -72,11 +72,11 @@ func TestAnalyze(t *testing.T) {
 		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", false, false},
 		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@2", false, false},
 		{"parallel, position-determined", 0, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", true, false},
-		{"rankflate", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true},
-		{"rankflate, best", 1 << 62, goGzip(gzip.BestCompression), "rankflate@1", false, true},
-		{"rankflate, fastest", 1 << 62, goGzip(gzip.BestSpeed), "rankflate@1", false, true},
-		{"rankflate, stored blocks", 1 << 62, goGzip(gzip.NoCompression), "rankflate@1", false, true},
-		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@1", false, true},
+		{"rankflate", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@2", false, true},
+		{"rankflate, best", 1 << 62, goGzip(gzip.BestCompression), "rankflate@2", false, true},
+		{"rankflate, fastest", 1 << 62, goGzip(gzip.BestSpeed), "rankflate@2", false, true},
+		{"rankflate, stored blocks", 1 << 62, goGzip(gzip.NoCompression), "rankflate@2", false, true},
+		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@2", false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetSplitAbove(tt.splitAbove)()
@@ -151,7 +151,7 @@ func TestAnalyze(t *testing.T) {
 				if r.Op != "splice@1" && r.Op != "tar@1" {
 					ops = append(ops, r.Op)
 				}
-				if r.Op == "preflate@2" || r.Op == "rankflate@1" {
+				if r.Op == "preflate@2" || r.Op == "rankflate@2" {
 					idx, streamSize = r.Inputs[2], r.Target.Size
 				}
 				return nil
@@ -161,7 +161,7 @@ func TestAnalyze(t *testing.T) {
 			if len(ops) != 1 || ops[0] != tt.op {
 				t.Errorf("stream decomposed by %v, want %s", ops, tt.op)
 			}
-			if tt.op == "preflate@2" || tt.op == "rankflate@1" {
+			if tt.op == "preflate@2" || tt.op == "rankflate@2" {
 				b := idx.Data
 				if idx.Ref != nil {
 					r, _, err := a.Open(ctx, idx.Ref.ID)
@@ -185,7 +185,7 @@ func TestAnalyze(t *testing.T) {
 					}
 				}
 			}
-			// Preflate's progress counts the whole stream, in order or in groups (byZlib, for
+			// Preflate's and rankflate's progress counts the whole stream (byZlib, for
 			// small streams only, reports none).
 			if len(analyses) == 0 {
 				t.Error("no deflate analysis task")

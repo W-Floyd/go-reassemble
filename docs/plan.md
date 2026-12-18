@@ -1077,7 +1077,7 @@ hold their own ops to the same rules.
 8. **Range reads** (`Archive.OpenRange`, see below): `OpenRange`, the `Ranged` op
    interface and its `limitWriter` guard, and `Ranged` for `splice@1`,
    `blockmap@1` (through `CopySegmentsRange`), `preflate@2` (through its frame index) and
-   `rankflate@1` (through its chunk index) are built, as is range verification. Not built: `BuildRange` for zipvfs and sqliteblob,
+   `rankflate@2` (through its chunk index) are built, as is range verification. Not built: `BuildRange` for zipvfs and sqliteblob,
    caches.
 
 ### Range reads
@@ -1139,7 +1139,7 @@ was split into tokens; the index records whether a stream is one. zlib -6 and -9
 are; zlib -1's and Go's unflushed level 6 are not, and their ranges rebuild from the start,
 still only through the last frame needed.
 
-`rankflate@1` (go-rankflate, pure Go) takes a deflate stream of `rankflate-from` (64 MiB)
+`rankflate@2` (go-rankflate, pure Go) takes a deflate stream of `rankflate-from` (64 MiB)
 or more first, preflate the rest and any it fails: inputs plain text, side information and
 a chunk index. Every chunk (about 1 MiB of plain text, cut at a block boundary) rebuilds
 from the 32 KiB before it, whatever the compressor, so every range resumes mid-stream.

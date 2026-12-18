@@ -103,20 +103,40 @@ func TestProveSplice(t *testing.T) {
 
 // A stream's progress advances only by reads or writes touching its frontier: a peek at the
 // end (gzip's trailer) or a read ahead does not make it look done, nor reads before arming
-// (an ingest's hash pass). How far it has ever reached survives arming again.
+// (an ingest's hash pass). How far it has ever reached survives arming again. What a task
+// under it reports still to work through behind its reads (ReportBehind) is not done.
 func TestStreamProgressFrontier(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		reads     [][2]int64 // off, n; {-1, 0} arms
 		want, far int64      // frontier, and furthest
+		behind    [2]int64   // done, total a subtask reports behind its reads, if total > 0
+		outside   bool       // that subtask is not under the pass
+		worked    int64      // if not the frontier
 	}{
-		{"in order", [][2]int64{{-1, 0}, {0, 10}, {10, 10}}, 20, 20},
-		{"a peek at the end", [][2]int64{{-1, 0}, {0, 10}, {90, 10}}, 10, 10},
-		{"two passes, one ahead", [][2]int64{{-1, 0}, {0, 10}, {0, 30}, {10, 5}}, 30, 30},
-		{"before arming", [][2]int64{{0, 100}, {-1, 0}, {0, 10}}, 10, 10},
-		{"armed again: furthest stays", [][2]int64{{-1, 0}, {0, 100}, {-1, 0}, {0, 10}}, 10, 100},
+		{"in order", [][2]int64{{-1, 0}, {0, 10}, {10, 10}}, 20, 20, [2]int64{}, false, 0},
+		{"a peek at the end", [][2]int64{{-1, 0}, {0, 10}, {90, 10}}, 10, 10, [2]int64{}, false, 0},
+		{"two passes, one ahead", [][2]int64{{-1, 0}, {0, 10}, {0, 30}, {10, 5}}, 30, 30, [2]int64{}, false, 0},
+		{"before arming", [][2]int64{{0, 100}, {-1, 0}, {0, 10}}, 10, 10, [2]int64{}, false, 0},
+		{"armed again: furthest stays", [][2]int64{{-1, 0}, {0, 100}, {-1, 0}, {0, 10}}, 10, 100, [2]int64{}, false, 0},
+		{"analysis behind its reads", [][2]int64{{-1, 0}, {0, 100}}, 100, 100, [2]int64{30, 80}, false, 50},
+		{"analysis behind the frontier's start", [][2]int64{{-1, 0}, {0, 20}}, 20, 20, [2]int64{0, 80}, false, 0},
+		{"analysis outside the pass", [][2]int64{{-1, 0}, {0, 100}}, 100, 100, [2]int64{30, 80}, true, 100},
 	} {
-		p := &streamProgress{total: 100}
+		a := &Archive{}
+		WithLogger(discardLog)(a)
+		ctx, task := a.withTask(context.Background(), "ingest", "x", 100)
+		p := &streamProgress{a: a, task: task, total: 100}
+		if tt.behind[1] > 0 {
+			if tt.outside {
+				ctx = context.Background()
+				ctx, _ = a.withTask(ctx, "ingest", "y", 0)
+			}
+			actx, _ := a.withTask(ctx, "analyze", "deflate@10", 0)
+			ReportBehind(actx, tt.behind[0], tt.behind[1])
+		} else {
+			tt.worked = tt.want
+		}
 		for _, r := range tt.reads {
 			if r[0] < 0 {
 				p.arm()
@@ -126,6 +146,9 @@ func TestStreamProgressFrontier(t *testing.T) {
 		}
 		if p.frontier != tt.want || p.furthest() != tt.far {
 			t.Errorf("%s: frontier %d, furthest %d; want %d, %d", tt.name, p.frontier, p.furthest(), tt.want, tt.far)
+		}
+		if w, _ := p.worked(); w != tt.worked {
+			t.Errorf("%s: worked %d, want %d", tt.name, w, tt.worked)
 		}
 	}
 }

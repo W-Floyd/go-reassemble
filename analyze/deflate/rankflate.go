@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync/atomic"
+	"time"
 
 	rf "github.com/W-Floyd/go-rankflate"
 
@@ -29,7 +30,7 @@ const rankflateMaxChunk = 256 << 20
 // Counts, for tests: rankflate analyses that fell back to preflate.
 var rankflateFallbacks atomic.Int64
 
-// byRankflate proposes rankflate@1 for obj, storing its plain text as a child as rankflate
+// byRankflate proposes rankflate@2 for obj, storing its plain text as a child as rankflate
 // decodes it. Side information past maxCorrections of the stream stops it early. Like
 // split, a failure may leave the child stored, unreferenced until a GC.
 func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
@@ -39,21 +40,36 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	var res *rf.Result
 	var aerr error
 	done := make(chan struct{})
+	prog := new(rf.Progress)
+	// Its inflate reads the stream well ahead of the analysis: report the analysis.
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				reassemble.ReportBehind(ctx, prog.Snapshot().Done, size)
+			case <-done:
+				return
+			}
+		}
+	}()
 	go func() {
 		defer close(done)
-		res, aerr = rf.AnalyzeStream(ctx, reassemble.ReportReads(ctx, obj, size), size,
-			&capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
-				ChunkSize: RankflateChunk,
-				// Checked here, the stream need not be rebuilt before its original is dropped.
-				Verify:   true,
-				MaxSide:  maxCorrections,
-				MaxChunk: rankflateMaxChunk,
-			})
+		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
+			ChunkSize: RankflateChunk,
+			// Checked here, the stream need not be rebuilt before its original is dropped.
+			Verify:   true,
+			MaxSide:  maxCorrections,
+			MaxChunk: rankflateMaxChunk,
+			Progress: prog,
+		})
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
 	pr.CloseWithError(errors.New("deflate: plain text no longer read")) // unblocks AnalyzeStream if Child gave up
 	<-done
+	reassemble.ReportBehind(ctx, prog.Snapshot().Done, size)
 	switch {
 	case aerr != nil:
 		return nil, aerr

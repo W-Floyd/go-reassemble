@@ -29,8 +29,9 @@ type Task struct {
 	expected time.Duration                // how long it should take, if known (an opaque diff)
 	eta      func() (time.Duration, bool) // set by passes with an estimator of their own
 	ended    bool
-	children int // subtasks started: what is known so far of its shape
-	finished int // of them, ended
+	behind   bool // done counts work its reads ran ahead of (ReportBehind)
+	children int  // subtasks started: what is known so far of its shape
+	finished int  // of them, ended
 }
 
 // TaskStatus is a snapshot of a Task, as Archive.Tasks gives it.
@@ -80,6 +81,51 @@ func StartTask(ctx context.Context, kind, name string, total int64) (context.Con
 // total it has). Cheap: call it as often as is natural.
 func Report(ctx context.Context, done, total int64) {
 	TaskOf(ctx).Set(done, total)
+}
+
+// ReportBehind is Report for a task whose reads run ahead of its work: done of total bytes
+// of its object are worked through, all of them already read. A top pass's progress counts
+// read bytes still to be worked through as not done.
+func ReportBehind(ctx context.Context, done, total int64) {
+	t := TaskOf(ctx)
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.behind, t.done = true, done
+	if total > 0 {
+		t.total = total
+	}
+	t.mu.Unlock()
+}
+
+// owed is the bytes read but not yet worked through by tasks under top that ReportBehind.
+// Their bytes are their own objects', not top's: under one stored as it is, or behind a
+// gzip header, the two differ by little.
+func (a *Archive) owed(top uint64) int64 {
+	a.tasks.mu.Lock()
+	defer a.tasks.mu.Unlock()
+	var n int64
+	for _, t := range a.tasks.m {
+		t.mu.Lock()
+		behind, owe := t.behind, max(t.total-t.done, 0)
+		t.mu.Unlock()
+		if !behind {
+			continue
+		}
+		for p := t.parent; p != 0; {
+			if p == top {
+				n += owe
+				break
+			}
+			u := a.tasks.m[p]
+			if u == nil {
+				break
+			}
+			p = u.parent
+		}
+	}
+	return n
 }
 
 func (a *Archive) startTask(parent uint64, kind, name string, total int64) *Task {

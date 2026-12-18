@@ -22,7 +22,7 @@ require (
 )
 
 require (
-	github.com/W-Floyd/go-rankflate v0.0.0-20261218085116-e9a43626e4de // indirect
+	github.com/W-Floyd/go-rankflate v0.0.0-20261218134734-a056d6e0dc70 // indirect
 	github.com/dsoprea/go-logging v0.0.0-20200710184922-b02d349568dd // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect

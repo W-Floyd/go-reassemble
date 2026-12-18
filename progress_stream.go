@@ -100,15 +100,22 @@ func (p *streamProgress) stop() {
 	p.task.End()
 }
 
+// worked is how far the pass has got, with the bytes read but not yet worked through by
+// tasks under it taken off, and when it was armed.
+func (p *streamProgress) worked() (int64, time.Time) {
+	p.mu.Lock()
+	done, armedAt := min(p.frontier, p.total), p.armedAt
+	p.mu.Unlock()
+	return max(done-p.a.owed(p.task.id), 0), armedAt
+}
+
 // eta is the time left, from the pace since armed.
 func (p *streamProgress) eta() time.Duration {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	done := min(p.frontier, p.total)
-	if p.armedAt.IsZero() || done == 0 || done >= p.total {
+	done, armedAt := p.worked()
+	if armedAt.IsZero() || done == 0 || done >= p.total {
 		return 0
 	}
-	return time.Duration(float64(time.Since(p.armedAt)) * float64(p.total-done) / float64(done))
+	return time.Duration(float64(time.Since(armedAt)) * float64(p.total-done) / float64(done))
 }
 
 // furthest is how far into the object any pass has read contiguously.
@@ -125,9 +132,7 @@ func (p *streamProgress) done() int64 {
 }
 
 func (p *streamProgress) log() {
-	p.mu.Lock()
-	done, armedAt := min(p.frontier, p.total), p.armedAt
-	p.mu.Unlock()
+	done, armedAt := p.worked()
 	ev := Progress{Op: p.cmd, Object: p.name, Done: done, Total: p.total, PeakRSS: peakRSS(), Elapsed: time.Since(p.start), Time: time.Now()}
 	if p.objects != nil {
 		ev.Objects = p.objects.Load()

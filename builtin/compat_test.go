@@ -301,7 +301,7 @@ func fixtures(t *testing.T) []fixture {
 	}
 	corrZ, idxZ := indexed(zlib6Frames, 256<<10, true)
 	corrZ1, idxZ1 := indexed(zlib1Frames, 256<<10, false)
-	// rankflate@1: the same streams in chunks of 64 KiB.
+	// rankflate@2: the same streams in chunks of 64 KiB.
 	rankflated := func(stream []byte) ([]byte, []byte) {
 		var side bytes.Buffer
 		res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(stream), int64(len(stream)), io.Discard, &side, &rankflate.Options{ChunkSize: 64 << 10, Verify: true})
@@ -338,8 +338,8 @@ func fixtures(t *testing.T) []fixture {
 		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
 		{"zlib-6-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ), reassemble.InputSpec{Data: idxZ}), [][]byte{fixFrames, corrZ}, zlib6Frames, false},
 		{"zlib-1-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ1), reassemble.InputSpec{Data: idxZ1}), [][]byte{fixFrames, corrZ1}, zlib1Frames, false},
-		{"zlib-6-chunks", recipe(ID("rankflate", 1), struct{}{}, ref(fixFrames), ref(sideZ), reassemble.InputSpec{Data: rxZ}), [][]byte{fixFrames, sideZ}, zlib6Frames, false},
-		{"zlib-1-chunks", recipe(ID("rankflate", 1), struct{}{}, ref(fixFrames), ref(sideZ1), reassemble.InputSpec{Data: rxZ1}), [][]byte{fixFrames, sideZ1}, zlib1Frames, false},
+		{"zlib-6-chunks", recipe(ID("rankflate", 2), struct{}{}, ref(fixFrames), ref(sideZ), reassemble.InputSpec{Data: rxZ}), [][]byte{fixFrames, sideZ}, zlib6Frames, false},
+		{"zlib-1-chunks", recipe(ID("rankflate", 2), struct{}{}, ref(fixFrames), ref(sideZ1), reassemble.InputSpec{Data: rxZ1}), [][]byte{fixFrames, sideZ1}, zlib1Frames, false},
 	}
 	// zlib: want from internal/zlib.Deflate, whose output its own test pins by hash.
 	zlibCase := func(name string, p izlib.Params, plain []byte) fixture {

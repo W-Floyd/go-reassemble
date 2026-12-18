@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -11,9 +12,20 @@ import (
 // checkedRange serves [off, off+n) of an object, building the groups that cover it and
 // checking each against the object's range table before any of its bytes are served: from
 // the buffer it was checked in, so no byte reaches the caller unchecked.
+//
+// The check is the same for any identity hash: a group's leaf against the table's. Only
+// where the table's trust comes from differs: in a BLAKE3 store its leaves recompute to the
+// identity hash (chunktree.Parse); in another, the table was taken in the pass that took
+// the identity hash, from the same bytes (Digester), and is trusted as recorded.
+//
+// Of an object with a provisional recipe, the groups are built through it, each one that
+// checks recorded as proven (proveGroup) and the recipe proven once all are; one that does
+// not is served from the bytes kept for it, as is the rest, and the recipe is dropped.
 type checkedRange struct {
 	a      *Archive
+	ctx    context.Context
 	node   *node
+	kept   Blob       // the provisional recipe's kept bytes, while it is unsettled
 	leaves [][32]byte // nil for an object of one group, checked against its identity hash
 	r      io.ReadCloser
 	buf    []byte
@@ -34,11 +46,31 @@ func (a *Archive) checkRange(ctx context.Context, node *node, off, n int64) (io.
 	}
 	first, last := off/chunktree.GroupSize, (off+n-1)/chunktree.GroupSize
 	start, end := first*chunktree.GroupSize, min(node.size, (last+1)*chunktree.GroupSize)
-	r, err := a.openRange(ctx, node, start, end-start)
+	c := &checkedRange{a: a, ctx: ctx, node: node, leaves: leaves, group: first, skip: off - start, left: n}
+	build := node
+	if node.provisional {
+		kept, err := a.store.OpenBlob(node.hash)
+		switch {
+		case err == nil:
+			c.kept = kept
+			plain := *node
+			plain.provisional = false
+			build = &plain
+		case errors.Is(err, ErrNotFound): // proven since it was planned
+			plain := *node
+			plain.provisional = false
+			build = &plain
+		default:
+			return nil, err
+		}
+	}
+	r, err := a.openRange(ctx, build, start, end-start)
 	if err != nil {
+		c.Close()
 		return nil, err
 	}
-	return &checkedRange{a: a, node: node, leaves: leaves, r: r, group: first, skip: off - start, left: n}, nil
+	c.r = r
+	return c, nil
 }
 
 // leaves are node's range table, checked against its identity hash in a BLAKE3 store. An
@@ -93,17 +125,38 @@ func (c *checkedRange) next() error {
 		c.buf = make([]byte, chunktree.GroupSize)
 	}
 	b := c.buf[:size]
-	if _, err := io.ReadFull(c.r, b); err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return err
+	_, err := io.ReadFull(c.r, b)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
 	}
-	var ok bool
-	if c.leaves == nil {
-		ok = c.a.id.Sum(b) == c.node.hash
-	} else {
-		ok = chunktree.Leaf(c.a.id == HashBLAKE3, b, uint64(c.group)) == c.leaves[c.group]
+	ok := err == nil && c.check(b)
+	if c.kept != nil {
+		if !ok && c.ctx.Err() == nil { // the recipe's fault: served from the kept bytes from here
+			if err == nil {
+				err = fmt.Errorf("bytes [%d, %d) fail its range table", start, start+size)
+			}
+			if serr := c.a.settle(c.node.recipe, false, err); serr != nil {
+				return serr
+			}
+			c.r.Close()
+			end := min(c.node.size, ((start+c.skip+c.left-1)/chunktree.GroupSize+1)*chunktree.GroupSize)
+			c.r = io.NopCloser(io.NewSectionReader(c.kept, start, end-start))
+			if _, err = io.ReadFull(c.r, b); err == nil && !c.check(b) {
+				err = fmt.Errorf("reassemble: %s: the bytes kept for it fail its range table at %d", c.node.hash, start)
+			}
+			if err != nil {
+				return err
+			}
+			c.kept = nil
+			ok = true
+		} else if ok {
+			if err := c.a.proveGroup(c.node, c.group); err != nil {
+				return err
+			}
+		}
+	}
+	if err != nil {
+		return err
 	}
 	if !ok {
 		return fmt.Errorf("reassemble: %s: bytes [%d, %d) built wrong: they fail its range table", c.node.hash, start, start+size)
@@ -126,4 +179,21 @@ func (c *checkedRange) next() error {
 	return nil
 }
 
-func (c *checkedRange) Close() error { return c.r.Close() }
+// check is group c.group's bytes b against the table, or for an object of one group, its
+// identity hash.
+func (c *checkedRange) check(b []byte) bool {
+	if c.leaves == nil {
+		return c.a.id.Sum(b) == c.node.hash
+	}
+	return chunktree.Leaf(c.a.id == HashBLAKE3, b, uint64(c.group)) == c.leaves[c.group]
+}
+
+func (c *checkedRange) Close() error {
+	if c.kept != nil {
+		c.kept.Close()
+	}
+	if c.r == nil {
+		return nil
+	}
+	return c.r.Close()
+}

@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
+
+	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 )
 
 // provisionalNote holds "TARGET RECIPE" (hex) for each provisional recipe: stored, never
@@ -14,6 +17,11 @@ import (
 // and the object's bytes are kept as a blob before it too, so an ingest cut short leaves
 // a note without a recipe (dropped by the next proof pass), never a recipe without bytes.
 const provisionalNote = "provisional"
+
+// provenGroupsNote is the namespace, of a provisional object's identity hash (hex) after
+// it, of the runs "FIRST-END" of its range table's groups that ranges built through its
+// recipe have proven (checkedRange): all of them prove the recipe.
+const provenGroupsNote = "proven-groups "
 
 // DefaultProofHold bounds the bytes of objects kept for their provisional recipes' proofs.
 const DefaultProofHold = 64 << 30
@@ -185,11 +193,87 @@ func (a *Archive) settle(rec *Recipe, proven bool, why error) error {
 			return err
 		}
 	}
+	runs, err := a.store.Note(provenGroupsNote + h.String())
+	if err != nil {
+		return err
+	}
+	for _, r := range runs {
+		if err := a.store.DeleteNote(provenGroupsNote+h.String(), r); err != nil {
+			return err
+		}
+	}
 	a.provMu.Lock()
 	delete(a.prov, h)
+	delete(a.provRuns, h)
 	a.provMu.Unlock()
 	a.releaseHold(size)
 	return nil
+}
+
+// proveGroup records group g of n, an object with a provisional recipe, as proven by a range
+// built through it, and settles the recipe once every group is.
+func (a *Archive) proveGroup(n *node, g int64) error {
+	h := n.hash
+	ns := provenGroupsNote + h.String()
+	a.provMu.Lock()
+	defer a.provMu.Unlock()
+	if a.provRuns == nil {
+		a.provRuns = map[Hash][][2]int64{}
+	}
+	runs, ok := a.provRuns[h]
+	if !ok {
+		vals, err := a.store.Note(ns)
+		if err != nil {
+			return err
+		}
+		for _, v := range vals {
+			var r [2]int64
+			if _, err := fmt.Sscanf(v, "%d-%d", &r[0], &r[1]); err != nil {
+				return fmt.Errorf("reassemble: %s note %q", ns, v)
+			}
+			runs = append(runs, r)
+		}
+		runs = mergeRuns(runs)
+	}
+	merged := mergeRuns(append(slices.Clone(runs), [2]int64{g, g + 1}))
+	if !slices.Equal(merged, runs) {
+		// Written before it is forgotten: a run lost to a crash is proven again, never assumed.
+		for _, r := range merged {
+			if !slices.Contains(runs, r) {
+				if err := a.store.AddNote(ns, []string{fmt.Sprintf("%d-%d", r[0], r[1])}); err != nil {
+					return err
+				}
+			}
+		}
+		for _, r := range runs {
+			if !slices.Contains(merged, r) {
+				if err := a.store.DeleteNote(ns, fmt.Sprintf("%d-%d", r[0], r[1])); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	a.provRuns[h] = merged
+	if len(merged) != 1 || merged[0] != [2]int64{0, chunktree.Groups(n.size)} {
+		return nil
+	}
+	a.provMu.Unlock()
+	defer a.provMu.Lock()
+	return a.settle(n.recipe, true, nil)
+}
+
+// mergeRuns sorts half-open runs and joins those that touch.
+func mergeRuns(runs [][2]int64) [][2]int64 {
+	slices.SortFunc(runs, func(x, y [2]int64) int { return int(x[0] - y[0]) })
+	var out [][2]int64
+	for _, r := range runs {
+		if k := len(out) - 1; k >= 0 && r[0] <= out[k][1] {
+			out[k][1] = max(out[k][1], r[1])
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // Prove builds each provisional recipe and settles it, taking the aliases the store lacks

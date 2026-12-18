@@ -73,6 +73,29 @@ func (a *Archive) checkRange(ctx context.Context, node *node, off, n int64) (io.
 	return c, nil
 }
 
+// coversGroup says whether [off, off+n) of an object of size bytes holds a whole group of
+// its range table: a read worth building through a provisional recipe to prove that group
+// (provingRange), not just reading the bytes kept for it.
+func coversGroup(size, off, n int64) bool {
+	g := (off + chunktree.GroupSize - 1) / chunktree.GroupSize // the first group starting in it
+	return g*chunktree.GroupSize < size && min(size, (g+1)*chunktree.GroupSize) <= off+n
+}
+
+// provingRange is an op's read of [off, off+n) of node, an input with a provisional recipe,
+// built through it and checked a group at a time as a checked range is (checkRange), so that
+// the read proves what it covers; ok is false, and nothing is read, without a range table
+// recorded, which only a build of the whole could take.
+func (a *Archive) provingRange(ctx context.Context, node *node, off, n int64) (_ io.ReadCloser, ok bool, _ error) {
+	if chunktree.Groups(node.size) > 1 {
+		t, err := a.store.ChunkTable(node.hash)
+		if err != nil || t == nil {
+			return nil, false, err
+		}
+	}
+	r, err := a.checkRange(ctx, node, off, n)
+	return r, err == nil, err
+}
+
 // leaves are node's range table, checked against its identity hash in a BLAKE3 store. An
 // object stored before tables were recorded is built whole once, checked as Verify checks
 // it, to take its table.

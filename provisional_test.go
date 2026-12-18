@@ -169,3 +169,107 @@ func TestProvisionalNoteAlone(t *testing.T) {
 		t.Errorf("notes left: %v", notes)
 	}
 }
+
+// namedAna is proposeAna under another name and magic, for a second analyzer in a registry.
+type namedAna struct {
+	proposeAna
+	name, magic string
+}
+
+func (n namedAna) ID() reassemble.OpID { return reassemble.OpID{Name: n.name, Version: 1} }
+func (n namedAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte(n.magic))
+}
+
+// An op's reads of a provisional input prove the groups they build through its recipe once
+// they cover a whole one; smaller reads take the bytes kept. A read that finds the recipe
+// wrong serves those bytes instead, so the reader still gets the object.
+func TestProvisionalInput(t *testing.T) {
+	const group = 256 << 10
+	a, b := bytes.Repeat([]byte("a"), 300<<10), bytes.Repeat([]byte("b"), 300<<10)
+	child := slices.Concat([]byte("CHD head"), a, b) // three groups
+	parent := slices.Concat([]byte("PAR head"), child, []byte("PAR tail"))
+	for _, tt := range []struct {
+		name    string
+		tail    []byte     // the child's recipe's last member
+		ranges  [][2]int64 // of the child, read through the parent, in turn
+		settled bool       // the recipe settled by the reads
+		stored  bool       // the recipe left, if settled
+	}{
+		{"a small read proves nothing", b, [][2]int64{{10, 100}}, false, true},
+		{"a whole group, then the rest", b, [][2]int64{{0, group}, {group, int64(len(child)) - group}}, true, true},
+		{"all at once", b, [][2]int64{{0, int64(len(child))}}, true, true},
+		{"wrong at its end", slices.Concat(b[:len(b)-1], []byte("c")), [][2]int64{{0, int64(len(child))}}, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			reg := reassemble.NewRegistry()
+			reg.RegisterOp(splice.Op{})
+			childAna := namedAna{proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+				if !emit.HoldForProof(o.Size()) {
+					t.Error("no hold for the child")
+				}
+				h, _ := emit.Data([]byte("CHD head"))
+				ia, err := emit.Child(bytes.NewReader(a), reassemble.Hint{})
+				if err != nil {
+					return nil, err
+				}
+				ib, err := emit.Child(bytes.NewReader(tt.tail), reassemble.Hint{})
+				if err != nil {
+					return nil, err
+				}
+				return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: []splice.Segment{{0, 0, 8}, {1, 0, int64(len(a))}, {2, 0, int64(len(b))}}},
+					Inputs: []reassemble.InputSpec{h, ia, ib}, Provisional: true}, nil
+			}}, "child", "CHD"}
+			parentAna := namedAna{proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+				h, _ := emit.Data([]byte("PAR head"))
+				c, err := emit.Child(io.NewSectionReader(o, 8, int64(len(child))), reassemble.Hint{})
+				if err != nil {
+					return nil, err
+				}
+				tl, _ := emit.Data([]byte("PAR tail"))
+				return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: []splice.Segment{{0, 0, 8}, {1, 0, int64(len(child))}, {2, 0, 8}}},
+					Inputs: []reassemble.InputSpec{h, c, tl}}, nil
+			}}, "parent", "PAR"}
+			for _, an := range []reassemble.Analyzer{childAna, parentAna} {
+				if err := reg.RegisterAnalyzer(an, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st := memstore.New()
+			arc := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+			d, err := arc.Ingest(ctx, bytes.NewReader(parent), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := reassemble.HashBLAKE3.Sum(child)
+			for i, rg := range tt.ranges {
+				r, err := arc.OpenRange(ctx, d.ID, 8+rg[0], rg[1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(r)
+				r.Close()
+				if want := parent[8+rg[0] : 8+rg[0]+rg[1]]; err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("range %d: %d bytes, %v", i, len(got), err)
+				}
+				if pending, _ := st.Note("provisional"); i < len(tt.ranges)-1 && len(pending) == 0 {
+					t.Errorf("settled by range %d of %d", i+1, len(tt.ranges))
+				}
+			}
+			provisional, _ := st.Note("provisional")
+			_, blobErr := st.BlobSize(c)
+			rs, _ := st.Recipes(c)
+			settled := len(provisional) == 0
+			if settled != tt.settled {
+				t.Errorf("settled %v, want %v", settled, tt.settled)
+			}
+			if settled && (len(rs) == 1) != tt.stored {
+				t.Errorf("%d recipes, want stored %v", len(rs), tt.stored)
+			}
+			if settled && (blobErr == nil) == tt.stored {
+				t.Errorf("bytes kept %v, want %v", blobErr == nil, !tt.stored)
+			}
+		})
+	}
+}

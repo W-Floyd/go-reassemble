@@ -675,6 +675,11 @@ func (a *Archive) openRange(ctx context.Context, node *node, off, n int64) (io.R
 	if n == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
+	if node.provisional && coversGroup(node.size, off, n) {
+		if r, ok, err := a.provingRange(ctx, node, off, n); ok || err != nil {
+			return r, err
+		}
+	}
 	if node.blob || node.held != nil || node.provisional {
 		b, err := a.openStored(node)
 		if err != nil {

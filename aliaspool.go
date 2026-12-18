@@ -116,6 +116,7 @@ type aliasItem struct {
 	size  int64
 	known io.ReaderAt // nil: read from the store
 	pin   *source     // what known reads, pinned; nil if it lasts
+	proof bool        // only its provisional recipe proven: a synthetic object takes no aliases
 }
 
 // startAliases starts s's alias workers, if the archive takes aliases at ingest and the
@@ -173,6 +174,23 @@ func (p *aliasPool) add(d Digests, known io.ReaderAt, pin *source) {
 	p.cond.Signal()
 }
 
+// addProof queues d, a synthetic object with a provisional recipe, to be proven on idle
+// cores as the rest of the pool's work is.
+func (p *aliasPool) addProof(d Digests) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seen[d.ID] || p.closed {
+		return
+	}
+	p.seen[d.ID] = true
+	p.task.grow(d.Size)
+	p.queue = append(p.queue, aliasItem{h: d.ID, size: d.Size, proof: true})
+	p.cond.Signal()
+}
+
 func (p *aliasPool) work() {
 	for {
 		p.mu.Lock()
@@ -199,6 +217,9 @@ func (p *aliasPool) ownWorkEnded() {
 }
 
 func (p *aliasPool) take(it aliasItem) aliasResult {
+	if it.proof {
+		return p.a.aliasOne(p.ctx, it.h, it.size, nil, nil, p.gate, p.drop)
+	}
 	if it.pin == nil {
 		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
 	}

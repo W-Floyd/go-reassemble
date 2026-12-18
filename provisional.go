@@ -157,11 +157,13 @@ func (a *Archive) holdSource(src *source, d Digests, rec *Recipe, hint Hint, dep
 		return d, nil, err
 	}
 	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	// Proven by the ingest's alias pool, on idle cores, if it takes aliases.
 	if hint.Synthetic {
 		if err := a.markSynthetic(d.ID); err != nil {
 			return d, nil, err
 		}
-	} else if depth > 0 { // proven there, on idle cores, if the ingest takes aliases
+		s.aliases.addProof(d)
+	} else if depth > 0 {
 		s.aliases.add(d, nil, nil)
 	}
 	return d, nil, a.record(s, hint, d.ID)
@@ -278,7 +280,15 @@ func mergeRuns(runs [][2]int64) [][2]int64 {
 }
 
 // Prove builds each provisional recipe and settles it, taking the aliases the store lacks
-// from the same build; the alias passes prove them too.
+// from the same build, so it costs about what the alias step would have spent building
+// those objects anyway.
+//
+// It is background work, like Aliases: nothing waits on it, and it only decides when the
+// bytes kept for provisional recipes (Stats.ProvisionalHeld) are released. Run it when the
+// machine is otherwise idle, as the CLI's compact does. The alias passes (Aliases,
+// AliasesFrom, and an ingest's WithIngestAliases on idle cores) prove what they reach, and
+// so does every whole read of an object (Build, Open, Verify) and ranges covering every
+// group of one.
 func (a *Archive) Prove(ctx context.Context) (AliasReport, error) {
 	if err := a.loadProvisional(); err != nil {
 		return AliasReport{}, err

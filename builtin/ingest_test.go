@@ -547,6 +547,8 @@ func TestIngestRebuild(t *testing.T) {
 					// decomposed, not before.
 					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false, false},
 					{"held, then proven", reg, reassemble.WithLog(t.Logf), false, true},
+					// The ingest's alias pool proves them on idle cores, leaving Prove nothing.
+					{"held, proven at ingest", reg, reassemble.WithIngestAliases(true), true, true},
 				} {
 					var o reassemble.Store = memstore.NewWith(st.Identity())
 					if other.aliased {
@@ -565,6 +567,9 @@ func TestIngestRebuild(t *testing.T) {
 							}
 							return nil
 						})
+						if other.aliased {
+							streams = 0
+						}
 						if rep, err := oa.Prove(ctx); err != nil || rep.Disproven != 0 || rep.Proven != streams {
 							t.Errorf("%s: %d proven, %d disproven, %v; want %d proven", other.name, rep.Proven, rep.Disproven, err, streams)
 						}

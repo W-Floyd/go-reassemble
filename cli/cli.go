@@ -878,10 +878,11 @@ func (c *command) rescanBlobs(args []string, aliases, verbose bool) error {
 func (c *command) compact() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "compact [--aliases] [-v] [--mem SIZE]",
-		Short: "do what a lesser --effort deferred, then pack",
+		Short: "do what a lesser --effort deferred, prove provisional recipes, then pack",
 		Long: `Rescan stored blobs at full effort, which decomposes what ingest at --effort expose or store
-left whole (a ZIPVFS map database into its pages and rows), then pack: what saves space,
-done when time allows. Flags as rescan's and pack's.`,
+left whole (a ZIPVFS map database into its pages and rows), then prove the provisional
+recipes ingest left (releasing the bytes kept for them), then pack: what saves space, done
+when time allows. Flags as rescan's and pack's.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
@@ -896,9 +897,29 @@ done when time allows. Flags as rescan's and pack's.`,
 		}
 		c.st.Close()
 		c.st = nil
+		if err := c.proveRecipes(*verbose); err != nil {
+			return err
+		}
+		c.st.Close()
+		c.st = nil
 		return c.packBlobs(nil, *mem, *verbose)
 	})
 	return cmd
+}
+
+// proveRecipes proves the store's provisional recipes.
+func (c *command) proveRecipes(verbose bool) error {
+	var opts []reassemble.Option
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
+	}
+	_, a, err := c.open(opts...)
+	if err != nil {
+		return err
+	}
+	rep, err := a.Prove(c.ctx)
+	fmt.Fprintf(c.stdout, "%d provisional recipes proven, %d disproven, %s\n", rep.Proven, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
+	return err
 }
 
 func (c *command) gc() *cobra.Command {

@@ -64,7 +64,7 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	go func() {
 		defer close(done)
 		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
-			ChunkSize: RankflateChunk,
+			ChunkSize:    RankflateChunk,
 			Verify:       true,
 			VerifySample: sample,
 			MaxSide:      maxCorrections,

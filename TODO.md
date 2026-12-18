@@ -13,12 +13,10 @@ found by binary search and its last checks behind their workers).
 2. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
    pair's read, alone-size and diff times, then overlap them with the diff. 207 pairs of
    1-100 MB took 1,477 s (14%) for deltas within 10% of alone: reject such pairs sooner.
-3. `--effort expose` for large deflate streams: store the stream whole, record its plain
-   text as a view (members found, bytes not kept), and leave preflate to `compact`.
-4. Verify: `seekableBlob.decode` (store/fsstore/seekable.go) allocates both buffers per
+3. Verify: `seekableBlob.decode` (store/fsstore/seekable.go) allocates both buffers per
    frame; the verify spent 6 of its 15 CPU minutes in the kernel, likely faults. Reuse
    them, counted so an evicted frame still being copied is not overwritten.
-5. Library observability and steering:
+4. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
@@ -36,7 +34,7 @@ found by binary search and its last checks behind their workers).
    write lock between commits, so writers queue (up to 10 min) rather than fail. Within one
    process, batches still run one at a time (`fsstore.Batch`'s batchMu): a pack waits out
    an ingest in the same process.
-6. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+5. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
 7. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took

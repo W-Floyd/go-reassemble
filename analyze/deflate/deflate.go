@@ -18,7 +18,7 @@ import (
 	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 10}
+var ID = reassemble.OpID{Name: "deflate", Version: 11}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"

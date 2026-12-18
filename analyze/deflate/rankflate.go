@@ -58,11 +58,13 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 		defer close(done)
 		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
 			ChunkSize: RankflateChunk,
-			// Checked here, the stream need not be rebuilt before its original is dropped.
-			Verify:   true,
-			MaxSide:  maxCorrections,
-			MaxChunk: rankflateMaxChunk,
-			Progress: prog,
+			// Every chunk rebuilt here, the stream need not be before its original is dropped:
+			// Verify alone checks the parse, not the rebuild.
+			Verify:       true,
+			VerifySample: 1,
+			MaxSide:      maxCorrections,
+			MaxChunk:     rankflateMaxChunk,
+			Progress:     prog,
 		})
 		pw.CloseWithError(aerr)
 	}()

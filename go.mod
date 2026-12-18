@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365
-	github.com/W-Floyd/go-rapidgzip v0.0.0-20261218083427-cd8b52b317d6
+	github.com/W-Floyd/go-rapidgzip v0.0.0-20261218141006-e4358bf95d0e
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/glaslos/ssdeep v1.2.0
 	github.com/glaslos/tlsh v0.4.0
@@ -22,7 +22,7 @@ require (
 )
 
 require (
-	github.com/W-Floyd/go-rankflate v0.0.0-20261218134734-a056d6e0dc70 // indirect
+	github.com/W-Floyd/go-rankflate v0.0.0-20261218143727-1cb0ca873afc // indirect
 	github.com/dsoprea/go-logging v0.0.0-20200710184922-b02d349568dd // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect

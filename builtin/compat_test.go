@@ -304,7 +304,7 @@ func fixtures(t *testing.T) []fixture {
 	// rankflate@2: the same streams in chunks of 64 KiB.
 	rankflated := func(stream []byte) ([]byte, []byte) {
 		var side bytes.Buffer
-		res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(stream), int64(len(stream)), io.Discard, &side, &rankflate.Options{ChunkSize: 64 << 10, Verify: true})
+		res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(stream), int64(len(stream)), io.Discard, &side, &rankflate.Options{ChunkSize: 64 << 10, Verify: true, VerifySample: 1})
 		if err != nil {
 			t.Fatal(err)
 		}

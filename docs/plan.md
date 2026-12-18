@@ -9,7 +9,7 @@ already stored whole are decomposed after the fact.
 
 The library knows nothing about any one kind of content: everything format-specific is an
 op or analyzer in the registry, and the built-in ones have no privileges a consumer's lack.
-Archive update archives are the first use and set the priorities below, not the design.
+Large update archives are the first use and set the priorities below, not the design.
 
 ## Core model
 
@@ -241,9 +241,8 @@ header being the 12 bytes in front of the data decrypted, so the op reproduces t
 member's. The zip analyzer gives such a member the kind
 `zipcrypto-<method>-<crc32>-<size>-<dostime>`, which carries what checking a password
 needs. `analyze/zipcrypto` tries the secrets directory's password lists, then every
-yymmdd date from 2000 to 2099 (vendor locks a package's `locked.zip` with its build
-date, which go-unbrick reads from the package's name, `fwinfo.ini` or entry dates; trying
-them all needs none of that context). The header's check byte (the CRC's high byte, or
+yymmdd date from 2000 to 2099 (some vendors lock a member with the package's build date, which can be read from the
+package's name, a manifest or entry dates; trying them all needs none of that context). The header's check byte (the CRC's high byte, or
 the DOS time's with a data descriptor; vendors use either, so both are accepted) rules
 out all but about 1 in 128 candidates; the rest must inflate to the member's size and
 CRC-32, which a stream from the wrong password rarely satisfies and usually fails early. A stored member's date candidate
@@ -743,7 +742,7 @@ come from two places, in order:
 
 **The encoder.** HDiffPatch's in-memory diff (`hdiffz -m`: a suffix array over the base,
 then covers), patch compressed with zstd level 9 (`internal/hdiffpatch`, vendored, cgo).
-Against the target compressed alone at zstd -9, on real archive map files from two
+Against the target compressed alone at zstd -9, on real map files from two
 releases, it beat every zstd option tried (`--patch-from --long` at -19 included):
 
 | pair | alone | best zstd delta | hdiffpatch (Xeon E5-2698 v4) |
@@ -804,7 +803,7 @@ base-selection logic, since neither runs at build time.
 **When it runs.** In `reassemble pack`, a pass of its own run whenever there is time, like
 `git gc`; ingest makes none unless asked (`ingest -deltas`). Same-path search was meant
 to be cheap enough for ingest, but on a 40-core server without SHA instructions it was
-most of a 4 GB archive tar's ingest (154 s, against ~25 s for the others), and peaked at
+most of a 4 GB tar's ingest (154 s, against ~25 s for the others), and peaked at
 7 GB of memory, to save 0.3 GB of a 40 GB store. `pack` searches path groups in parallel
 under the delta memory budget, and records each blob searched in vain with its bases, so
 a second pack with nothing new searches nothing.
@@ -841,7 +840,7 @@ old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded
 - **Verification covers the transform too.** Each candidate is built and checked like any
   recipe, so a disassembler that misreads an instruction costs a larger delta or a
   rejected recipe, never a wrong file.
-- **Per format and architecture.** Archive is mostly ELF on arm64 and arm32. Courgette
+- **Per format and architecture.** Embedded images are mostly ELF on arm64 and arm32. Courgette
   handles 32-bit x86 PE and ELF; Zucchini covers PE, ELF and DEX on x86, x64, ARM, AArch64
   and Dalvik. Neither handles Mach-O, the format of the measurement above. These ops come
   after plain deltas, in the order real archives show they pay, measured as delta size
@@ -1065,10 +1064,10 @@ hold their own ops to the same rules.
      flex_bg images until 3eb0cf4; Android's are built without.
    FAT, ISO 9660, squashfs (per-block compression: `splice` of
    `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, Android sparse images, UBI/UBIFS, JFFS2.
-5. **Archive containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
-   Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built, for
-   encrypted members), and `zipcrypto@1` for zip members under the traditional
-   cipher (built, for a vendor's `locked.zip`). Not yet: WinZip AES members (method 99).
+5. **Embedded image containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
+   Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
+   and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:
+   WinZip AES members (method 99).
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
 7. **Lifecycle** (`rescan`, `gc` built): `rescan`, `gc`, `stats`, `doctor`, `ls`; measured
@@ -1170,7 +1169,7 @@ from other processes, with status and pause/resume.
 
 ## Lessons from go-unbrick
 
-[go-unbrick](../../go-unbrick), by the same author, carves archive without rebuilding it.
+[go-unbrick](../../go-unbrick), by the same author, carves archives without rebuilding it.
 Its history shows what the analyzers here will hit:
 
 - **Never buffer a whole stream-only member.** Holding an 11 GiB ext4 from a zip in memory

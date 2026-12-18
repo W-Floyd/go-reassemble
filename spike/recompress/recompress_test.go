@@ -14,7 +14,7 @@ import (
 
 // text is compressible but not trivially: words drawn at random from a small vocabulary.
 func text(seed uint64, n int) []byte {
-	words := []string{"firmware", "update", "block", "the", "of", "kernel", "0x1f", "partition", "\n", "image", "boot"}
+	words := []string{"archive", "update", "block", "the", "of", "kernel", "0x1f", "partition", "\n", "image", "boot"}
 	rng := rand.New(rand.NewPCG(seed, 0))
 	var b bytes.Buffer
 	for b.Len() < n {

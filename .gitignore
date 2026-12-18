@@ -1,11 +1,11 @@
-# Never commit archive. This repo is the tool; point it at your own files.
+# Never commit real archives. This repo is the tool; point it at your own files.
 *.bin
 *.img
 *.zip
 *.zst
 /reassemble
 
-# Test fixtures are generated from synthetic data, never from archive.
+# Test fixtures are generated from synthetic data, never from real archives.
 !/testdata/**
 
 # Written by ops/preflate/build.sh.

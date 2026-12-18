@@ -400,10 +400,10 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "zip with a local name not its directory's", data: renamedLocal, wantOp: "splice@1", members: 3},
 		// A member left behind its directory, as by an in-place delete, is the residue's.
 		{name: "zip with a member its directory omits", data: append(slices.Clone(omitted[:dirOffset(omitted)]), nested...), wantOp: "splice@1", members: 3, passes: 1},
-		// a vendor's package: locked.zip's one member locked with the build date.
+		// A package whose one inner zip is locked with its build date.
 		{name: "zip encrypted with the date", data: makeZip([]file{
-			{"UpdateFiles/fwinfo.ini", []byte("CPU.timestamp = 202601071722\n")},
-			{"UpdateFiles/locked.zip", makeCryptZip([]file{{"inner.zip", makeZip(files, zip.Store)}}, "260107", zip.Deflate)},
+			{"pkg/info.ini", []byte("CPU.timestamp = 202601071722\n")},
+			{"pkg/locked.zip", makeCryptZip([]file{{"inner.zip", makeZip(files, zip.Store)}}, "260107", zip.Deflate)},
 		}, zip.Store), wantOp: "splice@1", members: 3, streamed: true, passes: 2},
 		{name: "zip encrypted with no known password", data: makeCryptZip([]file{{"payload.tar", makeTar(files)}}, "not a date", zip.Deflate), wantOp: "splice@1", streamed: true, passes: 1},
 		{name: "not an archive", data: []byte("just some bytes")},
@@ -1529,7 +1529,7 @@ func TestDeltas(t *testing.T) {
 	}
 }
 
-// TestDecrypt ingests a vendor-style package, a tar holding an AES-encrypted ext4 image,
+// TestDecrypt ingests a package, a tar holding an AES-encrypted ext4 image,
 // with secrets: the image must decompose to its files whatever the framing, with the key
 // and IV that are right, and none of the decoys loaded beside them.
 func TestDecrypt(t *testing.T) {

@@ -1,6 +1,6 @@
 # ZIPVFS spike
 
-Question: can go-reassemble decompose the SQLite ZIPVFS databases in vendor map packages (969 `PREBUILT/<ver>/UFI_*.db`, 25.4 GB of a ~29 GB tar) so consecutive releases dedup?
+Question: can go-reassemble decompose the SQLite ZIPVFS databases in navigation map packages (969 `PREBUILT/<ver>/UFI_*.db`, 25.4 GB of a ~29 GB tar) so consecutive releases dedup?
 
 Short answer: the ZIPVFS layer decomposes cleanly and byte-exact, but alone it buys almost nothing: no decompressed page is shared between releases. The win is two layers down, in the zlib blobs stored in the SQLite rows: their inflated content deltas to ~16% of the file.
 

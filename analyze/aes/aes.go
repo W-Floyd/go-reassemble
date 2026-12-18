@@ -1,4 +1,4 @@
-// Package aes decrypts AES-encrypted objects (some packages' encrypted members among them) with
+// Package aes decrypts AES-encrypted objects with
 // keys from a secrets directory, as an aes-cbc@1 of the plaintext.
 //
 // Rebuilding cannot tell a right key from a wrong one: decrypting with any key and
@@ -56,7 +56,7 @@ type Secret struct {
 var nameWords = regexp.MustCompile(`[_.\-]+`)
 
 // LoadSecrets reads the keys and IVs in dir and its subdirectories: files of hex, an IV
-// (16 bytes) where a word of the file name is "iv" (iv.dat, 2024-v2_iv), else a key
+// (16 bytes) where a word of the file name is "iv" (iv.dat, v2_iv.txt), else a key
 // (16, 24 or 32 bytes). Other files are skipped. Every key is paired with every IV, those
 // named most like it first, then tried with a zero IV, as ECB, and with the IV in front.
 func LoadSecrets(dir string) ([]Secret, error) {
@@ -138,7 +138,7 @@ func recalled(note func(string) ([]string, error)) []Secret {
 }
 
 // nameAffinity is how much of two file names agree, to a word boundary: a build's key and
-// IV share the start of their names ("v2_image_dat_key", "v2_iv").
+// IV share the start of their names ("v2_image_key", "v2_iv").
 func nameAffinity(a, b string) int {
 	a, b = strings.ToLower(a), strings.ToLower(b)
 	n := 0
@@ -220,8 +220,8 @@ func (a Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 		!media(head) && highEntropy(distinct(head)) && !a.known(head, size)
 }
 
-// mediaMagic begins compressed media, which reads as noise but is not ciphertext: archive
-// holds thousands of images, each otherwise tried with every key.
+// mediaMagic begins compressed media, which reads as noise but is not ciphertext: an archive
+// may hold thousands of images, each otherwise tried with every key.
 var mediaMagic = [][]byte{
 	[]byte("\x89PNG\r\n\x1a\n"),
 	{0xff, 0xd8, 0xff}, // JPEG

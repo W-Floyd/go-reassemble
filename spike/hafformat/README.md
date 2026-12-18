@@ -1,6 +1,6 @@
-# hafformat: are the vendor haf* map files worth an analyzer?
+# hafformat: are the haf* map files worth an analyzer?
 
-Spike. Question: would decomposing the vendor navigation map files (`.hafp`,
+Spike. Question: would decomposing the haf navigation map files (`.hafp`,
 `.haftpt`, `.hafaip`, `.hafmma`, `.hafls`, `.haftlt`, `.hafr`) into records, so unchanged
 records dedupe across releases, store less than today's HDiffPatch delta of the older
 release against the newer?
@@ -82,7 +82,7 @@ gives today's ratios: hafp07 base as delta 31,128,867 vs alone 308,615,060 (0.10
 90% shared); hafp05 83,430,737 vs 934,870,885 (0.089, tie at 91%). The hafp parts have the
 same signature as the small files (dense few-byte edits, no compression), so the same
 result is expected; `hafformat cdc` on those pairs is the check still open. Different
-part numbers (hafp07 release B vs hafp05 release B) share 0.0% at 4 KiB.
+part numbers (hafp07 vs hafp05, both in release B) share 0.0% at 4 KiB.
 
 "Needed to tie" is 1 − delta/alone: the share of the older release's bytes a
 decomposition must find byte-identical just to match today, even with free indexes and
@@ -130,5 +130,5 @@ hafformat delta BASE TARGET     # today's store: target alone + base as delta
 ```
 
 Files were exported from the trial store with
-`reassemble -store STORE get -o FILE HASH` (VIT_NA.hafp07: 00cee953… release A, dafd23e3…
-release B).
+`reassemble -store STORE get -o FILE HASH` (VIT_NA.hafp07: 00cee953… in A, dafd23e3…
+in B).

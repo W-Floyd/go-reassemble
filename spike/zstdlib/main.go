@@ -170,7 +170,7 @@ func structured(r *rand.Rand, n int) []byte {
 }
 
 func text(r *rand.Rand, n int) []byte {
-	words := []string{"firmware", "update", "package", "map", "tile", "road", "the", "of", "and", "segment", "node", "index"}
+	words := []string{"archive", "update", "package", "map", "tile", "road", "the", "of", "and", "segment", "node", "index"}
 	var b bytes.Buffer
 	for b.Len() < n {
 		b.WriteString(words[r.IntN(len(words))])

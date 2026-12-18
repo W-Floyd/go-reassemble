@@ -1,4 +1,4 @@
-// Command hafformat is a spike: it measures whether the vendor navigation map files (.hafp,
+// Command hafformat is a spike: it measures whether the haf navigation map files (.hafp,
 // .haftpt, .hafaip, .hafmma, .hafls, .haftlt, .hafr) have structure an analyzer could
 // decompose, and what that would save over today's whole-file delta. See README.md.
 //

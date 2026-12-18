@@ -3,9 +3,9 @@
 // members use zip's traditional PKWARE scheme (the zip analyzer's "zipcrypto-…" kinds);
 // the recipe is a zipcrypto@1 over the member's data as stored.
 //
-// A archive package supplies its own password: a maintainer's secrets directory may list
-// known ones, and vendor packages derive theirs from the build date, so an locked.zip is
-// paired with its yymmdd. The analyzer pairs a member with the right password by trying the
+// An archive supplies its own password: a maintainer's secrets directory may list
+// known ones, and some vendors derive theirs from the build date, so a member may be
+// locked with a yymmdd. The analyzer pairs a member with the right password by trying the
 // listed ones, then the dates; the header's check byte sets aside all but about 1 in 256,
 // and the remainder must decompress to the member's recorded size and CRC-32.
 //

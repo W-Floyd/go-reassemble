@@ -30,7 +30,7 @@ func stream(seed byte, n int) []byte {
 // compresses as it is written: both store them the same, and a blob temp writes them once
 // unless its guess from the first frames is wrong for the whole (twice).
 func TestBlobs(t *testing.T) {
-	text := func(n int) []byte { return bytes.Repeat([]byte("firmware block "), n/15+1)[:n] }
+	text := func(n int) []byte { return bytes.Repeat([]byte("archive blocks "), n/15+1)[:n] }
 	// tenth saves a tenth of each frame: enough in the window, not over many random frames.
 	tenth := func(frames int) []byte {
 		var b []byte
@@ -262,7 +262,7 @@ func TestBatch(t *testing.T) {
 		{"adopted, committed", false, true, false, true},
 		{"adopted, rolled back", false, true, true, false},
 	}
-	for _, data := range [][]byte{stream(9, LargeBlob+1), bytes.Repeat([]byte("firmware "), LargeBlob)} {
+	for _, data := range [][]byte{stream(9, LargeBlob+1), bytes.Repeat([]byte("archive "), LargeBlob)} {
 		for _, tt := range tests {
 			t.Run(fmt.Sprintf("%s/%d", tt.name, len(data)), func(t *testing.T) {
 				dir := t.TempDir()

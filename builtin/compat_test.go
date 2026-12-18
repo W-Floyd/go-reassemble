@@ -388,7 +388,7 @@ func fixtures(t *testing.T) []fixture {
 		p := zipcrypto.Params{Password: "pw", Header: hex.EncodeToString(decryptZipHeader("pw", data))}
 		fs = append(fs, fixture{"info-zip", recipe(zipcrypto.ID, p, ref(fixText)), [][]byte{fixText}, data, true})
 	}
-	// The openssl CLI, as archive tooling encrypts.
+	// The openssl CLI, as packaging tools encrypt.
 	if _, err := exec.LookPath("openssl"); err == nil {
 		cmd := exec.Command("openssl", "enc", "-aes-128-cbc", "-K", hex.EncodeToString(key16), "-iv", hex.EncodeToString(iv))
 		cmd.Stdin = bytes.NewReader(fixText)

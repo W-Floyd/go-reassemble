@@ -32,7 +32,7 @@ func Ops() []reassemble.Op {
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer
-// has no passwords but a vendor's dates: replace it with one that has a secrets directory's.
+// has no passwords but the dates: replace it with one that has a secrets directory's.
 func Registry() *reassemble.Registry {
 	r := reassemble.NewRegistry()
 	for _, op := range Ops() {

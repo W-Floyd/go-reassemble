@@ -153,7 +153,7 @@ keeps falling back.
   size) could take them, or pack could run them alone over budget.
 - OpenMP's idle threads spun 754 s (5%) of the pack in `sched_yield`, with
   `KMP_BLOCKTIME` at 1 ms; 0 slowed some diffs by half. Measure again on pack.
-- The release A ingest peaked at 8.9 GB RSS (5.2 GB on 2026-12-13): take a heap profile.
+- The trial ingest peaked at 8.9 GB RSS (5.2 GB on 2026-12-13): take a heap profile.
 - `hdiffpatch.Diff` holds the patch twice while it is handed to Go (C++ vector, then a Go
   copy); writing it straight into Go-allocated or C memory would save one copy.
 - Signatures are computed by `pack`. The alias step (aliases.go) reads every new object
@@ -165,7 +165,7 @@ keeps falling back.
   (a 48 MB pair budgeted 390 MB peaked at 464 MB RSS).
 - Pack records a blob searched in vain under a key of its bases, one more key each time they
   change; nothing prunes the old keys short of gc forgetting the object.
-- Low priority, no ext2/3 archive seen yet: go-ext4 refuses images without extents (ext2/3) in `NewSuperblockWithReader`, though it
+- Low priority, no ext2/3 image seen yet: go-ext4 refuses images without extents (ext2/3) in `NewSuperblockWithReader`, though it
   can read block-mapped files. Relax that gate so `analyze/ext4` covers them; add rows to
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
@@ -194,6 +194,6 @@ keeps falling back.
 - zipvfs residues are stored by `Raw`, with no path, so pack never deltas them (2.5 MB a
   file); emit them as children with a kind, as sqliteblob's skeleton is.
 - `analyze/zipcrypto`'s password search is confirmed on synthetic and Info-ZIP archives and
-  on a real vendor `update.bin` (three traditional-cipher members, none opened by
+  on a real update package (three traditional-cipher members, none opened by
   the wordlist on hand). Still untested: a member a `--secrets` password actually opens, and
   `--search` against a real member whose password is short enough to recover.

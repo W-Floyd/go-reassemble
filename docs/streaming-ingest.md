@@ -35,7 +35,7 @@ The changed tar, which is what every new release of a package is:
 | 0.77x + 0.77x | the changed member: delta search, then its other digests (deltas at ingest are opt-in now; `pack` makes them) |
 
 On the trial server the source is a full spinning-disk pool that streams about 280 MB/s, and
-the page cache does not keep repeats of multi-GB files. Ingest of the 2022 releases ran
+the page cache does not keep repeats of multi-GB files. Ingest of the 2022 trial releases ran
 at ~29 MB/s before e7267f3 (six reads).
 
 ## Goal

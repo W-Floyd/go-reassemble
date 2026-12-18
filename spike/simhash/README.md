@@ -57,8 +57,8 @@ compressed alone (under 0.5 is a delta worth storing).
 
 ## Quality, real
 
-`simhash pair` on navigation members of the two releases on the trial server (release A
-against release B, the same path unless noted).
+`simhash pair` on navigation members of the two releases on the trial server (A
+against B, the same path unless noted).
 
 | Pair | TLSH diff | ssdeep | Chunk MH | Window MH (bands) | Chunk share | Delta/alone |
 |---|---|---|---|---|---|---|

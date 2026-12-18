@@ -10,7 +10,7 @@ Caveat emptor.
 Store files as the content they hold, once, and rebuild each original byte-exact when it
 is asked for.
 
-An archive of related files (archive releases, package versions, disk images) holds the
+An archive of related files (software releases, package versions, disk images) holds the
 same content many times over, but rarely in the same bytes: each release wraps it anew,
 compressed, packed, inside a filesystem image. Decomposing each container down to what it
 holds, storing every distinct piece once by its hash (BLAKE3, or SHA-256), and keeping a small verified recipe for
@@ -27,7 +27,7 @@ putting the container back together lets that content be shared. The design is i
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack`; `zstd-patch@1` still builds | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |
-| zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `--secrets` password list, a vendor's date scheme, or an opt-in `--search` | working (stored, deflated); WinZip AES not yet |
+| zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `--secrets` password list, a yymmdd date, or an opt-in `--search` | working (stored, deflated); WinZip AES not yet |
 
 A deflate stream is decomposed into its content and preflate's corrections when those are
 under a quarter of the stream; otherwise it is kept as it is. Blobs are compressed at rest
@@ -86,7 +86,7 @@ reassemble --store DIR recipe releases/v1
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
 the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). Zip
 passwords are listed one a line in files named with the word `password`, `passwd` or
-`wordlist`; a vendor's, a package's build date, are found without one. A password that opens a
+`wordlist`; a yymmdd date (a common choice: a package's build date) is found without one. A password that opens a
 member is also remembered in the store and reused on every other member and later file, so
 one package's password opens its siblings for free. A key or password that opens something
 is kept in its recipe, so building never needs the directory; new keys, and passwords found
@@ -181,6 +181,6 @@ reassemble debug blockmap build image.map.json files/ rebuilt.img
 zstd -19 --long=31 --patch-from=rebuilt.img image.img -o image.delta.zst
 ```
 
-On two 1 GiB ext4 images from a device update (22,000 files, 680 MB of data each),
+On two 1 GiB ext4 images from two releases of a device update (22,000 files, 680 MB of data each),
 the rebuild matched the original SHA-256 on both. Each cost about 130 KB of map (zstd)
 plus 0.7–0.9 MB of delta, a tenth of a percent of the image.

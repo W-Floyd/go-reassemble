@@ -99,7 +99,7 @@ SHA-256 on the trial (before SHA-1 and MD5 were made optional) becomes a few per
   for one core a stream (ingest already hashes many objects at once, so one core each may be
   enough; measure both in the pass).
 
-## Expected effect on the trial (release B, 45 GB, 9.4 min ingest)
+## Expected effect on the trial (one release, 45 GB, 9.4 min ingest)
 
 About 29 GB of it is already stored and now read at about 195 MB/s: about 150 s that BLAKE3
 would bring near 20 s. The 16 GB of new data takes at least 66 s at SHA-256's rate inline,

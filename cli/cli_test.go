@@ -123,7 +123,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "init", "--aliases", "all", "--optional-aliases", "none"}},
 		{args: []string{"--store", store, "ingest", archive}, wantErr: "needs --ref"},
 		// A file is read in place: a tar in one pass, not spooled first.
-		{args: []string{"--store", store, "-j", "1", "ingest", "-v", "--ref", "rel/1", archive}, want: "x.tar", log: "proven from one pass"},
+		{args: []string{"--store", store, "-j", "1", "ingest", "-v", "--aliases", "--ref", "rel/1", archive}, want: "x.tar", log: "proven from one pass"},
 		{args: []string{"--store", store, "ref"}, want: "rel/1"},
 		{args: []string{"ref"}, env: map[string]string{"REASSEMBLE_STORE": store}, want: "rel/1"},
 		{args: []string{"--store", store, "ref"}, env: map[string]string{"REASSEMBLE_STORE": dir}, want: "rel/1"},
@@ -169,7 +169,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "views", "rel/1"}},
 		{args: []string{"--store", store, "views"}, wantErr: "views takes one object"},
 		{args: []string{"--store", store, "ops"}, want: "analyzer  tar@1"},
-		{args: []string{"--store", store, "ingest", "--ref", "locked", locked}},
+		{args: []string{"--store", store, "ingest", "--aliases", "--ref", "locked", locked}},
 		{args: []string{"--store", store, "--secrets", empty, "rescan"}, wantErr: "no keys or password lists"},
 		{args: []string{"--store", store, "--secrets", secrets, "rescan"}, want: "1 decomposed"},
 		// Finding the password bumped the fingerprint, so the next rescan re-examines the
@@ -186,7 +186,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "tree", filepath.Join(dir, "tree"), "rel/1"}, wantErr: "only -n takes refs"},
 		{args: []string{"--store", store, "tree", dir}, wantErr: "not a tree"},
 		// Ingest keeps the tree in step: only the new ref is walked.
-		{args: []string{"--store", store, "ingest", "--ref", "jar", jar}, log: "1 refs walked, 3 unchanged; 0 linked, 1 copied (22 bytes)",
+		{args: []string{"--store", store, "ingest", "--aliases", "--ref", "jar", jar}, log: "1 refs walked, 3 unchanged; 0 linked, 1 copied (22 bytes)",
 			has: map[string][]byte{"tree/jar/META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\n")}},
 		{args: []string{"--store", store, "tree", "-n", filepath.Join(dir, "dry")}, want: "13 files, 0 name clashes"},
 		{args: []string{"--store", store, "tree", "-n", filepath.Join(dir, "dry"), "nope"}, wantErr: "not found"},
@@ -196,7 +196,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "ref", "jar", jarID}, log: "1 refs walked, 3 unchanged; 0 linked, 1 copied (22 bytes), 0 rebuilt (0 bytes), 4 removed",
 			has: map[string][]byte{"tree/jar/META-INF/MANIFEST.MF": []byte("Manifest-Version: 1.0\n")}},
 		{args: []string{"--store", store, "gc"}, want: "0 unreferenced objects"},
-		{args: []string{"--store", store, "ingest", "--no-ref", "--no-aliases", loose}, want: "loose.bin"},
+		{args: []string{"--store", store, "ingest", "--no-ref", loose}, want: "loose.bin"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"--store", store, "aliases"}, want: "1 objects read (3000 bytes), 15 aliases added, 0 failed"},
 		{args: []string{"--store", store, "aliases"}, want: "0 objects read"},
@@ -216,7 +216,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "get", "nope"}, wantErr: "not found"},
 		// Short checksums collide: a lookup lists every match, and naming an object by one
 		// that matches several is an error.
-		{args: []string{"--store", store, "ingest", "--no-ref", plum, buck}},
+		{args: []string{"--store", store, "ingest", "--aliases", "--no-ref", plum, buck}},
 		{args: []string{"--store", store, "lookup", "crc32:" + crc8}, want: plumID, log: "2 objects"},
 		{args: []string{"--store", store, "lookup", "crc32:" + crc8 + "@8"}, want: buckID},
 		{args: []string{"--store", store, "lookup", "crc32:" + crc8 + "@9"}, wantErr: "1 of 1 not found"},
@@ -224,7 +224,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "get", "xxh32:" + xxhPlum}, want: "plumless"},
 		{args: []string{"--store", store2, "init", "--hash", "sha512"}, wantErr: "unknown hash"},
 		{args: []string{"--store", store2, "init", "--hash", "sha256", "--aliases", "md5,crc32", "--optional-aliases", "none"}},
-		{args: []string{"--store", store2, "ingest", "--ref", "p", plum}, want: plumSHA256},
+		{args: []string{"--store", store2, "ingest", "--aliases", "--ref", "p", plum}, want: plumSHA256},
 		{args: []string{"--store", store2, "lookup", "sha256:" + plumSHA256, "md5:" + plumMD5}, want: plumSHA256 + "  8  md5:"},
 		{args: []string{"--store", store2, "lookup", "xxh32:" + xxhPlum}, wantErr: "not found"},
 		{args: []string{"--store", store2, "aliases", "--optional", "xxh32"}, want: "1 objects read (8 bytes), 1 aliases added"},

@@ -76,11 +76,13 @@ func AllAliasKinds() []DigestKind {
 		KindDropbox, KindCRC32, KindAdler32, KindXXH64, KindXXH32, KindCRC64, KindCRC32BZIP2}
 }
 
-// DefaultAliasKinds are a new store's kinds: those most often published beside a file.
-func DefaultAliasKinds() []DigestKind { return []DigestKind{KindSHA256, KindMD5} }
+// DefaultAliasKinds are a new store's kinds, which an ingest taking aliases waits for: none.
+// A large object hashes at its slowest kind's rate: SHA-256 without SHA instructions (~480
+// MB/s) set the pace of a release's ingest.
+func DefaultAliasKinds() []DigestKind { return []DigestKind{} }
 
-// DefaultOptionalAliasKinds are a new store's optional kinds: every other. Together the
-// kinds took a fifth of a map release's ingest CPU, on a CPU without SHA instructions.
+// DefaultOptionalAliasKinds are a new store's optional kinds: every kind, for Archive.Aliases
+// to compute when nothing is being ingested.
 func DefaultOptionalAliasKinds() []DigestKind {
 	return slices.DeleteFunc(AllAliasKinds(), func(k DigestKind) bool { return slices.Contains(DefaultAliasKinds(), k) })
 }

@@ -167,7 +167,7 @@ and one span record per member. A million-member tar is about 100 MB of records.
 
 ### 6. Aliases during ingest
 
-`WithIngestAliases` (the CLI's default; `--no-aliases` turns it off) starts a pool of alias
+`WithIngestAliases` (off by default; the CLI's `--aliases`) starts a pool of alias
 workers (`WithConcurrency` of them) with each ingest. Each object is queued as soon as it is
 stored (a leaf once adopted, a container once its recipe is stored) and read back by the alias
 step's code (`aliasOne`: one read, every hash on its own goroutine, rows only if the identity

@@ -449,18 +449,19 @@ func (c *command) rebase(st *fsstore.Store) error {
 
 func (c *command) ingest() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "ingest (--ref NAME | --no-ref) [--keep-blobs] [--deltas] [--no-aliases] [-v] FILE...",
+		Use:   "ingest (--ref NAME | --no-ref) [--keep-blobs] [--deltas] [--aliases] [-v] FILE...",
 		Short: "store and decompose files",
 		Long: `Store and decompose files; prints each one's identity hash. --deltas: also make deltas,
-which pack makes otherwise. Computes the aliases of what it stores as it stores it, on
-cores ingest leaves idle, unless --no-aliases.`,
+which pack makes otherwise. --aliases: also compute the aliases of what it stores as it
+stores it, on cores ingest leaves idle, waiting for the store's alias kinds (none by default);
+the aliases command computes them otherwise.`,
 	}
 	f := cmd.Flags()
 	ref := f.String("ref", "", "the ref to name the file by")
 	noRef := f.Bool("no-ref", false, "store unreferenced")
 	keep := f.Bool("keep-blobs", false, "keep decomposed objects' blobs too")
 	deltas := f.Bool("deltas", false, "also make deltas")
-	noAliases := f.Bool("no-aliases", false, "leave aliases to the aliases command")
+	aliases := f.Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := f.BoolP("verbose", "v", false, "log progress")
 	cmd.RunE = c.run(func(args []string) error {
 		if len(args) == 0 || (*ref != "" && len(args) != 1) {
@@ -470,13 +471,13 @@ cores ingest leaves idle, unless --no-aliases.`,
 		if (*ref != "") == *noRef {
 			return usageError{"ingest needs --ref NAME, or --no-ref to store it unreferenced"}
 		}
-		return c.ingestFiles(args, *ref, *keep, *deltas, *noAliases, *verbose)
+		return c.ingestFiles(args, *ref, *keep, *deltas, *aliases, *verbose)
 	})
 	return cmd
 }
 
-func (c *command) ingestFiles(files []string, ref string, keep, deltas, noAliases, verbose bool) error {
-	opts := []reassemble.Option{reassemble.WithKeepBlobs(keep), reassemble.WithDeltas(deltas), reassemble.WithIngestAliases(!noAliases)}
+func (c *command) ingestFiles(files []string, ref string, keep, deltas, aliases, verbose bool) error {
+	opts := []reassemble.Option{reassemble.WithKeepBlobs(keep), reassemble.WithDeltas(deltas), reassemble.WithIngestAliases(aliases)}
 	if err := c.addLogger(&opts, verbose); err != nil {
 		return err
 	}
@@ -498,7 +499,7 @@ func (c *command) ingestFiles(files []string, ref string, keep, deltas, noAliase
 		err := p.wait()
 		// The ingest took its new objects' aliases; this takes what it reached already stored
 		// without them.
-		if err == nil && !noAliases {
+		if err == nil && aliases {
 			var rep reassemble.AliasReport
 			rep, err = a.AliasesFrom(c.ctx, []reassemble.Hash{p.d.ID}, map[reassemble.Hash]io.ReaderAt{p.d.ID: p.f})
 			if verbose {
@@ -845,21 +846,21 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--no-aliases] [-v]",
+		Use:   "rescan [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
-		Long:  "Decompose stored blobs with the current analyzers; the objects it stores get their\naliases as ingest's do.",
+		Long:  "Decompose stored blobs with the current analyzers; --aliases as ingest's.",
 	}
-	noAliases := cmd.Flags().Bool("no-aliases", false, "leave aliases to the aliases command")
+	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
-	cmd.RunE = c.run(func(args []string) error { return c.rescanBlobs(args, *noAliases, *verbose) })
+	cmd.RunE = c.run(func(args []string) error { return c.rescanBlobs(args, *aliases, *verbose) })
 	return cmd
 }
 
-func (c *command) rescanBlobs(args []string, noAliases, verbose bool) error {
+func (c *command) rescanBlobs(args []string, aliases, verbose bool) error {
 	if len(args) != 0 {
 		return usageError{"rescan takes no arguments"}
 	}
-	opts := []reassemble.Option{reassemble.WithIngestAliases(!noAliases)}
+	opts := []reassemble.Option{reassemble.WithIngestAliases(aliases)}
 	if err := c.addLogger(&opts, verbose); err != nil {
 		return err
 	}
@@ -879,13 +880,13 @@ func (c *command) rescanBlobs(args []string, noAliases, verbose bool) error {
 
 func (c *command) compact() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "compact [--no-aliases] [-v] [--mem SIZE]",
+		Use:   "compact [--aliases] [-v] [--mem SIZE]",
 		Short: "do what a lesser --effort deferred, then pack",
 		Long: `Rescan stored blobs at full effort, which decomposes what ingest at --effort expose or store
 left whole (a ZIPVFS map database into its pages and rows), then pack: what saves space,
 done when time allows. Flags as rescan's and pack's.`,
 	}
-	noAliases := cmd.Flags().Bool("no-aliases", false, "leave aliases to the aliases command")
+	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	mem := cmd.Flags().String("mem", "", "memory pack's diffs hold at once (default 4G)")
 	cmd.RunE = c.run(func(args []string) error {
@@ -893,7 +894,7 @@ done when time allows. Flags as rescan's and pack's.`,
 			return usageError{"compact takes no arguments"}
 		}
 		c.effort = reassemble.EffortFull
-		if err := c.rescanBlobs(nil, *noAliases, *verbose); err != nil {
+		if err := c.rescanBlobs(nil, *aliases, *verbose); err != nil {
 			return err
 		}
 		c.st.Close()

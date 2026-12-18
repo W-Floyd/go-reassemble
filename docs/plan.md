@@ -312,7 +312,7 @@ table: (kind, digest, size) -> object.
 
 - Ingest takes the identity hash alone, so its one read runs at that hash's rate. The
   alias step (`Archive.Aliases`, `AliasesFrom`; `reassemble aliases`; during `ingest`,
-  `WithIngestAliases`, on cores it leaves idle, unless `-no-aliases`) takes every kind an
+  `WithIngestAliases`, `--aliases`, on cores it leaves idle) takes every kind an
   object lacks, many objects at once
   (`-j`), each read once with every hash fed from that read, each hash on its own
   goroutine for a large object. A blob is read from the store; anything else is built,
@@ -956,8 +956,8 @@ objects is an error listing them.
 
 ```
 reassemble init [--hash H] [--aliases K]  create a store naming objects by H (blake3)
-reassemble ingest [--ref NAME] FILE...    store and decompose; prints each hash; the alias
-                                          step on what it stores, on idle cores (--no-aliases skips)
+reassemble ingest [--ref NAME] FILE...    store and decompose; prints each hash; --aliases: the
+                                          alias step on what it stores, on idle cores
 reassemble aliases [--kinds K]            take the alias kinds objects lack
 reassemble lookup DIGEST...               every object with a digest
 reassemble get HASH|REF [-o OUT]          rebuild, verified; stdout by default

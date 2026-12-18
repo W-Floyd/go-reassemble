@@ -157,8 +157,8 @@ func TestAliasKinds(t *testing.T) {
 				b := data[:tt.size]
 				kinds := aliasKindsFor(id, AllAliasKinds())
 				drop := &aliasDrop{optional: map[DigestKind]bool{}}
-				for _, k := range DefaultOptionalAliasKinds() {
-					drop.optional[k] = true
+				for _, k := range kinds {
+					drop.optional[k] = k != KindSHA256 && k != KindMD5 // some kept, some dropped
 				}
 				h := newAliasHasher(id, kinds, int64(len(b)), tt.groups, drop)
 				at := 0

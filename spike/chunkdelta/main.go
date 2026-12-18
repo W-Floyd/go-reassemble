@@ -548,9 +548,9 @@ var gear = func() (t [256]uint64) {
 	return
 }()
 
-// keyStats compares anchor keys: the exact hash of the anchors.Key bytes after a point, and a
-// minhash of them (the least hash of their w-byte windows), which a few changed bytes alter
-// only if they touch the least window.
+// keyStats compares ways of picking anchor points, each keyed by the minhash of the
+// anchors.Key bytes after it (the least hash of their 16-byte windows), and the exact key on
+// today's points: how many target anchors the base holds.
 func keyStats(basePath, targetPath string) error {
 	base, err := os.ReadFile(basePath)
 	if err != nil {
@@ -560,33 +560,97 @@ func keyStats(basePath, targetPath string) error {
 	if err != nil {
 		return err
 	}
-	bo, bk := anchors.Points(base)
-	to, tk := anchors.Points(target)
-	share := func(name string, key func(b []byte, off int, exact uint64) uint64) {
-		t0 := time.Now()
-		held := map[uint64]bool{}
-		for i, o := range bo {
-			held[key(base, o, bk[i])] = true
+	fmt.Printf("== %s -> %s\n", basePath, targetPath)
+	minKey := func(b []byte, off int) uint64 {
+		span := b[off : off+anchors.Key]
+		least := ^uint64(0)
+		for j := 0; j+16 <= len(span); j++ {
+			least = min(least, xxhash.Sum64(span[j:j+16]))
 		}
+		return least
+	}
+	type picker struct {
+		name   string
+		points func(b []byte) []int
+		exact  bool
+	}
+	gearShift := func(shift uint) func(b []byte) []int {
+		return func(b []byte) []int {
+			var out []int
+			var h uint64
+			next := 64
+			for i := 0; i+anchors.Key <= len(b); i++ {
+				h = h<<shift + gear[b[i]]
+				if i >= next && h>>(64-anchors.Bits) == 0 {
+					out = append(out, i)
+					next = i + anchors.Key
+				}
+			}
+			return out
+		}
+	}
+	ps := []picker{
+		{"gear 64 B, exact key", func(b []byte) []int { o, _ := anchors.Points(b); return o }, true},
+		{"gear 64 B", func(b []byte) []int { o, _ := anchors.Points(b); return o }, false},
+		{"gear 32 B", gearShift(2), false},
+		{"gear 16 B", gearShift(4), false},
+		{"winnow 16 B, 16 KiB", winnow(16, 16<<10), false},
+		{"winnow 16 B, 24 KiB", winnow(16, 24<<10), false},
+	}
+	for _, p := range ps {
+		t0 := time.Now()
+		key := func(b []byte, off int) uint64 {
+			if p.exact {
+				return xxhash.Sum64(b[off : off+anchors.Key])
+			}
+			return minKey(b, off)
+		}
+		held := map[uint64]bool{}
+		for _, o := range p.points(base) {
+			held[key(base, o)] = true
+		}
+		to := p.points(target)
 		n := 0
-		for i, o := range to {
-			if held[key(target, o, tk[i])] {
+		for _, o := range to {
+			if held[key(target, o)] {
 				n++
 			}
 		}
-		fmt.Printf("  %-22s %5d of %5d target anchors held (%.1f%%) in %.3fs\n", name, n, len(to), 100*float64(n)/float64(max(len(to), 1)), time.Since(t0).Seconds())
-	}
-	fmt.Printf("== %s -> %s: %d base anchors, %d target\n", basePath, targetPath, len(bo), len(to))
-	share("exact", func(_ []byte, _ int, exact uint64) uint64 { return exact })
-	for _, w := range []int{8, 16, 32} {
-		share(fmt.Sprintf("minhash of %d-byte windows", w), func(b []byte, off int, _ uint64) uint64 {
-			span := b[off : off+anchors.Key]
-			least := ^uint64(0)
-			for j := 0; j+w <= len(span); j++ {
-				least = min(least, xxhash.Sum64(span[j:j+w]))
-			}
-			return least
-		})
+		fmt.Printf("  %-22s %5d of %5d held (%5.1f%%), one per %5.1f KB, %.2fs\n", p.name, n, len(to), 100*float64(n)/float64(max(len(to), 1)), float64(len(target))/float64(max(len(to), 1))/1e3, time.Since(t0).Seconds())
 	}
 	return nil
+}
+
+// winnow picks, in each window of w positions, the one whose k-byte span hashes least (the
+// leftmost of ties, so a run of one byte is one point), once per new minimum, anchors.Key
+// apart at least: a change moves a point only if it touches the
+// least span or makes a lesser one, and content shared over w+k bytes keeps a point.
+func winnow(k, w int) func(b []byte) []int {
+	return func(b []byte) []int {
+		n := len(b) - anchors.Key + 1
+		if n <= 0 {
+			return nil
+		}
+		hs := make([]uint64, n)
+		for i := range hs {
+			hs[i] = xxhash.Sum64(b[i : i+k])
+		}
+		var out []int
+		var dq []int // positions, their hashes increasing
+		last := -1
+		for i := range hs {
+			for len(dq) > 0 && hs[dq[len(dq)-1]] > hs[i] {
+				dq = dq[:len(dq)-1]
+			}
+			dq = append(dq, i)
+			if dq[0] <= i-w {
+				dq = dq[1:]
+			}
+			if i >= w-1 && dq[0] != last && (len(out) == 0 || dq[0] >= out[len(out)-1]+anchors.Key) {
+				last = dq[0]
+				out = append(out, last)
+			}
+		}
+		return out
+	}
 }

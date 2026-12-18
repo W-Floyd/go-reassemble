@@ -79,6 +79,25 @@ recur by chance: padding, common instructions); 16 keeps most of the gain. What 
 recovers is an anchor whose point moved: a change in the 64 bytes before it, which the gear
 hash covers, shifts or drops the point itself.
 
+**Points that survive edits** (`-keys`, all with the 16-byte minhash key): the gear hash
+picking points covers the 64 bytes before each, so a change there moves or drops the point.
+A 16-byte gear window (shifting 4 bits a byte) helps some; winnowing (the least hash of
+16-byte spans in each 16 KiB window, leftmost of ties, 256 bytes apart at least) moves a point
+only if a change touches its own span or makes a lesser one:
+
+| | gear 64 B | gear 16 B | winnow 16 B / 16 KiB |
+|---|---|---|---|
+| go 1.27.3 -> 1.27.4 | 37.8% | 47.4% | 53.5% |
+| compile | 52.2% | 58.4% | 58.7% |
+| link | 58.6% | 68.7% | 73.4% |
+| go 1.26.11 -> 1.27.4 | 15.0% | 18.3% | 26.7% |
+| go -> compile | 5.8% | 9.6% | 6.9% |
+| src tar | 99.4% | 98.6% | 99.5% |
+
+Winnowing at about one point per 8 KB on binaries, one per 5 KB on text (it also guarantees a
+point in content shared over its window). Here it hashes every 16-byte span with xxhash,
+~65 MB/s; a rolling hash over the spans would bring it to the gear hash's ~1 GB/s.
+
 Open: pairs from the trial, whose sqliteblob content moves far; content-defined chunk
 boundaries (FastCDC), so chunks line up across releases; pack bounding the chunks diffed at
 once by memory.

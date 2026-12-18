@@ -298,6 +298,19 @@ func TestGC(t *testing.T) {
 					!bGone && similar[0] != s.b { // most band keys shared first
 					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, similar %v", hs, paths, heads, tried, sig, similar)
 				}
+				// Parents lists what still has a recipe taking the input: a is kept's input by both
+				// its recipes, but listed once; "H" only by the dominated one; c only by loose.
+				pruned := tt.opts.PruneRecipes && !tt.opts.DryRun
+				for in, want := range map[reassemble.Hash][]reassemble.Hash{
+					s.a:     {s.kept},
+					s.hblob: map[bool][]reassemble.Hash{false: {s.kept}}[pruned],
+					s.c:     map[bool][]reassemble.Hash{false: {s.loose}}[slices.Contains(gone, s.loose)],
+					s.b:     nil,
+				} {
+					if got, err := a.Parents(in); err != nil || !slices.Equal(got, want) {
+						t.Errorf("parents of %s: %v, %v; want %v", in, got, err, want)
+					}
+				}
 				var got bytes.Buffer
 				if err := a.Build(ctx, s.kept, &got); err != nil || got.String() != "Haaaaaaaa" {
 					t.Fatalf("the referenced object no longer builds: %q (%v)", got.String(), err)

@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS aliases (kind TEXT NOT NULL, digest BLOB NOT NULL, si
 CREATE INDEX IF NOT EXISTS aliases_id ON aliases (id);
 CREATE TABLE IF NOT EXISTS trees (dir TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS chunktables (id BLOB PRIMARY KEY, tbl BLOB NOT NULL); -- rowid: tables run to MBs
+CREATE TABLE IF NOT EXISTS recipe_inputs (input BLOB NOT NULL, target BLOB NOT NULL, recipe BLOB NOT NULL, PRIMARY KEY (input, target, recipe)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS recipe_inputs_recipe ON recipe_inputs (target, recipe);
 CREATE TABLE IF NOT EXISTS pins (owner TEXT NOT NULL, id BLOB NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (owner, id)) WITHOUT ROWID; -- until: Unix ns
 `
 

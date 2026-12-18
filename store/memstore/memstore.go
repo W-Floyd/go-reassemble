@@ -619,3 +619,17 @@ func (s *Store) viewsWhere(keep func(reassemble.View) bool) []reassemble.View {
 	}
 	return out
 }
+
+func (s *Store) Parents(h reassemble.Hash) ([]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []reassemble.Hash
+	for target, rs := range s.recipes {
+		if slices.ContainsFunc(slices.Collect(maps.Values(rs)), func(r *reassemble.Recipe) bool {
+			return slices.ContainsFunc(r.Inputs, func(in reassemble.InputSpec) bool { return in.Ref != nil && in.Ref.ID == h })
+		}) {
+			out = append(out, target)
+		}
+	}
+	return out, nil
+}

@@ -722,6 +722,15 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	if err != nil {
 		return id, err
 	}
+	// Its inputs' edges first: one whose recipe a crash left unwritten is never read (Parents).
+	for _, in := range r.Inputs {
+		if in.Ref == nil {
+			continue
+		}
+		if err := s.exec(`INSERT INTO recipe_inputs VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, in.Ref.ID[:], r.Target.ID[:], id[:]); err != nil {
+			return id, err
+		}
+	}
 	// The first one stored keeps its meta.
 	_, err = s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
 	return id, err
@@ -751,8 +760,15 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
-	_, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
-	return err
+	if _, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:]); err != nil {
+		return err
+	}
+	return s.exec(`DELETE FROM recipe_inputs WHERE target = ? AND recipe = ?`, target[:], id[:])
+}
+
+// Parents returns the objects with a recipe that takes h as an input.
+func (s *Store) Parents(h reassemble.Hash) ([]reassemble.Hash, error) {
+	return s.hashes(`SELECT DISTINCT i.target FROM recipe_inputs i JOIN recipes r ON r.target = i.target AND r.id = i.recipe WHERE i.input = ?`, h[:])
 }
 
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {

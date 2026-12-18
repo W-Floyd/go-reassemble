@@ -38,6 +38,9 @@ type Store interface {
 	DeleteRecipe(target, id Hash) error
 	// AllRecipes calls fn for every recipe, in no particular order.
 	AllRecipes(fn func(r *Recipe) error) error
+	// Parents returns the objects with a recipe that takes h as an input: where a member
+	// appears, what a delta base is the base of.
+	Parents(h Hash) ([]Hash, error)
 
 	// Lookup returns every object with digest d: by its identity hash (d.IsIdentity), if it
 	// is stored as a blob or a recipe; otherwise every object with an alias row of d's kind

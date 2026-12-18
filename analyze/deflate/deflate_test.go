@@ -198,7 +198,7 @@ func TestAnalyze(t *testing.T) {
 					r.Close()
 				}
 				// Its index covers the stream: a frame per group in parallel, several chunks, and in
-			// order more than one frame (one is the whole stream, past any frame size).
+				// order more than one frame (one is the whole stream, past any frame size).
 				if tt.op == "preflate@1" {
 					x, err := preflate.ParseIndex(b)
 					if err != nil || x.Size != streamSize || tt.parallel && len(x.Frames) < 3 || len(x.Frames) < 2 {

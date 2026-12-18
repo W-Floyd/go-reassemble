@@ -92,7 +92,7 @@ type db struct {
 	// begin while it takes that connection for one: begin then waits for stmtMu, which such
 	// a statement holds while it waits for the connection.
 	connMu sync.Mutex
-	tx       atomic.Pointer[sql.Tx]
+	tx     atomic.Pointer[sql.Tx]
 	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
 	// statement from another goroutine runs wholly inside a batch or wholly outside it,
 	// never on a transaction ended under it (database/sql cancels such a statement's rows).

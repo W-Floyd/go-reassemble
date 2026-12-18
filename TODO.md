@@ -11,10 +11,16 @@ pack's ready queue by critical path (it ended on one 940 MB diff with 15 workers
 verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 402 s of it one
 40.8 GB tar.gz (analysis alone 243 s at 20 groups).
 
-1. Run the trial again with those. Pack now finds a signed target's bases by content alone
-   (the anchor index and minhash bands), the path only for targets under 64 KiB: compare its
-   deltas (count, bytes saved; anchorstats says which the path would have found too) with
-   the 2026-12-18 run's, made by path and bands.
+1. Run the trial with chunked deltas (a8ee545, targets from 256 MiB) and compare with
+   logs-20261218-153858 (stored anchors, anchor cut 0.25, bases by content alone, critical
+   path first): pack 1,948 s against 2,466 s (signing 267 s, an unlogged 95 s finding bases,
+   deltas 26m21s), 4,204 deltas, 25.39 GB freed for 1.36 GB: 0.43 GB less saved than the
+   2026-12-18 run, where the cut table predicted 133 MB. Content search proposed the path's
+   base for 10,479 of the 10,484 MB path-placed deltas saved, and found 180 more (932 MB).
+   The cut dropped 5,077 pairs, against 2,023 then: content search proposes up to 6 bases
+   to the path's 1. A run at --tune anchor-cut=0 separates the cut's loss from base choice.
+   Pack again took 110 s (21 blobs searched again, 2 deltas), from 24 s. Ingest 189 + 122 s,
+   verify ~60 s, aliases 363 s; the store 28.9 GB (du).
 2. Re-time that third release with preflate-rs bceb911 (pinned in 2e97f43), which skips stored
    blocks rather than hashing them byte by byte: +36% analysis, +53% recreation on a stream 73%
    stored, corrections unchanged. At least 56% of its 40.8 GB stream is stored blocks.

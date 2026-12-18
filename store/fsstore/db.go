@@ -3,6 +3,7 @@ package fsstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -38,6 +39,8 @@ CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, id
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
 CREATE TABLE IF NOT EXISTS signatures (id BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bands (band INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (band, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anchors (key INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (key, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS anchors_id ON anchors (id);
 CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (head, size, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, id BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS analyzed (id BLOB NOT NULL, kind TEXT NOT NULL, tried TEXT NOT NULL, PRIMARY KEY (id, kind)) WITHOUT ROWID;
@@ -620,6 +623,38 @@ func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
 	args = append(args, limit)
 	return s.hashes(`SELECT id FROM bands WHERE band IN (?`+strings.Repeat(`, ?`, len(bands)-1)+
 		`) GROUP BY id ORDER BY COUNT(*) DESC, id LIMIT ?`, args...)
+}
+
+func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64) error {
+	if err := s.exec(`DELETE FROM anchors WHERE id = ?`, h[:]); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := s.exec(`INSERT INTO anchors VALUES (?, ?) ON CONFLICT DO NOTHING`, int64(k), h[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AnchorHolders takes the keys as one JSON array: a large object's run past SQLite's limit
+// on parameters.
+func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Hash, error) {
+	if len(keys) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	ks := make([]int64, len(keys))
+	for i, k := range keys {
+		ks[i] = int64(k)
+	}
+	j, err := json.Marshal(ks)
+	if err != nil {
+		return nil, err
+	}
+	return s.hashes(`WITH q(key) AS (SELECT DISTINCT value FROM json_each(?)),
+		k AS (SELECT a.key FROM anchors a JOIN q ON a.key = q.key GROUP BY a.key HAVING COUNT(*) <= ?)
+		SELECT a.id FROM anchors a JOIN k ON a.key = k.key GROUP BY a.id ORDER BY COUNT(*) DESC, a.id LIMIT ?`,
+		string(j), common, limit)
 }
 
 func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {

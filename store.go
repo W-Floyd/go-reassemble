@@ -81,6 +81,13 @@ type Store interface {
 	AddSignature(h Hash, sig []byte, bands []uint64) error
 	// Signature returns what AddSignature recorded for h, nil if nothing.
 	Signature(h Hash) ([]byte, error)
+	// AddAnchors records the anchor keys of h's bytes (internal/anchors), for AnchorHolders;
+	// adding them again replaces them.
+	AddAnchors(h Hash, keys []uint64) error
+	// AnchorHolders returns up to limit objects holding the most of keys, ties by hash,
+	// counting only keys at most common objects hold: one held by more (zeros, padding,
+	// shared library code) says nothing of which is a base.
+	AnchorHolders(keys []uint64, common, limit int) ([]Hash, error)
 	// Similar returns up to limit objects recorded with any of bands, those with the most
 	// first, ties by hash.
 	Similar(bands []uint64, limit int) ([]Hash, error)

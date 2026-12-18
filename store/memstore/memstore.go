@@ -31,6 +31,8 @@ type Store struct {
 	sigs    map[reassemble.Hash][]byte
 	tables  map[reassemble.Hash][]byte
 	bands   map[uint64][]reassemble.Hash
+	anchors map[uint64]map[reassemble.Hash]struct{}
+	keysOf  map[reassemble.Hash][]uint64
 	heads   map[headKey][]reassemble.Hash
 	tried   map[triedKey][]string
 	notes   map[string][]string
@@ -86,6 +88,8 @@ func NewWith(id reassemble.HashAlgo) *Store {
 		sigs:    map[reassemble.Hash][]byte{},
 		tables:  map[reassemble.Hash][]byte{},
 		bands:   map[uint64][]reassemble.Hash{},
+		anchors: map[uint64]map[reassemble.Hash]struct{}{},
+		keysOf:  map[reassemble.Hash][]uint64{},
 		heads:   map[headKey][]reassemble.Hash{},
 		tried:   map[triedKey][]string{},
 		notes:   map[string][]string{},
@@ -301,6 +305,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool { return gone[v.Of] || gone[v.ID] })
 	for h := range gone {
 		delete(s.sigs, h)
+		s.dropAnchors(h)
 		delete(s.tables, h)
 	}
 	for k, l := range s.bands {
@@ -475,6 +480,54 @@ func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return bytes.Clone(s.sigs[h]), nil
+}
+
+func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropAnchors(h)
+	s.keysOf[h] = slices.Clone(keys)
+	for _, k := range keys {
+		if s.anchors[k] == nil {
+			s.anchors[k] = map[reassemble.Hash]struct{}{}
+		}
+		s.anchors[k][h] = struct{}{}
+	}
+	return nil
+}
+
+func (s *Store) dropAnchors(h reassemble.Hash) {
+	for _, k := range s.keysOf[h] {
+		delete(s.anchors[k], h)
+		if len(s.anchors[k]) == 0 {
+			delete(s.anchors, k)
+		}
+	}
+	delete(s.keysOf, h)
+}
+
+func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := map[reassemble.Hash]int{}
+	seen := map[uint64]bool{}
+	for _, k := range keys {
+		if seen[k] || len(s.anchors[k]) > common {
+			continue
+		}
+		seen[k] = true
+		for h := range s.anchors[k] {
+			count[h]++
+		}
+	}
+	out := slices.Collect(maps.Keys(count))
+	slices.SortFunc(out, func(x, y reassemble.Hash) int {
+		if c := count[y] - count[x]; c != 0 {
+			return c
+		}
+		return bytes.Compare(x[:], y[:])
+	})
+	return out[:min(len(out), max(limit, 0))], nil
 }
 
 func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {

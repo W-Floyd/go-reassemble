@@ -229,6 +229,7 @@ func TestGC(t *testing.T) {
 			st.AddPath("b.bin", b.ID), st.AddPath("b.bin", a.ID),
 			st.AddHead(headB, b.Size, b.ID), st.AddHead(headB, b.Size, a.ID),
 			st.AddSignature(b.ID, []byte("b"), []uint64{1, 2}), st.AddSignature(a.ID, []byte("a"), []uint64{2}),
+			st.AddAnchors(b.ID, []uint64{1, 2, 3}), st.AddAnchors(a.ID, []uint64{2}),
 			st.AddTried(b.ID, "", []string{"x@1"})); err != nil {
 			t.Fatal(err)
 		}
@@ -292,11 +293,16 @@ func TestGC(t *testing.T) {
 				tried, _ := s.st.Tried(s.b, "")
 				sig, _ := s.st.Signature(s.b)
 				similar, _ := s.st.Similar([]uint64{1, 2}, 10)
+				holders, _ := s.st.AnchorHolders([]uint64{1, 2, 3}, 8, 10)
+				// Key 2 is held by a and b: over a cap of 1, it counts for neither.
+				capped, _ := s.st.AnchorHolders([]uint64{2}, 1, 10)
 				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) ||
 					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone ||
 					(sig == nil) != bGone || slices.Contains(similar, s.b) == bGone || !slices.Contains(similar, s.a) ||
-					!bGone && similar[0] != s.b { // most band keys shared first
-					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, similar %v", hs, paths, heads, tried, sig, similar)
+					!bGone && similar[0] != s.b || // most band keys shared first
+					slices.Contains(holders, s.b) == bGone || !slices.Contains(holders, s.a) || !bGone && holders[0] != s.b ||
+					slices.Contains(capped, s.a) == !bGone {
+					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, similar %v, anchor holders %v (capped %v)", hs, paths, heads, tried, sig, similar, holders, capped)
 				}
 				// Parents lists what still has a recipe taking the input: a is kept's input by both
 				// its recipes, but listed once; "H" only by the dominated one; c only by loose.

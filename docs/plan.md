@@ -871,6 +871,17 @@ of anchors held, 529 of 531 pairs made a delta. Both are `--tune` settings (anch
 anchor-min); `go run ./scripts/anchorstats` measures them again from a pack log run at
 anchor-cut=0, which logs every pair's share beside its outcome.
 
+Anchors also find bases. Pack's signing records each object's anchor keys in the store
+(`AnchorHolders`: objects ranked by the target's keys they hold, a key more than 8 objects
+hold not counted), and content search asks it beside the minhash bands, up to 3 candidates
+each. Minhash's features are 32- and 64-byte windows, which an edit every 30 bytes leaves
+none of; anchors are made of 16-byte spans, about half of which survive (spike/baserecall:
+15 of 15 such bases found against 0). A candidate found by anchors skips minhash's floor,
+and the single base a large target is diffed against is the one either measure says holds
+the most of it. Each pair's log says which search proposed its base, and anchorstats
+reports, of the deltas found by path, how many each search found too: whether path pairing
+can go.
+
 ## Patches between releases
 
 A store holding releases A and B already holds, in its recipes, how B is built from what A

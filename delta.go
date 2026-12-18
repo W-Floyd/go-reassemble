@@ -78,6 +78,11 @@ func WithDeltaProbe(n int64) Option { return func(a *Archive) { a.probeMin = max
 // A target with fewer anchors is always diffed: of 254 such pairs, 215 made a delta, at 0.0 s
 // a diff, and a share of a handful of anchors says little. Measure again with
 // scripts/anchorstats on a pack run at --tune anchor-cut=0.
+// anchorCommon is how many objects may hold an anchor key for it to count in finding a base
+// by content: zeros, padding and shared library code recur in many, and say nothing of which
+// is a base (spike/baserecall ignored keys held by more than 8 of 279 objects).
+const anchorCommon = 8
+
 const (
 	DefaultAnchorCut = 0.3
 	DefaultAnchorMin = 16
@@ -220,7 +225,7 @@ func PathKey(path string) string {
 // path, newest first, if one makes a delta small enough to be worth it. It reports whether
 // it did.
 func (a *Archive) tryDelta(ctx context.Context, obj Object, peers []Hash) (bool, error) {
-	r, err := a.searchDelta(ctx, obj, peers, nil, a.planner())
+	r, err := a.searchDelta(ctx, obj, peers, nil, nil, a.planner())
 	if err != nil || r.found == nil {
 		return false, err
 	}
@@ -291,7 +296,10 @@ func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint6
 	if err != nil {
 		return err
 	}
-	return a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys())
+	if err := a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys()); err != nil {
+		return err
+	}
+	return a.store.AddAnchors(h, keys)
 }
 
 // fits is whether a base of b bytes is worth trying for a target of t, by size alone.
@@ -337,7 +345,8 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 // tie), a smaller one against all. Tier 2: a target from probeMin is probed (probe). Tier
 // 3: the full diff, stored if under deltaWorth of the target alone. (A cheap stream diff at
 // tier 2 turned related pairs away: see docs/plan.md.)
-func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, p *planner) (r searchResult, err error) {
+// via names the search that found each of found, for the log.
+func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := obj.Digests()
 	r.conclusive = true
@@ -348,9 +357,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		return searchResult{}, fmt.Errorf("reassemble: differ op %s is not registered", differ.Op())
 	}
 	type cand struct {
-		n    *node
-		peer bool
-		sim  float64 // -1: unknown
+		n     *node
+		peer  bool
+		sim   float64 // -1: unknown
+		share float64 // of the target's anchors the base holds; -1: unknown
 	}
 	var cands []cand
 	seen := map[Hash]bool{d.ID: true}
@@ -372,7 +382,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			if !fits(n.size, d.Size) || a.searchMemory(d.Size, []*node{n}) > a.deltaBudget {
 				continue
 			}
-			cands = append(cands, cand{n, i == 0, -1})
+			cands = append(cands, cand{n, i == 0, -1, -1})
 		}
 	}
 	if len(cands) == 0 {
@@ -389,6 +399,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	if tsig != nil {
+		tk, err := a.storedAnchors(d.ID)
+		if err != nil {
+			return searchResult{}, err
+		}
 		for i := range cands {
 			s, err := a.signature(cands[i].n.hash)
 			if err != nil {
@@ -397,8 +411,19 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			if s != nil {
 				cands[i].sim = tsig.Similarity(s)
 			}
+			// Anchors see content minhash's windows miss: an edit every 30 bytes leaves none
+			// of its 32- and 64-byte windows, and about half of the anchors' 16-byte spans
+			// (spike/baserecall).
+			if bk, err := a.storedAnchors(cands[i].n.hash); err != nil {
+				return searchResult{}, err
+			} else if bk != nil && len(tk) >= a.anchorMin {
+				shared, total := anchors.Shared(bk, tk)
+				cands[i].share = float64(shared) / float64(total)
+			}
 		}
 	}
+	// score ranks candidates: the more of the target either measure says the base holds.
+	score := func(c cand) float64 { return max(c.sim, c.share) }
 	// A base at the target's path is encoded against whatever it scores, unless the target
 	// is incompressible too: compressed or encrypted bytes alike enough to share anything
 	// share whole windows. A 2 GB such pair took 141s to make no delta.
@@ -409,15 +434,28 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	best := -1.0
+	anchoredOut := 0
 	cands = slices.DeleteFunc(cands, func(c cand) bool {
-		if (!c.peer || noise && c.sim >= 0 || c.sim == 0) && c.sim < contentSimilar {
+		// One found by anchors is screened by them, not by minhash.
+		if !strings.Contains(via[c.n.hash], "anchors") && (!c.peer || noise && c.sim >= 0 || c.sim == 0) && c.sim < contentSimilar {
 			r.dropped++
 			best = max(best, c.sim)
+			return true
+		}
+		// The anchor cut, before building the base, where both sides' anchors are stored;
+		// otherwise it applies once the base is built.
+		if c.share >= 0 && c.share < a.anchorCut {
+			anchoredOut++
+			a.logf("%s %s: no delta: base %s (sim %.3f, anchors %.3f) holds under %.2f of its anchors, by its signature", d.ID, obj.Hint().Path, c.n.hash, c.sim, c.share, a.anchorCut)
 			return true
 		}
 		return false
 	})
 	if len(cands) == 0 {
+		if anchoredOut > 0 && r.dropped == 0 {
+			r.tier = tierAnchored
+			return r, nil
+		}
 		a.logf("%s %s: no delta: bases too dissimilar (at most %.3f)", d.ID, obj.Hint().Path, best)
 		r.tier = tierScreened
 		return r, nil
@@ -425,8 +463,8 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	if d.Size >= screenMin {
 		// Stable: of equals, the first peer, the newest.
 		slices.SortStableFunc(cands, func(x, y cand) int {
-			if x.sim != y.sim {
-				return cmp.Compare(y.sim, x.sim)
+			if sx, sy := score(x), score(y); sx != sy {
+				return cmp.Compare(sy, sx)
 			}
 			if x.peer != y.peer {
 				if x.peer {
@@ -450,11 +488,13 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 		if c.peer {
 			sims[c.n.hash] += ", at its path"
-			// Whether content search proposed it too: the recall that would let path pairing
-			// go (scripts/anchorstats reports it).
-			if slices.Contains(found, c.n.hash) {
-				sims[c.n.hash] += ", also by content"
+			// Whether content search proposed it too, and which: the recall that would let
+			// path pairing go (scripts/anchorstats reports it).
+			if v := via[c.n.hash]; v != "" {
+				sims[c.n.hash] += ", also by " + v
 			}
+		} else if v := via[c.n.hash]; v != "" {
+			sims[c.n.hash] += ", by " + v
 		}
 	}
 	r.tier = tierEncoded
@@ -506,7 +546,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	anchorTime += time.Since(t)
-	probedOut, anchoredOut := 0, 0
+	probedOut := 0
 	var bestDelta struct {
 		base   *node
 		delta  []byte
@@ -778,7 +818,7 @@ const triedDelta = "#delta"
 func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 	defer a.writing()()
 	start := time.Now()
-	pk := &packer{a: a, age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}}
+	pk := &packer{a: a, age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}, via: map[Hash]map[Hash]string{}}
 	if a.reg.Differ() == nil {
 		return pk.rep, nil
 	}
@@ -805,7 +845,10 @@ type packer struct {
 	age     map[Hash]int // order first recorded at a path
 	keys    map[Hash][]string
 	byKey   map[string][]Hash
-	similar map[Hash][]Hash // found by content, most band keys shared first
+	similar map[Hash][]Hash // found by content: by band keys, then by anchors, best first
+	// via names the search that found each of similar's: "bands", "anchors", or both,
+	// logged with each pair to measure them against each other and against the path.
+	via map[Hash]map[Hash]string
 }
 
 func (pk *packer) run(ctx context.Context) error {
@@ -855,12 +898,36 @@ func (pk *packer) run(ctx context.Context) error {
 		if err != nil || s == nil {
 			return err
 		}
-		found, err := a.store.Similar(s.BandKeys(), deltaCandidates+1)
+		byBands, err := a.store.Similar(s.BandKeys(), deltaCandidates+1)
 		if err != nil {
 			return err
 		}
-		found = slices.DeleteFunc(found, func(x Hash) bool { return x == h })
-		pk.similar[h] = found[:min(len(found), deltaCandidates)]
+		var byAnchors []Hash
+		if b, err := a.store.Signature(h); err != nil {
+			return err
+		} else if _, keys, err := anchors.Decode(b[2*minhash.Size:]); err == nil {
+			if byAnchors, err = a.store.AnchorHolders(keys, anchorCommon, deltaCandidates+1); err != nil {
+				return err
+			}
+		}
+		self := func(x Hash) bool { return x == h }
+		byBands, byAnchors = slices.DeleteFunc(byBands, self), slices.DeleteFunc(byAnchors, self)
+		via := map[Hash]string{}
+		var found []Hash
+		for _, src := range []struct {
+			name string
+			hs   []Hash
+		}{{"bands", byBands}, {"anchors", byAnchors}} {
+			for _, x := range src.hs[:min(len(src.hs), deltaCandidates)] {
+				if via[x] == "" {
+					found = append(found, x)
+					via[x] = src.name
+				} else {
+					via[x] += " and " + src.name
+				}
+			}
+		}
+		pk.similar[h], pk.via[h] = found, via
 	}
 	return pk.schedule(ctx, blobs, sizes)
 }
@@ -1183,7 +1250,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	if err != nil {
 		return err
 	}
-	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], p)
 	bl.Close()
 	pk.mu.Lock()
 	pk.rep.Signed += r.signed

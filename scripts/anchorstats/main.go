@@ -27,8 +27,10 @@ type pair struct {
 	outcome          string  // "delta", "no delta", "probed out", or "cut": dropped by the anchors
 	ratio            float64 // the delta against the target alone; -1 if none was made
 	secs, diff, anch float64
-	saved            int64 // bytes a delta saves against the target alone
-	path, content    bool  // the base was at the target's path; content search proposed it too
+	saved            int64   // bytes a delta saves against the target alone
+	path             bool    // the base was at the target's path
+	bands, anchors   bool    // content search proposed it: by minhash bands, by the anchor index
+	share0           float64 // a cut by signature's share, its counts not logged
 }
 
 var (
@@ -36,24 +38,34 @@ var (
 	noDeltaLine = regexp.MustCompile(`: no delta: (\d+) bytes against \S+ \([^)]*anchors (\d+)/(\d+)\), alone (\d+) in ([\d.]+)s \(diff ([\d.]+)s, anchors ([\d.]+)s`)
 	probedLine  = regexp.MustCompile(`: no delta: probe against \S+ \([^)]*anchors (\d+)/(\d+)\) kept [\d.]+ of its slices alone in ([\d.]+)s \(diff ([\d.]+)s, anchors ([\d.]+)s`)
 	cutLine     = regexp.MustCompile(`: no delta: base \S+ \([^)]*anchors (\d+)/(\d+)\) holds under [\d.]+ of its anchors in ([\d.]+)s \(diff ([\d.]+)s, anchors ([\d.]+)s`)
+	// The cut before building the base, from both sides' stored anchors.
+	sigCutLine = regexp.MustCompile(`: no delta: base \S+ \(sim [\d.]+, anchors ([\d.]+)\) holds under [\d.]+ of its anchors, by its signature`)
+	viaLabel   = regexp.MustCompile(`, (?:also )?by (bands and anchors|bands|anchors)[,;)]`)
 )
 
 // parse reads one log line's pair, if it has one.
 func parse(line string) (pair, bool) {
 	n := func(s string) int { v, _ := strconv.Atoi(s); return v }
 	f := func(s string) float64 { v, _ := strconv.ParseFloat(s, 64); return v }
-	path, content := strings.Contains(line, ", at its path"), strings.Contains(line, ", also by content")
+	path := strings.Contains(line, ", at its path")
+	var bands, anch bool
+	if m := viaLabel.FindStringSubmatch(line); m != nil {
+		bands, anch = strings.Contains(m[1], "bands"), strings.Contains(m[1], "anchors")
+	}
 	if m := deltaLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[2]), n(m[3]), "delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7]), int64(n(m[4]) - n(m[1])), path, content}, true
+		return pair{n(m[2]), n(m[3]), "delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7]), int64(n(m[4]) - n(m[1])), path, bands, anch, 0}, true
 	}
 	if m := noDeltaLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[2]), n(m[3]), "no delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7]), 0, path, content}, true
+		return pair{n(m[2]), n(m[3]), "no delta", f(m[1]) / max(f(m[4]), 1), f(m[5]), f(m[6]), f(m[7]), 0, path, bands, anch, 0}, true
 	}
 	if m := probedLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[1]), n(m[2]), "probed out", -1, f(m[3]), f(m[4]), f(m[5]), 0, path, content}, true
+		return pair{n(m[1]), n(m[2]), "probed out", -1, f(m[3]), f(m[4]), f(m[5]), 0, path, bands, anch, 0}, true
+	}
+	if m := sigCutLine.FindStringSubmatch(line); m != nil {
+		return pair{outcome: "cut", ratio: -1, share0: f(m[1]), path: path, bands: bands, anchors: anch}, true
 	}
 	if m := cutLine.FindStringSubmatch(line); m != nil {
-		return pair{n(m[1]), n(m[2]), "cut", -1, f(m[3]), f(m[4]), f(m[5]), 0, path, content}, true
+		return pair{n(m[1]), n(m[2]), "cut", -1, f(m[3]), f(m[4]), f(m[5]), 0, path, bands, anch, 0}, true
 	}
 	return pair{}, false
 }
@@ -108,25 +120,46 @@ func main() {
 	recall(slices.Concat(pairs, small))
 }
 
-// recall says how many deltas found through the target's path content search would have
-// found too: what removing path pairing would lose. Logs from before pack marked it ("also
-// by content") have none marked.
+// recall says, of the deltas found through the target's path, how many each content search
+// proposed too: what removing path pairing would lose. And what content search found that
+// the path did not. Logs from before pack named the searches have none.
 func recall(pairs []pair) {
-	var n, also int
-	var bytes, alsoBytes int64
+	type sum struct {
+		n     int
+		bytes int64
+	}
+	add := func(s *sum, p pair) { s.n++; s.bytes += p.saved }
+	var path, pathBands, pathAnchors, pathEither, bands, anchors, both sum
 	for _, p := range pairs {
-		if p.outcome != "delta" || !p.path {
+		if p.outcome != "delta" {
 			continue
 		}
-		n++
-		bytes += p.saved
-		if p.content {
-			also++
-			alsoBytes += p.saved
+		if p.path {
+			add(&path, p)
+			if p.bands {
+				add(&pathBands, p)
+			}
+			if p.anchors {
+				add(&pathAnchors, p)
+			}
+			if p.bands || p.anchors {
+				add(&pathEither, p)
+			}
+			continue
+		}
+		switch {
+		case p.bands && p.anchors:
+			add(&both, p)
+		case p.bands:
+			add(&bands, p)
+		case p.anchors:
+			add(&anchors, p)
 		}
 	}
-	fmt.Printf("\nDeltas against a base at the target's path: %d, saving %.1f MB; content search proposed the same base for %d, saving %.1f MB\n",
-		n, float64(bytes)/1e6, also, float64(alsoBytes)/1e6)
+	mb := func(s sum) string { return fmt.Sprintf("%d (%.1f MB)", s.n, float64(s.bytes)/1e6) }
+	fmt.Printf("\nDeltas against a base at the target's path: %s; content search proposed the same base by bands %s, by anchors %s, by either %s\n",
+		mb(path), mb(pathBands), mb(pathAnchors), mb(pathEither))
+	fmt.Printf("Deltas against a base found by content only: by bands alone %s, by anchors alone %s, by both %s\n", mb(bands), mb(anchors), mb(both))
 }
 
 func report(pairs, small []pair, cut, minAnchors int) {

@@ -1344,6 +1344,12 @@ func TestDeltas(t *testing.T) {
 	for i := 0; i < len(largeValues); i += 50 {
 		largeValues[i]++
 	}
+	// Every 30 bytes: no 32- or 64-byte window survives, so minhash bands find nothing; about
+	// half the anchors' 16-byte spans do.
+	largeDenser := slices.Clone(large)
+	for i := 0; i < len(largeDenser); i += 30 {
+		largeDenser[i]++
+	}
 	tests := []struct {
 		name     string
 		v1, v2   []byte
@@ -1395,13 +1401,17 @@ func TestDeltas(t *testing.T) {
 		// Found by content only through the 32-byte signature.
 		{name: "large, values changed, renamed, by pack", v1: large, v2: largeValues, how: "pack", delta: 1, renamed: true, encoded: 1, w64: true},
 		{name: "unrelated, renamed, by pack", v1: small, v2: unrelated, how: "pack", renamed: true},
+		// Found by content only through the anchor index.
+		{name: "large, a value every 30 bytes, renamed, by pack", v1: large, v2: largeDenser, how: "pack", delta: 1, renamed: true, encoded: 1},
 		{name: "far larger, by pack", v1: small, v2: large, how: "pack", sized: 2},
 		{name: "large, unrelated, renamed, faint, by pack", v1: large, v2: largeOther, how: "pack", renamed: true, faint: true, screened: 2, dropped: 2},
 		{name: "edited, by pack, 8 paths at once, on disk", v1: small, v2: edited, how: "pack", delta: 1, paths: 8, jobs: 4, onDisk: true, encoded: 8},
 		// Each part is tried against its counterpart only, not the other parts.
 		{name: "numbered parts, by pack", v1: part, v2: partEdited, how: "pack", delta: 1, paths: 4, numbered: true, encoded: 4, diffs: 4},
 		// Map tiles: one path key, a release's tiles alike in nothing by signature: no diff runs.
-		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true, screened: 4, dropped: 12},
+		// Two candidates share one anchor key by chance: found by anchors, the anchor cut, not
+		// minhash, turns them away.
+		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true, screened: 4, dropped: 10},
 		// Each tile's releases alike, the tiles not: unordered but for their pairs, run 4 at
 		// once, each tile a delta of its own counterpart.
 		{name: "tiles, edited, by pack, 4 at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, tiles: true, jobs: 4, onDisk: true, screened: 4, encoded: 4, dropped: 21},

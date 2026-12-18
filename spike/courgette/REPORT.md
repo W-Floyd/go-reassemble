@@ -103,6 +103,25 @@ size-preserving, on inflated sections), delta bytes:
 | `.gopclntab` | patch | 211,954 | 85,003 (functab and `_func` offset fields as deltas) |
 | `.debug_addr`, `.symtab`, `.gopclntab` | minor | 45,671, 184,462, 1,981,577 | 15,504, 114,956, 1,720,018 |
 
+`.debug_info`, through a walker that keeps each attribute's position and form
+(`spike/normalize/dwarf.go`; `debug/dwarf` gives neither), writing the fixed-width address,
+`sec_offset`, `strp` and `ref_addr`/`ref4` fields as differences from the previous value of the
+same attribute (round trip checked):
+
+| `.debug_info` | patch | minor |
+|---|---|---|
+| plain | 348,253 | 1,807,745 |
+| addresses only / offsets only / references only | 348,471 / 236,704 / 209,120 | 1,811,870 / 1,259,116 / 1,839,497 |
+| all three | 31,363 | 1,278,583 |
+| references relative to their DIE instead | 294,871 | 1,905,819 |
+
+The three only help together (what is left of each is the other two). By bytes the fields are
+`DW_AT_type` and `DW_AT_abstract_origin` as `ref_addr`, `DW_AT_location` and `DW_AT_ranges` as
+`sec_offset`.
+
 Tables of addresses and offsets normalize well when little changed (patch release) and little
-when much did. Not tried: `.debug_info` (348 KB: `low_pc`, `ref_addr` and unit offsets),
-`.debug_line` and `.debug_frame` addresses, ADRP/ADD pairs in `.text`, pointers in `.data`.
+when much did. Not tried: `.debug_line` and `.debug_frame` addresses, ADRP/ADD pairs in `.text`, pointers in `.data`.
+
+On the patch pair that takes the stored total from ~1.8 MB to ~1.3 MB, of which rankflate's side
+information (762 KB) is now more than half; the exact Go encoder (no side information) would
+make it ~0.55 MB, `.text` 267 KB of it.

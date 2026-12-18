@@ -122,6 +122,7 @@ func main() {
 		d, _ := s.Data()
 		return d
 	}
+	dwarfProbe(fo, fn, data)
 	for _, p := range []struct {
 		section string
 		name    string

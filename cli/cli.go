@@ -171,7 +171,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
-		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.debug(), c.benchmark())
+		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.ops(), c.opBuild(), c.debug(), c.benchmark())
 	if args == nil {
 		args = []string{} // nil is cobra's cue to read os.Args
 	}
@@ -1097,6 +1097,76 @@ func (c *command) listOps(args []string) error {
 		fmt.Fprintf(c.stdout, "analyzer  %s\n", an.ID())
 	}
 	return nil
+}
+
+func (c *command) opBuild() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "op-build --op NAME@V [--params JSON] --size N [--range OFF,N] [-o FILE] [INPUT...]",
+		Short: "run one op on input files, outside any store",
+		Long: `Write the output of op NAME@V, N bytes in all (--range: N bytes from OFF of it), built from
+--params and the INPUT files in order, to stdout or -o FILE. No store is opened and nothing
+is checked: a later build that lacks the op runs this one to build its recipes, and checks
+the objects built. Its flags and output stay as they are from release on.`,
+	}
+	f := cmd.Flags()
+	id := f.String("op", "", "the op, as NAME@VERSION")
+	params := f.String("params", "{}", "the recipe's params, as JSON")
+	size := f.Int64("size", -1, "the op's whole output, in bytes")
+	rng := f.String("range", "", "OFF,N: write only these bytes of the output")
+	out := f.StringP("output", "o", "", "write to FILE, not stdout")
+	temp := f.String("temp", "", "directory for the op's temporary files (default: the system's)")
+	cmd.RunE = c.run(func(args []string) error {
+		op, err := reassemble.ParseOpID(*id)
+		if err != nil {
+			return usageError{"op-build --op: " + err.Error()}
+		}
+		if *size < 0 {
+			return usageError{"op-build needs --size"}
+		}
+		if !json.Valid([]byte(*params)) {
+			return usageError{"op-build --params: not JSON"}
+		}
+		off, n := int64(0), *size
+		if *rng != "" {
+			if _, err := fmt.Sscanf(*rng, "%d,%d", &off, &n); err != nil {
+				return usageError{"op-build --range: want OFF,N"}
+			}
+		}
+		inputs := make([]reassemble.Input, len(args))
+		for i, p := range args {
+			fh, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			defer fh.Close()
+			fi, err := fh.Stat()
+			if err != nil {
+				return err
+			}
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("op-build: %s: not a regular file (inputs are read at offsets)", p)
+			}
+			inputs[i] = reassemble.FileInput(fh, fi.Size())
+		}
+		w := c.stdout
+		var fo *os.File
+		if *out != "" {
+			if fo, err = os.Create(*out); err != nil {
+				return err
+			}
+			defer fo.Close()
+			w = fo
+		}
+		bw := bufio.NewWriterSize(w, 1<<20)
+		if err := reassemble.RunOp(c.ctx, c.reg, op, json.RawMessage(*params), inputs, *size, off, n, *temp, bw); err != nil {
+			return err
+		}
+		if err := bw.Flush(); err != nil || fo == nil {
+			return err
+		}
+		return fo.Close()
+	})
+	return cmd
 }
 
 func (c *command) debug() *cobra.Command {

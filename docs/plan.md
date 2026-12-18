@@ -84,6 +84,12 @@ not.
   format fixes the output. Ops that *encode* may not shell out to an external binary.
 - Built-in op names have no dot (`splice`). Third-party names must contain one, in
   reverse-DNS or module form (`example.com/vendorpkg`), so they never collide with ours.
+- Opening a store names any op its recipes use that the build lacks, and fails unless
+  `--allow-unbuildable`: a missing op is found then, not when a read fails.
+- `reassemble op-build` runs one op on input files, outside any store, and its interface
+  is frozen from release. Should an op ever have to leave the build (a library breaks its
+  format), a later build can run an older binary's `op-build` for that op's recipes, or
+  re-analyze their objects through it, without either build reading the other's store.
 
 ## Recipe format
 

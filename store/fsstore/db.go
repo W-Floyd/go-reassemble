@@ -661,13 +661,8 @@ func (s *Store) SetAliasKinds(kinds []reassemble.DigestKind) error {
 	return s.exec(`INSERT OR REPLACE INTO settings VALUES ('aliases', ?)`, joinKinds(kinds))
 }
 
-// OptionalAliasKinds: a store made before the setting has none.
 func (s *Store) OptionalAliasKinds() ([]reassemble.DigestKind, error) {
-	var v string
-	err := s.db.row(`SELECT value FROM settings WHERE key = 'aliases-optional'`, nil, &v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return []reassemble.DigestKind{}, nil
-	}
+	v, err := s.setting("aliases-optional")
 	if err != nil {
 		return nil, err
 	}

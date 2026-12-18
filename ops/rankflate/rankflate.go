@@ -1,10 +1,9 @@
-// Package rankflate is the rankflate@2 op: a raw deflate stream rebuilt byte-exact from its
+// Package rankflate is the rankflate@1 op: a raw deflate stream rebuilt byte-exact from its
 // plain content, go-rankflate's side information and its chunk index. inputs: [plain, side,
 // index]; params: {}. A range of the stream is rebuilt from the chunks that own it, each
 // needing only the 32 KiB of plain text before it.
 //
-// rankflate@2 is go-rankflate's format Version 1 as go-rankflate e52a59e redefined it
-// (rankflate@1 was the earlier one, retired before release).
+// rankflate@1 is go-rankflate's format Version 1 as of go-rankflate e52a59e.
 package rankflate
 
 import (
@@ -19,7 +18,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-var ID = reassemble.OpID{Name: "rankflate", Version: 2}
+var ID = reassemble.OpID{Name: "rankflate", Version: 1}
 
 type Op struct{}
 

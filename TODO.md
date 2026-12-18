@@ -50,7 +50,7 @@ found by binary search and its last checks behind their workers).
 Goal: serve bytes [off, off+n) of an object without building everything before it, so that a
 library can answer HTTP range requests and resumed downloads. `Archive.OpenRange` and the
 `Ranged` interface are built and merged (c678f1e), as are `BuildRange` for `splice@1`,
-`blockmap@1` (via `CopySegmentsRange`) and `preflate@2` (its frame index: a range costs the
+`blockmap@1` (via `CopySegmentsRange`) and `preflate@1` (its frame index: a range costs the
 frames that own it, resumed from 32 KiB of plain text where the stream is
 position-determined); every other op falls back to building from its start and discarding
 the prefix. What `OpenRange` serves is checked against the object's range table. Do the
@@ -79,7 +79,7 @@ keeps falling back.
 2. Caches. Neighbouring ranges repeat the same lead-ins, plans and edge cells. Add a
    per-archive LRU, bounded by bytes, of built preflate frames, of sqliteblob and zipvfs
    plans, and of parsed range tables (a 40 GB object's is 5 MB, its root 160k compressions), keyed by node hash plus frame or page, and including the op version in the key
-   (a pre-release bump like preflate@2 must not hit a stale cache). Then a resumed
+   (a new op version must not hit a stale cache). Then a resumed
    download costs one frame, not a warm-up every time. The module has no LRU dependency:
    add one deliberately or write the ~40-line LRU. Caching is performance-only:
    correctness must hold with caches off; test both.
@@ -88,7 +88,7 @@ keeps falling back.
    0, size−1, the edges of every segment and frame, and n crossing them, `OpenRange` gives
    exactly `Build`'s bytes [off, off+n). Run it with the ops' `BuildRange` used and
    bypassed. The core-API half is covered: `TestOpenRangeRandomInvariant` and
-   `TestOpenRangeRangedEqualsFallback` (range_test.go). preflate@2 is covered by
+   `TestOpenRangeRangedEqualsFallback` (range_test.go). preflate@1 is covered by
    `TestRebuildFrom` (ops/preflate: every frame edge, resumable or not), five ranges per
    path in TestAnalyze, and `optest.Golden`'s range check of every Ranged fixture; frame
    ownership off by one and a wrong first byte fail them. Left: TestIngestRebuild, random
@@ -97,19 +97,11 @@ keeps falling back.
    - a segment cut one byte short.
    These are caught by the byte comparison against `Build`, and at serve time by
    `OpenRange`'s range table (`TestOpenRangeChecksTheBytes`).
-4. preflate@1 streams have no frame index, so their ranges still rebuild from the start.
-   preflate@1 stays registered beside @2 (a rebase cannot add an input). A backfill pass
-   rebuilds each once, records where each frame's output starts (the recreator would have to
-   report it, through ops/preflate/ffi), and stores a preflate@2 recipe beside the @1 one.
 
 ## Do later
 
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
-- Before the first release: reset every op and analyzer version to 1 (bumped meanwhile on
-  each behavior change so the trial store keeps working; `deflate` is at 8) with
-  `builtin.Rebases`, which renames stores' records on open, and regenerate ops.lock and
-  fixtures.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
   it: what ingest's concurrent children rely on. Concurrent `Ingest` calls on one store
   share it too; give each its own batch.

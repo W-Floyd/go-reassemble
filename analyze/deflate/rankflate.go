@@ -30,7 +30,7 @@ const rankflateMaxChunk = 256 << 20
 // Counts, for tests: rankflate analyses that fell back to preflate.
 var rankflateFallbacks atomic.Int64
 
-// byRankflate proposes rankflate@2 for obj, storing its plain text as a child as rankflate
+// byRankflate proposes rankflate@1 for obj, storing its plain text as a child as rankflate
 // decodes it. Side information past maxCorrections of the stream stops it early. Like
 // split, a failure may leave the child stored, unreferenced until a GC.
 func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {

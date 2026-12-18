@@ -13,7 +13,6 @@ type Registry struct {
 	ops       map[OpID]Op
 	analyzers []registeredAnalyzer
 	differ    Differ
-	rebases   []Rebase
 }
 
 // Differ makes deltas: Diff returns a delta that, with base, builds target through the
@@ -69,14 +68,8 @@ func (r *Registry) Ops() []Op {
 // Clone returns a registry with the same ops, analyzers and differ, to extend without
 // changing r.
 func (r *Registry) Clone() *Registry {
-	return &Registry{ops: maps.Clone(r.ops), analyzers: slices.Clone(r.analyzers), differ: r.differ, rebases: slices.Clone(r.rebases)}
+	return &Registry{ops: maps.Clone(r.ops), analyzers: slices.Clone(r.analyzers), differ: r.differ}
 }
-
-// AddRebases declares version resets a store opened with this registry must have had.
-func (r *Registry) AddRebases(rs ...Rebase) { r.rebases = append(r.rebases, rs...) }
-
-// Rebases are the resets AddRebases declared.
-func (r *Registry) Rebases() []Rebase { return slices.Clone(r.rebases) }
 
 // RegisterAnalyzer adds a; higher priority is tried first, ties in registration order.
 func (r *Registry) RegisterAnalyzer(a Analyzer, priority int) error {

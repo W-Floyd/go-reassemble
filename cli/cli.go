@@ -330,9 +330,6 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 		return nil, nil, err
 	}
 	c.st = st
-	if err := c.rebase(st); err != nil {
-		return nil, nil, err
-	}
 	opts = append([]reassemble.Option{reassemble.WithTool("reassemble"), reassemble.WithEffort(c.effort)}, opts...)
 	if c.jobs > 0 {
 		opts = append(opts, reassemble.WithConcurrency(c.jobs))
@@ -418,27 +415,11 @@ func (c *command) init(args []string, hash, kinds, optional string) error {
 	if err != nil {
 		return usageError{err.Error()}
 	}
-	_, statErr := os.Stat(filepath.Join(c.storeDir, "store.db"))
 	st, err := fsstore.InitWith(c.storeDir, fsstore.Settings{Hash: h, Aliases: ks, OptionalAliases: opt})
 	if err != nil {
 		return err
 	}
-	if errors.Is(statErr, os.ErrNotExist) { // a new store has no older versions' records
-		err = st.MarkRebased(c.reg.Rebases())
-	} else {
-		err = c.rebase(st)
-	}
-	return errors.Join(err, st.Close())
-}
-
-// rebase applies the version resets st has not had (Registry.AddRebases), logging each.
-func (c *command) rebase(st *fsstore.Store) error {
-	reps, err := st.Rebase(c.reg.Rebases())
-	for _, r := range reps {
-		fmt.Fprintf(c.stderr, "store: rebased %s: %d recipes, %d tried, %d views renamed; %d tried, %d views of other versions dropped\n",
-			r.Rebase, r.Recipes, r.Tried, r.Views, r.DroppedTried, r.DroppedVs)
-	}
-	return err
+	return st.Close()
 }
 
 func (c *command) ingest() *cobra.Command {

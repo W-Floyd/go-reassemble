@@ -18,7 +18,7 @@ import (
 	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 11}
+var ID = reassemble.OpID{Name: "deflate", Version: 1}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"
@@ -111,7 +111,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, err
 	}
 	// Unheld, analysis rebuilt the stream from these very plain text and corrections.
-	return &reassemble.Proposal{Op: preflate.ID2, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c, xi}, Verified: verify, Provisional: held}, nil
+	return &reassemble.Proposal{Op: preflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, c, xi}, Verified: verify, Provisional: held}, nil
 }
 
 // reportEnd tells obj's container, if it asked (Hint.End), that its stream ends at n.

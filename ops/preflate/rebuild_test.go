@@ -19,7 +19,7 @@ import (
 // A stream rebuilt from any frame on gives the original's bytes from that frame's boundary
 // byte, and one frame alone gives exactly the bytes it owns (a byte shared with the next
 // frame is the next one's); a stream that is not position-determined is refused past its
-// first frame, and rebuilt whole as before. preflate@2 serves any range of either kind from
+// first frame, and rebuilt whole as before. preflate@1 serves any range of either kind from
 // its index, which records which kind the stream is.
 func TestRebuildFrom(t *testing.T) {
 	var text bytes.Buffer
@@ -90,7 +90,7 @@ func TestRebuildFrom(t *testing.T) {
 			}
 			for _, rg := range ranges {
 				var out bytes.Buffer
-				if err := (Op2{}).BuildRange(context.Background(), nil, nil, ins, size, rg[0], rg[1], &out); err != nil {
+				if err := (Op{}).BuildRange(context.Background(), nil, nil, ins, size, rg[0], rg[1], &out); err != nil {
 					t.Fatalf("range [%d, +%d): %v", rg[0], rg[1], err)
 				}
 				if !bytes.Equal(out.Bytes(), tt.data[rg[0]:rg[0]+rg[1]]) {

@@ -98,7 +98,7 @@ func StreamVerified(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCo
 }
 
 // StreamIndexed is Stream, verified as StreamVerified if verify, that also returns the
-// stream's frame index (preflate@2's third input).
+// stream's frame index (preflate@1's third input).
 func StreamIndexed(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrections int, verify bool) (corrections []byte, x Index, n int64, err error) {
 	corrections, starts, n, err := stream(r, size, chunk, plain, maxCorrections, verify)
 	if err != nil {

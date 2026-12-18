@@ -28,7 +28,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, preflate.Op2{}, rankflate.Op{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, zstdpatch.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer
@@ -41,7 +41,6 @@ func Registry() *reassemble.Registry {
 		}
 	}
 	r.SetDiffer(hdiffpatch.Differ{})
-	r.AddRebases(Rebases...)
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int

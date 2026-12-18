@@ -245,7 +245,8 @@ func fixtures(t *testing.T) []fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Deflate streams: inflate@1 decodes them, preflate@1 rebuilds them.
+	// Deflate streams: inflate@1 decodes them, preflate@1 rebuilds them from their plain
+	// text, corrections and frame index.
 	flated := func(level int, p []byte) []byte {
 		var b bytes.Buffer
 		w, _ := flate.NewWriter(&b, level)
@@ -255,14 +256,15 @@ func fixtures(t *testing.T) []fixture {
 	}
 	text6, a0, empty6 := flated(6, fixText), flated(0, a), flated(6, nil)
 	ranged := slices.Concat([]byte("header!"), text6, []byte("trail"))
-	preflated := func(stream []byte) []byte {
-		_, corr, _, err := preflate.Analyze(stream, 0)
+	preflated := func(stream []byte, chunk int) ([]byte, []byte) {
+		corr, x, _, err := preflate.StreamIndexed(bytes.NewReader(stream), int64(len(stream)), chunk, io.Discard, 1<<30, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return corr
+		return corr, x.Encode()
 	}
-	corr6, corrEmpty := preflated(text6), preflated(empty6)
+	corr6, idx6 := preflated(text6, 0)
+	corrEmpty, idxEmpty := preflated(empty6, 0)
 	// Three flushed blocks, analyzed a block per frame: the framing rebuild must follow.
 	var fb bytes.Buffer
 	fw, _ := flate.NewWriter(&fb, 6)
@@ -272,15 +274,12 @@ func fixtures(t *testing.T) []fixture {
 	}
 	fw.Close()
 	text6Blocks := fb.Bytes()
-	_, corrFrames, _, err := preflate.Analyze(text6Blocks, 16<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
+	corrFrames, idxFrames := preflated(text6Blocks, 16<<10)
 	if frames := countFrames(t, corrFrames); frames < 3 {
 		t.Fatalf("%d frames of corrections, want one per block", frames)
 	}
-	// preflate@2: the same, with the frame index; zlib -6's stream is position-determined, so
-	// its ranges resume mid-stream, and zlib -1's is not.
+	// zlib -6's stream is position-determined, so its ranges resume mid-stream, and zlib -1's
+	// is not.
 	indexed := func(stream []byte, chunk int, resumable bool) ([]byte, []byte) {
 		corr, x, _, err := preflate.StreamIndexed(bytes.NewReader(stream), int64(len(stream)), chunk, io.Discard, 1<<30, true)
 		if err != nil {
@@ -301,7 +300,7 @@ func fixtures(t *testing.T) []fixture {
 	}
 	corrZ, idxZ := indexed(zlib6Frames, 256<<10, true)
 	corrZ1, idxZ1 := indexed(zlib1Frames, 256<<10, false)
-	// rankflate@2: the same streams in chunks of 64 KiB.
+	// rankflate@1: the same streams in chunks of 64 KiB.
 	rankflated := func(stream []byte) ([]byte, []byte) {
 		var side bytes.Buffer
 		res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(stream), int64(len(stream)), io.Discard, &side, &rankflate.Options{ChunkSize: 64 << 10, Verify: true, VerifySample: 1})
@@ -333,13 +332,13 @@ func fixtures(t *testing.T) []fixture {
 		{"hd-no-base", recipe(ID("hdiffpatch", 1), struct{}{}, ref(empty), ref(hdNoBase)), [][]byte{empty, hdNoBase}, fixText, false},
 		{"range-with-trailing", recipe(ID("inflate", 1), inflate.Params{Offset: 7, Length: int64(len(text6)) + 5}, ref(ranged)), [][]byte{ranged}, fixText, false},
 		{"stored-blocks", recipe(ID("inflate", 1), inflate.Params{Offset: 0, Length: int64(len(a0))}, ref(a0)), [][]byte{a0}, a, false},
-		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6)), [][]byte{fixText, corr6}, text6, true},
-		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty)), [][]byte{empty, corrEmpty}, empty6, true},
-		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
-		{"zlib-6-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ), reassemble.InputSpec{Data: idxZ}), [][]byte{fixFrames, corrZ}, zlib6Frames, false},
-		{"zlib-1-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ1), reassemble.InputSpec{Data: idxZ1}), [][]byte{fixFrames, corrZ1}, zlib1Frames, false},
-		{"zlib-6-chunks", recipe(ID("rankflate", 2), struct{}{}, ref(fixFrames), ref(sideZ), reassemble.InputSpec{Data: rxZ}), [][]byte{fixFrames, sideZ}, zlib6Frames, false},
-		{"zlib-1-chunks", recipe(ID("rankflate", 2), struct{}{}, ref(fixFrames), ref(sideZ1), reassemble.InputSpec{Data: rxZ1}), [][]byte{fixFrames, sideZ1}, zlib1Frames, false},
+		{"go-flate-6", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corr6), reassemble.InputSpec{Data: idx6}), [][]byte{fixText, corr6}, text6, true},
+		{"go-flate-empty", recipe(ID("preflate", 1), struct{}{}, ref(empty), ref(corrEmpty), reassemble.InputSpec{Data: idxEmpty}), [][]byte{empty, corrEmpty}, empty6, true},
+		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames), reassemble.InputSpec{Data: idxFrames}), [][]byte{fixText, corrFrames}, text6Blocks, true},
+		{"zlib-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixFrames), ref(corrZ), reassemble.InputSpec{Data: idxZ}), [][]byte{fixFrames, corrZ}, zlib6Frames, false},
+		{"zlib-1-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixFrames), ref(corrZ1), reassemble.InputSpec{Data: idxZ1}), [][]byte{fixFrames, corrZ1}, zlib1Frames, false},
+		{"zlib-6-chunks", recipe(ID("rankflate", 1), struct{}{}, ref(fixFrames), ref(sideZ), reassemble.InputSpec{Data: rxZ}), [][]byte{fixFrames, sideZ}, zlib6Frames, false},
+		{"zlib-1-chunks", recipe(ID("rankflate", 1), struct{}{}, ref(fixFrames), ref(sideZ1), reassemble.InputSpec{Data: rxZ1}), [][]byte{fixFrames, sideZ1}, zlib1Frames, false},
 	}
 	// zlib: want from internal/zlib.Deflate, whose output its own test pins by hash.
 	zlibCase := func(name string, p izlib.Params, plain []byte) fixture {
@@ -408,8 +407,8 @@ func fixtures(t *testing.T) []fixture {
 			t.Fatal(err)
 		}
 		stream := gz[10 : len(gz)-8] // -n: a bare 10-byte header
-		c := preflated(stream)
-		fs = append(fs, fixture{"system-gzip-9", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(c)), [][]byte{fixText, c}, stream, true})
+		c, x := preflated(stream, 0)
+		fs = append(fs, fixture{"system-gzip-9", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(c), reassemble.InputSpec{Data: x}), [][]byte{fixText, c}, stream, true})
 	}
 	// A patch made by the zstd CLI, which deltas over 512 MiB need: zstd-patch@1 must read it.
 	if _, err := exec.LookPath("zstd"); err == nil {
@@ -652,7 +651,6 @@ func TestHistoricalStores(t *testing.T) {
 			}
 			defer st.Close()
 			a := reassemble.New(st, Registry())
-			// Its ops are found by reading every recipe, once: it predates the note of them.
 			if err := a.CheckOps(); err != nil {
 				t.Errorf("check ops: %v", err)
 			}
@@ -863,7 +861,8 @@ func restoreBlobs(store, list string) error {
 			return fmt.Errorf("blob %s can no longer be regenerated", h)
 		}
 		if len(data) < fsstore.LargeBlob {
-			if _, err := db.Exec(`INSERT INTO blobs VALUES (?, ?, 0, ?)`, h[:], len(data), data); err != nil {
+			// Never nil: a nil slice binds as NULL, which marks a blob kept as a file.
+			if _, err := db.Exec(`INSERT INTO blobs VALUES (?, ?, 0, ?)`, h[:], len(data), append([]byte{}, data...)); err != nil {
 				return err
 			}
 			continue

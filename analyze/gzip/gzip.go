@@ -21,7 +21,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "gzip", Version: 2}
+var ID = reassemble.OpID{Name: "gzip", Version: 1}
 
 type Analyzer struct{}
 

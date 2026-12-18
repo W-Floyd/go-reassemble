@@ -565,7 +565,7 @@ func TestIngestRebuild(t *testing.T) {
 					if other.held {
 						streams := 0 // what the hold applies to
 						st.AllRecipes(func(r *reassemble.Recipe) error {
-							if r.Op == "preflate@2" || r.Op == "rankflate@2" {
+							if r.Op == "preflate@1" || r.Op == "rankflate@1" {
 								streams++
 							}
 							return nil

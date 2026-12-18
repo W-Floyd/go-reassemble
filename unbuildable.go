@@ -8,11 +8,8 @@ import (
 )
 
 // opsNote holds every op a recipe stored has named, so a store's ops are known without
-// reading its recipes; opsNotedNote ("1") says it covers recipes stored before it was kept.
-const (
-	opsNote      = "ops"
-	opsNotedNote = "ops-noted"
-)
+// reading its recipes.
+const opsNote = "ops"
 
 // putRecipe stores r, noting its op first.
 func (a *Archive) putRecipe(r *Recipe) (Hash, error) {
@@ -41,25 +38,8 @@ func (e UnbuildableOpsError) Error() string {
 }
 
 // CheckOps returns an UnbuildableOpsError if any recipe in the store names an op the
-// registry lacks. It reads a note, unless the store predates it (once, every recipe) or an
-// op is missing (every recipe, to count them).
+// registry lacks. It reads a note, and every recipe only if an op is missing, to count them.
 func (a *Archive) CheckOps() error {
-	noted, err := a.store.Note(opsNotedNote)
-	if err != nil {
-		return err
-	}
-	if len(noted) == 0 {
-		ops := map[string]bool{}
-		if err := a.store.AllRecipes(func(r *Recipe) error { ops[r.Op] = true; return nil }); err != nil {
-			return err
-		}
-		if err := a.store.AddNote(opsNote, slices.Sorted(maps.Keys(ops))); err != nil {
-			return err
-		}
-		if err := a.store.AddNote(opsNotedNote, []string{"1"}); err != nil {
-			return err
-		}
-	}
 	ops, err := a.store.Note(opsNote)
 	if err != nil {
 		return err

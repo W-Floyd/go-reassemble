@@ -11,7 +11,7 @@ import (
 	"fmt"
 )
 
-// Index is a stream's frame index, preflate@2's third input: where each frame starts in the
+// Index is a stream's frame index, preflate@1's third input: where each frame starts in the
 // plain text, the corrections and the stream, so that a range of the stream is rebuilt from
 // the frames that own it rather than from the start. Frame k owns the stream's bytes from
 // its Byte up to the next frame's: a byte two frames share is the later one's, which
@@ -28,7 +28,7 @@ const dictionary = 32 << 10
 // indexMagic starts an encoded Index: its name and format version.
 const indexMagic = "pfix\x01"
 
-// Encode is x as preflate@2 stores it: the magic, uvarint flags (bit 0: Resumable), frame
+// Encode is x as preflate@1 stores it: the magic, uvarint flags (bit 0: Resumable), frame
 // count and stream size, then per frame the uvarint deltas from the frame before of Plain,
 // Corr and Byte, then SkipBits and Boundary as a byte each.
 func (x Index) Encode() []byte {

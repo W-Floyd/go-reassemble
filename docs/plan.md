@@ -125,7 +125,7 @@ A recipe is one JSON document. Schema version 1:
 
 ```json
 "meta": {
-  "analyzer": "zip@3",
+  "analyzer": "zip@1",
   "tool": "reassemble v0.4.0",
   "created": "2026-12-11T15:20:12Z",
   "entries": [ { "input": 2, "path": "system/lib/libc.so", "mode": "0644" } ]
@@ -204,7 +204,7 @@ parameter sets and proposes this only on an exact match: most deflate in the wil
 zlib at level 6 or 9, so this covers it with a recipe of a few dozen bytes. gzip is
 `splice@1` of an inline header, a `zlib@1` (raw) object, and an inline 8-byte trailer.
 
-**`preflate@1`**: `inputs: [uncompressed, corrections]` for deflate streams no zlib
+**`preflate@1`**: `inputs: [uncompressed, corrections, index]` for deflate streams no zlib
 setting reproduces. Spiked in `spike/preflate` (preflate-rs linked statically): 0.54% of
 the compressed size across 1,479 real streams.
 
@@ -588,7 +588,7 @@ shares its contents, so it is stored whole. Release 2, `b.zip`, differs in a few
 
 ```
 b.zip = splice@1(a.zip, headers', D2')    # unchanged members' streams are ranges of a.zip
-D2'   = preflate@1(F2', corrections)      # the changed member's deflate stream
+D2'   = preflate@1(F2', corrections, index) # the changed member's deflate stream
 F2'   = zstd-patch@1(F2, delta)           # its file, as a delta against release 1's
 F2    = inflate@1(a.zip, offset, length)  # release 1's file, unpacked on demand
 ```
@@ -1081,8 +1081,8 @@ hold their own ops to the same rules.
    - `gc -prune-recipes` drops recipes a cheaper, no-wider one dominates, before sweeping.
 8. **Range reads** (`Archive.OpenRange`, see below): `OpenRange`, the `Ranged` op
    interface and its `limitWriter` guard, and `Ranged` for `splice@1`,
-   `blockmap@1` (through `CopySegmentsRange`), `preflate@2` (through its frame index) and
-   `rankflate@2` (through its chunk index) are built, as is range verification. Not built: `BuildRange` for zipvfs and sqliteblob,
+   `blockmap@1` (through `CopySegmentsRange`), `preflate@1` (through its frame index) and
+   `rankflate@1` (through its chunk index) are built, as is range verification. Not built: `BuildRange` for zipvfs and sqliteblob,
    caches.
 
 ### Range reads
@@ -1135,7 +1135,7 @@ frame's last feed completes it. A frame owns the bytes whose last bit it emits (
 boundary byte is owned by the later frame, which completes it), and no byte holds more than
 one frame start: a block takes at least 10 bits.
 
-`preflate@2` is `preflate@1` with a third input, the stream's frame index: per frame, its
+`preflate@1`'s third input is the stream's frame index: per frame, its
 starts in the plain text, the corrections and the stream (byte and bit), and the boundary
 byte. A range rebuilds the frames that own it, the first resumed from the 32 KiB of plain
 text before it and the first frame's record (for the parameters). That resume is exact only
@@ -1144,7 +1144,7 @@ was split into tokens; the index records whether a stream is one. zlib -6 and -9
 are; zlib -1's and Go's unflushed level 6 are not, and their ranges rebuild from the start,
 still only through the last frame needed.
 
-`rankflate@2` (go-rankflate, pure Go) takes a deflate stream of `rankflate-from` (64 MiB)
+`rankflate@1` (go-rankflate, pure Go) takes a deflate stream of `rankflate-from` (64 MiB)
 or more first, preflate the rest and any it fails: inputs plain text, side information and
 a chunk index. Every chunk (about 1 MiB of plain text, cut at a block boundary) rebuilds
 from the 32 KiB before it, whatever the compressor, so every range resumes mid-stream.

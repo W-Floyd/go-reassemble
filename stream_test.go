@@ -132,7 +132,7 @@ func TestStreamProgressFrontier(t *testing.T) {
 				ctx = context.Background()
 				ctx, _ = a.withTask(ctx, "ingest", "y", 0)
 			}
-			actx, _ := a.withTask(ctx, "analyze", "deflate@10", 0)
+			actx, _ := a.withTask(ctx, "analyze", "deflate@1", 0)
 			ReportBehind(actx, tt.behind[0], tt.behind[1])
 		} else {
 			tt.worked = tt.want

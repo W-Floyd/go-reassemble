@@ -1169,7 +1169,7 @@ from other processes, with status and pause/resume.
 
 ## Lessons from go-unbrick
 
-[go-unbrick](../../go-unbrick), by the same author, carves archives without rebuilding it.
+[go-unbrick](https://github.com/W-Floyd/go-unbrick), by the same author, carves archives without rebuilding it.
 Its history shows what the analyzers here will hit:
 
 - **Never buffer a whole stream-only member.** Holding an 11 GiB ext4 from a zip in memory

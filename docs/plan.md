@@ -868,7 +868,7 @@ Pack also drops a pair before its probe, diff and alone measurement when the bas
 anchors or more: on the first 982 pairs of a trial pack (2026-12-18), those were 205 of 728
 and 32% of the pairs' time, for 7 deltas lost, each about 41% of its target alone; over 0.5
 of anchors held, 529 of 531 pairs made a delta. Both are `--tune` settings (anchor-cut,
-anchor-min); `scripts/anchorstats.py` measures them again from a pack log run at
+anchor-min); `go run ./scripts/anchorstats` measures them again from a pack log run at
 anchor-cut=0, which logs every pair's share beside its outcome.
 
 ## Patches between releases

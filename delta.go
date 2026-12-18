@@ -77,7 +77,7 @@ func WithDeltaProbe(n int64) Option { return func(a *Archive) { a.probeMin = max
 // median was 41% of the target alone (pack keeps under 50%); over 0.5, 529 of 531 made one.
 // A target with fewer anchors is always diffed: of 254 such pairs, 215 made a delta, at 0.0 s
 // a diff, and a share of a handful of anchors says little. Measure again with
-// scripts/anchorstats.py on a pack run at --tune anchor-cut=0.
+// scripts/anchorstats on a pack run at --tune anchor-cut=0.
 const (
 	DefaultAnchorCut = 0.3
 	DefaultAnchorMin = 16

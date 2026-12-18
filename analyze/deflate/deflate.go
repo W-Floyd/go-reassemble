@@ -18,7 +18,7 @@ import (
 	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
 )
 
-var ID = reassemble.OpID{Name: "deflate", Version: 8}
+var ID = reassemble.OpID{Name: "deflate", Version: 9}
 
 // Kind is the hint containers give raw deflate streams.
 const Kind = "deflate"
@@ -45,6 +45,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if p, err := byZlib(obj, emit); p != nil || err != nil {
 			return p, err
 		}
+	}
+	if RankflateFrom > 0 && obj.Size() >= RankflateFrom {
+		p, err := byRankflate(ctx, obj, emit)
+		if err == nil || ctx.Err() != nil {
+			return p, err
+		}
+		reassemble.LogOf(ctx).Warn("deflate: rankflate failed, analyzing with preflate", "object", obj.Hint().Path, "size", obj.Size(), "err", err)
+		rankflateFallbacks.Add(1)
 	}
 	run := stream
 	if obj.Size() > splitAbove {

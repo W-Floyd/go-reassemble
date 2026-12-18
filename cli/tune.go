@@ -90,6 +90,12 @@ var tunables = []tunable{
 			deflate.ZlibUpTo = n
 			return nil, err
 		}},
+	{"rankflate-from", "deflate streams this size and larger go to rankflate first, preflate if it fails; 0: none", "64M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			deflate.RankflateFrom = n
+			return nil, err
+		}},
 }
 
 // parseTune reads NAME=VALUE pairs, comma-separated, into the options they set; a later

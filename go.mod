@@ -1,10 +1,10 @@
 module github.com/W-Floyd/go-reassemble
 
-go 1.27
+go 1.27.4
 
 require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261212043720-3eb0cf437365
-	github.com/W-Floyd/go-rapidgzip v0.0.0-20261218033049-82b514e94a2c
+	github.com/W-Floyd/go-rapidgzip v0.0.0-20261218083427-cd8b52b317d6
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/glaslos/ssdeep v1.2.0
 	github.com/glaslos/tlsh v0.4.0
@@ -22,6 +22,7 @@ require (
 )
 
 require (
+	github.com/W-Floyd/go-rankflate v0.0.0-20261218085116-e9a43626e4de // indirect
 	github.com/dsoprea/go-logging v0.0.0-20200710184922-b02d349568dd // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect

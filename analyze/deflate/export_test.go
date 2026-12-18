@@ -19,3 +19,14 @@ func SetParallel(workers int, group, lead int64) func() {
 func ParallelStats() (fallbacks, groups int64) {
 	return parallelFallbacks.Load(), parallelGroups.Load()
 }
+
+// SetRankflate sets RankflateFrom and RankflateChunk for a test, returning a func that
+// restores them.
+func SetRankflate(from int64, chunk int) func() {
+	of, oc := RankflateFrom, RankflateChunk
+	RankflateFrom, RankflateChunk = from, chunk
+	return func() { RankflateFrom, RankflateChunk = of, oc }
+}
+
+// RankflateFallbacks are the rankflate analyses that fell back to preflate.
+func RankflateFallbacks() int64 { return rankflateFallbacks.Load() }

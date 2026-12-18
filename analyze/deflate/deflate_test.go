@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	rankflate "github.com/W-Floyd/go-rankflate"
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/builtin"
@@ -35,7 +36,8 @@ func zlibGzip(plain []byte, p izlib.Params) []byte {
 
 // Every path decomposes a gzip into the same plain text and rebuilds it: zlib's own
 // streams by zlib@1, others by preflate, large ones split, or cut into groups analyzed at
-// once (parallel: never falling back to split, in several groups).
+// once (parallel: never falling back to split, in several groups), or by rankflate in
+// chunks (never falling back to preflate).
 func TestAnalyze(t *testing.T) {
 	var text bytes.Buffer
 	r := rand.New(rand.NewPCG(1, 2))
@@ -55,20 +57,26 @@ func TestAnalyze(t *testing.T) {
 		data       []byte
 		op         string // the deflate stream's recipe
 		parallel   bool
+		rankflate  bool
 	}{
-		{"stream", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@2", false},
-		{"split", 0, goGzip(gzip.DefaultCompression), "preflate@2", false},
-		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", false},
-		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@2", false},
-		{"parallel", 0, goGzip(gzip.DefaultCompression), "preflate@2", true},
-		{"parallel, best", 0, goGzip(gzip.BestCompression), "preflate@2", true},
-		{"parallel, fastest", 0, goGzip(gzip.BestSpeed), "preflate@2", true},
-		{"parallel, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", true},
-		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1", false},
-		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1", false},
-		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", false},
-		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@2", false},
-		{"parallel, position-determined", 0, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", true},
+		{"stream", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@2", false, false},
+		{"split", 0, goGzip(gzip.DefaultCompression), "preflate@2", false, false},
+		{"split, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", false, false},
+		{"split, best", 0, goGzip(gzip.BestCompression), "preflate@2", false, false},
+		{"parallel", 0, goGzip(gzip.DefaultCompression), "preflate@2", true, false},
+		{"parallel, best", 0, goGzip(gzip.BestCompression), "preflate@2", true, false},
+		{"parallel, fastest", 0, goGzip(gzip.BestSpeed), "preflate@2", true, false},
+		{"parallel, stored blocks", 0, goGzip(gzip.NoCompression), "preflate@2", true, false},
+		{"zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8}), "zlib@1", false, false},
+		{"zlib -9", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 9, WindowBits: -15, MemLevel: 8}), "zlib@1", false, false},
+		{"zlib -6, memLevel 9: not tried per stream", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", false, false},
+		{"zlib -6, filtered", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 8, Strategy: 1}), "preflate@2", false, false},
+		{"parallel, position-determined", 0, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@2", true, false},
+		{"rankflate", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true},
+		{"rankflate, best", 1 << 62, goGzip(gzip.BestCompression), "rankflate@1", false, true},
+		{"rankflate, fastest", 1 << 62, goGzip(gzip.BestSpeed), "rankflate@1", false, true},
+		{"rankflate, stored blocks", 1 << 62, goGzip(gzip.NoCompression), "rankflate@1", false, true},
+		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@1", false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetSplitAbove(tt.splitAbove)()
@@ -79,7 +87,14 @@ func TestAnalyze(t *testing.T) {
 			} else {
 				defer deflate.SetParallel(0, 0, 0)()
 			}
+			// Off, or chunks of 64 KiB: several in a stream of a few hundred KiB.
+			if tt.rankflate {
+				defer deflate.SetRankflate(1, 64<<10)()
+			} else {
+				defer deflate.SetRankflate(0, 0)()
+			}
 			fallbacks, _ := deflate.ParallelStats()
+			rfFallbacks := deflate.RankflateFallbacks()
 			gz := bytes.NewBuffer(tt.data)
 			st := memstore.New()
 			var mu sync.Mutex
@@ -136,7 +151,7 @@ func TestAnalyze(t *testing.T) {
 				if r.Op != "splice@1" && r.Op != "tar@1" {
 					ops = append(ops, r.Op)
 				}
-				if r.Op == "preflate@2" {
+				if r.Op == "preflate@2" || r.Op == "rankflate@1" {
 					idx, streamSize = r.Inputs[2], r.Target.Size
 				}
 				return nil
@@ -146,7 +161,7 @@ func TestAnalyze(t *testing.T) {
 			if len(ops) != 1 || ops[0] != tt.op {
 				t.Errorf("stream decomposed by %v, want %s", ops, tt.op)
 			}
-			if tt.op == "preflate@2" {
+			if tt.op == "preflate@2" || tt.op == "rankflate@1" {
 				b := idx.Data
 				if idx.Ref != nil {
 					r, _, err := a.Open(ctx, idx.Ref.ID)
@@ -156,10 +171,18 @@ func TestAnalyze(t *testing.T) {
 					b, _ = io.ReadAll(r)
 					r.Close()
 				}
-				// Its frame index covers the stream: a frame per group, in parallel.
-				x, err := preflate.ParseIndex(b)
-				if err != nil || x.Size != streamSize || tt.parallel && len(x.Frames) < 3 {
-					t.Errorf("frame index of %d frames for %d of %d bytes: %v", len(x.Frames), x.Size, streamSize, err)
+				// Its index covers the stream: a frame per group in parallel, several chunks.
+				if tt.op == "preflate@2" {
+					x, err := preflate.ParseIndex(b)
+					if err != nil || x.Size != streamSize || tt.parallel && len(x.Frames) < 3 {
+						t.Errorf("frame index of %d frames for %d of %d bytes: %v", len(x.Frames), x.Size, streamSize, err)
+					}
+				} else {
+					var x rankflate.Index
+					err := x.Parse(b)
+					if err != nil || x.End != streamSize || len(x.Chunks) < 3 {
+						t.Errorf("rankflate index of %d chunks for %d of %d bytes: %v", len(x.Chunks), x.End, streamSize, err)
+					}
 				}
 			}
 			// Preflate's progress counts the whole stream, in order or in groups (byZlib, for
@@ -168,12 +191,15 @@ func TestAnalyze(t *testing.T) {
 				t.Error("no deflate analysis task")
 			}
 			for _, st := range analyses {
-				if tt.op != "preflate@2" {
+				if tt.op == "zlib@1" {
 					break
 				}
 				if st.Total == 0 || st.Done != st.Total {
 					t.Errorf("deflate analysis ended at %d of %d", st.Done, st.Total)
 				}
+			}
+			if f := deflate.RankflateFallbacks(); f != rfFallbacks {
+				t.Errorf("rankflate fell back to preflate %d times", f-rfFallbacks)
 			}
 			if f, groups := deflate.ParallelStats(); tt.parallel && (f != fallbacks || groups < 3) {
 				t.Errorf("parallel: %d fallbacks, %d groups", f-fallbacks, groups)

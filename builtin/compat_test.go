@@ -22,8 +22,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	rankflate "github.com/W-Floyd/go-rankflate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
@@ -298,6 +301,20 @@ func fixtures(t *testing.T) []fixture {
 	}
 	corrZ, idxZ := indexed(zlib6Frames, 256<<10, true)
 	corrZ1, idxZ1 := indexed(zlib1Frames, 256<<10, false)
+	// rankflate@1: the same streams in chunks of 64 KiB.
+	rankflated := func(stream []byte) ([]byte, []byte) {
+		var side bytes.Buffer
+		res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(stream), int64(len(stream)), io.Discard, &side, &rankflate.Options{ChunkSize: 64 << 10, Verify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Index.Chunks) < 3 {
+			t.Fatalf("%d chunks, want several", len(res.Index.Chunks))
+		}
+		return side.Bytes(), res.Index.Encode()
+	}
+	sideZ, rxZ := rankflated(zlib6Frames)
+	sideZ1, rxZ1 := rankflated(zlib1Frames)
 	type seg = [3]int64
 	fs := []fixture{
 		{"ranges-zeros-backwards", recipe(ID("splice", 1), map[string]any{"segments": []seg{{0, 10, 20}, {-1, 0, 7}, {1, 0, 50}, {0, 0, 10}}}, ref(a), ref(b)), [][]byte{a, b}, nil, false},
@@ -321,6 +338,8 @@ func fixtures(t *testing.T) []fixture {
 		{"go-flate-6-frames", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(corrFrames)), [][]byte{fixText, corrFrames}, text6Blocks, true},
 		{"zlib-6-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ), reassemble.InputSpec{Data: idxZ}), [][]byte{fixFrames, corrZ}, zlib6Frames, false},
 		{"zlib-1-frames", recipe(ID("preflate", 2), struct{}{}, ref(fixFrames), ref(corrZ1), reassemble.InputSpec{Data: idxZ1}), [][]byte{fixFrames, corrZ1}, zlib1Frames, false},
+		{"zlib-6-chunks", recipe(ID("rankflate", 1), struct{}{}, ref(fixFrames), ref(sideZ), reassemble.InputSpec{Data: rxZ}), [][]byte{fixFrames, sideZ}, zlib6Frames, false},
+		{"zlib-1-chunks", recipe(ID("rankflate", 1), struct{}{}, ref(fixFrames), ref(sideZ1), reassemble.InputSpec{Data: rxZ1}), [][]byte{fixFrames, sideZ1}, zlib1Frames, false},
 	}
 	// zlib: want from internal/zlib.Deflate, whose output its own test pins by hash.
 	zlibCase := func(name string, p izlib.Params, plain []byte) fixture {
@@ -537,7 +556,7 @@ func TestGenerateFixtures(t *testing.T) {
 	}
 	for _, f := range fixtures(t) {
 		id, _ := f.recipe.OpID()
-		if _, err := os.Stat(filepath.Join(fixtureDir, id.Name, "1", f.name)); err == nil {
+		if _, err := os.Stat(filepath.Join(fixtureDir, id.Name, strconv.Itoa(id.Version), f.name)); err == nil {
 			continue
 		}
 		if err := writeFixture(f); err != nil {

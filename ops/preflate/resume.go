@@ -20,8 +20,8 @@ type Params struct{ p *C.pf_params }
 func (p Params) Free() { C.pf_params_free(p.p) }
 
 // Analyzer analyzes a deflate stream's chunks, from its start or from a block boundary
-// (Resume), each chunk recompressed and compared with the stream as it goes (verify): the
-// part of a stream analyzed apart checks itself.
+// (Resume), each chunk recompressed and compared with the stream as it goes (verify), on a
+// thread behind the analysis: the part of a stream analyzed apart checks itself.
 type Analyzer struct{ a *C.pf_analyzer }
 
 // NewAnalyzer is an analyzer from a stream's start; parallel spreads each chunk's
@@ -85,6 +85,11 @@ func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frame
 	buf := make([]byte, window)
 	for {
 		if end >= 0 && n == end && a.SkipBits() == skip {
+			// The last chunk's check runs behind; only ending the stream waits for it.
+			var e C.pf_buf
+			if C.pf_analyzer_finish(a.a, &e) != 0 {
+				return n, false, errors.New("preflate: " + string(take(e)))
+			}
 			return n, false, nil
 		}
 		if n >= limit {

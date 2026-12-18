@@ -37,6 +37,9 @@ uint32_t pf_analyzer_skip_bits(const pf_analyzer *a);
 int pf_analyzer_feed(pf_analyzer *a, const uint8_t *data, size_t len, pf_buf *corrections,
                      const uint8_t **plain, size_t *plain_len, size_t *consumed, int *done,
                      pf_buf *err);
+// Waits for the checks of the chunks fed so far; a chunk's check otherwise fails the next
+// call, and the call that ends the stream waits for all.
+int pf_analyzer_finish(pf_analyzer *a, pf_buf *err);
 void pf_analyzer_free(pf_analyzer *a);
 
 pf_recreator *pf_recreator_new(size_t plain_limit, int parallel);

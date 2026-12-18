@@ -51,13 +51,15 @@ pub struct PfAnalyzer {
 }
 
 /// The analyzer's configuration: chunks of at most chunk_plain bytes of plain text, each
-/// recompressed and compared if verify (the caller otherwise checks a rebuild itself). The
+/// recompressed and compared if verify (the caller otherwise checks a rebuild itself), on a
+/// thread of its own behind the analysis: a chunk's failure fails the next call. The
 /// effort limit's default refuses zlib -9 streams over about 4 MB of plain text; the caller
 /// bounds the work instead.
 fn analyzer_config(chunk_plain: usize, verify: i32, parallel: i32) -> PreflateConfig {
     PreflateConfig {
         plain_text_limit: chunk_plain,
         verify_compression: verify != 0,
+        verify_in_background: verify != 0,
         compression_effort_limit: None,
         parallel: parallel != 0,
         ..PreflateConfig::default()
@@ -185,6 +187,14 @@ pub unsafe extern "C" fn pf_analyzer_feed(
         (0, _, true) => 3,
         _ => rc,
     }
+}
+
+/// Waits for the checks of the chunks analyzed so far: what stopping before the stream's end
+/// takes before its last chunk's corrections are trusted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_analyzer_finish(a: *mut PfAnalyzer, err: *mut PfBuf) -> i32 {
+    let a = unsafe { &mut *a };
+    guard(err, || a.p.finish_verification().map_err(|e| format!("{e:?}")))
 }
 
 #[unsafe(no_mangle)]

@@ -50,21 +50,36 @@ Second round, `.text` alone, delta bytes (plain 266,382 and 2,257,757):
   raw (`-near`) recovers it and passes the B/BL-only result, 1.16x to 1.22x.
 - **Branches are 1.2-1.4x of `.text`**, not an order of magnitude: what remains is mostly
   ADRP page/offset pairs and data addresses (not touched), and real code changes.
-- **The larger effect is not Courgette**: delta of each ELF section against the same-named old
-  one sums to 0.93 MB (`.text` 266 KB, `.gopclntab` 214 KB, `.debug_info` 349 KB) against
-  8.65 MB for the whole binary through the same `hdiffpatch.Diff`. Cause not yet found (the
-  section order and gaps do not change; 9.85 of 11.45 MB of `.text` differs in place, since a
-  small early insertion shifts the rest). An ELF analyzer cutting sections into a `splice@1`
-  would let pack delta each against its counterpart.
+- **The larger effect is not Courgette, and not hdiffpatch**: delta of each section against the
+  same-named old one summed to 0.93 MB against 8.65 MB for the whole binary, but that sum used
+  *inflated* sections. The binary's DWARF is compressed in place (`SHF_COMPRESSED`, zlib): six
+  sections, 8.0 MB of the whole-file delta (`.debug_info` 3.2 MB, `.debug_loclists` 1.8,
+  `.debug_line` 1.8, `.debug_rnglists` 0.9, `.debug_frame` 0.3), since a compressed stream
+  changes throughout. Everything else, code, `.rodata`, `.gopclntab`, `.symtab`, is 0.5 MB.
+  `spike/wholesplit` shows the raw sections' patches summing to the whole file's (8.64 MB).
+- **Inflating them pays, and Go's own compressor reproduces them**: `compress/zlib` at
+  `BestSpeed` rebuilds every compressed section byte for byte (`spike/goflatecheck`), with the
+  toolchain's own stdlib: Go 1.27.3, 1.27.4 on arm64 and amd64, and 1.26.5 each reproduced by their
+  own version, but 1.26.5's streams are not 1.27's (the encoder changed, 5% larger now), so a
+  frozen op needs each encoder vendored. Through preflate instead, 5 of 7 sections analyze
+  (`.debug_frame` and `.debug_addr`, small, find no candidates), with corrections of 957 KB, 7-8% of the streams.
 
-Whole-binary, through the plain delta, every variant is 1.00-1.03x.
+  | 1.27.3 -> 1.27.4, `cmd/compile` arm64 | stored |
+  |---|---|
+  | whole binary, hdiffpatch | 8.64 MB |
+  | DWARF inflated (preflate), sections split | 0.96 MB corrections + 0.41 MB text deltas (5 sections) + the rest, ~2 MB |
+  | DWARF inflated (exact Go encoder, no corrections), sections split | ~1.0 MB (the inflated per-section deltas: `.text` 267 KB, `.gopclntab` 212, `.debug_info` 348, ...) |
+
+  That is 4x and 8.6x, with no disassembler; Courgette on `.text` would take about 70 KB more
+  from the 1 MB.
 
 ## Next, in order
 
-1. Find why the whole-file delta is 9x the sum of the sections' (match score, dictionary, or
-   cover search losing across shifts); if a section split recovers it, that precedes any
-   disassembler. Re-measure Courgette against the split baseline.
-2. If branches stay 1.3x of `.text` (about 70 KB of a 1 MB delta here), Courgette on B/BL
-   alone is not worth two frozen ops. ADRP pairs and x86-64 `E8`/`E9`/RIP-relative need an
-   instruction-length decoder; measure those before deciding.
-3. Mach-O (the plan's ruby example) needs its own parser.
+1. An ELF analyzer: sections to a `splice@1`, and `SHF_COMPRESSED` sections through the existing
+   deflate analysis (preflate, 5 of 7 sections here) now; a Go-encoder op (`goflate@1`, one
+   frozen encoder per Go release that changed it) takes the rest with no corrections. The
+   whole-binary delta this replaces is 8.6x worse on Go binaries; check other toolchains' output
+   (gcc/clang `-gz`, zlib-compressed, already `zlib@1`) the same way.
+2. Re-measure branch encoding on the inflated, split sections: `.text` is then a quarter of a
+   1 MB delta, Courgette's 1.2-1.4x of it about 70 KB. Not worth two frozen ops until the
+   rest is gone; ADRP pairs, x86-64 and Mach-O are still untried.

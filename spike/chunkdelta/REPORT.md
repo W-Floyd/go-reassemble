@@ -61,6 +61,24 @@ back with no match than with 1 KiB blocks (the go binary: 1 against 3): 32-41% o
 anchors survive a release, enough to agree on a shift. The base need not be the pair's: any
 object whose anchors a target's match places its window.
 
+**Approximate keys** (`-keys`): keying an anchor by the minhash of its span (the least hash
+of its w-byte windows) rather than its exact hash keeps it through a few changed bytes, such
+as shifted addresses. Share of target anchors the base holds:
+
+| | exact | minhash, 8-byte windows | 16 | 32 |
+|---|---|---|---|---|
+| go 1.27.3 -> 1.27.4 | 28.9% | 42.0% | 37.8% | 34.1% |
+| compile | 43.3% | 56.5% | 52.2% | 49.1% |
+| link | 45.2% | 62.7% | 58.6% | 56.7% |
+| src tar | 98.2% | 99.0% | 99.4% | 99.3% |
+| go 1.26.11 -> 1.27.4 | 8.9% | 18.3% | 15.0% | 11.9% |
+| go -> compile (other programs, sharing Go's runtime) | 3.6% | 9.6% | 5.8% | 5.2% |
+
+8-byte windows recover the most, and match more between different programs (short windows
+recur by chance: padding, common instructions); 16 keeps most of the gain. What neither key
+recovers is an anchor whose point moved: a change in the 64 bytes before it, which the gear
+hash covers, shifts or drops the point itself.
+
 Open: pairs from the trial, whose sqliteblob content moves far; content-defined chunk
 boundaries (FastCDC), so chunks line up across releases; pack bounding the chunks diffed at
 once by memory.

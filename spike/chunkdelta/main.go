@@ -9,6 +9,7 @@
 // process, so its peak memory is its own.
 //
 //	go run ./spike/chunkdelta BASE TARGET [BASE TARGET ...]
+//	go run ./spike/chunkdelta -keys BASE TARGET  # target anchors whose key the base holds, exact or minhash
 //	go run ./spike/chunkdelta -move IN OUT   # OUT: IN with a 4 MiB block moved far, a few bytes edited
 package main
 
@@ -27,12 +28,21 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
+
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 )
 
 func main() {
 	args := os.Args[1:]
+	if len(args) == 3 && args[0] == "-keys" {
+		if err := keyStats(args[1], args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(args) == 3 && args[0] == "-move" {
 		if err := move(args[1], args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -537,3 +547,46 @@ var gear = func() (t [256]uint64) {
 	}
 	return
 }()
+
+// keyStats compares anchor keys: the exact hash of the anchors.Key bytes after a point, and a
+// minhash of them (the least hash of their w-byte windows), which a few changed bytes alter
+// only if they touch the least window.
+func keyStats(basePath, targetPath string) error {
+	base, err := os.ReadFile(basePath)
+	if err != nil {
+		return err
+	}
+	target, err := os.ReadFile(targetPath)
+	if err != nil {
+		return err
+	}
+	bo, bk := anchors.Points(base)
+	to, tk := anchors.Points(target)
+	share := func(name string, key func(b []byte, off int, exact uint64) uint64) {
+		t0 := time.Now()
+		held := map[uint64]bool{}
+		for i, o := range bo {
+			held[key(base, o, bk[i])] = true
+		}
+		n := 0
+		for i, o := range to {
+			if held[key(target, o, tk[i])] {
+				n++
+			}
+		}
+		fmt.Printf("  %-22s %5d of %5d target anchors held (%.1f%%) in %.3fs\n", name, n, len(to), 100*float64(n)/float64(max(len(to), 1)), time.Since(t0).Seconds())
+	}
+	fmt.Printf("== %s -> %s: %d base anchors, %d target\n", basePath, targetPath, len(bo), len(to))
+	share("exact", func(_ []byte, _ int, exact uint64) uint64 { return exact })
+	for _, w := range []int{8, 16, 32} {
+		share(fmt.Sprintf("minhash of %d-byte windows", w), func(b []byte, off int, _ uint64) uint64 {
+			span := b[off : off+anchors.Key]
+			least := ^uint64(0)
+			for j := 0; j+w <= len(span); j++ {
+				least = min(least, xxhash.Sum64(span[j:j+w]))
+			}
+			return least
+		})
+	}
+	return nil
+}

@@ -176,7 +176,7 @@ keeps falling back.
 - sqliteblob skeletons (UFI_MD: 120 MB, ~25 MB zstd) delta to ~70% of themselves between
   releases, so pack keeps them whole (UpdateDate, record headers, size prefixes and the PK
   index change). The UFI databases rebuild byte-exact from their rows instead (spike:
-  `spike/sqlreplay` on branch worktree-agent-a4d52926a3e51448e, ca40df7): page_size 4096,
+  `spike/sqlreplay`): page_size 4096,
   auto_vacuum=incremental, secure_delete=on, CREATE TABLE, every row inserted in rowid
   order in one transaction ("A" files, change counter 2), then VACUUM INTO ("B" files);
   only header offsets 24, 40, 92, 96 differ. modernc.org/sqlite reproduced all six samples.

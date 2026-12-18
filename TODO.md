@@ -37,11 +37,11 @@ found by binary search and its last checks behind their workers).
 5. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-7. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
+6. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
    667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
-8. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+7. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-9. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+8. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

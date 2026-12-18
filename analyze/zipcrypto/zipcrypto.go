@@ -84,6 +84,8 @@ func New(reg *reassemble.Registry, passwords []string) Analyzer {
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string { return "password search on every core" }
+
 // Refresh snapshots the passwords found on earlier objects, so adding one busts the cache
 // for members left opaque before it was known.
 func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {

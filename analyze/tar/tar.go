@@ -21,6 +21,8 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
+
 // Sniff accepts a ustar or GNU magic, or a pre-POSIX header whose checksum is right.
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	if len(head) < 512 || size < 1024 {

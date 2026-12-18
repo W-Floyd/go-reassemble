@@ -184,6 +184,8 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) Parallel() string { return "Build: pages compressed on every core" }
+
 // Estimate: zlib -6 on every core of a small machine, pages of map data that barely compress.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 300e6} }
 

@@ -36,6 +36,10 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string {
+	return "a stream of ParallelGroup or more: groups analyzed at once (ParallelWorkers)"
+}
+
 func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 	return hint.Kind == Kind && size > 0
 }

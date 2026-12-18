@@ -43,6 +43,8 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string { return "files analyzed at once (ChildAsync)" }
+
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return len(head) >= magicAt+2 && size >= 2*sbOffset && binary.LittleEndian.Uint16(head[magicAt:]) == ext4Magic
 }

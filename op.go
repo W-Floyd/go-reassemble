@@ -83,6 +83,12 @@ type Decoder interface {
 	Decode(ctx context.Context, env Env, params json.RawMessage, inputs []Input, w io.Writer) (aux []byte, err error)
 }
 
+// Parallel is an op, analyzer or differ that uses several cores on one object: Parallel says
+// what runs on them, for docs/capabilities.md.
+type Parallel interface {
+	Parallel() string
+}
+
 // Hint is what a parent knows about a child it emits.
 type Hint struct {
 	Path string // its name in the container

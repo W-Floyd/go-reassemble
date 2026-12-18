@@ -24,6 +24,8 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
+
 func isMagic(b []byte) bool {
 	return bytes.HasPrefix(b, []byte("070701")) || bytes.HasPrefix(b, []byte("070702"))
 }

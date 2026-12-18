@@ -34,6 +34,9 @@ under a quarter of the stream; otherwise it is kept as it is. Blobs are compress
 in zstd's seekable format, so they can still be read at random, and `zstd -d` reads them;
 ingest writes a new object in that form as it reads it, so storing it costs one write.
 
+What each built-in op, analyzer, differ and store supports (range reads, streaming, views,
+several cores) is in [docs/capabilities.md](docs/capabilities.md), generated from the code.
+
 ## Build
 
 preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup

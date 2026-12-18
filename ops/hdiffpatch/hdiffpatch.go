@@ -110,6 +110,8 @@ type Differ struct{}
 
 func (Differ) Op() reassemble.OpID { return ID }
 
+func (Differ) Parallel() string { return "Diff and AloneSize on several threads" }
+
 // diffing counts the Diffs running, which share the CPUs.
 var diffing atomic.Int32
 

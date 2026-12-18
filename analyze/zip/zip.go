@@ -25,6 +25,8 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
+
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return bytes.HasPrefix(head, []byte("PK\x03\x04"))
 }

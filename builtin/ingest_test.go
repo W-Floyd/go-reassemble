@@ -2060,7 +2060,7 @@ func TestViews(t *testing.T) {
 	}
 	defer func(s int) { inflate.Spacing = s }(inflate.Spacing)
 	inflate.Spacing = 64 << 10 // several points in a small view
-	plain := rnd(95, 1<<20) // letters: random words leave Go's deflate past preflate's limit
+	plain := rnd(95, 1<<20)    // letters: random words leave Go's deflate past preflate's limit
 	for i, c := range plain {
 		plain[i] = "abcdefghij \n"[c%12]
 	}

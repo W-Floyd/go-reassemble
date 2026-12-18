@@ -51,6 +51,8 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) Parallel() string { return "blobs on every core" }
+
 // Role: its children are synthetic, a re-encoding of a file already found, for space.
 func (Analyzer) Role() reassemble.Role { return reassemble.Compact }
 

@@ -39,7 +39,9 @@ type Params struct {
 
 type Op struct{}
 
-func (Op) ID() reassemble.OpID        { return ID }
+func (Op) ID() reassemble.OpID { return ID }
+
+func (Op) Parallel() string           { return "Decode: go-rapidgzip workers" }
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 300e6} }
 
 func parse(params json.RawMessage, inputs []int64) (Params, error) {

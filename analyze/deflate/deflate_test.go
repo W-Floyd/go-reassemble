@@ -40,6 +40,12 @@ func zlibGzip(plain []byte, p izlib.Params) []byte {
 // once (parallel: never falling back to split, in several groups), or by rankflate in
 // chunks (never falling back to preflate).
 func TestAnalyze(t *testing.T) {
+	retries := deflate.FrameRetries()
+	defer func() {
+		if deflate.FrameRetries() == retries && !t.Failed() {
+			t.Error("no stream was retried in larger frames: the row past a frame is vacuous")
+		}
+	}()
 	var text bytes.Buffer
 	r := rand.New(rand.NewPCG(1, 2))
 	for i := range 20000 {
@@ -82,9 +88,14 @@ func TestAnalyze(t *testing.T) {
 		{"rankflate, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true, true},
 		{"stream, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@1", false, false, true},
 		{"parallel, proven as analyzed", 0, goGzip(gzip.DefaultCompression), "preflate@1", true, false, true},
+		// A block of a 1 MiB run of zeros, past the test's frame: analyzed in larger frames.
+		{"one block past a frame", 1 << 62, zlibGzip(slices.Concat(text.Bytes(), make([]byte, 1<<20), text.Bytes()), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@1", false, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetSplitAbove(tt.splitAbove)()
+			// Frames of 512 KiB, retried at 1.5 MiB for a block past one: several frames in a
+			// stream of a MiB or more, whichever way it went.
+			defer deflate.SetPreflateFrame(512<<10, 1536<<10)()
 			// Off, or groups of 64 KiB warmed from 40 KiB, cut at block boundaries: several groups
 			// in a stream of a few hundred KiB.
 			if tt.parallel {
@@ -137,8 +148,14 @@ func TestAnalyze(t *testing.T) {
 			if held := tt.op != "zlib@1" && !tt.noHold; rep.Proven != map[bool]int{true: 1}[held] || rep.Disproven != 0 {
 				t.Errorf("proofs: %d proven, %d disproven; want 1 if held (%v)", rep.Proven, rep.Disproven, held)
 			}
+			zr, err := gzip.NewReader(bytes.NewReader(tt.data))
+			if err != nil {
+				t.Fatal(err)
+			}
 			dg := reassemble.NewDigester(reassemble.DefaultHash)
-			dg.Write(text.Bytes())
+			if _, err := io.Copy(dg, zr); err != nil {
+				t.Fatal(err)
+			}
 			if ok, err := a.Exists(dg.Sum().ID); err != nil || !ok {
 				t.Fatalf("plain text not stored: %v", err)
 			}
@@ -180,10 +197,11 @@ func TestAnalyze(t *testing.T) {
 					b, _ = io.ReadAll(r)
 					r.Close()
 				}
-				// Its index covers the stream: a frame per group in parallel, several chunks.
+				// Its index covers the stream: a frame per group in parallel, several chunks, and in
+			// order more than one frame (one is the whole stream, past any frame size).
 				if tt.op == "preflate@1" {
 					x, err := preflate.ParseIndex(b)
-					if err != nil || x.Size != streamSize || tt.parallel && len(x.Frames) < 3 {
+					if err != nil || x.Size != streamSize || tt.parallel && len(x.Frames) < 3 || len(x.Frames) < 2 {
 						t.Errorf("frame index of %d frames for %d of %d bytes: %v", len(x.Frames), x.Size, streamSize, err)
 					}
 				} else {

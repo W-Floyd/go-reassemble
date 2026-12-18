@@ -29,7 +29,7 @@ func zlibGzipped(tb testing.TB, b []byte) []byte {
 
 // BenchmarkRangeReads reads 16 KiB at a time, as a torrent peer does, from a gzip of 48 MiB
 // of text: in order, and at random offsets, with the range cache (after the first read,
-// which rebuilds what it needs) and without. Its stream is one preflate frame, or, with
+// which rebuilds what it needs) and without. Its stream is preflate frames of 4 MiB, or, with
 // rankflate taking it (as it takes streams of 64 MiB and more), chunks of 1 MiB.
 func BenchmarkRangeReads(b *testing.B) {
 	gz := zlibGzipped(b, text(1, 48<<20))

@@ -60,9 +60,11 @@ scoped by recipe ID. Left:
    for the caches and the new BuildRanges (each caught by `optest.RandomRanges`), not kept.
 2. sqliteblob edge cells: a range rebuilds every cell with a cut on its pages, and the next
    range rebuilds the same edge cells. Keep made cells in the cache.
-3. preflate frames are up to 64 MiB of plain text: the first read of a frame rebuilds it
-   whole (~180 ms for 48 MiB), and random reads over more frames than the cache holds pay that
-   each time. rankflate's 1 MiB chunks pay ~28 ms.
+3. A range's first read of a frame rebuilds it whole: ~18-20 ms for a 4 MiB preflate frame,
+   ~28 ms for a 1 MiB rankflate chunk (through an archive, with its 256 KiB groups), paid
+   again by random reads over more of them than the cache holds. A stream with a block past
+   4 MiB is framed at 64 MiB (~180 ms a frame), one not position-determined rebuilds from
+   its start.
 
 ## Do later
 

@@ -28,5 +28,16 @@ func SetRankflate(from int64, chunk int) func() {
 	return func() { RankflateFrom, RankflateChunk = of, oc }
 }
 
+// SetPreflateFrame sets PreflateFrame and the frame a block past it retries in, for a test,
+// returning a func that restores them.
+func SetPreflateFrame(frame, retry int) func() {
+	of, or := PreflateFrame, preflateRetry
+	PreflateFrame, preflateRetry = frame, retry
+	return func() { PreflateFrame, preflateRetry = of, or }
+}
+
+// FrameRetries are the analyses retried in larger frames.
+func FrameRetries() int64 { return frameRetries.Load() }
+
 // RankflateFallbacks are the rankflate analyses that fell back to preflate.
 func RankflateFallbacks() int64 { return rankflateFallbacks.Load() }

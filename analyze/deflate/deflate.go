@@ -66,6 +66,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	var corr []byte
 	var x preflate.Index
 	var err error
+	frame := PreflateFrame
 	if ParallelWorkers > 0 && obj.Size() >= ParallelGroup {
 		// Any failure but too many corrections is analyzed again in order: at worst, as before.
 		var groups int
@@ -74,15 +75,24 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err != nil && !errors.Is(err, preflate.ErrCorrections) && ctx.Err() == nil {
 			log.Warn("deflate: resumed analysis failed, analyzing in order", "err", err)
 			parallelFallbacks.Add(1)
-			p, corr, x, err = run(ctx, obj, emit, 0, verify)
+			p, corr, x, err = run(ctx, obj, emit, frame, verify)
 		} else if err == nil {
 			log.Info("deflate: analyzed in groups at once")
 		}
 	} else {
-		p, corr, x, err = run(ctx, obj, emit, 0, verify)
+		p, corr, x, err = run(ctx, obj, emit, frame, verify)
 	}
 	if errors.Is(err, errInflate) {
-		p, corr, x, err = stream(ctx, obj, emit, 0, verify)
+		p, corr, x, err = stream(ctx, obj, emit, frame, verify)
+	}
+	if errors.Is(err, preflate.ErrBlockTooBig) && frame < preflateRetry {
+		// A block holds more plain text than a frame: zlib's can hold 4-8 MiB of runs.
+		frameRetries.Add(1)
+		frame = preflateRetry
+		p, corr, x, err = run(ctx, obj, emit, frame, verify)
+		if errors.Is(err, errInflate) {
+			p, corr, x, err = stream(ctx, obj, emit, frame, verify)
+		}
 	}
 	if errors.Is(err, preflate.ErrBlockTooBig) {
 		// One block holds more plain text than a frame: the stream goes whole into one frame,
@@ -120,6 +130,19 @@ func reportEnd(obj reassemble.Object, n int64) {
 		f(n)
 	}
 }
+
+// PreflateFrame is the plain text per preflate frame: a range read rebuilds at least one, at
+// about 6 ms a MiB. On four gzipped release archives of 12-60 MB, 4 MiB frames took 0.2-0.6%
+// more corrections than 64 MiB ones and analyzed and rebuilt faster, across more cores; a cold
+// 16 KiB range cost 23-30 ms against 200-310 ms. 1 MiB is too small for some streams' blocks.
+var PreflateFrame = 4 << 20
+
+// preflateRetry is the frame a stream with a block past PreflateFrame is analyzed in again,
+// before it goes whole into one.
+var preflateRetry = preflate.ChunkPlain
+
+// Counts, for tests: analyses retried in larger frames for a block past PreflateFrame.
+var frameRetries atomic.Int64
 
 // stream analyzes obj in frames of chunk bytes of plain text (0: preflate.ChunkPlain), and
 // stores the plain text as a child as preflate produces it: a stream is never whole in

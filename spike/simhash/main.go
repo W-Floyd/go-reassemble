@@ -22,7 +22,7 @@ import (
 	"github.com/glaslos/ssdeep"
 	"github.com/glaslos/tlsh"
 
-	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
+	"github.com/W-Floyd/go-reassemble/spike/zstddelta"
 )
 
 // --- MinHash over content-defined chunks ---
@@ -193,11 +193,11 @@ func sharedBytes(a, b []byte) int {
 
 // deltaRatio is a best-level zstd delta of b against a over b compressed alone.
 func deltaRatio(a, b []byte) (float64, error) {
-	d, _, err := zstdpatch.Encode(a, b)
+	d, _, err := zstddelta.Encode(a, b)
 	if err != nil {
 		return 0, err
 	}
-	alone, _, err := zstdpatch.Encode(nil, b)
+	alone, _, err := zstddelta.Encode(nil, b)
 	if err != nil {
 		return 0, err
 	}

@@ -1,6 +1,6 @@
-// zstdlib compares the in-process delta encoder (ops/zstdpatch, klauspost's zstd) with the
+// zstdlib compares the in-process delta encoder (spike/zstddelta, klauspost's zstd) with the
 // reference zstd (libzstd, through its CLI: --patch-from, long-distance matching, threads)
-// on the same pairs: delta size, time and peak memory. Either delta decodes as zstd-patch@1.
+// on the same pairs: delta size, time and peak memory. Either delta decodes as a zstd patch.
 //
 //	zstdlib synthetic                          made pairs, in a temporary directory
 //	zstdlib pair TAR1 MEMBER1 TAR2 MEMBER2     two tar members (base, target)
@@ -26,7 +26,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/W-Floyd/go-reassemble/internal/libzstd"
-	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
+	"github.com/W-Floyd/go-reassemble/spike/zstddelta"
 )
 
 type result struct {
@@ -83,7 +83,7 @@ func child(name, prog string, args ...string) result {
 	return r
 }
 
-// checkDecodes decodes a delta with the decoder zstd-patch@1 builds with.
+// checkDecodes decodes a delta with klauspost's decoder, base as its raw dictionary.
 func checkDecodes(dir, file string) error {
 	base, _ := os.ReadFile(filepath.Join(dir, "base"))
 	target, _ := os.ReadFile(filepath.Join(dir, "target"))
@@ -237,7 +237,7 @@ func main() {
 		if base, err = os.ReadFile(os.Args[2]); err == nil {
 			if target, err = os.ReadFile(os.Args[3]); err == nil {
 				var d []byte
-				if d, _, err = zstdpatch.Encode(base, target); err == nil {
+				if d, _, err = zstddelta.Encode(base, target); err == nil {
 					err = os.WriteFile(os.Args[4], d, 0o600)
 				}
 			}
@@ -295,7 +295,7 @@ func levels(basePath, targetPath string) error {
 		}
 		fmt.Printf("  %-22s %10d bytes %6.2f%% of alone %6.2f s %7.1f MB/s\n", name, len(d), 100*float64(len(d))/float64(alone), el, float64(len(target))/el/1e6)
 	}
-	row("go (klauspost, best)", func() ([]byte, error) { d, _, err := zstdpatch.Encode(base, target); return d, err })
+	row("go (klauspost, best)", func() ([]byte, error) { d, _, err := zstddelta.Encode(base, target); return d, err })
 	for _, l := range []int{1, 3, 5, 7, 9, 11, 13, 15, 16, 17, 18, 19} {
 		row(fmt.Sprintf("libzstd -%d, long", l), func() ([]byte, error) { d, _, err := libzstd.Delta(base, target, l, 0); return d, err })
 	}

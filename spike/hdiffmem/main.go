@@ -22,7 +22,7 @@ import (
 
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
-	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
+	"github.com/W-Floyd/go-reassemble/spike/zstddelta"
 )
 
 func main() {
@@ -176,9 +176,9 @@ func pair(basePath, targetPath string) {
 	fmt.Printf("diff (-m, zstd-%d): %d bytes, %.1fs\n", hdiffpatch.Level, len(p), time.Since(t0).Seconds())
 	if len(base)+len(target) <= 512<<20 {
 		t0 = time.Now()
-		z, _, err := zstdpatch.Encode(base, target)
+		z, _, err := zstddelta.Encode(base, target)
 		check(err)
-		fmt.Printf("zstd-patch: %d bytes, %.1fs\n", len(z), time.Since(t0).Seconds())
+		fmt.Printf("zstd delta: %d bytes, %.1fs\n", len(z), time.Since(t0).Seconds())
 	}
 }
 

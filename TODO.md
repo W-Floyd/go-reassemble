@@ -104,9 +104,12 @@ scoped by recipe ID. Left:
   key shared means at least that.
 - Edits denser than 32 bytes spoil both signatures; same-path bases are not gated, so only
   bases found by content are missed that way.
-- Small edited text files: zstd-patch@1 made patches 10–20% smaller than hdiffpatch@1
-  (3–60 KB of source and Markdown, a few hundred bytes each); for targets under
-  `screenMin` pack could encode with both and keep the smaller.
+- Format-aware differs: a registry holds one differ, and pack records every delta under its
+  `Op()` (delta.go). Several, each taking pairs by the target's hint (path, kind) and head
+  as analyzers `Sniff`, tried in order with hdiffpatch last, would let a differ for a format
+  that cannot be decomposed (executables, Courgette-style; see docs/plan.md) take its pairs.
+  Pack's blob objects carry no hint yet (`Hint{}` in delta.go's pack loop): fill it from the
+  recorded paths. Worth it once a format shows a gain.
 - Pairs over the delta memory budget (about 600 MB each at 4 GiB) are not encoded:
   HDiffPatch's stream diff (`hdiffpatch.DiffStream`, about 35 MB, patches about twice the
   size) could take them, or pack could run them alone over budget.

@@ -26,7 +26,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
-	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
+	"github.com/W-Floyd/go-reassemble/spike/zstddelta"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
 
@@ -301,17 +301,17 @@ func main() {
 		if px == nil || py == nil || fx == nil || fy == nil {
 			continue
 		}
-		d3, _, e3 := zstdpatch.Encode(fx, fy)
-		a3, _, _ := zstdpatch.Encode(nil, fy)
+		d3, _, e3 := zstddelta.Encode(fx, fy)
+		a3, _, _ := zstddelta.Encode(nil, fy)
 		if e3 != nil {
 			continue
 		}
 		deltaF += len(d3)
 		aloneF += len(a3)
-		d1, _, e1 := zstdpatch.Encode(x, y)
-		d2, _, e2 := zstdpatch.Encode(px, py)
-		a1, _, _ := zstdpatch.Encode(nil, y)
-		a2, _, _ := zstdpatch.Encode(nil, py)
+		d1, _, e1 := zstddelta.Encode(x, y)
+		d2, _, e2 := zstddelta.Encode(px, py)
+		a1, _, _ := zstddelta.Encode(nil, y)
+		a2, _, _ := zstddelta.Encode(nil, py)
 		if e1 != nil || e2 != nil {
 			continue
 		}

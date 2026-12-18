@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -125,9 +124,6 @@ func TestMapBuild(t *testing.T) {
 				if !bytes.Equal(got[off:end], want) {
 					t.Errorf("block %d differs", off/bs)
 				}
-			}
-			if _, _, err := zstdpatch.Encode(got, img); err != nil {
-				t.Fatal(err)
 			}
 
 			// The op, from inputs built on demand, writes the same bytes, opening each input

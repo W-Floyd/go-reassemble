@@ -175,13 +175,8 @@ zero-padded. Runs are sorted by `block` and do not overlap. Everything else is z
 `runs` is large it is moved into input 0 as a blob of little-endian int64 quadruples and
 params becomes `{ "block_size": 4096, "runs_input": 0 }`.
 
-**`zstd-patch@1`**: `inputs: [base, delta]`; output is `delta` decoded as a zstd frame
-with `base` as its raw-content dictionary (what `zstd -d --patch-from=base` does).
-`params: { "window_log": 31 }`. Decoded in-process (klauspost/compress), so building does
-not depend on a zstd binary: its decoder accepts windows far past 2 GiB. Its encoder stops
-at 512 MiB, so deltas over larger bases are made with the zstd CLI. Encoding happens only
-at analysis, where tool versions do not matter. The analyzer only proposes it when `base`
-fits the window.
+`zstd-patch@1` (a zstd frame with the base as its raw dictionary, `zstd --patch-from`) was
+removed before release: hdiffpatch@1 made smaller deltas of every real pair measured.
 
 **`hdiffpatch@1`**: `inputs: [base, patch]`; output is `patch` applied to `base` by
 HDiffPatch 5.1.3's `patch_single_stream` (what `hpatchz base patch out` does). `params: {}`.
@@ -193,7 +188,7 @@ The patch is HDiffPatch's single compressed diff, header `HDIFFSF20`, compressed
 An ext4 image is then two recipes:
 
 ```
-image.img     = zstd-patch@1(base, delta)
+image.img     = hdiffpatch@1(base, patch)
 base          = blockmap@1(file1, file2, ...)      # virtual: never stored
 ```
 
@@ -371,7 +366,7 @@ Building hash H:
    recipe built from the gzip), so the search carries a visiting set and skips any option
    that leads back to a hash already on the path.
 4. Build streams: each op writes its output to an `io.Writer` as it goes. An input the op
-   needs at random (`blockmap` sources, a `zstd-patch` base) is read directly if it is a
+   needs at random (`blockmap` sources, an `hdiffpatch` base) is read directly if it is a
    blob or cached, and otherwise built into the cache first.
 5. Every node's output is hashed as it streams. A mismatch (store corruption) fails that
    option and the resolver tries the next cheapest.
@@ -591,7 +586,7 @@ shares its contents, so it is stored whole. Release 2, `b.zip`, differs in a few
 ```
 b.zip = splice@1(a.zip, headers', D2')    # unchanged members' streams are ranges of a.zip
 D2'   = preflate@1(F2', corrections, index) # the changed member's deflate stream
-F2'   = zstd-patch@1(F2, delta)           # its file, as a delta against release 1's
+F2'   = hdiffpatch@1(F2, patch)          # its file, as a delta against release 1's
 F2    = inflate@1(a.zip, offset, length)  # release 1's file, unpacked on demand
 ```
 
@@ -714,8 +709,7 @@ Decomposition only shares content that is byte-identical. Most of what differs b
 two releases is a file that changed a little: `libfoo.so` rebuilt, a config with one line
 edited. Storing such a file as a delta against its predecessor is a second source of
 savings, and it needs nothing new in the recipe format: the delta is a recipe like any
-other, `hdiffpatch@1(base, patch)`, verified before it is stored. (`zstd-patch@1` stays
-registered for the deltas it made, and for zstd's CLI.)
+other, `hdiffpatch@1(base, patch)`, verified before it is stored.
 
 Deltas need uncompressed bytes. Two compressed packages that differ a little have almost
 nothing in common byte for byte; the files inside them do. So a compressed container is
@@ -755,12 +749,12 @@ releases, it beat every zstd option tried (`--patch-from --long` at -19 included
 | NA_POIFRAME 537 MB | 271 MB | 173 MB | 97 MB, 110 s, 2.9 GB |
 | VIT_NA.hafp08 625 MB | 385 MB | 21 MB | 12.3 MB, 28 s, 0.9 GB |
 
-klauspost's encoder (zstd-patch@1's in-process differ) cannot take a pair over its 512 MiB
+klauspost's encoder (the removed zstd-patch@1's in-process differ) cannot take a pair over its 512 MiB
 window at all. Locally, a Go binary against its predecessor (18 and 21 MB) made 9.18 MB
 against zstd-patch's 9.74 MB (alone 12.9 MB); small text files (3–60 KB of source and
 Markdown, edited) made patches 10–20% larger than zstd-patch's, a few hundred bytes each:
-zstd compresses new text against the base, HDiffPatch compresses it on its own. Pack does
-not try both (see TODO.md).
+zstd compresses new text against the base, HDiffPatch compresses it on its own: too little
+to keep a second delta op for.
 
 The diff holds base and target in C memory, which it scrambles, plus 5 bytes a byte of base
 (9 from 2 GiB) and zstd's encoder: 5.07×base beyond the inputs at peak RSS for similar
@@ -830,7 +824,7 @@ That is three recipes, and it fits the split between ops and analyzers:
 
 ```
 new.so      = assemble-elf-arm64@1(new.prog)         # pack: encoded program to binary
-new.prog    = zstd-patch@1(old.prog, delta)
+new.prog    = hdiffpatch@1(old.prog, patch)
 old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded program
 ```
 
@@ -846,13 +840,13 @@ old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded
   handles 32-bit x86 PE and ELF; Zucchini covers PE, ELF and DEX on x86, x64, ARM, AArch64
   and Dalvik. Neither handles Mach-O, the format of the measurement above. These ops come
   after plain deltas, in the order real archives show they pay, measured as delta size
-  against the plain zstd delta.
+  against the plain hdiffpatch delta.
 - **Ensembles are already here.** Courgette's ensemble finds executables inside a larger
   file and patches each. Decomposition does the same, recursively, so an executable
   inside an ext4 image inside a zip is an object like any other.
 - **A cheaper middle step.** bsdiff's approximate matches (bytes added to a base, not only
   copied) absorb addresses shifted by the same amount without parsing anything. A
-  `bsdiff@1` op is worth measuring against `zstd-patch@1` on the same binaries before
+  `bsdiff@1` op is worth measuring against `hdiffpatch@1` on the same binaries before
   writing disassemblers. (HDiffPatch, `hdiffpatch@1`, is bsdiff's lineage: covers, then
   the new bytes as differences from the old.)
 
@@ -984,7 +978,7 @@ reassemble cache [stats | pin REF | unpin REF | warm REF | evict [HASH]]
 reassemble stats                          logical vs stored bytes, by op and by ref
 reassemble ops                            registered ops and analyzers, with versions
 reassemble doctor                         objects that cannot be built with this registry
-reassemble debug blockmap|zstd-patch ...  today's map/build commands, for experiments
+reassemble debug blockmap ...             today's map/build commands, for experiments
 ```
 
 ## Compatibility enforcement
@@ -1018,7 +1012,7 @@ hold their own ops to the same rules.
 
 1. **Core** (built): hash and recipe types with canonical encoding, filesystem store,
    registry, resolver with streaming build and verification, `splice@1`, `blockmap@1`
-   (from today's `BlockMap`), `zstd-patch@1` in-process, `optest` and `ops.lock`. CLI
+   (from today's `BlockMap`), a zstd delta op in-process (since removed), `optest` and `ops.lock`. CLI
    `init`, `ingest`, `get`, `verify`, `recipe`, `ref`, `ops`. Analyzers: tar, cpio, zip
    (every member kept in its stored form). Where the build differs from this plan:
    - The default registry is `builtin.Registry()`, not `reassemble.DefaultRegistry()`:

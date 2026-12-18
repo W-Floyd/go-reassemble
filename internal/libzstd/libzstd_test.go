@@ -10,8 +10,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// TestDelta encodes targets against bases and decodes each with klauspost's decoder, as
-// zstd-patch@1 builds: the bytes must come back, and a small edit must make a small delta.
+// TestDelta encodes targets against bases and decodes each with klauspost's decoder: the
+// bytes must come back, and a small edit must make a small delta.
 func TestDelta(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	noise := func(n int) []byte {

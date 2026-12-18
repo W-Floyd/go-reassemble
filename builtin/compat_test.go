@@ -38,7 +38,6 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
-	"github.com/W-Floyd/go-reassemble/ops/zstdpatch"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -229,14 +228,6 @@ func fixtures(t *testing.T) []fixture {
 	a, b, empty := fixA, fixB, []byte{}
 	src0, src1, runs, base := fixSrc0, fixSrc1, fixRuns, fixBase
 	target := append(append(bytes.Clone(base[:9000]), "an edit"...), base[9100:]...)
-	delta, dp, err := zstdpatch.Encode(base, target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	emptyDelta, edp, err := zstdpatch.Encode(base, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// hdiffpatch@1 patches: in-memory and stream diffs, and against nothing.
 	hdiff := func(old, new []byte) []byte {
 		p, err := hdiffpatch.Diff(old, new, 1)
@@ -338,8 +329,6 @@ func fixtures(t *testing.T) []fixture {
 		{"runs-input", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs_input": 0}, ref(blockmap.EncodeRuns(runs)), ref(src0), ref(src1)), [][]byte{blockmap.EncodeRuns(runs), src0, src1}, nil, false},
 		{"unaligned-size", recipe(ID("blockmap", 1), map[string]any{"block_size": 512, "runs": []blockmap.Run{{Block: 2, Input: 0, InputBlock: 0, Count: 1}}}, ref(b)), [][]byte{b}, nil, false},
 		{"no-runs", recipe(ID("blockmap", 1), map[string]any{"block_size": 4096, "runs": []blockmap.Run{}}), nil, nil, false},
-		{"edit", recipe(ID("zstd-patch", 1), dp, ref(base), ref(delta)), [][]byte{base, delta}, nil, false},
-		{"empty-target", recipe(ID("zstd-patch", 1), edp, ref(base), ref(emptyDelta)), [][]byte{base, emptyDelta}, nil, false},
 		{"hd-edit", recipe(ID("hdiffpatch", 1), struct{}{}, ref(base), ref(hdEdit)), [][]byte{base, hdEdit}, target, false},
 		{"hd-stream", recipe(ID("hdiffpatch", 1), struct{}{}, ref(fixText), ref(hdStream)), [][]byte{fixText, hdStream}, textEdited, false},
 		{"hd-empty-target", recipe(ID("hdiffpatch", 1), struct{}{}, ref(base), ref(hdEmptyTarget)), [][]byte{base, hdEmptyTarget}, empty, false},
@@ -424,17 +413,6 @@ func fixtures(t *testing.T) []fixture {
 		stream := gz[10 : len(gz)-8] // -n: a bare 10-byte header
 		c, x := preflated(stream, 0)
 		fs = append(fs, fixture{"system-gzip-9", recipe(ID("preflate", 1), struct{}{}, ref(fixText), ref(c), reassemble.InputSpec{Data: x}), [][]byte{fixText, c}, stream, true})
-	}
-	// A patch made by the zstd CLI, which deltas over 512 MiB need: zstd-patch@1 must read it.
-	if _, err := exec.LookPath("zstd"); err == nil {
-		dir := t.TempDir()
-		os.WriteFile(filepath.Join(dir, "base"), base, 0o644)
-		os.WriteFile(filepath.Join(dir, "target"), target, 0o644)
-		out, err := exec.Command("zstd", "-q", "-19", "--long=27", "--patch-from="+filepath.Join(dir, "base"), filepath.Join(dir, "target"), "-c").Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		fs = append(fs, fixture{"zstd-cli", recipe(ID("zstd-patch", 1), zstdpatch.Params{WindowLog: 27}, ref(base), ref(out)), [][]byte{base, out}, nil, false})
 	}
 	// Patches made by upstream's hdiffz, at another level and window, and uncompressed:
 	// hdiffpatch@1 must read whatever single compressed diff it makes.

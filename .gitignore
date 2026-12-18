@@ -18,3 +18,4 @@
 # Written by internal/hdiffpatch/omp/build.sh.
 /internal/hdiffpatch/omp/target/
 /internal/hdiffpatch/ompsum_*.go
+.DS_Store

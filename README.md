@@ -23,9 +23,9 @@ putting the container back together lets that content be shared. The design is i
 | --- | --- | --- |
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
-| other block-aligned filesystem images | `blockmap@1` and a `zstd-patch@1` delta | op working; analyzer planned |
+| other block-aligned filesystem images | `blockmap@1` and an `hdiffpatch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
-| deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack`; `zstd-patch@1` still builds | working |
+| deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack` | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |
 | zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `--secrets` password list, a yymmdd date, or an opt-in `--search` | working (stored, deflated); WinZip AES not yet |
 
@@ -193,7 +193,7 @@ For other filesystems, `blockmap.Map` hashes every 4 KiB block of an image and o
 each file's blocks sit as runs. It parses nothing, so it works for any filesystem that
 stores file data block-aligned. `blockmap@1` builds the image back: zeros, then each run
 copied from its file. What no file holds (superblocks, inodes, directories) comes out as
-zeros, and a `zstd-patch@1` delta from that to the original supplies it.
+zeros, and an `hdiffpatch@1` delta from that to the original supplies it.
 
 ```
 reassemble debug blockmap map image.img files/ image.map.json

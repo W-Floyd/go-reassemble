@@ -241,7 +241,17 @@ func (s *Store) BlobFiles(fn func(h reassemble.Hash, path string, zstd bool) err
 	})
 }
 
+// openFile opens the file of blob h. Gone since its row was read (deleted, its row with it,
+// by pack or GC), it is not found.
 func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
+	b, err := s.openFileOf(h, z)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: blob %s: %w", reassemble.ErrNotFound, h, err)
+	}
+	return b, err
+}
+
+func (s *Store) openFileOf(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 	p := s.blobPath(h)
 	if z {
 		return openSeekable(p + zstSuffix)
@@ -259,8 +269,7 @@ func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 }
 
 func (s *Store) DeleteBlob(h reassemble.Hash) error {
-	s.db.touch(h)
-	if err := s.exec(`DELETE FROM blobs WHERE id = ?`, h[:]); err != nil {
+	if _, err := s.db.write([]reassemble.Hash{h}, `DELETE FROM blobs WHERE id = ?`, h[:]); err != nil {
 		return err
 	}
 	if s.db.deferRemove(h) {
@@ -520,8 +529,8 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 			return err
 		}
 	}
-	s.db.touch(d.ID)
-	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z)
+	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z)
+	return err
 }
 
 // syncPaths makes files, and their renames into place, durable.
@@ -559,8 +568,8 @@ func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
 	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
 		data, z = c, true
 	}
-	s.db.touch(d.ID)
-	return s.exec(`INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data)
+	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data)
+	return err
 }
 
 // maybeCompress writes path's contents compressed to a new temporary file, and returns that
@@ -714,8 +723,8 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		return id, err
 	}
 	// The first one stored keeps its meta.
-	s.db.touch(r.Target.ID)
-	return id, s.exec(`INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	_, err = s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	return id, err
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
@@ -742,8 +751,8 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
-	s.db.touch(target)
-	return s.exec(`DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+	_, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+	return err
 }
 
 func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {

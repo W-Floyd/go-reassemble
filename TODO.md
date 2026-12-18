@@ -23,17 +23,19 @@ found by binary search and its last checks behind their workers).
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
       report nothing.
-   b. Short batches: an ingest holds `fsstore.Batch` for a whole file (checkpoints commit
-      but keep it), so pack's commits wait behind it; background work cannot interleave.
-   c. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
+   b. Priorities: foreground (ingest, verify, get) and background (pack, compact, aliases,
       rescan) in the context; one scheduler of CPU slots and memory, foreground first
       (generalizing the alias pool's idleGate); `Pause`/`Resume(Background)`. Two stops
       for background work, so optional work never holds up a shutdown: graceful, at the
       next safe point (between pairs, blobs, objects), keeping what is done; and hard, at
       once, abandoning work in flight (an ingest's optional alias kinds, a diff mid-way),
       leaving the store as the last commit left it.
-   d. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
+   c. `reassemble serve`: one archive taking ingest/pack/compact requests across processes,
       with status and pause/resume.
+   Neither is needed for processes to share a store: batches commit every second and free the
+   write lock between commits, so writers queue (up to 10 min) rather than fail. Within one
+   process, batches still run one at a time (`fsstore.Batch`'s batchMu): a pack waits out
+   an ingest in the same process.
 6. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.

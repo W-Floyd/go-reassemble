@@ -905,7 +905,7 @@ func TestStreamRepicked(t *testing.T) {
 	if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
 		t.Fatalf("rebuild differs from the original (%v)", err)
 	}
-	if err := st.SetRef("data", d.ID); err != nil {
+	if err := errors.Join(st.SetRef("data", d.ID), a.ReleasePins()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {
@@ -1516,6 +1516,9 @@ func TestDeltas(t *testing.T) {
 				}
 				// Stats counts what pack made; with no refs, gc would sweep every object.
 				// Every blob pack considered is marked, base or none (nothing unpacked).
+				if err := a.ReleasePins(); err != nil {
+					t.Fatal(err)
+				}
 				if s, err := a.Stats(ctx); err != nil || s.Deltas.Count != rep.Deltas || s.Deltas.Bytes != rep.Added || s.Refs != 0 || s.GC.Swept != s.Objects || s.Unpacked != 0 {
 					t.Errorf("stats: %d deltas of %d bytes, gc sweeps %d of %d objects, %d unpacked (%v); want %d deltas of %d bytes, all, none", s.Deltas.Count, s.Deltas.Bytes, s.GC.Swept, s.Objects, s.Unpacked, err, rep.Deltas, rep.Added)
 				}
@@ -2067,6 +2070,9 @@ func TestViews(t *testing.T) {
 				if vs, _ := a.Views(origID); len(vs) != 0 {
 					t.Fatalf("views before the decoder: %v", vs)
 				}
+				if err := a.ReleasePins(); err != nil {
+					t.Fatal(err)
+				}
 				a = reassemble.New(st, with, reassemble.WithLog(t.Logf))
 				if _, err := a.Rescan(ctx); err != nil {
 					t.Fatal(err)
@@ -2115,7 +2121,7 @@ func TestViews(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.SetRef("data", other.ID); err != nil {
+			if err := errors.Join(st.SetRef("data", other.ID), a.ReleasePins()); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {

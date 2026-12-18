@@ -85,6 +85,13 @@ reassemble --store DIR gc --prune-recipes      # remove it, after dropping redun
 reassemble --store DIR recipe releases/v1
 ```
 
+Several processes can use one store at once: an ingest, a server reading, a pack or GC.
+Writes commit every second and wait their turn for the write lock (up to 10 minutes) rather
+than fail. GC keeps what work in progress has pinned in the store: an ingest's objects until
+it ends and for 10 minutes after (`WithPinLinger`), time to set its ref, and objects open
+for reading. A reader whose plan names a blob that pack or compact has since replaced goes
+on through the recipe that replaced it.
+
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
 the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). Zip
 passwords are listed one a line in files named with the word `password`, `passwd` or

@@ -40,6 +40,8 @@ type Archive struct {
 	ingestAliases bool
 	ingestProofs  bool
 
+	pins pins // what GC must keep for this archive's work in progress (pins.go)
+
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
 	// costliest work of ingest (a preflate rebuild, for a deflate stream).
@@ -127,6 +129,7 @@ func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = 
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now}
+	a.pins = pins{owner: newPinOwner(), linger: DefaultPinLinger, readers: map[Hash]*reader{}}
 	WithLogger(discardLog)(a)
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
 	WithWideHash(DefaultWideHash)(a)
@@ -604,6 +607,11 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 // Build writes object h to w, verifying what it built against h, the identity hash.
 // On a mismatch w has already received bytes, and Build returns an error.
 func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
+	release, err := a.pinRead(h)
+	if err != nil {
+		return err
+	}
+	defer release()
 	n, err := a.planner().plan(h)
 	if err != nil {
 		return err
@@ -630,11 +638,83 @@ func (a *Archive) BuildRecipe(ctx context.Context, r *Recipe, w io.Writer) (Dige
 
 // Open streams object h, verified as Build verifies it: a mismatch is a read error.
 func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error) {
-	n, err := a.planner().plan(h)
+	release, err := a.pinRead(h)
 	if err != nil {
 		return nil, 0, err
 	}
-	return a.pipe(ctx, n), n.size, nil
+	n, err := a.planner().plan(h)
+	if err != nil {
+		release()
+		return nil, 0, err
+	}
+	// Opened again, it is built whole and what was read already skipped: the identity
+	// check at its end covers every byte.
+	reopen := func(off int64) (io.ReadCloser, error) {
+		n, err := a.planner().plan(h)
+		if err != nil {
+			return nil, err
+		}
+		r := a.pipe(ctx, n)
+		if _, err := io.CopyN(io.Discard, r, off); err != nil {
+			r.Close()
+			return nil, err
+		}
+		return r, nil
+	}
+	return &releasing{&resuming{open: reopen, r: a.pipe(ctx, n), end: n.size}, release}, n.size, nil
+}
+
+// resuming reads [off, end) of an object through open, and opens it again from where it
+// stopped when a read fails for want of something it planned to read: pack, compact and
+// GC's pruning delete a blob or a recipe once another recipe builds the same object, and a
+// plan made before then still names it.
+type resuming struct {
+	open     func(off int64) (io.ReadCloser, error)
+	r        io.ReadCloser
+	off, end int64
+	resumed  int
+}
+
+// maxResumes bounds the reopenings of one reader: a store missing what it says it has fails
+// the same way each time.
+const maxResumes = 3
+
+func (r *resuming) Read(p []byte) (int, error) {
+	for {
+		n, err := r.r.Read(p)
+		r.off += int64(n)
+		if err == nil || err == io.EOF || !errors.Is(err, ErrNotFound) || r.off >= r.end || r.resumed >= maxResumes {
+			return n, err
+		}
+		r.resumed++
+		r.r.Close()
+		next, oerr := r.open(r.off)
+		if oerr != nil {
+			r.r = io.NopCloser(&failing{oerr})
+			return n, oerr
+		}
+		r.r = next
+		if n > 0 {
+			return n, nil
+		}
+	}
+}
+
+func (r *resuming) Close() error { return r.r.Close() }
+
+type failing struct{ err error }
+
+func (f *failing) Read([]byte) (int, error) { return 0, f.err }
+
+// releasing is a reader that releases its object's read pin when closed.
+type releasing struct {
+	io.ReadCloser
+	release func()
+}
+
+func (r *releasing) Close() error {
+	defer r.release()
+	return r.ReadCloser.Close()
 }
 
 // OpenRange returns a reader of [off, off+n) of object h, building only what the range
@@ -651,17 +731,36 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 // identity hash. An object without a table (stored before tables were recorded, until
 // Verify gives it one) is built whole once, and checked, to take it.
 func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadCloser, error) {
-	node, err := a.planner().plan(h)
-	if err != nil {
-		return nil, err
-	}
 	if off < 0 || n < 0 {
 		return nil, fmt.Errorf("reassemble: %s: negative range [%d, +%d)", h, off, n)
 	}
+	release, err := a.pinRead(h)
+	if err != nil {
+		return nil, err
+	}
+	node, err := a.planner().plan(h)
+	if err != nil {
+		release()
+		return nil, err
+	}
 	if off >= node.size || n == 0 {
+		release()
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	return a.checkRange(ctx, node, off, min(n, node.size-off))
+	end := off + min(n, node.size-off)
+	r, err := a.checkRange(ctx, node, off, end-off)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	reopen := func(off int64) (io.ReadCloser, error) {
+		node, err := a.planner().plan(h)
+		if err != nil {
+			return nil, err
+		}
+		return a.checkRange(ctx, node, off, end-off)
+	}
+	return &releasing{&resuming{open: reopen, r: r, off: off, end: end}, release}, nil
 }
 
 // openRange is OpenRange for a node a planner has picked, unchecked: what an op reads of
@@ -834,6 +933,11 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 // that is wrong.
 // Like every full build, it proves the provisional recipes it builds through.
 func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
+	release, err := a.pinRead(h)
+	if err != nil {
+		return Digests{}, err
+	}
+	defer release()
 	n, err := a.planner().plan(h)
 	if err != nil {
 		return Digests{}, err

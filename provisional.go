@@ -306,6 +306,7 @@ func (r *ProveReport) add(a aliasResult) {
 // does every whole read of an object (Build, Open, Verify) and ranges covering every group
 // of one.
 func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
+	defer a.writing()()
 	start := time.Now()
 	if err := a.loadProvisional(); err != nil {
 		return ProveReport{}, err

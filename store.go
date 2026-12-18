@@ -1,6 +1,9 @@
 package reassemble
 
-import "io"
+import (
+	"io"
+	"time"
+)
 
 // Store keeps blobs, recipes, refs and the alias index. Writes are idempotent: putting
 // content that is already there changes nothing.
@@ -117,6 +120,17 @@ type Store interface {
 	SetRef(name string, h Hash) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)
+
+	// Pin keeps hs, and whatever builds them, from GC until until, under owner: work in
+	// progress, in this process or another, that has not set a ref yet. Pinning a hash its
+	// owner has pinned already moves the expiry to until.
+	Pin(owner string, hs []Hash, until time.Time) error
+	// RenewPins moves the expiry of every pin of owner's to until.
+	RenewPins(owner string, until time.Time) error
+	// Pinned returns every object pinned beyond now, by any owner.
+	Pinned(now time.Time) ([]Hash, error)
+	// DropPins removes the pins expired by now.
+	DropPins(now time.Time) error
 }
 
 // Generation identifies a state of a store's blobs and recipes: equal generations, equal

@@ -26,6 +26,7 @@ type RescanReport struct {
 // opened again until an analyzer that has not tried it is registered, its version rises, or a
 // Fingerprinter's fingerprint changes.
 func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
+	defer a.writing()()
 	ans := a.analyzers()
 	hints := map[Hash]Hint{}
 	// prov maps a decomposed object to the highest version of each analyzer that gave it a
@@ -208,7 +209,13 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 	for len(items) > 0 {
 		group := items[:min(a.jobs, len(items))]
 		items = items[len(group):]
-		err := a.batch(func() error {
+		err := a.batch(func() (err error) {
+			stop := a.checkpoints()
+			defer func() {
+				if cerr := stop(); err == nil {
+					err = cerr
+				}
+			}()
 			actx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			pool, err := a.startIdle(actx, verb)

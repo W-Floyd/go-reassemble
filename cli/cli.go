@@ -176,7 +176,8 @@ type command struct {
 	logFile        *os.File            // --log, open
 	logFormat      string              // --log-format
 	stdout, stderr io.Writer
-	st             *fsstore.Store // opened by open, closed when the command ends
+	st             *fsstore.Store        // opened by open, closed when the command ends
+	archives       []*reassemble.Archive // opened on st
 }
 
 // run makes a command's RunE: fn runs after the global flags take effect.
@@ -187,11 +188,7 @@ func (c *command) run(fn func(args []string) error) func(*cobra.Command, []strin
 			return err
 		}
 		defer stop()
-		defer func() {
-			if c.st != nil {
-				c.st.Close()
-			}
-		}()
+		defer c.closeStore()
 		return fn(args)
 	}
 }
@@ -348,7 +345,23 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 		fmt.Fprintf(c.stderr, "reassemble: warning: %v\n", err)
 	}
 	debugArchive.Store(a)
+	c.archives = append(c.archives, a)
 	return st, a, nil
+}
+
+// closeStore closes the store a command opened. A command sets the refs it means to before
+// it ends, so what its archives stored need not stay pinned for one to be set.
+func (c *command) closeStore() {
+	for _, a := range c.archives {
+		if err := a.ReleasePins(); err != nil {
+			fmt.Fprintf(c.stderr, "reassemble: %v\n", err)
+		}
+	}
+	c.archives = nil
+	if c.st != nil {
+		c.st.Close()
+		c.st = nil
+	}
 }
 
 // resolve turns an OBJECT argument into one hash.
@@ -880,13 +893,11 @@ when time allows. Flags as rescan's and pack's.`,
 		if err := c.rescanBlobs(nil, *aliases, *verbose); err != nil {
 			return err
 		}
-		c.st.Close()
-		c.st = nil
+		c.closeStore()
 		if err := c.proveRecipes(*verbose); err != nil {
 			return err
 		}
-		c.st.Close()
-		c.st = nil
+		c.closeStore()
 		return c.packBlobs(nil, *mem, *verbose)
 	})
 	return cmd

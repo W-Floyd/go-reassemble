@@ -21,7 +21,9 @@ type GCOptions struct {
 }
 
 // GC removes every object no ref reaches: its blob, its recipes, and what the store indexes
-// about it. An object is reached from a ref through every input of every recipe it has, and
+// about it. What work in progress has pinned (Store.Pin) counts as reached: an ingest's
+// objects until it ends and its ref is set, an object open for reading, in this process or
+// another. An object is reached from a ref through every input of every recipe it has, and
 // through its views, so
 // whatever can build a reached object stays, whichever recipe a read would choose. Removing
 // only what nothing reached cannot leave a reached object unbuildable, so nothing is rebuilt
@@ -112,16 +114,16 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 	return nil
 }
 
-// sweep removes what no ref reaches, recipes in dropped not counting as reaching anything.
+// sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
+// anything. It reads the recipe graph first, then, in the batch that deletes, the refs and
+// pins and what is stored: work that pins an object and then checks it exists (pin) either
+// pinned it before the batch, which keeps it, or finds it gone after. A recipe or blob
+// stored since the graph was read is pinned, with its inputs, by whoever stored it.
 func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
-	refs, err := a.store.Refs()
-	if err != nil {
-		return err
-	}
 	type recipeID struct{ target, id Hash }
 	var recipes []recipeID
 	inputs := map[Hash][]Hash{}
-	err = a.store.AllRecipes(func(r *Recipe) error {
+	err := a.store.AllRecipes(func(r *Recipe) error {
 		id, err := r.ID()
 		if err != nil {
 			return err
@@ -147,49 +149,62 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 	}); err != nil {
 		return err
 	}
-	live := map[Hash]bool{}
-	var stack []Hash
-	for _, h := range refs {
-		stack = append(stack, h)
-	}
-	for len(stack) > 0 {
-		h := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if live[h] {
-			continue
-		}
-		live[h] = true
-		stack = append(stack, inputs[h]...)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	gone := map[Hash]bool{}
-	var deadRecipes []recipeID
-	for _, r := range recipes {
-		if !live[r.target] {
-			deadRecipes = append(deadRecipes, r)
-			gone[r.target] = true
+	collect := func() error {
+		now := a.now()
+		if !dry {
+			// First, so the batch holds the write lock for the reads below (see Batch).
+			if err := a.store.DropPins(now); err != nil {
+				return err
+			}
 		}
-	}
-	var deadBlobs []Hash
-	err = a.store.Blobs(func(h Hash, size int64) error {
-		if !live[h] {
-			deadBlobs = append(deadBlobs, h)
-			gone[h] = true
-			rep.Freed += size
+		refs, err := a.store.Refs()
+		if err != nil {
+			return err
 		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	rep.Swept, rep.SweptRecipes = len(gone), len(deadRecipes)
-	if dry || len(gone) == 0 {
-		return nil
-	}
-	return a.batch(func() error {
+		pinned, err := a.store.Pinned(now)
+		if err != nil {
+			return err
+		}
+		live := map[Hash]bool{}
+		stack := pinned
+		for _, h := range refs {
+			stack = append(stack, h)
+		}
+		for len(stack) > 0 {
+			h := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if live[h] {
+				continue
+			}
+			live[h] = true
+			stack = append(stack, inputs[h]...)
+		}
+		gone := map[Hash]bool{}
+		var deadRecipes []recipeID
+		for _, r := range recipes {
+			if !live[r.target] {
+				deadRecipes = append(deadRecipes, r)
+				gone[r.target] = true
+			}
+		}
+		var deadBlobs []Hash
+		if err := a.store.Blobs(func(h Hash, size int64) error {
+			if !live[h] {
+				deadBlobs = append(deadBlobs, h)
+				gone[h] = true
+				rep.Freed += size
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		rep.Swept, rep.SweptRecipes = len(gone), len(deadRecipes)
+		if dry || len(gone) == 0 {
+			return nil
+		}
 		for _, r := range deadRecipes {
 			if err := a.store.DeleteRecipe(r.target, r.id); err != nil {
 				return err
@@ -206,7 +221,11 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 			hs = append(hs, h)
 		}
 		return a.store.Forget(hs)
-	})
+	}
+	if dry {
+		return collect()
+	}
+	return a.batch(collect)
 }
 
 // costedRecipe is a recipe reduced to what domination compares: its ID, its estimated build

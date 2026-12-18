@@ -11,8 +11,26 @@ import (
 // reading its recipes.
 const opsNote = "ops"
 
-// putRecipe stores r, noting its op first.
+// putRecipe stores r, noting its op first. It pins r's target and inputs, then checks that
+// inputs this archive's work had not pinned already exist: one GC removed before the pin
+// would otherwise be left referenced. (Those it had were pinned before they were used.)
 func (a *Archive) putRecipe(r *Recipe) (Hash, error) {
+	var ins []Hash
+	for _, in := range r.Inputs {
+		if in.Ref != nil {
+			ins = append(ins, in.Ref.ID)
+		}
+	}
+	fresh, err := a.pin(append([]Hash{r.Target.ID}, ins...)...)
+	if err != nil {
+		return Hash{}, err
+	}
+	fresh = slices.DeleteFunc(fresh, func(h Hash) bool { return h == r.Target.ID })
+	if gone, err := a.missing(fresh); err != nil {
+		return Hash{}, err
+	} else if len(gone) > 0 {
+		return Hash{}, fmt.Errorf("%w: %s, an input of a recipe for %s", ErrNotFound, gone[0], r.Target.ID)
+	}
 	if _, seen := a.opsNoted.Load(r.Op); !seen {
 		if err := a.store.AddNote(opsNote, []string{r.Op}); err != nil {
 			return Hash{}, err
@@ -20,6 +38,35 @@ func (a *Archive) putRecipe(r *Recipe) (Hash, error) {
 		a.opsNoted.Store(r.Op, true)
 	}
 	return a.store.PutRecipe(r)
+}
+
+// missing returns those of hs the store has neither a blob nor a recipe for.
+func (a *Archive) missing(hs []Hash) ([]Hash, error) {
+	if len(hs) == 0 {
+		return nil, nil
+	}
+	if pl, ok := a.store.(PlanLookup); ok {
+		sizes, recipes, err := pl.LookupForPlan(hs)
+		if err != nil {
+			return nil, err
+		}
+		var out []Hash
+		for _, h := range hs {
+			if _, ok := sizes[h]; !ok && len(recipes[h]) == 0 {
+				out = append(out, h)
+			}
+		}
+		return out, nil
+	}
+	var out []Hash
+	for _, h := range hs {
+		if ok, err := a.Exists(h); err != nil {
+			return nil, err
+		} else if !ok {
+			out = append(out, h)
+		}
+	}
+	return out, nil
 }
 
 // UnbuildableOpsError lists the ops the store's recipes name that the registry lacks, with how

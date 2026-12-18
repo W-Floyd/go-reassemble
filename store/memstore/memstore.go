@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -34,6 +35,12 @@ type Store struct {
 	tried   map[triedKey][]string
 	notes   map[string][]string
 	views   []reassemble.View
+	pins    map[pinKey]time.Time
+}
+
+type pinKey struct {
+	owner string
+	h     reassemble.Hash
 }
 
 type pathRow struct {
@@ -75,6 +82,7 @@ func NewWith(id reassemble.HashAlgo) *Store {
 		aliases: map[reassemble.Hash][]reassemble.Alias{},
 		index:   map[aliasKey][]aliasRow{},
 		refs:    map[string]reassemble.Hash{},
+		pins:    map[pinKey]time.Time{},
 		sigs:    map[reassemble.Hash][]byte{},
 		tables:  map[reassemble.Hash][]byte{},
 		bands:   map[uint64][]reassemble.Hash{},

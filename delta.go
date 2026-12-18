@@ -696,6 +696,7 @@ const triedDelta = "#delta"
 // its own, one at a time. A blob searched in vain is recorded with its bases, and not
 // searched again until they change.
 func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
+	defer a.writing()()
 	start := time.Now()
 	pk := &packer{a: a, age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}}
 	if a.reg.Differ() == nil {

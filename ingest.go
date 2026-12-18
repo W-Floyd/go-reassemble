@@ -39,9 +39,10 @@ func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, 
 	return d, err
 }
 
-// checkpointEvery is how often a long ingest commits what it has stored so far: stopped, it
-// keeps that, and run again finds it stored. A 40 GB map tar is an hour's work.
-var checkpointEvery = time.Minute
+// checkpointEvery is how often a long batch (an ingest, a rescan's group) commits what it
+// has stored so far: stopped, it keeps that, and run again finds it stored; and between
+// commits the store's write lock is free for other processes' writes.
+var checkpointEvery = time.Second
 
 // checkpoints commits the open batch every checkpointEvery until stop, which returns the
 // first failure.
@@ -79,6 +80,7 @@ func (a *Archive) checkpoints() (stop func() error) {
 // Between them the next ingest runs, so one object's slowest alias hash (a large file's
 // SHA-256, one core's work) overlaps the next one's read rather than holding it up.
 func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d Digests, wait func() error, err error) {
+	defer a.writing()()
 	actx, cancel := context.WithCancel(ctx)
 	var pool *idlePool
 	var src *source
@@ -317,6 +319,9 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 			src.Discard()
 		}
 	}()
+	if _, err := a.pin(d.ID); err != nil { // before Exists: see pin
+		return d, nil, err
+	}
 	ok, err := a.Exists(d.ID)
 	if err != nil || ok {
 		if err == nil {
@@ -731,6 +736,9 @@ func inPlace(r io.Reader) (*io.SectionReader, bool) {
 // adopt stores src as the blob of d. Bytes read in place are copied, and checked: the
 // caller's file may have changed since it was hashed.
 func (a *Archive) adopt(src *source, d Digests) error {
+	if _, err := a.pin(d.ID); err != nil {
+		return err
+	}
 	if src.tmp != nil {
 		src.revoke()
 		return a.store.AdoptBlob(src.tmp, d)

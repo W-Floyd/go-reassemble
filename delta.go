@@ -70,22 +70,28 @@ func WithDeltaMemory(n int64) Option {
 // diffed against the base, and the pair is dropped if their delta is not worth storing.
 func WithDeltaProbe(n int64) Option { return func(a *Archive) { a.probeMin = max(n, probeSlices) } }
 
-// Pack drops a pair whose base holds under DefaultAnchorCut of the target's anchors
-// (internal/anchors), once its target has DefaultAnchorMin of them, before probing, diffing or
-// measuring the target alone. Measured on the first 982 pairs of a trial pack (2026-12-18,
-// two consecutive 45 GB releases): of pairs with 16 or more target anchors, those under 0.3
-// were 205 of 728 and 32% of the pairs' time, and gave 7 deltas, from the 0.2-0.3 band, whose
-// median was 41% of the target alone (pack keeps under 50%); over 0.5, 529 of 531 made one.
-// A target with fewer anchors is always diffed: of 254 such pairs, 215 made a delta, at 0.0 s
-// a diff, and a share of a handful of anchors says little. Measure again with
-// scripts/anchorstats on a pack run at --tune anchor-cut=0.
 // anchorCommon is how many objects may hold an anchor key for it to count in finding a base
 // by content: zeros, padding and shared library code recur in many, and say nothing of which
 // is a base (spike/baserecall ignored keys held by more than 8 of 279 objects).
 const anchorCommon = 8
 
+// Pack drops a pair whose base holds under DefaultAnchorCut of the target's anchors
+// (internal/anchors), once its target has DefaultAnchorMin of them, before probing, diffing or
+// measuring the target alone. Measured on a trial pack (2026-12-18, two consecutive 45 GB
+// releases, 41 min on 16 workers), of its 2,023 pairs with 16 or more target anchors:
+//
+//	cut   pair time saved     ~wall    deltas lost   bytes they saved
+//	0.20  2,056 s (18%)       2.2 min  13             28 MB
+//	0.25  2,800 s (25%)       3.0 min  26            133 MB
+//	0.30  3,658 s (32%)       4.0 min  36            302 MB (one 156 MB)
+//
+// 0.25 was chosen for wall time over the 105 MB more than 0.2 loses, most of it one delta
+// between 0.22 and 0.23; over 0.5, 709 of 718 pairs made a delta. A target with fewer
+// anchors is always diffed: its share says little, and its diff costs little (22,342 such
+// pairs, 191 s in all). Measure again with scripts/anchorstats on a pack run at --tune
+// anchor-cut=0.
 const (
-	DefaultAnchorCut = 0.3
+	DefaultAnchorCut = 0.25
 	DefaultAnchorMin = 16
 )
 

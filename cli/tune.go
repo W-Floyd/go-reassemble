@@ -29,7 +29,7 @@ func sizeOrZero(v string) (int64, error) {
 }
 
 var tunables = []tunable{
-	{"anchor-cut", "pack diffs a pair only if its base holds at least this share of the target's anchors (see reassemble.DefaultAnchorCut); 0: every pair", "0.3",
+	{"anchor-cut", "pack diffs a pair only if its base holds at least this share of the target's anchors (see reassemble.DefaultAnchorCut); 0: every pair", "0.25",
 		func(v string) (reassemble.Option, error) {
 			f, err := strconv.ParseFloat(v, 64)
 			if err != nil || f < 0 || f > 1 {

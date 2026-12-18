@@ -864,12 +864,13 @@ data, looked up for a target to find which objects hold its content, and where. 
 release pairs (spike/chunkdelta) chunked deltas cost 0-3% on binaries, 5-14% on text, found
 content moved far that position-placed windows lost, and diffed 2-3x faster in parallel.
 Pack also drops a pair before its probe, diff and alone measurement when the base holds under
-`DefaultAnchorCut` (0.3) of the target's anchors, for a target of `DefaultAnchorMin` (16)
-anchors or more: on the first 982 pairs of a trial pack (2026-12-18), those were 205 of 728
-and 32% of the pairs' time, for 7 deltas lost, each about 41% of its target alone; over 0.5
-of anchors held, 529 of 531 pairs made a delta. Both are `--tune` settings (anchor-cut,
-anchor-min); `go run ./scripts/anchorstats` measures them again from a pack log run at
-anchor-cut=0, which logs every pair's share beside its outcome.
+`DefaultAnchorCut` (0.25) of the target's anchors, for a target of `DefaultAnchorMin` (16)
+anchors or more. On a trial pack (2026-12-18, 41 min on 16 workers), of 2,023 such pairs, a
+cut at 0.25 saved 25% of the pairs' time (about 3 min of wall time) for 26 deltas lost, 133 MB
+they would have saved; 0.2 saved 2.2 min for 28 MB, 0.3 4 min for 302 MB (one delta of 156
+MB). Over 0.5 of anchors held, 709 of 718 pairs made a delta. Both are `--tune` settings
+(anchor-cut, anchor-min); `go run ./scripts/anchorstats` measures them again from a pack log
+run at anchor-cut=0, which logs every pair's share beside its outcome.
 
 Anchors also find bases. Pack's signing records each object's anchor keys in the store
 (`AnchorHolders`: objects ranked by the target's keys they hold, a key more than 8 objects

@@ -178,11 +178,12 @@ func (b *seekableBlob) ReadAt(p []byte, off int64) (int, error) {
 			return n, io.EOF
 		}
 		i := sort.Search(len(b.starts)-1, func(i int) bool { return b.starts[i+1] > off })
-		chunk, err := frames.get(frameKey{b.id, i}, func() ([]byte, error) { return b.decode(i) })
+		f, err := frames.get(frameKey{b.id, i}, func() ([]byte, error) { return b.decode(i) })
 		if err != nil {
 			return n, err
 		}
-		k := copy(p[n:], chunk[off-b.starts[i]:])
+		k := copy(p[n:], f.b[off-b.starts[i]:])
+		f.release()
 		n += k
 		off += int64(k)
 	}
@@ -198,14 +199,27 @@ func (b *seekableBlob) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// decode decodes frame i.
+// decode decodes frame i into a buffer from framePool, its compressed bytes read into one
+// from zPool: a verify allocating both for every frame spent 6 of its 15 CPU minutes in the
+// kernel.
 func (b *seekableBlob) decode(i int) ([]byte, error) {
-	z := make([]byte, b.offsets[i+1]-b.offsets[i])
+	zp := zPool.Get().(*[]byte)
+	defer zPool.Put(zp)
+	n := b.offsets[i+1] - b.offsets[i]
+	if int64(cap(*zp)) < n {
+		*zp = make([]byte, n)
+	}
+	z := (*zp)[:n]
 	if _, err := b.f.ReadAt(z, b.offsets[i]); err != nil {
 		return nil, err
 	}
-	chunk, err := blobDec.DecodeAll(z, make([]byte, 0, b.starts[i+1]-b.starts[i]))
+	out := framePool.Get().([]byte)
+	if int64(cap(out)) < b.starts[i+1]-b.starts[i] {
+		out = make([]byte, 0, b.starts[i+1]-b.starts[i])
+	}
+	chunk, err := blobDec.DecodeAll(z, out[:0])
 	if err != nil {
+		framePool.Put(out[:0])
 		return nil, err
 	}
 	if int64(len(chunk)) != b.starts[i+1]-b.starts[i] {
@@ -225,11 +239,27 @@ type frameKey struct {
 	i    int
 }
 
+var (
+	zPool     = sync.Pool{New: func() any { return new([]byte) }}
+	framePool = sync.Pool{New: func() any { return make([]byte, 0, chunkSize) }}
+)
+
 type cachedFrame struct {
 	key   frameKey
 	ready chan struct{} // closed once b and err are set
 	b     []byte        // never written once ready, so readers copy from it unlocked
 	err   error
+	// refs is the cache's hold, while the frame is in it, and each reader's until it has
+	// copied out: the last to let go returns b to framePool, so a frame evicted while still
+	// being copied from is not decoded into meanwhile.
+	refs atomic.Int32
+}
+
+// release lets go of a hold on f.
+func (f *cachedFrame) release() {
+	if f.refs.Add(-1) == 0 && f.b != nil {
+		framePool.Put(f.b[:0])
+	}
 }
 
 type frameCache struct {
@@ -239,23 +269,28 @@ type frameCache struct {
 	lru list.List // front: most recent
 }
 
-// get returns frame k, decoding it if it is not cached; readers of a frame being decoded
-// wait for it rather than decoding it again.
-func (c *frameCache) get(k frameKey, decode func() ([]byte, error)) ([]byte, error) {
+// get returns frame k, held for the caller to release once copied from, decoding it if it is
+// not cached; readers of a frame being decoded wait for it rather than decoding it again.
+func (c *frameCache) get(k frameKey, decode func() ([]byte, error)) (*cachedFrame, error) {
 	c.mu.Lock()
 	if e, ok := c.m[k]; ok {
 		c.lru.MoveToFront(e)
-		c.mu.Unlock()
 		f := e.Value.(*cachedFrame)
+		f.refs.Add(1) // under mu: the cache's hold keeps it alive till now
+		c.mu.Unlock()
 		<-f.ready
-		return f.b, f.err
+		if f.err != nil {
+			err := f.err
+			f.release()
+			return nil, err
+		}
+		return f, nil
 	}
 	f := &cachedFrame{key: k, ready: make(chan struct{})}
+	f.refs.Store(2) // the cache's, and this caller's
 	c.m[k] = c.lru.PushFront(f)
 	for c.lru.Len() > c.max {
-		old := c.lru.Back()
-		c.lru.Remove(old)
-		delete(c.m, old.Value.(*cachedFrame).key)
+		c.evict(c.lru.Back())
 	}
 	c.mu.Unlock()
 	f.b, f.err = decode()
@@ -263,12 +298,21 @@ func (c *frameCache) get(k frameKey, decode func() ([]byte, error)) ([]byte, err
 	if f.err != nil {
 		c.mu.Lock()
 		if e, ok := c.m[k]; ok && e.Value == f {
-			c.lru.Remove(e)
-			delete(c.m, k)
+			c.evict(e)
 		}
 		c.mu.Unlock()
+		f.release()
+		return nil, f.err
 	}
-	return f.b, f.err
+	return f, nil
+}
+
+// evict drops e from the cache, and the cache's hold on its frame; under mu.
+func (c *frameCache) evict(e *list.Element) {
+	f := e.Value.(*cachedFrame)
+	c.lru.Remove(e)
+	delete(c.m, f.key)
+	f.release()
 }
 
 // drop forgets a closed blob's frames.
@@ -277,9 +321,8 @@ func (c *frameCache) drop(blob uint64) {
 	defer c.mu.Unlock()
 	for e := c.lru.Front(); e != nil; {
 		next := e.Next()
-		if k := e.Value.(*cachedFrame).key; k.blob == blob {
-			c.lru.Remove(e)
-			delete(c.m, k)
+		if e.Value.(*cachedFrame).key.blob == blob {
+			c.evict(e)
 		}
 		e = next
 	}

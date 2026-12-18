@@ -13,10 +13,7 @@ found by binary search and its last checks behind their workers).
 2. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
    pair's read, alone-size and diff times, then overlap them with the diff. 207 pairs of
    1-100 MB took 1,477 s (14%) for deltas within 10% of alone: reject such pairs sooner.
-3. Verify: `seekableBlob.decode` (store/fsstore/seekable.go) allocates both buffers per
-   frame; the verify spent 6 of its 15 CPU minutes in the kernel, likely faults. Reuse
-   them, counted so an evicted frame still being copied is not overwritten.
-4. Library observability and steering:
+3. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
@@ -34,14 +31,14 @@ found by binary search and its last checks behind their workers).
    write lock between commits, so writers queue (up to 10 min) rather than fail. Within one
    process, batches still run one at a time (`fsstore.Batch`'s batchMu): a pack waits out
    an ingest in the same process.
-5. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+4. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-6. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
+5. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
    667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
-7. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+6. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-8. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+7. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

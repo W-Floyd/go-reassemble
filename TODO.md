@@ -3,10 +3,11 @@
 ## Do now
 
 Ranked by expected time saved on the trial packages (2026-12-17/18): ingest 214 + 172 s,
-pack 2,337 s, verify 77 s, aliases 286 s; GV60 ingest 427 s, 402 s of it the 40.8 GB
-navi_*.tar.gz (analysis alone 243 s at 20 groups, after 5448200 and 6d980b8).
+pack 2,337 s, verify 77 s, aliases 286 s; a third release's ingest 427 s, 402 s
+of it one 40.8 GB tar.gz (analysis alone 243 s at 20 groups, with resumed analysis's lead
+found by binary search and its last checks behind their workers).
 
-1. preflate skipping stored blocks (fork brief): at least 56% of the navi stream is stored
+1. preflate skipping stored blocks (fork brief): at least 56% of that 40.8 GB stream is stored
    blocks, emulated byte by byte. When it lands, bump the pin and re-time; a new op version
    if its corrections change.
 2. Pack: 26% of each pair's time is outside the diff (store reads, `AloneSize`). Log each
@@ -36,7 +37,7 @@ navi_*.tar.gz (analysis alone 243 s at 20 groups, after 5448200 and 6d980b8).
 6. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-7. The aliases step rebuilds a large preflate object to read it: the navi tar.gz's took
+7. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
    667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
 8. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.

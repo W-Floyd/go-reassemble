@@ -12,8 +12,8 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
 )
 
-// A tunable is a parameter whose best value depends on the machine: set with --tune
-// NAME=VALUE (or $REASSEMBLE_TUNE), measured with benchmark NAME. option gives an Archive
+// A tunable is a parameter whose best value depends on the machine or the data: set with
+// --tune NAME=VALUE (or $REASSEMBLE_TUNE), measured with benchmark NAME where there is one. option gives an Archive
 // option, or nil having set a process-wide one.
 type tunable struct {
 	name, doc, def string // def: for --help
@@ -29,6 +29,22 @@ func sizeOrZero(v string) (int64, error) {
 }
 
 var tunables = []tunable{
+	{"anchor-cut", "pack diffs a pair only if its base holds at least this share of the target's anchors (see reassemble.DefaultAnchorCut); 0: every pair", "0.3",
+		func(v string) (reassemble.Option, error) {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || f < 0 || f > 1 {
+				return nil, fmt.Errorf("anchor-cut %q: want a share from 0 to 1", v)
+			}
+			return reassemble.WithAnchorCut(f), nil
+		}},
+	{"anchor-min", "anchors a target needs before anchor-cut applies; a smaller one is always diffed", "16",
+		func(v string) (reassemble.Option, error) {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("anchor-min %q: want a count", v)
+			}
+			return reassemble.WithAnchorMin(n), nil
+		}},
 	{"wide-hash", "objects this size and larger are hashed across cores, smaller ones one core each; 0: all on one core", "1G",
 		func(v string) (reassemble.Option, error) {
 			if v == "0" {

@@ -863,9 +863,13 @@ least span hash in the 256 bytes after it), recorded per object at ingest, about
 data, looked up for a target to find which objects hold its content, and where. On Go
 release pairs (spike/chunkdelta) chunked deltas cost 0-3% on binaries, 5-14% on text, found
 content moved far that position-placed windows lost, and diffed 2-3x faster in parallel.
-Pack logs each pair's anchors share beside the delta it made, to decide whether anchors can
-also choose bases and reject pairs before diffing (the hopeless pairs' diffs were 14% of a
-trial pack).
+Pack also drops a pair before its probe, diff and alone measurement when the base holds under
+`DefaultAnchorCut` (0.3) of the target's anchors, for a target of `DefaultAnchorMin` (16)
+anchors or more: on the first 982 pairs of a trial pack (2026-12-18), those were 205 of 728
+and 32% of the pairs' time, for 7 deltas lost, each about 41% of its target alone; over 0.5
+of anchors held, 529 of 531 pairs made a delta. Both are `--tune` settings (anchor-cut,
+anchor-min); `scripts/anchorstats.py` measures them again from a pack log run at
+anchor-cut=0, which logs every pair's share beside its outcome.
 
 ## Patches between releases
 

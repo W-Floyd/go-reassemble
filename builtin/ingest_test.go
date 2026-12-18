@@ -1325,6 +1325,8 @@ func TestDeltas(t *testing.T) {
 	partEdited := slices.Concat(part[:10_000], []byte("a small edit"), part[10_100:])
 	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
 	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
+	// A tenth shared: under the anchor cut, so pack diffs it not at all.
+	largeTenth := slices.Concat(large[:300<<10], largeOther[300<<10:])
 	// An edit every few KiB spoils most chunks, yet leaves a delta a fraction of the file.
 	largeScattered := slices.Clone(large)
 	for i := 0; i < len(largeScattered); i += 6 << 10 {
@@ -1355,6 +1357,8 @@ func TestDeltas(t *testing.T) {
 		dropped  int    // pack's candidates found by content and turned away by similarity
 		sized    int    // pack's searches with no candidate of a size worth trying
 		probed   int    // pack's searches turned away by a probe diff
+		anchored int    // pack's searches turned away by their anchors (WithAnchorCut)
+		noCut    bool   // every pair diffed, whatever its anchors (WithAnchorCut(0))
 		probe    bool   // probe targets from 1 MiB (WithDeltaProbe), slices of 128 KiB
 		faint    bool   // signatures planted to share two minima, one band: found by content, below the bar
 		w64      bool   // the 64-byte windows alone score under the bar, the 32-byte ones over it
@@ -1362,7 +1366,7 @@ func TestDeltas(t *testing.T) {
 		onDisk   bool   // fsstore, whose batches are SQLite transactions
 		numbered bool   // the paths are the numbered parts of one file (tool01, tool02): one path key
 		tiles    bool   // a directory numbered, no number in two releases (map tiles): one path and name key
-		diffs    int    // if set, the diffs against a base pack runs
+		diffs    int    // if set, the diffs against a base pack runs (-1: none)
 	}{
 		{name: "edited, at ingest", v1: small, v2: edited, how: "ingest", delta: 2},
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
@@ -1379,6 +1383,8 @@ func TestDeltas(t *testing.T) {
 		{name: "large, edited", v1: large, v2: largeEdited, how: "ingest", delta: 2},
 		{name: "large, edited, by pack", v1: large, v2: largeEdited, how: "pack", delta: 1, encoded: 1},
 		{name: "large, a third shared", v1: large, v2: largeHalf, how: "ingest"},
+		{name: "large, a tenth shared, by pack", v1: large, v2: largeTenth, how: "pack", anchored: 2, diffs: -1},
+		{name: "large, a tenth shared, by pack, no anchor cut", v1: large, v2: largeTenth, how: "pack", noCut: true, encoded: 2},
 		{name: "large, scattered edits", v1: large, v2: largeScattered, how: "ingest", delta: 2},
 		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1, encoded: 1},
 		{name: "large, unrelated", v1: large, v2: largeOther, how: "ingest"},
@@ -1431,9 +1437,12 @@ func TestDeltas(t *testing.T) {
 			if tt.probe {
 				opts = append(opts, reassemble.WithDeltaProbe(1<<20))
 			}
+			if tt.noCut {
+				opts = append(opts, reassemble.WithAnchorCut(0))
+			}
 			reg := Registry()
 			var diffs atomic.Int32
-			if tt.diffs > 0 {
+			if tt.diffs != 0 {
 				reg = reg.Clone()
 				reg.SetDiffer(countingDiffer{reg.Differ(), &diffs})
 			}
@@ -1515,12 +1524,12 @@ func TestDeltas(t *testing.T) {
 						deltas = 1
 					}
 				}
-				if rep.Screened != tt.screened || rep.Encoded != tt.encoded || rep.Dropped != tt.dropped || rep.Sized != tt.sized || rep.Probed != tt.probed {
-					t.Errorf("pack screened out %d, encoded %d, dropped %d candidates, sized out %d, probed out %d; want %d, %d, %d, %d, %d",
-						rep.Screened, rep.Encoded, rep.Dropped, rep.Sized, rep.Probed, tt.screened, tt.encoded, tt.dropped, tt.sized, tt.probed)
+				if rep.Screened != tt.screened || rep.Encoded != tt.encoded || rep.Dropped != tt.dropped || rep.Sized != tt.sized || rep.Probed != tt.probed || rep.Anchored != tt.anchored {
+					t.Errorf("pack screened out %d, encoded %d, dropped %d candidates, sized out %d, probed out %d, anchored out %d; want %d, %d, %d, %d, %d, %d",
+						rep.Screened, rep.Encoded, rep.Dropped, rep.Sized, rep.Probed, rep.Anchored, tt.screened, tt.encoded, tt.dropped, tt.sized, tt.probed, tt.anchored)
 				}
-				if tt.diffs > 0 && int(diffs.Load()) != tt.diffs {
-					t.Errorf("pack ran %d diffs against a base; want %d", diffs.Load(), tt.diffs)
+				if tt.diffs != 0 && int(diffs.Load()) != max(tt.diffs, 0) {
+					t.Errorf("pack ran %d diffs against a base; want %d", diffs.Load(), max(tt.diffs, 0))
 				}
 				if rep.MemoryPeak <= 0 && tt.encoded > 0 {
 					t.Errorf("pack budgeted %d bytes at most", rep.MemoryPeak)

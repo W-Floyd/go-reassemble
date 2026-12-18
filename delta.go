@@ -69,6 +69,28 @@ func WithDeltaMemory(n int64) Option {
 // diffed against the base, and the pair is dropped if their delta is not worth storing.
 func WithDeltaProbe(n int64) Option { return func(a *Archive) { a.probeMin = max(n, probeSlices) } }
 
+// Pack drops a pair whose base holds under DefaultAnchorCut of the target's anchors
+// (internal/anchors), once its target has DefaultAnchorMin of them, before probing, diffing or
+// measuring the target alone. Measured on the first 982 pairs of a trial pack (2026-12-18,
+// two consecutive 45 GB releases): of pairs with 16 or more target anchors, those under 0.3
+// were 205 of 728 and 32% of the pairs' time, and gave 7 deltas, from the 0.2-0.3 band, whose
+// median was 41% of the target alone (pack keeps under 50%); over 0.5, 529 of 531 made one.
+// A target with fewer anchors is always diffed: of 254 such pairs, 215 made a delta, at 0.0 s
+// a diff, and a share of a handful of anchors says little. Measure again with
+// scripts/anchorstats.py on a pack run at --tune anchor-cut=0.
+const (
+	DefaultAnchorCut = 0.3
+	DefaultAnchorMin = 16
+)
+
+// WithAnchorCut sets the share of a target's anchors its base must hold to be diffed
+// (DefaultAnchorCut); 0 diffs every pair, as when measuring what the cut should be.
+func WithAnchorCut(share float64) Option { return func(a *Archive) { a.anchorCut = share } }
+
+// WithAnchorMin sets the anchors a target needs before WithAnchorCut applies to it
+// (DefaultAnchorMin): a smaller one is always diffed.
+func WithAnchorMin(n int) Option { return func(a *Archive) { a.anchorMin = n } }
+
 // WithDeltas turns delta search at ingest on or off (off by default): Pack makes deltas
 // for what is stored, when there is time.
 func WithDeltas(on bool) Option { return func(a *Archive) { a.deltas = on } }
@@ -218,7 +240,8 @@ const (
 	tierNone     tier = iota // no candidate at all, or a base could not be built
 	tierSized                // tier 0: no candidate within the size, ratio, chain and memory limits
 	tierScreened             // tier 1: no candidate at the path, and none found by content similar enough
-	tierProbed               // tier 2: every candidate's probe diff showed no delta worth storing
+	tierAnchored             // tier 2: every candidate held too few of the target's anchors (WithAnchorCut)
+	tierProbed               // tier 2: every candidate turned away by its anchors or probe diff, a probe at least
 	tierEncoded              // tier 3: encoded in full; found is nil if no delta was worth storing
 )
 
@@ -454,7 +477,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			return searchResult{}, err
 		}
 	}
-	probedOut := 0
+	probedOut, anchoredOut := 0, 0
 	var bestDelta struct {
 		base   *node
 		delta  []byte
@@ -485,6 +508,12 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		shared, total := anchors.Shared(anchors.Keys(base), tAnchors)
 		sims[n.hash] += fmt.Sprintf(", anchors %d/%d", shared, total)
 		anchorTime += time.Since(t)
+		if total >= a.anchorMin && float64(shared) < a.anchorCut*float64(total) {
+			freeBase()
+			anchoredOut++
+			a.logf("%s %s: no delta: base %s (%s) holds under %.2f of its anchors %s", d.ID, obj.Hint().Path, n.hash, sims[n.hash], a.anchorCut, took())
+			continue
+		}
 		t = time.Now()
 		if d.Size >= a.probeMin {
 			worth, ratio, err := a.probe(differ, base, target)
@@ -526,7 +555,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	if bestDelta.delta == nil {
-		if probedOut == len(bases) {
+		switch {
+		case anchoredOut == len(bases):
+			r.tier = tierAnchored
+		case probedOut+anchoredOut == len(bases):
 			r.tier = tierProbed
 		}
 		return r, nil
@@ -671,8 +703,8 @@ func (a *Archive) pathPeers(hint Hint, self Hash) ([]Hash, error) {
 }
 
 // PackReport says what Pack changed, and how far its searches got through the cascade
-// (searchDelta): of the blobs tried, Sized stopped at tier 0, Screened at tier 1, Probed at
-// tier 2, Encoded reached the full diff, and Deltas of those were stored.
+// (searchDelta): of the blobs tried, Sized stopped at tier 0, Screened at tier 1, Anchored
+// and Probed at tier 2, Encoded reached the full diff, and Deltas of those were stored.
 type PackReport struct {
 	Signed   int   // objects signed by content, for finding bases
 	Tried    int   // blobs searched for a delta
@@ -681,7 +713,8 @@ type PackReport struct {
 	Dropped  int   // candidates turned away by similarity: found by content, or peers of an incompressible blob
 	Alone    int   // blobs with no candidate base at all, recorded so, searched again once one appears
 	Screened int   // blobs with no candidate left after that: none at their path
-	Probed   int   // blobs whose every candidate's probe diff showed no delta worth storing
+	Anchored int   // blobs whose every candidate held too few of their anchors (WithAnchorCut)
+	Probed   int   // blobs whose every candidate's probe diff, or anchors, showed no delta worth storing
 	Encoded  int   // blobs diffed in full against a base
 	Deltas   int   // blobs stored as deltas
 	Freed    int64 // bytes of the blobs deltas replaced
@@ -1120,6 +1153,8 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		pk.rep.Sized++
 	case tierScreened:
 		pk.rep.Screened++
+	case tierAnchored:
+		pk.rep.Anchored++
 	case tierProbed:
 		pk.rep.Probed++
 	case tierEncoded:

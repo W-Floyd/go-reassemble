@@ -68,7 +68,9 @@ type Archive struct {
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *semaphore.Weighted
 	deltaBudget int64
-	probeMin    int64 // WithDeltaProbe's
+	probeMin    int64   // WithDeltaProbe's
+	anchorCut   float64 // WithAnchorCut's
+	anchorMin   int
 	// gate admits alias work onto idle cores, shared by every ingest's alias pool alive.
 	gateMu               sync.Mutex
 	gate                 *idleGate
@@ -139,6 +141,8 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithPlanCache(DefaultPlanCache)(a)
 	WithDeltaMemory(4 << 30)(a)
 	WithDeltaProbe(256 << 20)(a)
+	WithAnchorCut(DefaultAnchorCut)(a)
+	WithAnchorMin(DefaultAnchorMin)(a)
 	WithProofHold(DefaultProofHold)(a)
 	WithRangeCache(DefaultRangeCache)(a)
 	WithIngestProofs(true)(a)

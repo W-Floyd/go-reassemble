@@ -42,9 +42,10 @@ type Archive struct {
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
 	// costliest work of ingest (a preflate rebuild, for a deflate stream).
-	heldMu  sync.Mutex
-	held    map[Hash]*io.SectionReader
-	heldGen atomic.Uint64 // changes with held: plans made with held bytes are cached under it
+	opsNoted sync.Map // ops noted in the store by this archive (putRecipe)
+	heldMu   sync.Mutex
+	held     map[Hash]*io.SectionReader
+	heldGen  atomic.Uint64 // changes with held: plans made with held bytes are cached under it
 
 	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
 	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.

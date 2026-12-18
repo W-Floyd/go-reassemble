@@ -493,7 +493,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			}
 			continue
 		}
-		if _, err := a.store.PutRecipe(rec); err != nil {
+		if _, err := a.putRecipe(rec); err != nil {
 			return false, err
 		}
 		d := obj.Digests()
@@ -964,7 +964,7 @@ func (e *emitter) decodable(d Digests, op OpID, params any) error {
 	if got != d.ID || cw.n != d.Size {
 		return fmt.Errorf("%s built %d bytes, not the view", op, cw.n)
 	}
-	_, err = e.a.store.PutRecipe(&Recipe{
+	_, err = e.a.putRecipe(&Recipe{
 		Schema: SchemaVersion,
 		Target: TargetOf(d),
 		Op:     op.String(),

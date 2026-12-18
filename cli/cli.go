@@ -167,6 +167,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.log = g.String("log", "", "append log records to FILE, as with -v, instead of stderr")
 	c.global.logFormat = g.String("log-format", "text", "log records as text or json (JSON Lines)")
 	c.global.search = g.Bool("search", false, "search for zip passwords once the lists fail")
+	c.global.allowUnbuildable = g.Bool("allow-unbuildable", false, "open a store whose recipes name ops this build lacks (a warning, not an error)")
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
@@ -184,7 +185,7 @@ type command struct {
 	global struct {
 		store, secrets, tune, cpuProfile, debugAddr, effort, log, logFormat *string
 		jobs, searchMaxLen, searchNumericMaxLen                             *int
-		search                                                              *bool
+		search, allowUnbuildable                                            *bool
 	}
 	storeDir       string
 	jobs           int                 // -j; 0 is the archive's default
@@ -356,6 +357,17 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 	}
 	opts = append(opts, c.tuned...)
 	a := reassemble.New(st, c.reg, opts...)
+	// Found when the store opens, not when a read of one of its objects fails.
+	if err := a.CheckOps(); err != nil {
+		var u reassemble.UnbuildableOpsError
+		if !errors.As(err, &u) {
+			return nil, nil, err
+		}
+		if !*c.global.allowUnbuildable {
+			return nil, nil, fmt.Errorf("%w; objects built only through them cannot be read (--allow-unbuildable opens it anyway)", err)
+		}
+		fmt.Fprintf(c.stderr, "reassemble: warning: %v\n", err)
+	}
 	debugArchive.Store(a)
 	return st, a, nil
 }

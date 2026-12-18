@@ -652,6 +652,10 @@ func TestHistoricalStores(t *testing.T) {
 			}
 			defer st.Close()
 			a := reassemble.New(st, Registry())
+			// Its ops are found by reading every recipe, once: it predates the note of them.
+			if err := a.CheckOps(); err != nil {
+				t.Errorf("check ops: %v", err)
+			}
 			refs, err := st.Refs()
 			if err != nil {
 				t.Fatal(err)

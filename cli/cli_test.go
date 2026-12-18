@@ -109,15 +109,22 @@ func TestCLI(t *testing.T) {
 	store2 := filepath.Join(dir, "store2")
 
 	logFile := filepath.Join(dir, "run.jsonl")
+	noSplice := reassemble.NewRegistry()
+	for _, op := range builtin.Ops() {
+		if op.ID().Name != "splice" {
+			noSplice.RegisterOp(op)
+		}
+	}
 	steps := []struct {
 		args    []string
 		env     map[string]string // set for this step
 		want    string            // in stdout
 		log     string            // in stderr
 		wantErr string
-		file    string            // compare this file with the archive afterwards
-		tree    string            // a tree under dir: each member of the archive is in it, under x.tar in locked
-		has     map[string][]byte // files under dir and their bytes
+		file    string               // compare this file with the archive afterwards
+		tree    string               // a tree under dir: each member of the archive is in it, under x.tar in locked
+		has     map[string][]byte    // files under dir and their bytes
+		reg     *reassemble.Registry // in place of builtin's
 	}{
 		{args: []string{"ingest", "--no-ref", archive}, wantErr: "no store"},
 		{args: []string{"--store", store, "init", "--aliases", "all", "--optional-aliases", "none"}},
@@ -165,6 +172,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "verify", "--all"}, want: "rel/1\nok    "},
 		{args: []string{"--store", store, "verify", "--all"}, want: "rel/2\n"},
 		{args: []string{"--store", store, "recipe", "rel/1"}, want: `"op": "splice@1"`},
+		// A store is checked for recipes this build cannot run when it opens.
+		{args: []string{"--store", store, "ref"}, reg: noSplice, wantErr: "no op for splice@1 ("},
+		{args: []string{"--store", store, "--allow-unbuildable", "ref"}, reg: noSplice, want: "rel/1", log: "warning: reassemble: this build has no op for splice@1 ("},
 		// The built-in analyzers decode nothing one way.
 		{args: []string{"--store", store, "views", "rel/1"}},
 		{args: []string{"--store", store, "views"}, wantErr: "views takes one object"},
@@ -237,7 +247,11 @@ func TestCLI(t *testing.T) {
 			t.Setenv(k, v)
 		}
 		var stdout, stderr bytes.Buffer
-		err := cli.Run(context.Background(), builtin.Registry(), s.args, &stdout, &stderr)
+		reg := s.reg
+		if reg == nil {
+			reg = builtin.Registry()
+		}
+		err := cli.Run(context.Background(), reg, s.args, &stdout, &stderr)
 		for k := range s.env {
 			os.Unsetenv(k)
 		}

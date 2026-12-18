@@ -250,7 +250,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 		a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
 		return d, false, nil
 	}
-	if _, err := a.store.PutRecipe(rec); err != nil {
+	if _, err := a.putRecipe(rec); err != nil {
 		return d, false, err
 	}
 	a.logf("%s %s: %s, proven from one pass", d.ID, hint.Path, rec.Op)

@@ -115,9 +115,10 @@ func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer) (*cobra.Command, error) {
 	c := &command{ctx: ctx, reg: reg, stdout: stdout, stderr: stderr}
 	root := &cobra.Command{
-		Use:   "reassemble",
-		Short: "store files as the content they hold, and rebuild them byte-exact",
-		Long:  rootLong,
+		Use:     "reassemble",
+		Short:   "store files as the content they hold, and rebuild them byte-exact",
+		Long:    rootLong,
+		Version: version(),
 		// Without a validator, cobra would answer an unknown command itself.
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {

@@ -35,6 +35,8 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG TARGETOS TARGETARCH
+# .git stays out of the context: pass the version, e.g. --build-arg VERSION=$(git describe --tags --always --dirty).
+ARG VERSION
 # Cargo's own build directory is a cache; build.sh copies the library out of it.
 ENV CARGO_TARGET_DIR=/cargo-target
 RUN --mount=type=cache,target=/root/.cargo/registry \

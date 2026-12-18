@@ -17,6 +17,11 @@ if [ "${1:-}" = -tests ]; then
 	shift
 fi
 [ $# -gt 0 ] || set -- "$(go env GOOS)/$(go env GOARCH)"
+# The version reassemble --version prints: $VERSION, else git describe; without either, the
+# commit Go records, which a build without .git (the Dockerfile's) has none of.
+version=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || true)}
+stamp=
+[ -n "$version" ] && stamp="-X github.com/W-Floyd/go-reassemble/cli.stamped=$version"
 for target in "$@"; do
 	goos=${target%/*} goarch=${target#*/}
 	case $goarch in
@@ -30,14 +35,14 @@ for target in "$@"; do
 		# netgo and osusergo keep the C resolver and user lookups out of a static binary.
 		# Rust's panics unwind (the FFI catches them) and musl has no unwinder: zig links
 		# LLVM's.
-		set -- -trimpath -tags=netgo,osusergo -ldflags='-linkmode=external -extldflags=-static'
+		set -- -trimpath -tags=netgo,osusergo "-ldflags=-linkmode=external -extldflags=-static $stamp"
 		# Go links with CXX once a package has C++: zig c++ brings its static libc++.
 		export CC="zig cc -target $arch-linux-musl" CXX="zig c++ -target $arch-linux-musl" CGO_LDFLAGS=-lunwind
 		;;
 	darwin)
 		GOOS=$goos GOARCH=$goarch ops/preflate/build.sh
 		[ "$arch" = aarch64 ] && arch=arm64
-		set -- -trimpath
+		set -- -trimpath "-ldflags=$stamp"
 		export CC="clang -arch $arch" CXX="clang++ -arch $arch" CGO_LDFLAGS=
 		;;
 	*) echo "dist.sh: unsupported OS $goos" >&2; exit 1 ;;

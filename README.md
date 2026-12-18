@@ -62,7 +62,8 @@ The Dockerfile runs the same script with everything installed, and runs the Linu
 as the target, emulated where it is not the host's:
 
 ```
-docker buildx build --platform linux/amd64 --target export -o dist .   # dist/reassemble
+docker buildx build --platform linux/amd64 --target export -o dist \
+  --build-arg VERSION=$(git describe --tags --always --dirty) .        # dist/reassemble
 docker buildx build --platform linux/amd64 --target test .
 ```
 

@@ -138,6 +138,7 @@ func TestCLI(t *testing.T) {
 		// $REASSEMBLE_TUNE and --tune both apply.
 		{args: []string{"--store", store, "ref"}, env: map[string]string{"REASSEMBLE_TUNE": "nope=1"}, wantErr: "no tunable"},
 		{args: []string{"--store", store, "--tune", "zlib-upto=lots", "ref"}, env: map[string]string{"REASSEMBLE_TUNE": "wide-hash=1"}, wantErr: "not a size"},
+		{args: []string{"--version"}, want: "reassemble version "},
 		{args: []string{"help"}, want: "--search-numeric-maxlen"},
 		// The tunables' list is made from their table.
 		{args: []string{"help"}, want: "  rankflate-from SIZE           deflate streams"},

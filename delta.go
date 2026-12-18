@@ -723,11 +723,21 @@ func (a *Archive) storeDelta(ctx context.Context, f *deltaFound) error {
 		}
 	}
 	for i, r := range f.parts {
+		// Made up, as a stream's corrections are: no aliases, unless it is a file already.
+		fresh, err := a.missing([]Hash{r.Target.ID})
+		if err != nil {
+			return err
+		}
 		if _, err := a.putRecipe(r); err != nil {
 			return err
 		}
 		if err := a.store.AddHead(f.heads[i], r.Target.Size, r.Target.ID); err != nil {
 			return err
+		}
+		if len(fresh) > 0 {
+			if err := a.markSynthetic(r.Target.ID); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := a.putRecipe(f.rec); err != nil {

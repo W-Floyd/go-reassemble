@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
+	"github.com/W-Floyd/go-reassemble/internal/chunkwin"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 )
 
@@ -30,13 +31,10 @@ const (
 	// probe began (WithDeltaProbe), which chunks replace.
 	DefaultChunkMin = 256 << 20
 
-	// A window is ±1 chunk around where most of the chunk's anchors found in the base say it
-	// sits; regions of the rest are added, padded, while the window stays under windowMax
-	// chunks. Matches whose shifts differ by under windowJoin are one placement.
-	windowJoin = 64 << 10
-	windowPad  = 32 << 10
-	windowSpan = 1 << 10 // base bytes a match is taken to cover
-	windowMax  = 4
+	// A window is windowMargin either side of where most of the chunk's anchors found in the
+	// base say it sits, plus regions of the rest, at most windowMax chunks (chunkwin.Place).
+	windowMargin = deltaChunk
+	windowMax    = 4
 )
 
 // Meta.Analyzer of a chunked delta's recipes: deltaDepth follows them to the pair's base.
@@ -141,89 +139,6 @@ func (a *Archive) chunkMemory() int64 {
 func (a *Archive) chunkWorkers(t, base int64) int64 {
 	fit := (a.deltaBudget - t - base) / a.chunkMemory()
 	return max(1, min(int64(runtime.GOMAXPROCS(0)), (t+deltaChunk-1)/deltaChunk, fit))
-}
-
-// placeWindows places each deltaChunk of a target of tLen bytes in a base of bLen, from both
-// sides' anchors: a chunk with none found in the base, at its position scaled by the sizes.
-func placeWindows(bOffs []int, bKeys []uint64, tOffs []int, tKeys []uint64, bLen, tLen int) [][][2]int {
-	at := make(map[uint64]int, len(bKeys))
-	for i, k := range bKeys {
-		if _, ok := at[k]; !ok {
-			at[k] = bOffs[i]
-		}
-	}
-	var ms []match // in target order
-	for i, k := range tKeys {
-		if b, ok := at[k]; ok {
-			ms = append(ms, match{tOffs[i], b})
-		}
-	}
-	out := make([][][2]int, (tLen+deltaChunk-1)/deltaChunk)
-	j := 0
-	for c := range out {
-		off, end := c*deltaChunk, min(tLen, (c+1)*deltaChunk)
-		for j < len(ms) && ms[j].t < off {
-			j++
-		}
-		k := j
-		for k < len(ms) && ms[k].t < end {
-			k++
-		}
-		out[c] = placeWindow(ms[j:k], off, end, bLen, tLen)
-	}
-	return out
-}
-
-type match struct{ t, b int } // an anchor at target offset t is at base offset b
-
-// placeWindow is the base ranges, in order, a chunk [off, end) is diffed against.
-func placeWindow(ms []match, off, end, bLen, tLen int) [][2]int {
-	if len(ms) == 0 {
-		// Centred where the chunk sits scaled by the sizes, a chunk either side, no wider than
-		// windowMax chunks: a base much larger than the target scales it wide.
-		lo, hi := int(int64(off)*int64(bLen)/int64(tLen)), int(int64(end)*int64(bLen)/int64(tLen))
-		mid, half := (lo+hi)/2, min((hi-lo)/2+deltaChunk, windowMax*deltaChunk/2)
-		lo, hi = max(0, mid-half), min(bLen, mid+half)
-		if lo == hi { // a chunk past the end of a base that holds none of the target's anchors
-			lo = max(0, bLen-windowMax*deltaChunk)
-		}
-		return [][2]int{{lo, hi}}
-	}
-	in := slices.Clone(ms)
-	slices.SortFunc(in, func(x, y match) int { return (x.b - x.t) - (y.b - y.t) })
-	type group struct{ shift, n, lo, hi int }
-	var gs []group
-	for _, m := range in {
-		d := m.b - m.t
-		if k := len(gs) - 1; k >= 0 && d-gs[k].shift <= windowJoin {
-			gs[k].n++
-			gs[k].lo, gs[k].hi = min(gs[k].lo, m.b), max(gs[k].hi, m.b+windowSpan)
-			continue
-		}
-		gs = append(gs, group{d, 1, m.b, m.b + windowSpan})
-	}
-	slices.SortStableFunc(gs, func(x, y group) int { return y.n - x.n })
-	top := gs[0]
-	out := [][2]int{{max(0, off+top.shift-deltaChunk), min(bLen, end+top.shift+deltaChunk)}}
-	total := out[0][1] - out[0][0]
-	for _, g := range gs[1:] {
-		r := [2]int{max(0, g.lo-windowPad), min(bLen, g.hi+windowPad)}
-		if total+r[1]-r[0] > windowMax*deltaChunk {
-			break
-		}
-		out = append(out, r)
-		total += r[1] - r[0]
-	}
-	slices.SortFunc(out, func(x, y [2]int) int { return x[0] - y[0] })
-	merged := out[:1]
-	for _, r := range out[1:] {
-		if k := len(merged) - 1; r[0] <= merged[k][1] {
-			merged[k][1] = max(merged[k][1], r[1])
-		} else {
-			merged = append(merged, r)
-		}
-	}
-	return merged
 }
 
 // chunkDelta is one chunk's patch against its window.
@@ -430,7 +345,7 @@ type chunked struct {
 // the rest. base and target are only read.
 func (a *Archive) diffInChunks(ctx context.Context, differ Differ, d Digests, base *node, baseBytes, target []byte, bOffs []int, bKeys []uint64, tOffs []int, tKeys []uint64, diffTime, anchorTime *time.Duration) (chunked, error) {
 	t := time.Now()
-	wins := placeWindows(bOffs, bKeys, tOffs, tKeys, len(baseBytes), len(target))
+	wins := chunkwin.Place(bOffs, bKeys, tOffs, tKeys, len(baseBytes), len(target), deltaChunk, windowMargin, windowMax*deltaChunk)
 	*anchorTime += time.Since(t)
 	ds := make([]chunkDelta, len(wins))
 	workers := int(a.chunkWorkers(d.Size, base.size))

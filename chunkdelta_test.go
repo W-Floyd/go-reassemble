@@ -4,89 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"math/rand/v2"
 	"slices"
 	"testing"
-
-	"github.com/W-Floyd/go-reassemble/internal/anchors"
 )
-
-// Each chunk's window holds the base bytes the chunk came from, wherever they went, within
-// the base and windowMax chunks.
-func TestPlaceWindows(t *testing.T) {
-	const c = deltaChunk
-	base := make([]byte, 24<<20)
-	r := rand.New(rand.NewPCG(5, 6))
-	for i := range base {
-		base[i] = byte(r.Uint32())
-	}
-	other := make([]byte, 16<<20)
-	for i := range other {
-		other[i] = byte(r.Uint32())
-	}
-	for _, tt := range []struct {
-		name string
-		from [][2]int // the target: base ranges, in order; nil: other
-	}{
-		{"the same", [][2]int{{0, 24 << 20}}},
-		{"a block moved far", [][2]int{{0, c}, {4 * c, 5 * c}, {c, 4 * c}, {5 * c, 6 * c}}},
-		{"shifted by a little", [][2]int{{0, c / 3}, {c / 2, 6 * c}}},
-		{"repeated", [][2]int{{0, 2 * c}, {0, 2 * c}, {0, 2 * c}}},
-		{"half of it", [][2]int{{3 * c, 6 * c}}},
-		{"nothing shared", nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			target := other
-			if tt.from != nil {
-				target = nil
-				for _, f := range tt.from {
-					target = append(target, base[f[0]:f[1]]...)
-				}
-			}
-			bo, bk := anchors.Points(base)
-			to, tk := anchors.Points(target)
-			wins := placeWindows(bo, bk, to, tk, len(base), len(target))
-			if len(wins) != (len(target)+c-1)/c {
-				t.Fatalf("%d windows for %d bytes", len(wins), len(target))
-			}
-			for i, w := range wins {
-				total := 0
-				for j, rg := range w {
-					if rg[0] < 0 || rg[1] > len(base) || rg[0] >= rg[1] || j > 0 && rg[0] <= w[j-1][1] {
-						t.Fatalf("chunk %d: window %v", i, w)
-					}
-					total += rg[1] - rg[0]
-				}
-				if total > windowMax*c {
-					t.Errorf("chunk %d: window of %d bytes", i, total)
-				}
-				// The chunk's bytes, as base ranges, but a margin at either edge: the first
-				// and last anchor of a chunk are some KiB in.
-				at := 0
-				for _, f := range tt.from {
-					lo, hi := max(i*c, at)+windowPad, min((i+1)*c, at+f[1]-f[0])-windowPad
-					if lo < hi && !inWindow(w, f[0]+lo-at, f[0]+hi-at) {
-						t.Errorf("chunk %d: base [%d, %d) not in its window %v", i, f[0]+lo-at, f[0]+hi-at, w)
-					}
-					at += f[1] - f[0]
-				}
-			}
-		})
-	}
-}
-
-// inWindow is whether [lo, hi) lies in w's ranges.
-func inWindow(w [][2]int, lo, hi int) bool {
-	for _, r := range w {
-		if lo >= r[0] && lo < r[1] {
-			if hi <= r[1] {
-				return true
-			}
-			lo = r[1]
-		}
-	}
-	return false
-}
 
 // A delta's depth counts its base's, through deltas whole and chunked, whatever form a
 // chunk takes: a delta of a window, a window itself, or a delta of the base whole.

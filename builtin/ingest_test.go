@@ -1525,9 +1525,28 @@ func TestDeltas(t *testing.T) {
 				}
 			}
 			if tt.how == "pack" {
+				before, err := a.Stats(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
 				rep, err := a.Pack(ctx)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// What pack made up, patches and a chunked delta's windows and chunks, is
+				// synthetic: no aliases, which find files.
+				made := map[reassemble.Hash]bool{}
+				st.AllRecipes(func(r *reassemble.Recipe) error {
+					if r.Op == "hdiffpatch@1" {
+						made[r.Inputs[1].Ref.ID] = true
+					}
+					if r.Meta != nil && (r.Meta.Analyzer == "delta-window" || r.Meta.Analyzer == "delta-chunk") {
+						made[r.Target.ID] = true
+					}
+					return nil
+				})
+				if after, err := a.Stats(ctx); err != nil || after.Synthetic-before.Synthetic != len(made) {
+					t.Errorf("pack made %d objects up, %d synthetic (%v)", len(made), after.Synthetic-before.Synthetic, err)
 				}
 				t.Logf("pack: %+v", rep)
 				// Pack signs what it may screen with its anchors too, from the same read.

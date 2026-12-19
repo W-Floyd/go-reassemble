@@ -165,6 +165,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil
 	}
 	head := make([]byte, 64<<10)
+	group := reassemble.NewGroup()
 	for off := int64(0); off < size; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -178,7 +179,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			break // trailing bytes that are not another member go in the residue
 		}
 		start := off + int64(h)
-		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true}
+		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true, Group: group}
 		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
 		// but the trailer and analyzed at once; the deflate analyzer's own inflate reports
 		// where it ends, which a second inflate of an 18.5 GB map tar.gz's stream would take

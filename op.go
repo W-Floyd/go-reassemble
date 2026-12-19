@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -113,7 +115,16 @@ type Hint struct {
 	// It may be called more than once, always with the same value, late (a retry), or never
 	// (the child was stored already, or its analysis failed before the end). Not recorded.
 	End func(n int64)
+	// Group, if set, is shared by objects likely made by one encoder, such as one archive's
+	// members (NewGroup): an analyzer may carry what it learned of one to the next, as deflate
+	// does a stream's fitted parameters. Not recorded.
+	Group string
 }
+
+var groups atomic.Int64
+
+// NewGroup returns a Hint.Group no other call returns in this process.
+func NewGroup() string { return "g" + strconv.FormatInt(groups.Add(1), 10) }
 
 // Object is the bytes an analyzer inspects.
 type Object interface {

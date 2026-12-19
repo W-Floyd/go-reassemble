@@ -46,7 +46,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		}
 		for _, e := range r.Meta.Entries {
 			if in := r.Inputs[e.Input]; in.Ref != nil {
-				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind}
+				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind, Group: containerGroup(r)}
 			}
 		}
 		if id, err := ParseOpID(r.Meta.Analyzer); err == nil {
@@ -354,7 +354,7 @@ func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, erro
 		}
 		for _, e := range r.Meta.Entries {
 			if in := r.Inputs[e.Input]; in.Ref != nil {
-				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind}
+				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind, Group: containerGroup(r)}
 			}
 		}
 		if matches(r.Meta.Analyzer) {
@@ -431,3 +431,6 @@ func (a *Archive) recipesBy(h Hash, matches func(string) bool) (map[Hash]bool, e
 	}
 	return out, nil
 }
+
+// containerGroup is the Hint.Group of the members of r's object, as rescan offers them.
+func containerGroup(r *Recipe) string { return "c" + r.Target.ID.String() }

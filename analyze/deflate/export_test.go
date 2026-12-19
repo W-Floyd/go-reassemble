@@ -41,3 +41,6 @@ func FrameRetries() int64 { return frameRetries.Load() }
 
 // RankflateFallbacks are the rankflate analyses that fell back to preflate.
 func RankflateFallbacks() int64 { return rankflateFallbacks.Load() }
+
+// RankflatePriors are the rankflate analyses that took another stream's parameters.
+func RankflatePriors() int64 { return rankflatePriors.Load() }

@@ -201,7 +201,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	em := &emitter{a: a, ctx: actx, depth: depth + 1, s: s, anc: &ancestors{up: anc, src: src}, noHold: !a.rebuildAll}
 	defer em.release() // before cancel: members ingested meanwhile are as good on any path
 	sized := src.size >= 0
-	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true, em: em, cancel: cancel}
+	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true, em: em, cancel: cancel, group: NewGroup()}
 	defer p.discard()
 	var serr error
 	pprof.Do(ctx, pprof.Labels("analyzer", an.ID().String()), func(ctx context.Context) { serr = st.Stream(ctx, p, src.size, p.span) })
@@ -278,6 +278,7 @@ type pass struct {
 	read   int64
 	em     *emitter // members' parent
 	cancel func()   // em's children's context
+	group  string   // the members' Hint.Group
 
 	routing bool
 	readErr error
@@ -465,7 +466,7 @@ func (p *pass) finish() error {
 // ingest ingests new member m from its copy, as Emitter.ChildAsync would.
 func (p *pass) ingest(m *passMember) {
 	em := p.em
-	hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != ""}
+	hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != "", Group: p.group}
 	msrc := &source{ReaderAt: m.tmp, size: m.len, tmp: m.tmp, head: m.head}
 	m.tmp = nil
 	md := Digests{m.h, m.len}
@@ -520,7 +521,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 	waits := make([]func() (InputSpec, error), 0, len(p.members))
 	var err error
 	for _, m := range p.members {
-		hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != ""}
+		hint := Hint{Path: m.entry.Path, Kind: m.entry.Kind, Synthetic: m.entry.Kind != "", Group: p.group}
 		if m.h == d.ID {
 			err = errors.New("a member is the whole object")
 			break

@@ -2,10 +2,13 @@ package deflate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,8 +30,8 @@ var RankflateChunk = 1 << 20
 // chunk about 6 times over, on every worker.
 const rankflateMaxChunk = 256 << 20
 
-// Counts, for tests: rankflate analyses that fell back to preflate.
-var rankflateFallbacks atomic.Int64
+// Counts, for tests: rankflate analyses that fell back to preflate, and that took a prior.
+var rankflateFallbacks, rankflatePriors atomic.Int64
 
 // byRankflate proposes rankflate@1 for obj, storing its plain text as a child as rankflate
 // decodes it. Side information past maxCorrections of the stream stops it early. Like
@@ -61,6 +64,8 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 			}
 		}
 	}()
+	known, fitted := priors.begin(ctx, obj.Hint().Group)
+	defer fitted(nil) // a fit that failed: those waiting fit their own
 	go func() {
 		defer close(done)
 		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
@@ -70,6 +75,8 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 			MaxSide:      maxCorrections,
 			MaxChunk:     rankflateMaxChunk,
 			Progress:     prog,
+			Priors:       known,
+			Fitted:       func(p rf.Prior) { fitted(&p) },
 		})
 		pw.CloseWithError(aerr)
 	}()
@@ -82,6 +89,9 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 		return nil, aerr
 	case err != nil:
 		return nil, err
+	}
+	if res.FromPrior {
+		rankflatePriors.Add(1)
 	}
 	reportEnd(obj, res.Index.End)
 	if res.Index.End != size {
@@ -106,7 +116,7 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 		return nil, err
 	}
 	reassemble.LogOf(ctx).Info("deflate: rankflate", "object", obj.Hint().Path, "size", size, "plain", res.Index.Plain,
-		"side", res.Index.Side, "chunks", len(res.Index.Chunks), "stored", res.Stored, "params", fmt.Sprint(res.Params))
+		"side", res.Index.Side, "chunks", len(res.Index.Chunks), "stored", res.Stored, "params", fmt.Sprint(res.Params), "prior", res.FromPrior, "share", res.Share)
 	return &reassemble.Proposal{Op: rankflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, s, xi}, Verified: !held, Provisional: held}, nil
 }
 
@@ -122,4 +132,91 @@ func (c *capped) Write(p []byte) (int, error) {
 	}
 	c.n -= int64(len(p))
 	return c.w.Write(p)
+}
+
+// priors are the parameters rankflate fitted on recent groups' streams (Hint.Group), for the
+// rest of each group to try before fitting their own: Detect costs dozens of encodes of a
+// stream's start, many times the analysis of a small one, and one archive's members are
+// mostly from one encoder. A group's streams analyzed alongside its first wait for that one's
+// fit rather than each fitting its own.
+var priors = priorCache{m: map[string]*priorGroup{}}
+
+// priorGroups and priorsPerGroup bound priors: the groups being analyzed at once (a rescan,
+// largest first, reaches one archive's members far apart), and the encoders one archive mixes.
+const priorGroups, priorsPerGroup = 4096, 4
+
+type priorCache struct {
+	mu    sync.Mutex
+	m     map[string]*priorGroup
+	order []string // groups, oldest first
+}
+
+type priorGroup struct {
+	priors  []rf.Prior    // cheapest first
+	fitting chan struct{} // closed when the stream fitting first has its parameters
+}
+
+// begin returns the priors of group for a stream about to be analyzed, waiting for the
+// group's first fit if one is under way, and what to call with each fit the stream makes
+// (nil, at the end of its analysis, ends its turn as the group's first).
+func (c *priorCache) begin(ctx context.Context, group string) ([]rf.Prior, func(*rf.Prior)) {
+	if group == "" {
+		return nil, func(*rf.Prior) {}
+	}
+	c.mu.Lock()
+	g := c.group(group)
+	if len(g.priors) == 0 && g.fitting != nil {
+		ch := g.fitting
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		c.mu.Lock()
+	}
+	known := slices.Clone(g.priors)
+	var first chan struct{}
+	if len(known) == 0 && g.fitting == nil {
+		first = make(chan struct{})
+		g.fitting = first
+	}
+	c.mu.Unlock()
+	return known, func(p *rf.Prior) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if p != nil {
+			c.add(c.group(group), *p)
+		}
+		if first != nil {
+			close(first)
+			if g.fitting == first {
+				g.fitting = nil
+			}
+			first = nil
+		}
+	}
+}
+
+// group returns group's entry, made if new; c.mu is held.
+func (c *priorCache) group(name string) *priorGroup {
+	g := c.m[name]
+	if g == nil {
+		if len(c.order) == priorGroups {
+			delete(c.m, c.order[0])
+			c.order = c.order[1:]
+		}
+		g = &priorGroup{}
+		c.m[name] = g
+		c.order = append(c.order, name)
+	}
+	return g
+}
+
+// add records p for g, the cheapest first; c.mu is held.
+func (c *priorCache) add(g *priorGroup, p rf.Prior) {
+	if slices.ContainsFunc(g.priors, func(q rf.Prior) bool { return q.Params == p.Params }) || len(g.priors) == priorsPerGroup {
+		return
+	}
+	g.priors = append(g.priors, p)
+	slices.SortStableFunc(g.priors, func(a, b rf.Prior) int { return cmp.Compare(a.Share, b.Share) })
 }

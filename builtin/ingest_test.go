@@ -1605,7 +1605,7 @@ func TestDeltas(t *testing.T) {
 					// Chunks on: the whole deltas are diffed again in chunks, once.
 					a = newArchive(t, st, reg, slices.Concat(opts, []reassemble.Option{reassemble.WithDeltaChunks(8 << 20)})...)
 					for i, want := range []int{deltas, 0} {
-						if rc, err := a.Pack(ctx); err != nil || rc.Rechunked != want || rc.Deltas != 0 || rc.Tried != 0 {
+						if rc, err := a.Pack(ctx); err != nil || rc.Rechunked != want || rc.Deltas != 0 || rc.Tried != 0 || (want > 0) != (rc.MemoryPeak > 0) {
 							t.Errorf("pack with chunks, %d: %+v, %v; want %d rechunked", i, rc, err, want)
 						}
 					}

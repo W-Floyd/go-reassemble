@@ -512,10 +512,11 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 		return nil
 	}
 	weight := min(a.chunkedMemory(d.Size, base.size, max(a.buildMemory(base), a.buildMemory(tn))), a.deltaBudget)
-	if err := a.deltaMem.acquire(ctx, weight); err != nil {
+	release, err := a.budget(ctx, weight)
+	if err != nil {
 		return err
 	}
-	defer a.deltaMem.release(weight)
+	defer release()
 	start := time.Now()
 	build := func(n *node) ([]byte, func(), error) {
 		b, free := a.alloc(n.size)

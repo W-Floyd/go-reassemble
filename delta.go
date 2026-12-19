@@ -505,14 +505,11 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	if chunked {
 		r.weight = min(a.chunkedMemory(d.Size, bases[0].size, a.buildMemory(bases[0])), a.deltaBudget)
 	}
-	if err := a.deltaMem.acquire(ctx, r.weight); err != nil {
+	release, err := a.budget(ctx, r.weight)
+	if err != nil {
 		return searchResult{}, err
 	}
-	defer a.deltaMem.release(r.weight)
-	now := a.deltaHeld.Add(r.weight)
-	defer a.deltaHeld.Add(-r.weight)
-	for peak := a.deltaPeak.Load(); now > peak && !a.deltaPeak.CompareAndSwap(peak, now); peak = a.deltaPeak.Load() {
-	}
+	defer release()
 	// Timed from the memory grant, so a wait for the budget does not count.
 	start := time.Now()
 	var diffTime, anchorTime time.Duration
@@ -714,6 +711,21 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	a.logf("%s %s: delta of %d bytes against %s (%s; alone %d) %s", d.ID, obj.Hint().Path, f.size, f.base, sims[f.base], alone, took())
 	r.found = f
 	return r, nil
+}
+
+// budget waits for n bytes of the delta memory budget, counting them towards its peak
+// (PackReport.MemoryPeak) until release.
+func (a *Archive) budget(ctx context.Context, n int64) (release func(), err error) {
+	if err := a.deltaMem.acquire(ctx, n); err != nil {
+		return nil, err
+	}
+	now := a.deltaHeld.Add(n)
+	for peak := a.deltaPeak.Load(); now > peak && !a.deltaPeak.CompareAndSwap(peak, now); peak = a.deltaPeak.Load() {
+	}
+	return func() {
+		a.deltaHeld.Add(-n)
+		a.deltaMem.release(n)
+	}, nil
 }
 
 // storeDelta stores f's patches and recipes.

@@ -864,10 +864,12 @@ chunks is diffed first, in place of the probe. Every op is Ranged; nothing new i
 Windows are placed by anchors: content-defined points (`internal/anchors`: the least 16-byte
 span hash in each 16 KiB window, keyed by the least span hash in the 256 bytes after it),
 recorded per object by pack's signing, about 0.17% of the data. A window is 256 KiB either
-side of where most of the chunk's anchors found in the base say it sits, plus regions of the
-rest, at most 4 chunks; a chunk with none, at its position scaled by the sizes. On four
-trial pairs of 0.6-2.0 GB that took half the CPU of whole diffs, and 61% of ±1 chunk's, for
-the same delta bytes (chunkdelta.go). On Go release pairs
+side of where most of the chunk's anchors found in the base say it sits, one range; a chunk
+with none, at its position scaled by the sizes, at most 4 chunks. On four trial pairs of
+0.6-2.0 GB that took a third of the CPU of whole diffs for the same delta bytes
+(chunkdelta.go). Padded ranges for a chunk's other matches as well, up to 4 chunks, saved
+0.07% of those bytes for 54% more CPU, and made a read decode up to 13.6x the target in base
+frames, against 1.4x (internal/chunkwin). On Go release pairs
 (spike/chunkdelta) chunked deltas cost 0-3% on binaries, 5-14% on text, found content moved
 far that position-placed windows lost, and diffed 2-3x faster in parallel. Chunks need a base
 whose ranges read without building it whole (a blob, or Ranged ops down to blobs): against a

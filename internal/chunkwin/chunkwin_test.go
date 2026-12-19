@@ -8,8 +8,8 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 )
 
-// Each chunk's window holds the base bytes the chunk came from, wherever they went, within
-// the base and the limit, at a margin of a chunk or a sixteenth of one.
+// Each chunk's window holds the base bytes most of the chunk came from, wherever they went,
+// within the base and the limit, at a margin of a chunk or a sixteenth of one.
 func TestPlace(t *testing.T) {
 	const c = 4 << 20
 	base := make([]byte, 24<<20)
@@ -66,15 +66,19 @@ func TestPlace(t *testing.T) {
 				if total > 4*c {
 					t.Errorf("chunk %d: window of %d bytes", i, total)
 				}
-				// The chunk's bytes, as base ranges, but a margin at either edge: the first
-				// and last anchor of a chunk are some KiB in.
-				at := 0
+				// The chunk's largest part, as a base range, but a margin at either edge: the
+				// first and last anchor of a part are some KiB in.
+				const edge = 32 << 10
+				at, best := 0, [2]int{}
 				for _, f := range tt.from {
-					lo, hi := max(i*c, at)+Pad, min((i+1)*c, at+f[1]-f[0])-Pad
-					if lo < hi && !inWindow(w, f[0]+lo-at, f[0]+hi-at) {
-						t.Errorf("chunk %d: base [%d, %d) not in its window %v", i, f[0]+lo-at, f[0]+hi-at, w)
+					lo, hi := max(i*c, at), min((i+1)*c, at+f[1]-f[0])
+					if hi-lo > best[1]-best[0] {
+						best = [2]int{f[0] + lo - at, f[0] + hi - at}
 					}
 					at += f[1] - f[0]
+				}
+				if lo, hi := best[0]+edge, best[1]-edge; lo < hi && !inWindow(w, lo, hi) {
+					t.Errorf("chunk %d: base [%d, %d) not in its window %v", i, lo, hi, w)
 				}
 			}
 		})

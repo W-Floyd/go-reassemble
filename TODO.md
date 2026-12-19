@@ -126,7 +126,13 @@ scoped by recipe ID. Left:
 - Children not readable at offsets are spooled as they are hashed, stored or not: ext4's
   metadata (built by a scan), zipcrypto's plaintext (a stream cipher), deflate's plain text.
   A streamed one is spooled too, though it is then stored by its recipe: only the fallback
-  and the alias workers read the spool.
+  and the alias workers read the spool. Deflate's plain text need not be: its compressed
+  parent is usually in place, so checkpoints from a first inflate (zran's, as go-rapidgzip
+  keeps for `inflate@1`) would serve the non-streaming analyzers' reads (ext4, bootimg,
+  SQLite) by inflating from the nearest one, decoding twice instead of writing and reading
+  the plain text; a piped parent would spool its compressed bytes instead. AES plaintext is
+  already read at offsets. Count how often a deflated child meets a non-streaming analyzer
+  in the full archive before building it.
 - fsstore leaves a large blob's file behind when its adoption never commits, or a busy
   checkpoint defers removing a deleted one: rowless garbage until the same content returns.
   Sweep it, ruling out another process's uncommitted adoption first.

@@ -644,6 +644,20 @@ func TestHistoricalStores(t *testing.T) {
 			}
 			defer st.Close()
 			a := newArchive(t, st, Registry())
+			// Stored sizes were not kept then: totals say so, and once taken equal a stat walk.
+			if tot, err := a.Totals(); err != nil || !tot.Incomplete() && tot.Blobs > 0 {
+				t.Errorf("totals %+v, %v: want incomplete", tot, err)
+			}
+			var walked, blobs int64
+			if err := st.StoredSizes(func(_ reassemble.Hash, n int64) error { walked += n; blobs++; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.CompleteTotals(); err != nil {
+				t.Fatal(err)
+			}
+			if tot, err := a.Totals(); err != nil || tot.Incomplete() || tot.Stored != walked || tot.Blobs != blobs {
+				t.Errorf("totals %+v, %v; stat walk %d bytes in %d blobs", tot, err, walked, blobs)
+			}
 			if err := a.CheckOps(); err != nil {
 				t.Errorf("check ops: %v", err)
 			}

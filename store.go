@@ -32,6 +32,9 @@ type Store interface {
 	DeleteBlob(h Hash) error
 	// Blobs calls fn for every blob, in no particular order.
 	Blobs(fn func(h Hash, size int64) error) error
+	// Totals returns the blobs' running totals, kept as they are added and deleted: one
+	// read, where summing them takes a walk of every blob.
+	Totals() (Totals, error)
 
 	// Recipes returns every recipe for h, ordered by ID; none is not an error.
 	Recipes(h Hash) ([]*Recipe, error)
@@ -218,3 +221,17 @@ func ValidRefName(name string) error {
 	}
 	return nil
 }
+
+// Totals are a store's blobs in sum.
+type Totals struct {
+	Blobs int64 // how many
+	Bytes int64 // their own bytes
+	// Stored is what they take on disk, compressed where they are. It counts only blobs whose
+	// stored size is known: Unknown of them (a store from before sizes were kept) are not in
+	// it until Archive.CompleteTotals takes them.
+	Stored  int64
+	Unknown int64
+}
+
+// Incomplete reports whether Stored leaves out blobs.
+func (t Totals) Incomplete() bool { return t.Unknown > 0 }

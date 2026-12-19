@@ -3,6 +3,7 @@ package fsstore
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -96,6 +97,7 @@ func TestBlobs(t *testing.T) {
 						t.Fatal(err)
 					}
 					sizes[d.ID] = d.Size
+					checkTotals(t, s, sizes)
 					if got := compressed(t, s, d.ID); got != tt.compressed {
 						t.Errorf("stored compressed: %v, want %v", got, tt.compressed)
 					}
@@ -198,6 +200,61 @@ func checkRead(t *testing.T, ra io.ReaderAt, data []byte) {
 // checkSizes checks that s holds exactly the blobs in want, of those sizes.
 // checkSizes checks the blobs s lists are want, and that every blob read agrees, for want's
 // hashes and also of, which may be absent: in a batch, reads of what it wrote see its writes.
+// statWalk sums the blobs by statting each file: the totals' invariant, taken the slow way,
+// not from the stored sizes the table keeps.
+func statWalk(t *testing.T, s *Store) (n, stored int64) {
+	t.Helper()
+	type row struct {
+		id     []byte
+		zstd   bool
+		inline int64
+	}
+	var rows []row
+	if err := s.db.rows(`SELECT id, zstd, CASE WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs`, nil, func(r *sql.Rows) error {
+		var x row
+		err := r.Scan(&x.id, &x.zstd, &x.inline)
+		rows = append(rows, x)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range rows {
+		n++
+		if x.inline >= 0 {
+			stored += x.inline
+			continue
+		}
+		h, _ := hashOf(x.id)
+		p := s.blobPath(h)
+		if x.zstd {
+			p += zstSuffix
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored += fi.Size()
+	}
+	return n, stored
+}
+
+// checkTotals checks Totals against want's blobs and a stat walk.
+func checkTotals(t *testing.T, s *Store, want map[reassemble.Hash]int64) {
+	t.Helper()
+	var bytes int64
+	for _, n := range want {
+		bytes += n
+	}
+	n, stored := statWalk(t, s)
+	got, err := s.Totals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := (reassemble.Totals{Blobs: int64(len(want)), Bytes: bytes, Stored: stored}); got != w || n != w.Blobs {
+		t.Errorf("Totals %+v, want %+v (walk: %d blobs)", got, w, n)
+	}
+}
+
 func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64, of ...reassemble.Hash) {
 	t.Helper()
 	got := map[reassemble.Hash]int64{}
@@ -207,6 +264,7 @@ func checkSizes(t *testing.T, s *Store, want map[reassemble.Hash]int64, of ...re
 	if !maps.Equal(got, want) {
 		t.Errorf("Blobs listed %v, want %v", got, want)
 	}
+	checkTotals(t, s, want)
 	hs := slices.Collect(maps.Keys(want))
 	for _, h := range of {
 		if _, ok := want[h]; !ok {
@@ -514,4 +572,64 @@ func TestWritesBesideBatches(t *testing.T) {
 			t.Fatal("writes and batches waiting on each other")
 		}
 	}
+}
+
+// TestTotalsLegacy opens a store made before stored sizes were kept: its totals say they are
+// incomplete, not a wrong number; StoredSizes still stats; and a backfill makes them equal
+// the stat walk, after which new blobs and deletes keep them so.
+func TestTotalsLegacy(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[reassemble.Hash]int64{}
+	var big reassemble.Hash
+	for i, data := range [][]byte{[]byte("small"), stream(1, LargeBlob+5), bytes.Repeat([]byte("archive "), LargeBlob)} {
+		tf, _ := s.CreateTemp()
+		tf.Write(data)
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
+		dg.Write(data)
+		d := dg.Sum()
+		if err := s.AdoptBlob(tf, d); err != nil {
+			t.Fatal(err)
+		}
+		want[d.ID] = d.Size
+		if i == 1 {
+			big = d.ID
+		}
+	}
+	// Back to the old layout: no column, no totals.
+	for _, q := range []string{`DROP TRIGGER totals_insert`, `DROP TRIGGER totals_delete`, `DROP TRIGGER totals_update`, `DROP TABLE totals`, `ALTER TABLE blobs DROP COLUMN stored`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Totals()
+	if err != nil || got.Blobs != 3 || got.Unknown != 3 || !got.Incomplete() || got.Stored != 0 {
+		t.Fatalf("legacy totals %+v, %v", got, err)
+	}
+	var walked int64
+	if err := s.StoredSizes(func(_ reassemble.Hash, n int64) error { walked += n; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BackfillTotals(); err != nil {
+		t.Fatal(err)
+	}
+	checkTotals(t, s, want)
+	if got, _ := s.Totals(); got.Stored != walked || got.Incomplete() {
+		t.Errorf("after backfill %+v, stat walk %d", got, walked)
+	}
+	if err := s.DeleteBlob(big); err != nil {
+		t.Fatal(err)
+	}
+	delete(want, big)
+	checkTotals(t, s, want)
 }

@@ -293,10 +293,10 @@ func (s *Store) StoredSizes(fn func(h reassemble.Hash, stored int64) error) erro
 	type blob struct {
 		h      reassemble.Hash
 		zstd   bool
-		inline int64 // -1: a file
+		inline int64 // -1: stat its file
 	}
 	var all []blob
-	err := s.db.rows(`SELECT id, zstd, CASE WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs`, nil, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT id, zstd, CASE WHEN stored IS NOT NULL THEN stored WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs`, nil, func(rows *sql.Rows) error {
 		var b []byte
 		var bl blob
 		err := rows.Scan(&b, &bl.zstd, &bl.inline)
@@ -327,6 +327,80 @@ func (s *Store) StoredSizes(fn func(h reassemble.Hash, stored int64) error) erro
 		}
 	}
 	return nil
+}
+
+// Totals reads the running totals the blobs table's triggers keep.
+func (s *Store) Totals() (reassemble.Totals, error) {
+	var t reassemble.Totals
+	err := s.db.row(`SELECT blobs, bytes, stored, unknown FROM totals`, nil, &t.Blobs, &t.Bytes, &t.Stored, &t.Unknown)
+	return t, err
+}
+
+// BackfillTotals records the stored size of each blob lacking one, by a stat of its file
+// (a small blob's is its row's data, already known): a store made before they were kept. A
+// blob whose file is gone is left, and the first such error returned at the end.
+func (s *Store) BackfillTotals() error {
+	var firstErr error
+	skip := map[reassemble.Hash]bool{}
+	for {
+		type row struct {
+			h      reassemble.Hash
+			zstd   bool
+			stored int64 // -1: stat the file
+		}
+		var rows []row
+		err := s.db.rows(`SELECT id, zstd, CASE WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs WHERE stored IS NULL LIMIT ?`, []any{4096 + len(skip)}, func(r *sql.Rows) error {
+			var b []byte
+			var x row
+			err := r.Scan(&b, &x.zstd, &x.stored)
+			if err == nil {
+				x.h, err = hashOf(b)
+			}
+			if err == nil && !skip[x.h] {
+				rows = append(rows, x)
+			}
+			return err
+		})
+		if err != nil || len(rows) == 0 {
+			if err == nil {
+				err = firstErr
+			}
+			return err
+		}
+		for i := range rows {
+			if rows[i].stored >= 0 {
+				continue
+			}
+			p := s.blobPath(rows[i].h)
+			if rows[i].zstd {
+				p += zstSuffix
+			}
+			fi, err := os.Stat(p)
+			if err != nil {
+				skip[rows[i].h] = true
+				rows[i].stored = -2
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			rows[i].stored = fi.Size()
+		}
+		err = s.Batch(func() error {
+			for _, r := range rows {
+				if r.stored < 0 {
+					continue
+				}
+				if err := s.db.exec(`UPDATE blobs SET stored = ? WHERE id = ? AND stored IS NULL`, r.stored, r.h[:]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
@@ -520,6 +594,10 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 	if err := os.Chmod(src, 0o444); err != nil {
 		return err
 	}
+	fi, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
 	if err := os.Rename(src, dst); err != nil {
 		return err
 	}
@@ -529,7 +607,7 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 			return err
 		}
 	}
-	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z)
+	_, err = s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, fi.Size())
 	return err
 }
 
@@ -568,7 +646,7 @@ func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
 	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
 		data, z = c, true
 	}
-	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data)
+	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data, len(data))
 	return err
 }
 

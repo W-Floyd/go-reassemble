@@ -33,7 +33,7 @@ const dsnPragmas = "?_pragma=busy_timeout(600000)&_pragma=journal_mode(WAL)&_pra
 	"&_pragma=wal_autocheckpoint(100000)&_pragma=cache_size(-262144)&_txlock=immediate"
 
 const schema = `
-CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB); -- data NULL: a file
+CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB, stored INTEGER); -- data NULL: a file; stored: its bytes on disk, NULL until known
 CREATE TABLE IF NOT EXISTS recipes (target BLOB NOT NULL, id BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY (target, id));
 CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, id BLOB NOT NULL, UNIQUE (key, id));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
@@ -56,6 +56,45 @@ CREATE TABLE IF NOT EXISTS recipe_inputs (input BLOB NOT NULL, target BLOB NOT N
 CREATE INDEX IF NOT EXISTS recipe_inputs_recipe ON recipe_inputs (target, recipe);
 CREATE TABLE IF NOT EXISTS pins (owner TEXT NOT NULL, id BLOB NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (owner, id)) WITHOUT ROWID; -- until: Unix ns
 `
+
+// totalsSchema keeps blobs' totals in step by triggers, so a write by any process, inside the
+// transaction that makes it, moves them, and a rollback or a crash takes them back. unknown
+// counts the blobs with no stored size, those of a store from before it was kept.
+const totalsSchema = `
+CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY CHECK (id = 1), blobs INTEGER NOT NULL, bytes INTEGER NOT NULL, stored INTEGER NOT NULL, unknown INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS totals_insert AFTER INSERT ON blobs BEGIN
+  UPDATE totals SET blobs = blobs + 1, bytes = bytes + NEW.size, stored = stored + coalesce(NEW.stored, 0), unknown = unknown + (NEW.stored IS NULL);
+END;
+CREATE TRIGGER IF NOT EXISTS totals_delete AFTER DELETE ON blobs BEGIN
+  UPDATE totals SET blobs = blobs - 1, bytes = bytes - OLD.size, stored = stored - coalesce(OLD.stored, 0), unknown = unknown - (OLD.stored IS NULL);
+END;
+CREATE TRIGGER IF NOT EXISTS totals_update AFTER UPDATE OF stored ON blobs BEGIN
+  UPDATE totals SET stored = stored - coalesce(OLD.stored, 0) + coalesce(NEW.stored, 0), unknown = unknown - (OLD.stored IS NULL) + (NEW.stored IS NULL);
+END;
+`
+
+// migrateTotals gives a store made before stored sizes the column and the totals, once; all
+// in one transaction, so two processes opening it together do it once.
+func migrateTotals(tx *sql.Tx) error {
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('blobs') WHERE name = 'stored'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`ALTER TABLE blobs ADD COLUMN stored INTEGER`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY CHECK (id = 1), blobs INTEGER NOT NULL, bytes INTEGER NOT NULL, stored INTEGER NOT NULL, unknown INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	// Seeded from the rows before the triggers exist; present already, left as it is.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO totals SELECT 1, count(*), coalesce(sum(size), 0), coalesce(sum(stored), 0), coalesce(sum(stored IS NULL), 0) FROM blobs`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(totalsSchema)
+	return err
+}
 
 // applicationID marks the file as a store ("rasm").
 const applicationID = 0x7261736d
@@ -273,6 +312,9 @@ func (d *db) init(create *Settings) error {
 		if _, err := tx.Exec(schema + fmt.Sprintf(`PRAGMA application_id=%d; PRAGMA user_version=%d;`, applicationID, Format)); err != nil {
 			return err
 		}
+		if err := migrateTotals(tx); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?), ('aliases-optional', ?)`, string(create.Hash), joinKinds(create.Aliases), joinKinds(create.OptionalAliases)); err != nil {
 			return err
 		}
@@ -283,8 +325,19 @@ func (d *db) init(create *Settings) error {
 		return fmt.Errorf("format %d is not supported", version)
 	}
 	// Every statement is IF NOT EXISTS: a table added since the store was made is created.
-	_, err := d.Exec(schema)
-	return err
+	// The blobs table is not recreated, so a store from before stored sizes is migrated.
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	if err := migrateTotals(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // q is the open batch, if any, so writes inside it are visible to reads inside it. Callers

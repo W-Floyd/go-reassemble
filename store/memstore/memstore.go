@@ -180,6 +180,18 @@ func (s *Store) DeleteBlob(h reassemble.Hash) error {
 	return nil
 }
 
+func (s *Store) Totals() (reassemble.Totals, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var t reassemble.Totals
+	for _, b := range s.blobs {
+		t.Blobs++
+		t.Bytes += int64(len(b))
+	}
+	t.Stored = t.Bytes
+	return t, nil
+}
+
 func (s *Store) Blobs(fn func(reassemble.Hash, int64) error) error {
 	s.mu.Lock()
 	sizes := make(map[reassemble.Hash]int64, len(s.blobs))

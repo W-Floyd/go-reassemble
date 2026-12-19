@@ -191,3 +191,23 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	}
 	return st, nil
 }
+
+// TotalsBackfiller is a Store that can learn the stored size of blobs it kept no size for.
+type TotalsBackfiller interface {
+	// BackfillTotals takes the stored size of each blob lacking one, from the blob itself.
+	BackfillTotals() error
+}
+
+// Totals returns the store's blob count, bytes, and bytes on disk from running totals,
+// without reading a blob or the blob table. In a store from before stored sizes were kept,
+// Stored is short until CompleteTotals has run (Totals.Incomplete).
+func (a *Archive) Totals() (Totals, error) { return a.store.Totals() }
+
+// CompleteTotals gives every blob without one its stored size, once: a stat of each blob file.
+// A store that keeps no such sizes has nothing to do. It is safe beside other work on the store.
+func (a *Archive) CompleteTotals() error {
+	if b, ok := a.store.(TotalsBackfiller); ok {
+		return b.BackfillTotals()
+	}
+	return nil
+}

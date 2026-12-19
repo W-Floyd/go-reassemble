@@ -78,7 +78,7 @@ scoped by recipe ID. Left:
 
 ## Do later
 
-- go-rankflate's Go fast-encoder model (main, 7e4e351, unpushed): 1.27 streams cost 220 B
+- go-rankflate's Go fast-encoder model (7e4e351): 1.27 streams cost 220 B
   whole but 45 KB at 1 MiB chunks (0.55%; 1.26.5: 3 KB), since a chunk's warm start from the 32
   KiB window leaves the 1.27 scan out of phase for 1-4 pieces (~1.5 KB a chunk). A bigger
   window or the phase alone does not converge; a token-driven table tracker was inexact (the
@@ -86,8 +86,7 @@ scoped by recipe ID. Left:
   the match at 369595 in `.debug_info`). Port the post-match scan exactly, checked by table
   writes against the encoder on whole streams, then retry the tracker. Only matters if ranges
   inside compressed ELF sections are read; one chunk per section (0.3-3 MB) costs ~0.
-  Push it and bump go.mod before the ELF analyzer relies on it; the spike's numbers are in
-  spike/courgette/REPORT.md.
+  The spike's numbers are in spike/courgette/REPORT.md.
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with

@@ -125,3 +125,21 @@ when much did. Not tried: `.debug_line` and `.debug_frame` addresses, ADRP/ADD p
 On the patch pair that takes the stored total from ~1.8 MB to ~1.3 MB, of which rankflate's side
 information (762 KB) is now more than half; the exact Go encoder (no side information) would
 make it ~0.55 MB, `.text` 267 KB of it.
+
+## Kernel modules (ARM32 `.ko`, uncompressed DWARF)
+
+Two builds of some kernel modules: `.text` and its relocations are byte-identical, so the whole
+delta is debug info. `bcmdhd.ko` (7.5 MB): patch 113.5 KB, `.debug_info` 110.7 KB. Every
+differing `.debug_info` field is a `DW_AT_name` `strp` (80,048 of 140,472), and each points at
+the same string at another offset in `.debug_str` (59 distinct shifts): the string table moved,
+not the program.
+
+| `.debug_info` delta | `bcmdhd.ko` | `vpu.ko` |
+|---|---|---|
+| plain | 110,670 | 38,279 |
+| addresses, offsets, references as deltas | 110,670–128,603 | |
+| `strp` as ordinal of first use, plus offset table | 62,841 (info 39) | 25,350 (info 35) |
+| `strp` as string index in `.debug_str` | 57,431 | 14,616 |
+
+String index needs `.debug_str` to decode and no table; its residue is the index shift after
+each inserted string. About 55 KB (bcmdhd) and 24 KB (vpu) saved per module pair.

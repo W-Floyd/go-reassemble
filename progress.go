@@ -8,7 +8,7 @@ import (
 )
 
 // progress logs how far a long pass over blobs has got, at the start and every
-// progressEvery, so it can be watched and its end estimated.
+// WithProgressEvery, so it can be watched and its end estimated.
 type progress struct {
 	a    *Archive
 	verb string
@@ -28,7 +28,16 @@ type progress struct {
 	quit, gone chan struct{}
 }
 
-const progressEvery = 30 * time.Second
+// DefaultProgressEvery is how often long passes log and report their progress
+// (WithProgressEvery): often enough to watch, little next to a log's other lines.
+const DefaultProgressEvery = 5 * time.Second
+
+// WithProgressEvery sets how often a long pass (pack, signing, aliases, an ingest or verify of
+// a large object) logs its progress and reports it as a Progress event (DefaultProgressEvery).
+// Tasks and Status are current whenever they are asked.
+func WithProgressEvery(d time.Duration) Option {
+	return func(a *Archive) { a.progressEvery = max(d, 100*time.Millisecond) }
+}
 
 func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *progress {
 	p := &progress{a: a, verb: verb, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
@@ -47,7 +56,7 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 	a.observe(Phase{Op: verb, Total: p.bytes, Time: p.start})
 	go func() {
 		defer close(p.gone)
-		t := time.NewTicker(progressEvery)
+		t := time.NewTicker(a.progressEvery)
 		defer t.Stop()
 		for {
 			select {

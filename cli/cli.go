@@ -58,7 +58,7 @@ leaves whole what only saves space when decomposed (ZIPVFS map databases); store
 files as they are. compact does later what a lesser effort left.
 --log FILE appends what commands log to FILE (all of it, as -v would), and --log-format
 json makes it JSON Lines: per-object messages, a "phase" record as each long pass starts,
-and every 30s a "progress" record (done and total bytes, objects stored, peak memory, time
+and every 5s (--tune progress-every) a "progress" record (done and total bytes, objects stored, peak memory, time
 left). status FILE shows a running command's last progress.
 --cpuprofile writes a Go CPU profile of the command to FILE; time in preflate shows as its
 cgo calls. --debug-addr serves a running command's profiles (/debug/pprof/, samples labeled
@@ -794,7 +794,7 @@ func (c *command) pack() *cobra.Command {
 		Short: "store blobs as deltas of other releases' files",
 		Long: `Store blobs as deltas of other releases' files, -j at once; a blob is searched again only
 once its bases change. --mem bounds the memory diffs hold at once (default 4G): more runs
-more large pairs side by side. -v logs each pair and, every 30s, progress with an
+more large pairs side by side. -v logs each pair and, every 5s, progress with an
 estimated end.`,
 	}
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log each pair, and progress")

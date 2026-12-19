@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
@@ -49,6 +50,14 @@ var tunables = []tunable{
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			return reassemble.WithDeltaChunks(n), err
+		}},
+	{"progress-every", "how often long passes (pack, aliases, verify, an ingest of a large object) log their progress", "5s",
+		func(v string) (reassemble.Option, error) {
+			d, err := time.ParseDuration(v)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("progress-every %q: want a duration, such as 5s", v)
+			}
+			return reassemble.WithProgressEvery(d), nil
 		}},
 	{"wide-hash", "objects this size and larger are hashed across cores, smaller ones one core each; 0: all on one core", "1G",
 		func(v string) (reassemble.Option, error) {

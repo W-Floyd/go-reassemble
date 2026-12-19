@@ -9,7 +9,7 @@ import (
 )
 
 // streamProgress logs how far a long pass over one object has got (an ingest of a top
-// file, a verify), at the start and every progressEvery: done, a frontier only contiguous
+// file, a verify), at the start and every WithProgressEvery: done, a frontier only contiguous
 // reads or writes advance, so a peek at a file's end (gzip's trailer) does not count, and
 // the end is estimated from the pace since it was armed (after an ingest's hash pass).
 type streamProgress struct {
@@ -48,7 +48,7 @@ func (a *Archive) startStream(ctx context.Context, cmd, name string, total int64
 	a.observe(Phase{Op: cmd, Object: name, Total: total, Time: p.start})
 	go func() {
 		defer close(p.gone)
-		t := time.NewTicker(progressEvery)
+		t := time.NewTicker(a.progressEvery)
 		defer t.Stop()
 		for {
 			select {

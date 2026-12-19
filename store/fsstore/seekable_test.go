@@ -83,3 +83,37 @@ func TestFrameReuse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestFrameShared: a stored blob's frames outlive the open that decoded them, for the next.
+func TestFrameShared(t *testing.T) {
+	data := stream(50, 3<<20)
+	path := filepath.Join(t.TempDir(), "blob")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compress(f, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for i := range 2 {
+		s, err := openSeekable(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames.mu.Lock()
+		_, cached := frames.m[frameKey{path: path, start: chunkSize, end: 2 * chunkSize}]
+		frames.mu.Unlock()
+		if cached != (i == 1) {
+			t.Errorf("open %d: frame cached %v", i, cached)
+		}
+		p := make([]byte, 10)
+		if _, err := s.ReadAt(p, chunkSize+5); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(p, data[chunkSize+5:chunkSize+15]) {
+			t.Fatal("other bytes")
+		}
+		s.Close()
+	}
+}

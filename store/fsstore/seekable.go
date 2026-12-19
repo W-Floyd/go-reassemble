@@ -96,7 +96,8 @@ func seekTable(entries []byte, frames uint32) []byte {
 // seekableBlob reads a blob in the seekable format.
 type seekableBlob struct {
 	f       *os.File
-	id      uint64  // its frames' key in frames
+	id      uint64  // its frames' key in frames, unless path is
+	path    string  // a stored blob's: its frames outlive it, for the next open of it
 	offsets []int64 // compressed start of each frame, then the table's start
 	starts  []int64 // decompressed start of each frame, then the total size
 	pos     int64
@@ -108,6 +109,10 @@ func newSeekable(f *os.File, offsets, starts []int64) *seekableBlob {
 	return &seekableBlob{f: f, id: seekableIDs.Add(1), offsets: offsets, starts: starts}
 }
 
+// openSeekable opens the stored blob at path, whose frames are cached under the path for any
+// open of it: a chunked delta's windows each open its base, overlapping their neighbours'.
+// Its bytes never change, and a frame is keyed by where it lies in them, so a blob deleted
+// and stored again, framed otherwise, still finds only its own bytes.
 func openSeekable(path string) (*seekableBlob, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -118,6 +123,7 @@ func openSeekable(path string) (*seekableBlob, error) {
 		f.Close()
 		return nil, fmt.Errorf("fsstore: %s: %w", path, err)
 	}
+	b.id, b.path = 0, path
 	return b, nil
 }
 
@@ -164,7 +170,9 @@ func readSeekTable(f *os.File) (*seekableBlob, error) {
 func (b *seekableBlob) Size() int64 { return b.starts[len(b.starts)-1] }
 
 func (b *seekableBlob) Close() error {
-	frames.drop(b.id)
+	if b.path == "" {
+		frames.drop(b.id)
+	}
 	return b.f.Close()
 }
 
@@ -178,7 +186,7 @@ func (b *seekableBlob) ReadAt(p []byte, off int64) (int, error) {
 			return n, io.EOF
 		}
 		i := sort.Search(len(b.starts)-1, func(i int) bool { return b.starts[i+1] > off })
-		f, err := frames.get(frameKey{b.id, i}, func() ([]byte, error) { return b.decode(i) })
+		f, err := frames.get(frameKey{b.id, b.path, b.starts[i], b.starts[i+1]}, func() ([]byte, error) { return b.decode(i) })
 		if err != nil {
 			return n, err
 		}
@@ -235,8 +243,9 @@ func (b *seekableBlob) decode(i int) ([]byte, error) {
 var frames = &frameCache{max: max(16, 2*runtime.GOMAXPROCS(0)), m: map[frameKey]*list.Element{}}
 
 type frameKey struct {
-	blob uint64
-	i    int
+	blob       uint64
+	path       string
+	start, end int64 // the frame's bytes in the blob
 }
 
 var (

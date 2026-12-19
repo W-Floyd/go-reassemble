@@ -69,15 +69,20 @@ type Object struct {
 	Views   []View   `json:"views"`
 }
 
-type server struct{ a *reassemble.Archive }
+type server struct {
+	a  *reassemble.Archive
+	ix *index
+}
 
 // Handler serves a's store.
 func Handler(a *reassemble.Archive) http.Handler {
-	s := &server{a}
+	s := &server{a: a, ix: &index{}}
+	go s.ix.build(a.Store())
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("reassemble browse", "1"))
 	huma.Register(api, huma.Operation{OperationID: "refs", Method: http.MethodGet, Path: "/api/refs", Summary: "List refs"}, s.refs)
 	huma.Register(api, huma.Operation{OperationID: "object", Method: http.MethodGet, Path: "/api/objects/{id}", Summary: "Describe an object"}, s.object)
+	huma.Register(api, huma.Operation{OperationID: "search", Method: http.MethodGet, Path: "/api/search", Summary: "Find files by path, in every ref"}, s.search)
 	huma.Register(api, huma.Operation{OperationID: "content", Method: http.MethodGet, Path: "/api/objects/{id}/content", Summary: "Read an object's bytes (Range requests honoured)"}, s.content)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -143,30 +148,15 @@ func (s *server) object(_ context.Context, in *idInput) (*objectOutput, error) {
 		}
 		o.Recipes = append(o.Recipes, rec)
 	}
-	// Members are the decoded content's, as tree lays them out.
-	content, seen := h, map[reassemble.Hash]bool{h: true}
-	for {
-		next, ok := decoded(rs)
-		if !ok || seen[next] {
-			break
-		}
-		seen[next] = true
-		content, o.Decoded = next, next.String()
-		if rs, err = st.Recipes(next); err != nil {
-			return nil, err
-		}
+	content, members, err := membersOf(st, h, rs)
+	if err != nil {
+		return nil, err
 	}
-	for _, r := range rs {
-		if r.Meta == nil || len(r.Meta.Entries) == 0 {
-			continue
-		}
-		for _, e := range r.Meta.Entries {
-			if e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
-				in := r.Inputs[e.Input].Ref
-				o.Members = append(o.Members, Member{e.Path, in.ID.String(), in.Size})
-			}
-		}
-		break
+	if content != h {
+		o.Decoded = content.String()
+	}
+	for _, m := range members {
+		o.Members = append(o.Members, Member{m.path, m.id.String(), m.size})
 	}
 	vs, err := st.Views(content)
 	if err != nil {
@@ -176,6 +166,44 @@ func (s *server) object(_ context.Context, in *idInput) (*objectOutput, error) {
 		o.Views = append(o.Views, View{v.Name, v.By, v.ID.String()})
 	}
 	return &objectOutput{o}, nil
+}
+
+type member struct {
+	path string
+	id   reassemble.Hash
+	size int64
+}
+
+// membersOf is what h, of recipes rs, holds, as tree lays it out: the members of the content
+// it decodes to (through any number of decoders), and that content.
+func membersOf(st reassemble.Store, h reassemble.Hash, rs []*reassemble.Recipe) (reassemble.Hash, []member, error) {
+	content, seen := h, map[reassemble.Hash]bool{h: true}
+	for {
+		next, ok := decoded(rs)
+		if !ok || seen[next] {
+			break
+		}
+		seen[next] = true
+		content = next
+		var err error
+		if rs, err = st.Recipes(next); err != nil {
+			return content, nil, err
+		}
+	}
+	var out []member
+	for _, r := range rs {
+		if r.Meta == nil || len(r.Meta.Entries) == 0 {
+			continue
+		}
+		for _, e := range r.Meta.Entries {
+			if e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
+				in := r.Inputs[e.Input].Ref
+				out = append(out, member{e.Path, in.ID, in.Size})
+			}
+		}
+		break
+	}
+	return content, out, nil
 }
 
 // decoded is the content one of rs decodes its object to, if any.

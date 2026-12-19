@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -109,6 +110,34 @@ func browseOne(t *testing.T, name string, archive, data []byte) {
 			t.Errorf("range %q: %d bytes, not the member's", tt.rng, len(got))
 		}
 	}
+	// Search, once indexing is done: every word, case ignored, anywhere in the path from the
+	// ref.
+	var res browse.Results
+	for !res.Done {
+		json.Unmarshal(get("/api/search?q=x", "", 200), &res)
+	}
+	for _, tt := range []struct {
+		q    string
+		hits int
+	}{
+		{"FILE.txt", 1},
+		{"release dir", 1},
+		{"file.txt nothing", 0},
+	} {
+		json.Unmarshal(get("/api/search?q="+url.QueryEscape(tt.q), "", 200), &res)
+		if len(res.Hits) != tt.hits {
+			t.Fatalf("search %q: %+v", tt.q, res)
+		}
+		if tt.hits == 0 {
+			continue
+		}
+		h := res.Hits[0]
+		if !strings.HasPrefix(h.Path, "release/") || !strings.HasSuffix(h.Path, "/dir/file.txt") || h.ID != m ||
+			h.Trail[0].ID != d.ID.String() || h.Trail[len(h.Trail)-1].ID != m {
+			t.Errorf("search %q: %+v", tt.q, h)
+		}
+	}
+	get("/api/search", "", 422)
 	get("/api/objects/"+strings.Repeat("0", 64), "", 404)
 	get("/api/objects/nothex", "", 400)
 	if !bytes.Contains(get("/", "", 200), []byte("alpinejs")) {

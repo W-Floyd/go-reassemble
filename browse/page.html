@@ -11,6 +11,9 @@
 <div x-data="browse()" x-init="init()" class="max-w-6xl mx-auto p-6 space-y-4">
   <header class="flex items-baseline justify-between">
     <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
+    <form @submit.prevent="location.hash = 'search=' + encodeURIComponent(query.trim())" class="flex-1 mx-6">
+      <input x-model="query" type="search" placeholder="Search paths in every ref" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
+    </form>
     <a href="/docs" class="text-blue-700 hover:underline">API docs</a>
   </header>
 
@@ -24,8 +27,30 @@
   <p x-show="error" x-text="error" class="rounded bg-red-50 border border-red-200 text-red-800 p-3"></p>
   <p x-show="loading" class="text-slate-500">Loading…</p>
 
+  <!-- Search -->
+  <template x-if="found && !loading">
+    <section class="bg-white rounded-lg shadow-sm border border-slate-200">
+      <div class="p-3 border-b border-slate-200 text-slate-600">
+        <span x-text="found.hits.length.toLocaleString() + (found.more ? '+' : '') + ' found'"></span>
+        <span x-show="!found.done" x-text="'· still indexing, ' + found.indexed.toLocaleString() + ' paths so far'"></span>
+        <span x-show="found.done" x-text="'in ' + found.indexed.toLocaleString() + ' paths'"></span>
+        <span x-show="found.error" class="text-red-700" x-text="'· indexing stopped: ' + found.error"></span>
+      </div>
+      <table class="w-full">
+        <tbody>
+          <template x-for="h in found.hits" :key="h.path + h.id">
+            <tr class="border-b border-slate-100 hover:bg-slate-50">
+              <td class="p-2 break-all"><a :href="hashOf(h.trail)" class="text-blue-700 hover:underline" x-text="h.path"></a></td>
+              <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(h.size)"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </section>
+  </template>
+
   <!-- Refs -->
-  <section x-show="!trail.length && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
+  <section x-show="!trail.length && !found && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
     <table class="w-full">
       <thead class="text-left text-slate-500 border-b border-slate-200">
         <tr><th class="p-2">Ref</th><th class="p-2 text-right">Size</th><th class="p-2">Object</th></tr>
@@ -97,7 +122,7 @@
 <script>
 function browse() {
   return {
-    refs: [], trail: [], obj: null, filter: '', error: '', loading: false, limit: 2000, seq: 0,
+    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, limit: 2000, seq: 0,
     init() {
       window.addEventListener('hashchange', () => this.route());
       this.route();
@@ -109,20 +134,23 @@ function browse() {
     current() { return this.trail[this.trail.length - 1]; },
     async route() {
       const h = location.hash.slice(1);
-      this.trail = h ? h.split('/').map(s => {
+      const q = h.startsWith('search=') ? decodeURIComponent(h.slice(7)) : null;
+      if (q !== null) this.query = q;
+      this.trail = h && q === null ? h.split('/').map(s => {
         const v = decodeURIComponent(s), i = v.indexOf(':');
         return { id: v.slice(0, i), name: v.slice(i + 1) };
       }) : [];
-      this.error = ''; this.filter = ''; this.obj = null; this.loading = true;
+      this.error = ''; this.filter = ''; this.obj = null; this.found = null; this.loading = true;
       // A route left before its answer came lets it go.
       const seq = ++this.seq;
-      let obj = null, refs = this.refs, error = '';
+      let obj = null, refs = this.refs, found = null, error = '';
       try {
-        if (this.trail.length) obj = await this.get('/api/objects/' + this.current().id);
+        if (q !== null) found = await this.get('/api/search?limit=500&q=' + encodeURIComponent(q));
+        else if (this.trail.length) obj = await this.get('/api/objects/' + this.current().id);
         else refs = await this.get('/api/refs');
       } catch (e) { error = e.message; }
       if (seq !== this.seq) return;
-      this.obj = obj; this.refs = refs; this.error = error; this.loading = false;
+      this.obj = obj; this.refs = refs; this.found = found; this.error = error; this.loading = false;
     },
     async get(url) {
       const r = await fetch(url);

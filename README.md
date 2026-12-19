@@ -40,6 +40,11 @@ several cores) is in [docs/capabilities.md](docs/capabilities.md), generated fro
 
 ## Build
 
+> [!WARNING]
+> This needs cgo, and native libraries that `go generate` builds first: `go install
+> github.com/W-Floyd/go-reassemble/cmd/reassemble@latest` fails (`undefined: libSum`), and
+> so does `CGO_ENABLED=0`. Build from a clone as below, or use a release binary.
+
 Commits are gofmt-checked by `.githooks/pre-commit`; enable it once per clone with
 `git config core.hooksPath .githooks`.
 

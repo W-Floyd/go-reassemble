@@ -15,6 +15,7 @@ type AliasReport struct {
 	Bytes   int64 // their bytes
 	Added   int   // alias rows recorded
 	Failed  int   // objects that could not be read; the error names the first
+	Skipped int   // synthetic objects named to AliasesOf, which never get aliases
 	// Provisional recipes the builds settled (Archive.Prove): an object built for its
 	// aliases is built through its provisional recipe, proving it.
 	Proofs  ProveReport
@@ -72,6 +73,45 @@ func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]
 		}
 	}
 	return a.aliases(ctx, sizes, known, false)
+}
+
+// AliasesOf computes kinds, whatever the store's settings, for the objects hs and no others:
+// none of what their recipes build from. Kinds an object already has are not computed
+// again, and it is not read if it has them all. Reads, checks and recording are as in
+// Aliases, and known as in AliasesFrom. A kind that is the store's identity is no alias and
+// is left out. An object not stored is an error; a synthetic one is skipped, counted in
+// Skipped. An object with a provisional recipe is built through it, which proves it.
+func (a *Archive) AliasesOf(ctx context.Context, hs []Hash, kinds []DigestKind, known map[Hash]io.ReaderAt) (AliasReport, error) {
+	for _, k := range kinds {
+		if !IsAliasKind(k) {
+			return AliasReport{}, fmt.Errorf("reassemble: unknown alias kind %q", k)
+		}
+	}
+	kinds = aliasKindsFor(a.id, slices.Compact(slices.Sorted(slices.Values(kinds))))
+	syn, err := a.syntheticSet()
+	if err != nil {
+		return AliasReport{}, err
+	}
+	var skipped int
+	sizes := map[Hash]int64{}
+	for _, h := range hs {
+		if _, ok := sizes[h]; ok {
+			continue
+		}
+		if syn[h] {
+			skipped++
+			continue
+		}
+		if sizes[h], err = a.Size(h); err != nil {
+			return AliasReport{}, err
+		}
+	}
+	if len(kinds) == 0 || len(sizes) == 0 {
+		return AliasReport{Skipped: skipped}, nil
+	}
+	rep, err := a.aliasPass(ctx, "aliases", sizes, known, func(Hash) []DigestKind { return kinds })
+	rep.Skipped = skipped
+	return rep, err
 }
 
 type aliasResult struct {

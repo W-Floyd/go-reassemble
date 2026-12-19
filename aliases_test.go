@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -188,4 +191,133 @@ func TestAliasesFrom(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingReader struct {
+	r     io.ReaderAt
+	reads *atomic.Int64
+}
+
+func (c countingReader) ReadAt(p []byte, off int64) (int, error) {
+	c.reads.Add(1)
+	return c.r.ReadAt(p, off)
+}
+
+// TestAliasesOf takes the chosen kinds of the chosen objects only, on a store that requires
+// MD5 and has optional kinds set: not other kinds, not what an object is built from, and not
+// again what is recorded.
+func TestAliasesOf(t *testing.T) {
+	tests := []struct {
+		name    string
+		target  string // blob, recipe or synthetic
+		known   string // none, own or other bytes
+		twice   bool   // a second call, which reads nothing
+		objects int
+		skipped int
+		reads   bool // known was read by the first call
+	}{
+		{name: "blob, no known bytes", target: "blob", known: "none", objects: 1},
+		{name: "blob, known bytes", target: "blob", known: "own", objects: 1, reads: true},
+		{name: "blob, other known bytes", target: "blob", known: "other", objects: 1, reads: true},
+		{name: "recorded kinds are not read again", target: "blob", known: "own", twice: true, objects: 1, reads: true},
+		{name: "recipe, known bytes", target: "recipe", known: "own", objects: 1, reads: true},
+		{name: "recipe, built", target: "recipe", known: "none", objects: 1},
+		{name: "recipe, other known bytes", target: "recipe", known: "other", objects: 1, reads: true},
+		{name: "synthetic is skipped", target: "synthetic", known: "own", skipped: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := memstore.New()
+			if err := st.SetAliasKinds([]reassemble.DigestKind{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetOptionalAliasKinds([]reassemble.DigestKind{reassemble.KindMD5, reassemble.KindSHA1}); err != nil {
+				t.Fatal(err)
+			}
+			leaf := putBlob(t, st, []byte("leaf"))
+			body := []byte("leaf!")
+			var h reassemble.Hash
+			switch tt.target {
+			case "recipe":
+				top := catRecipe(t, st, body, reassemble.RefTo(leaf.ID, leaf.Size), reassemble.InputSpec{Data: []byte("!")})
+				if _, err := st.PutRecipe(top); err != nil {
+					t.Fatal(err)
+				}
+				h = top.Target.ID
+			default:
+				h = putBlob(t, st, body).ID
+			}
+			if tt.target == "synthetic" {
+				if err := st.AddNote("reassemble:synthetic", []string{h.String()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(catOp{}); err != nil {
+				t.Fatal(err)
+			}
+			a := newArchive(t, st, reg)
+			var reads atomic.Int64
+			var known map[reassemble.Hash]io.ReaderAt
+			switch tt.known {
+			case "own":
+				known = map[reassemble.Hash]io.ReaderAt{h: countingReader{bytes.NewReader(body), &reads}}
+			case "other":
+				known = map[reassemble.Hash]io.ReaderAt{h: countingReader{bytes.NewReader([]byte("leaf?")), &reads}}
+			}
+			kinds := []reassemble.DigestKind{reassemble.KindCRC32, reassemble.KindXXH64}
+			rep, err := a.AliasesOf(context.Background(), []reassemble.Hash{h}, kinds, known)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Objects != tt.objects || rep.Skipped != tt.skipped || rep.Added != tt.objects*len(kinds) {
+				t.Errorf("%+v, want %d objects, %d skipped", rep, tt.objects, tt.skipped)
+			}
+			if got := reads.Load() > 0; got != tt.reads {
+				t.Errorf("known read: %v, want %v", got, tt.reads)
+			}
+			as, err := st.Aliases(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []reassemble.DigestKind
+			for _, x := range as {
+				got = append(got, x.Kind)
+			}
+			slices.Sort(got)
+			want := []reassemble.DigestKind{reassemble.KindCRC32, reassemble.KindXXH64}
+			if tt.skipped > 0 {
+				want = nil
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("kinds recorded %v, want %v", got, want)
+			}
+			if tt.skipped == 0 {
+				var c [4]byte
+				binary.BigEndian.PutUint32(c[:], crc32.ChecksumIEEE(body))
+				if i := slices.IndexFunc(as, func(x reassemble.Alias) bool { return x.Kind == reassemble.KindCRC32 }); i < 0 || !bytes.Equal(as[i].Digest, c[:]) {
+					t.Errorf("crc32 recorded %x, want %x", as, c)
+				}
+			}
+			if la, _ := st.Aliases(leaf.ID); len(la) != 0 {
+				t.Errorf("an input got aliases: %v", la)
+			}
+			if tt.twice {
+				reads.Store(0)
+				rep, err := a.AliasesOf(context.Background(), []reassemble.Hash{h}, kinds, known)
+				if err != nil || rep.Objects != 0 || reads.Load() != 0 {
+					t.Errorf("second call: %+v, %v, %d reads", rep, err, reads.Load())
+				}
+			}
+		})
+	}
+	t.Run("errors", func(t *testing.T) {
+		a := newArchive(t, memstore.New(), reassemble.NewRegistry())
+		if _, err := a.AliasesOf(context.Background(), []reassemble.Hash{{1}}, []reassemble.DigestKind{reassemble.KindCRC32}, nil); !errors.Is(err, reassemble.ErrNotFound) {
+			t.Errorf("unknown object: %v", err)
+		}
+		if _, err := a.AliasesOf(context.Background(), nil, []reassemble.DigestKind{"nope"}, nil); err == nil {
+			t.Error("unknown kind: no error")
+		}
+	})
 }

@@ -871,19 +871,22 @@ func (a *Archive) pathPeers(hint Hint, self Hash) ([]Hash, error) {
 // (searchDelta): of the blobs tried, Sized stopped at tier 0, Screened at tier 1, Anchored
 // and Probed at tier 2, Encoded reached the full diff, and Deltas of those were stored.
 type PackReport struct {
-	Signed   int   // objects signed by content, for finding bases
-	Tried    int   // blobs searched for a delta
-	Skipped  int   // blobs searched before, against the same bases
-	Sized    int   // blobs with no candidate within the size, ratio, chain and memory limits
-	Dropped  int   // candidates turned away by similarity: found by content, or peers of an incompressible blob
-	Alone    int   // blobs with no candidate base at all, recorded so, searched again once one appears
-	Screened int   // blobs with no candidate left after that: none at their path
-	Anchored int   // blobs whose every candidate held too few of their anchors (WithAnchorCut)
-	Probed   int   // blobs whose every candidate's probe diff, or anchors, showed no delta worth storing
-	Encoded  int   // blobs diffed in full against a base
-	Deltas   int   // blobs stored as deltas
-	Freed    int64 // bytes of the blobs deltas replaced
-	Added    int64 // bytes of the deltas
+	Signed   int // objects signed by content, for finding bases
+	Tried    int // blobs searched for a delta
+	Skipped  int // blobs searched before, against the same bases
+	Sized    int // blobs with no candidate within the size, ratio, chain and memory limits
+	Dropped  int // candidates turned away by similarity: found by content, or peers of an incompressible blob
+	Alone    int // blobs with no candidate base at all, recorded so, searched again once one appears
+	Screened int // blobs with no candidate left after that: none at their path
+	Anchored int // blobs whose every candidate held too few of their anchors (WithAnchorCut)
+	Probed   int // blobs whose every candidate's probe diff, or anchors, showed no delta worth storing
+	Encoded  int // blobs diffed in full against a base
+	Deltas   int // blobs stored as deltas
+	// Rechunked is whole deltas diffed again in chunks, now that chunks take them
+	// (WithDeltaChunks), their whole patches left to gc.
+	Rechunked int
+	Freed     int64 // bytes of the blobs deltas replaced
+	Added     int64 // bytes of the deltas
 	// MemoryPeak is the most memory searches were budgeted at once (WithDeltaMemory).
 	MemoryPeak int64
 	Elapsed    time.Duration
@@ -981,7 +984,10 @@ func (pk *packer) run(ctx context.Context) error {
 	if err := pk.findBases(ctx, blobs, sizes); err != nil {
 		return err
 	}
-	return pk.schedule(ctx, blobs, sizes)
+	if err := pk.schedule(ctx, blobs, sizes); err != nil {
+		return err
+	}
+	return pk.rechunk(ctx)
 }
 
 // findBases finds by content each signed blob's candidate bases, by minhash bands and by

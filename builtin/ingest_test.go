@@ -1381,6 +1381,7 @@ func TestDeltas(t *testing.T) {
 		tiles    bool   // a directory numbered, no number in two releases (map tiles): one path and name key
 		diffs    int    // if set, the diffs against a base pack runs (-1: none)
 		chunks   bool   // targets from 8 MiB diffed in chunks (WithDeltaChunks)
+		rechunk  bool   // with chunks, packed first without, then again with them
 	}{
 		{name: "edited, by pack", v1: small, v2: edited, how: "pack", delta: 1, encoded: 1},
 		{name: "edited, by default none", v1: small, v2: edited},
@@ -1423,6 +1424,7 @@ func TestDeltas(t *testing.T) {
 		{name: "unrelated, by pack, 8 paths at once, on disk", v1: small, v2: unrelated, how: "pack", paths: 8, jobs: 4, onDisk: true},
 		{name: "big, moved and edited, by pack, in chunks", v1: big, v2: bigMoved, how: "pack", delta: 1, encoded: 1, chunks: true},
 		{name: "big, moved and edited, by pack, in chunks, on disk", v1: big, v2: bigMoved, how: "pack", delta: 1, encoded: 1, chunks: true, onDisk: true},
+		{name: "big, moved and edited, by pack whole, then rechunked, on disk", v1: big, v2: bigMoved, how: "pack", delta: 1, encoded: 1, chunks: true, rechunk: true, onDisk: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1452,8 +1454,10 @@ func TestDeltas(t *testing.T) {
 			if tt.noCut {
 				opts = append(opts, reassemble.WithAnchorCut(0))
 			}
-			if tt.chunks {
+			if tt.chunks && !tt.rechunk {
 				opts = append(opts, reassemble.WithDeltaChunks(8<<20))
+			} else if tt.rechunk {
+				opts = append(opts, reassemble.WithDeltaChunks(0))
 			}
 			reg := Registry()
 			var diffs atomic.Int32
@@ -1594,8 +1598,17 @@ func TestDeltas(t *testing.T) {
 				}
 				// Nothing new: what was searched in vain is not searched again.
 				again, err := a.Pack(ctx)
-				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Signed != 0 || again.Alone != 0 || again.Skipped != rep.Tried-rep.Deltas {
+				if err != nil || again.Tried != 0 || again.Deltas != 0 || again.Signed != 0 || again.Alone != 0 || again.Skipped != rep.Tried-rep.Deltas || again.Rechunked != 0 {
 					t.Errorf("pack again: %+v, %v; want nothing tried, %d skipped", again, err, rep.Tried-rep.Deltas)
+				}
+				if tt.rechunk {
+					// Chunks on: the whole deltas are diffed again in chunks, once.
+					a = newArchive(t, st, reg, slices.Concat(opts, []reassemble.Option{reassemble.WithDeltaChunks(8 << 20)})...)
+					for i, want := range []int{deltas, 0} {
+						if rc, err := a.Pack(ctx); err != nil || rc.Rechunked != want || rc.Deltas != 0 || rc.Tried != 0 {
+							t.Errorf("pack with chunks, %d: %+v, %v; want %d rechunked", i, rc, err, want)
+						}
+					}
 				}
 			}
 			for v := range tools {

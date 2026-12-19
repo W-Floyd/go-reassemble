@@ -421,3 +421,184 @@ func (a *Archive) aloneSize(differ Differ, b []byte) (int64, error) {
 	p, _, err := differ.Diff(nil, b)
 	return int64(len(p)), err
 }
+
+// triedRechunk is the hint kind rechunk records a whole delta it kept under.
+const triedRechunk = "#rechunk"
+
+// A target's chunks may be rechunkWorth of its whole patch, and rechunkHeader a chunk more,
+// and replace it: a range of a chunked delta builds a chunk or two, of a whole delta, its
+// base whole. The header is about what a chunk's patch holds whatever its content.
+const (
+	rechunkWorth  = 1.05
+	rechunkHeader = 128
+)
+
+// rechunk diffs again in chunks each target stored as a whole delta that pack would now
+// chunk (chunkable: made before WithDeltaChunks was lowered), and replaces the whole
+// delta's recipe with them if they are within rechunkWorth of its patch, which gc then
+// removes. One kept whole is recorded against its base, and not tried again until that
+// changes. A rechunk reads only its target and base, a blob or ranges of blobs, and changes
+// only its target's recipes: none changes another's base, so they run at once.
+func (pk *packer) rechunk(ctx context.Context) error {
+	a := pk.a
+	if a.chunkMin <= 0 {
+		return nil
+	}
+	var rs []*Recipe
+	if err := a.store.AllRecipes(func(r *Recipe) error {
+		if r.Meta != nil && r.Meta.Analyzer == metaDelta && len(r.Inputs) >= 2 && r.Inputs[0].Ref != nil &&
+			r.Target.Size >= 2*deltaChunk && r.Target.Size >= screenMin {
+			rs = append(rs, r)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	type cand struct {
+		r    *Recipe
+		key  string
+		p    *planner
+		base *node
+	}
+	var cands []cand
+	var hs []Hash
+	sizes := map[Hash]int64{}
+	for _, r := range rs {
+		d := Digests(r.Target)
+		key := deltaKey(a.reg.Differ().Op(), []Hash{r.Inputs[0].Ref.ID})
+		tried, err := a.store.Tried(d.ID, triedRechunk)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(tried, key) {
+			continue
+		}
+		p := a.planner()
+		base, err := p.plan(r.Inputs[0].Ref.ID)
+		if err != nil || !a.chunkable(d, base) {
+			continue
+		}
+		cands = append(cands, cand{r, key, p, base})
+		hs = append(hs, d.ID)
+		sizes[d.ID] = d.Size
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	prog := newProgress(a, "rechunking", hs, sizes)
+	defer prog.stop()
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(a.jobs)
+	for _, c := range cands {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			prog.begin(c.r.Target.ID)
+			defer prog.end(c.r.Target.ID)
+			return pk.rechunkOne(gctx, c.p, c.r, c.base, c.key)
+		})
+	}
+	return g.Wait()
+}
+
+// rechunkOne is rechunk for one whole delta r, of base.
+func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *node, key string) error {
+	a := pk.a
+	d := Digests(r.Target)
+	tn, err := p.plan(d.ID)
+	if err != nil {
+		a.logf("%s: rechunk: %v", d.ID, err)
+		return nil
+	}
+	weight := min(a.chunkedMemory(d.Size, base.size, max(a.buildMemory(base), a.buildMemory(tn))), a.deltaBudget)
+	if err := a.deltaMem.acquire(ctx, weight); err != nil {
+		return err
+	}
+	defer a.deltaMem.release(weight)
+	start := time.Now()
+	build := func(n *node) ([]byte, func(), error) {
+		b, free := a.alloc(n.size)
+		w := &sliceWriter{b: b}
+		_, err := a.run(ctx, n, w)
+		if err == nil && w.n != len(b) {
+			err = fmt.Errorf("built %d bytes, want %d", w.n, len(b))
+		}
+		if err != nil {
+			free()
+			return nil, nil, err
+		}
+		return b, free, nil
+	}
+	target, freeTarget, err := build(tn)
+	if err != nil {
+		a.logf("%s: rechunk: %v", d.ID, err)
+		return nil
+	}
+	defer freeTarget()
+	baseBytes, freeBase, err := build(base)
+	if err != nil {
+		a.logf("%s: rechunk: base %s: %v", d.ID, base.hash, err)
+		return nil
+	}
+	defer freeBase()
+	points := func(h Hash, b []byte) ([]int, []uint64, error) {
+		offs, keys, err := a.anchorPoints(h)
+		if err == nil && keys == nil {
+			offs, keys = anchors.Points(b)
+		}
+		return offs, keys, err
+	}
+	tOffs, tKeys, err := points(d.ID, target)
+	if err != nil {
+		return err
+	}
+	bOffs, bKeys, err := points(base.hash, baseBytes)
+	if err != nil {
+		return err
+	}
+	var diffTime, anchorTime time.Duration
+	c, err := a.diffInChunks(ctx, a.reg.Differ(), d, base, baseBytes, target, bOffs, bKeys, tOffs, tKeys, &diffTime, &anchorTime)
+	if err != nil {
+		a.logf("%s: rechunk against %s: %v", d.ID, base.hash, err)
+		return nil
+	}
+	var whole int64
+	for _, in := range r.Inputs[1:] {
+		if in.Ref != nil {
+			whole += in.Ref.Size
+		}
+	}
+	took := fmt.Sprintf("in %.1fs (diff %.1fs, %d chunks)", time.Since(start).Seconds(), diffTime.Seconds(), c.chunks)
+	if c.found == nil || float64(c.found.size) > rechunkWorth*float64(whole)+float64(rechunkHeader*c.chunks) {
+		size := int64(-1)
+		if c.found != nil {
+			size = c.found.size
+		}
+		a.logf("%s: kept whole: %d bytes, in chunks %d %s", d.ID, whole, size, took)
+		pk.mu.Lock()
+		defer pk.mu.Unlock()
+		return a.batch(func() error { return a.store.AddTried(d.ID, triedRechunk, []string{key}) })
+	}
+	if err := a.checkFound(ctx, p, c.found); err != nil {
+		a.logf("%s: rechunked delta does not rebuild it: %v", d.ID, err)
+		return nil
+	}
+	id, err := r.ID()
+	if err != nil {
+		return err
+	}
+	pk.mu.Lock()
+	defer pk.mu.Unlock()
+	if err := a.batch(func() error {
+		if err := a.storeDelta(ctx, c.found); err != nil {
+			return err
+		}
+		return a.store.DeleteRecipe(d.ID, id)
+	}); err != nil {
+		return err
+	}
+	a.logf("%s: rechunked: %d bytes, whole %d %s", d.ID, c.found.size, whole, took)
+	pk.rep.Rechunked++
+	return nil
+}

@@ -978,46 +978,92 @@ func (pk *packer) run(ctx context.Context) error {
 	if err := pk.sign(ctx, blobs, sizes); err != nil {
 		return err
 	}
-	for _, h := range blobs {
-		if sizes[h] < screenMin {
-			continue
-		}
-		s, err := a.signature(h)
-		if err != nil || s == nil {
-			return err
-		}
-		byBands, err := a.store.Similar(s.BandKeys(), deltaCandidates+1)
-		if err != nil {
-			return err
-		}
-		var byAnchors []Hash
-		if b, err := a.store.Signature(h); err != nil {
-			return err
-		} else if _, keys, err := anchors.Decode(b[2*minhash.Size:]); err == nil {
-			if byAnchors, err = a.store.AnchorHolders(keys, anchorCommon, deltaCandidates+1); err != nil {
-				return err
-			}
-		}
-		self := func(x Hash) bool { return x == h }
-		byBands, byAnchors = slices.DeleteFunc(byBands, self), slices.DeleteFunc(byAnchors, self)
-		via := map[Hash]string{}
-		var found []Hash
-		for _, src := range []struct {
-			name string
-			hs   []Hash
-		}{{"bands", byBands}, {"anchors", byAnchors}} {
-			for _, x := range src.hs[:min(len(src.hs), deltaCandidates)] {
-				if via[x] == "" {
-					found = append(found, x)
-					via[x] = src.name
-				} else {
-					via[x] += " and " + src.name
-				}
-			}
-		}
-		pk.similar[h], pk.via[h] = found, via
+	if err := pk.findBases(ctx, blobs, sizes); err != nil {
+		return err
 	}
 	return pk.schedule(ctx, blobs, sizes)
+}
+
+// findBases finds by content each signed blob's candidate bases, by minhash bands and by
+// the anchor index, up to deltaCandidates each: a few queries a blob, WithConcurrency at once.
+func (pk *packer) findBases(ctx context.Context, blobs []Hash, sizes map[Hash]int64) error {
+	var todo []Hash
+	for _, h := range blobs {
+		if sizes[h] >= screenMin {
+			todo = append(todo, h)
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	prog := newProgress(pk.a, "finding bases", todo, sizes)
+	defer prog.stop()
+	type bases struct {
+		found []Hash
+		via   map[Hash]string
+	}
+	out := make([]bases, len(todo))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(pk.a.jobs)
+	for i, h := range todo {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			prog.begin(h)
+			defer prog.end(h)
+			var err error
+			out[i].found, out[i].via, err = pk.basesOf(h)
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	for i, h := range todo {
+		pk.similar[h], pk.via[h] = out[i].found, out[i].via
+	}
+	return nil
+}
+
+// basesOf is findBases for one blob: the objects found, best first, and which search found
+// each, "bands", "anchors" or both.
+func (pk *packer) basesOf(h Hash) ([]Hash, map[Hash]string, error) {
+	a := pk.a
+	s, err := a.signature(h)
+	if err != nil || s == nil {
+		return nil, nil, err
+	}
+	byBands, err := a.store.Similar(s.BandKeys(), deltaCandidates+1)
+	if err != nil {
+		return nil, nil, err
+	}
+	var byAnchors []Hash
+	if _, keys, err := a.anchorPoints(h); err != nil {
+		return nil, nil, err
+	} else if keys != nil {
+		if byAnchors, err = a.store.AnchorHolders(keys, anchorCommon, deltaCandidates+1); err != nil {
+			return nil, nil, err
+		}
+	}
+	self := func(x Hash) bool { return x == h }
+	byBands, byAnchors = slices.DeleteFunc(byBands, self), slices.DeleteFunc(byAnchors, self)
+	via := map[Hash]string{}
+	var found []Hash
+	for _, src := range []struct {
+		name string
+		hs   []Hash
+	}{{"bands", byBands}, {"anchors", byAnchors}} {
+		for _, x := range src.hs[:min(len(src.hs), deltaCandidates)] {
+			if via[x] == "" {
+				found = append(found, x)
+				via[x] = src.name
+			} else {
+				via[x] += " and " + src.name
+			}
+		}
+	}
+	return found, via, nil
 }
 
 // sign stores a signature for each of blobs large enough to be screened that has none,

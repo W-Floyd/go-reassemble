@@ -855,28 +855,25 @@ func nameKey(hint Hint) string {
 	return k
 }
 
-// recordPath files h under hint's keys, for later delta searches.
+// recordPath records that h was found at hint's path, with its kind after a "|": as it was
+// found, for browsing; pack derives the keys it pairs releases by (hintKey, nameKey).
 func (a *Archive) recordPath(hint Hint, h Hash) error {
 	if hint.Path == "" {
 		return nil
 	}
-	if err := a.store.AddPath(nameKey(hint), h); err != nil {
-		return err
+	k := hint.Path
+	if hint.Kind != "" {
+		k += "|" + hint.Kind
 	}
-	return a.store.AddPath(hintKey(hint), h)
+	return a.store.AddPath(k, h)
 }
 
-// pathPeers are the objects at hint's name key if there are others there, else at its path
-// key, oldest first.
-func (a *Archive) pathPeers(hint Hint, self Hash) ([]Hash, error) {
-	hs, err := a.store.Paths(nameKey(hint))
-	if err != nil {
-		return nil, err
+// pathHint is the hint recordPath recorded as key. A kind holds no "|"; a path may.
+func pathHint(key string) Hint {
+	if i := strings.LastIndexByte(key, '|'); i >= 0 {
+		return Hint{Path: key[:i], Kind: key[i+1:]}
 	}
-	if slices.ContainsFunc(hs, func(h Hash) bool { return h != self }) {
-		return hs, nil
-	}
-	return a.store.Paths(hintKey(hint))
+	return Hint{Path: key}
 }
 
 // PackReport says what Pack changed, and how far its searches got through the cascade
@@ -957,13 +954,25 @@ type packer struct {
 func (pk *packer) run(ctx context.Context) error {
 	a := pk.a
 	var objs []Hash // by age
+	type keyed struct {
+		k string
+		h Hash
+	}
+	seen := map[keyed]bool{}
 	if err := a.store.PathRows(func(key string, h Hash) error {
 		if _, ok := pk.age[h]; !ok {
 			pk.age[h] = len(objs)
 			objs = append(objs, h)
 		}
-		pk.keys[h] = append(pk.keys[h], key)
-		pk.byKey[key] = append(pk.byKey[key], h)
+		hint := pathHint(key)
+		for _, k := range []string{nameKey(hint), hintKey(hint)} {
+			// Two paths of one object may share a key: it is there once.
+			if !seen[keyed{k, h}] {
+				seen[keyed{k, h}] = true
+				pk.keys[h] = append(pk.keys[h], k)
+				pk.byKey[k] = append(pk.byKey[k], h)
+			}
+		}
 		return nil
 	}); err != nil {
 		return err

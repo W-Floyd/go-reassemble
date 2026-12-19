@@ -26,7 +26,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -754,34 +753,32 @@ func (c *command) verifyObjects(args []string, all, aliases bool) error {
 	if jobs <= 0 {
 		jobs = min(runtime.GOMAXPROCS(0), 8)
 	}
-	errs := map[reassemble.Hash]error{}
-	for _, h := range targets {
-		errs[h] = nil
-	}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, jobs)
-	for _, h := range slices.Collect(maps.Keys(errs)) {
-		sem <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-sem }()
-			_, err := a.Verify(c.ctx, h, aliases)
-			mu.Lock()
-			errs[h] = err
-			mu.Unlock()
-		})
-	}
-	wg.Wait()
-	failed := 0
-	for _, name := range slices.Sorted(maps.Keys(targets)) {
-		h := targets[name]
-		if err := errs[h]; err != nil {
-			failed++
-			fmt.Fprintf(c.stdout, "FAIL  %s  %s: %v\n", h, name, err)
-			continue
+	names := map[reassemble.Hash][]string{}
+	var hs []reassemble.Hash
+	for name, h := range targets {
+		if names[h] == nil {
+			hs = append(hs, h)
 		}
-		fmt.Fprintf(c.stdout, "ok    %s  %s\n", h, name)
+		names[h] = append(names[h], name)
 	}
+	failed, n := 0, 0
+	// Each ref's line as its object is done: a long verify shows how far it has got.
+	err = a.VerifyAll(c.ctx, hs, aliases, jobs, func(h reassemble.Hash, err error) {
+		slices.Sort(names[h])
+		for _, name := range names[h] {
+			n++
+			if err != nil {
+				failed++
+				fmt.Fprintf(c.stdout, "FAIL  %s  %s: %v\n", h, name, err)
+				continue
+			}
+			fmt.Fprintf(c.stdout, "ok    %s  %s\n", h, name)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "%d of %d refs ok\n", n-failed, len(targets))
 	if failed > 0 {
 		return fmt.Errorf("%d of %d failed", failed, len(targets))
 	}

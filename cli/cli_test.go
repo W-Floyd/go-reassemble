@@ -172,8 +172,9 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "get", "-o", out, "md5:" + hex.EncodeToString(sum[:])}, file: out},
 		{args: []string{"--store", store, "ingest", "--ref", "rel/2", archive}, want: "x.tar"},
 		// Refs to one object are each reported, though it is built once.
-		{args: []string{"--store", store, "verify", "--all"}, want: "rel/1\nok    "},
-		{args: []string{"--store", store, "verify", "--all"}, want: "rel/2\n"},
+		{args: []string{"--store", store, "verify", "--all"}, want: "  rel/1\n"},
+		{args: []string{"--store", store, "verify", "--all"}, want: "  rel/2\n"},
+		{args: []string{"--store", store, "verify", "--all"}, want: "\n2 of 2 refs ok\n"},
 		{args: []string{"--store", store, "recipe", "rel/1"}, want: `"op": "splice@1"`},
 		// A store is checked for recipes this build cannot run when it opens.
 		{args: []string{"--store", store, "ref"}, reg: noSplice, wantErr: "no op for splice@1 ("},

@@ -1121,10 +1121,21 @@ func TestObserver(t *testing.T) {
 			wantOps := []string{"ingest"}
 			switch tt.run {
 			case "verify":
-				if _, err := a.Verify(ctx, refs[0].ID, false); err != nil {
-					t.Fatal(err)
+				var ids []reassemble.Hash
+				for _, d := range refs {
+					ids = append(ids, d.ID)
 				}
-				wantOps = append(wantOps, "verify")
+				verified := 0
+				if err := a.VerifyAll(ctx, ids, false, 2, func(h reassemble.Hash, err error) {
+					if err != nil {
+						t.Errorf("verify %s: %v", h, err)
+					}
+					verified++
+				}); err != nil || verified != len(ids) {
+					t.Fatalf("verified %d of %d: %v", verified, len(ids), err)
+				}
+				// Each object's pass, and the whole run's.
+				wantOps = append(wantOps, "verify", "verifying")
 			case "pack":
 				if _, err := a.Pack(ctx); err != nil {
 					t.Fatal(err)

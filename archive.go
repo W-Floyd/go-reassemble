@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
@@ -1373,4 +1376,49 @@ func (in *nodeInput) close() error {
 	}
 	in.ra, in.closers = nil, nil
 	return err
+}
+
+// VerifyAll verifies each of hs as Verify does, jobs at once (at least one), largest first,
+// reporting the pass's progress as pack's is reported, and calls done with each as it
+// finishes, from one goroutine at a time. It returns early only if ctx ends.
+func (a *Archive) VerifyAll(ctx context.Context, hs []Hash, aliases bool, jobs int, done func(Hash, error)) error {
+	sizes := map[Hash]int64{}
+	var todo []Hash
+	for _, h := range hs {
+		if _, ok := sizes[h]; ok {
+			continue
+		}
+		size, err := a.Size(h)
+		if err != nil {
+			done(h, err)
+			sizes[h] = 0
+			continue
+		}
+		sizes[h] = size
+		todo = append(todo, h)
+	}
+	slices.SortStableFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
+	prog := newProgress(a, "verifying", todo, sizes)
+	defer prog.stop()
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(jobs, 1))
+	for _, h := range todo {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			prog.begin(h)
+			_, err := a.Verify(gctx, h, aliases)
+			prog.end(h)
+			mu.Lock()
+			defer mu.Unlock()
+			done(h, err)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }

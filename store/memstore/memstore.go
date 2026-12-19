@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -572,6 +573,18 @@ func (s *Store) Refs() (map[string]reassemble.Hash, error) {
 	out := make(map[string]reassemble.Hash, len(s.refs))
 	for k, v := range s.refs {
 		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *Store) RefsWithPrefix(prefix string) (map[string]reassemble.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]reassemble.Hash{}
+	for k, v := range s.refs {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+		}
 	}
 	return out, nil
 }

@@ -130,6 +130,9 @@ type Store interface {
 	SetRef(name string, h Hash) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)
+	// RefsWithPrefix returns the refs whose names start with prefix, byte for byte, by an
+	// index: an empty prefix gives every ref.
+	RefsWithPrefix(prefix string) (map[string]Hash, error)
 
 	// Pin keeps hs, and whatever builds them, from GC until until, under owner: work in
 	// progress, in this process or another, that has not set a ref yet. Pinning a hash its

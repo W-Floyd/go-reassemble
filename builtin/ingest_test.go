@@ -239,6 +239,19 @@ func makeCpio(files []file) []byte {
 	return b.Bytes()
 }
 
+// makeBootImage is a version 3 boot image of a small kernel and ramdisk.
+func makeBootImage(ramdisk []byte) []byte {
+	const page = 4096
+	pad := func(b []byte) []byte { return append(b, make([]byte, (page-len(b)%page)%page)...) }
+	kernel := bytes.Repeat([]byte("kernel "), 1000)
+	h := make([]byte, page)
+	copy(h, "ANDROID!")
+	binary.LittleEndian.PutUint32(h[8:], uint32(len(kernel)))
+	binary.LittleEndian.PutUint32(h[12:], uint32(len(ramdisk)))
+	binary.LittleEndian.PutUint32(h[40:], 3)
+	return append(append(h, pad(kernel)...), pad(ramdisk)...)
+}
+
 func makeGzip(b []byte) []byte {
 	var out bytes.Buffer
 	w := gzip.NewWriter(&out)
@@ -379,6 +392,7 @@ func TestIngestRebuild(t *testing.T) {
 			scratch: len(tar2) + len(tool.data)},
 		// Unpacked before it is named, but nothing copied: its members are found stored.
 		{name: "tar.gz of a stored tar", before: makeTar(files), data: makeGzip(makeTar(files)), wantOp: "splice@1", members: 3, scratch: len(makeTar(files))},
+		{name: "boot image with a gzipped cpio ramdisk", data: makeBootImage(makeGzip(makeCpio(files))), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "zipvfs database", data: zvFile, wantOp: "zipvfs@1"},
 		{name: "sqlite database with zlib blobs", data: sqlFile, wantOp: "sqliteblob@1"},
 		{name: "sqlite database with zlib blobs, by SQLite", data: sqliteDB(t, sizedZlib(false)), wantOp: "sqliteblob@1"},

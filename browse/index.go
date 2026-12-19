@@ -17,6 +17,7 @@ const maxDepth = 32
 type index struct {
 	mu    sync.RWMutex
 	nodes []node
+	byID  map[reassemble.Hash][]int32 // where each object is in nodes
 	done  bool
 	err   error
 }
@@ -65,6 +66,10 @@ func (ix *index) visit(st reassemble.Store, h reassemble.Hash, name string, size
 	}
 	i := int32(len(ix.nodes))
 	ix.nodes = append(ix.nodes, node{name, lower, h, size, parent})
+	if ix.byID == nil {
+		ix.byID = map[reassemble.Hash][]int32{}
+	}
+	ix.byID[h] = append(ix.byID[h], i)
 	depth := 0
 	for p := parent; p >= 0; p = ix.nodes[p].parent {
 		depth++
@@ -119,6 +124,9 @@ type Hit struct {
 
 // Results is what a search found.
 type Results struct {
+	// Digest is the digest the query was taken as, if any: its hits are where the objects
+	// with it are, or the objects alone where no ref reaches them.
+	Digest  string `json:"digest,omitempty"`
 	Hits    []Hit  `json:"hits"`
 	More    bool   `json:"more" doc:"more matched than limit"`
 	Indexed int    `json:"indexed" doc:"paths indexed so far"`
@@ -127,7 +135,7 @@ type Results struct {
 }
 
 type searchInput struct {
-	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored"`
+	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored; or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes"`
 	Limit int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
 }
 
@@ -142,26 +150,77 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 	if ix.err != nil {
 		out.Error = ix.err.Error()
 	}
-	for i := range ix.nodes {
-		n := &ix.nodes[i]
-		if !all(n.lower, words) {
-			continue
+	if len(words) == 1 {
+		if d, hs, ok := s.lookup(words[0]); ok {
+			out.Digest = d
+		objects:
+			for _, h := range hs {
+				at := ix.byID[h]
+				if len(at) == 0 {
+					size, _ := s.a.Size(h)
+					if !ix.add(&out, Hit{ID: h.String(), Size: size, Trail: []Step{{h.String(), ""}}}, in.Limit) {
+						break
+					}
+				}
+				for _, i := range at {
+					if !ix.add(&out, ix.hit(i), in.Limit) {
+						break objects
+					}
+				}
+			}
+			return &searchOutput{out}, nil
 		}
-		if len(out.Hits) == in.Limit {
-			out.More = true
+	}
+	for i := range ix.nodes {
+		if all(ix.nodes[i].lower, words) && !ix.add(&out, ix.hit(int32(i)), in.Limit) {
 			break
 		}
-		var trail []Step
-		var names []string
-		for j := int32(i); j >= 0; j = ix.nodes[j].parent {
-			trail = append(trail, Step{ix.nodes[j].id.String(), ix.nodes[j].name})
-			names = append(names, ix.nodes[j].name)
-		}
-		slices.Reverse(trail)
-		slices.Reverse(names)
-		out.Hits = append(out.Hits, Hit{strings.Join(names, "/"), n.id.String(), n.size, trail})
 	}
 	return &searchOutput{out}, nil
+}
+
+// add adds h to out unless out has limit hits, and reports whether it did.
+func (ix *index) add(out *Results, h Hit, limit int) bool {
+	if len(out.Hits) == limit {
+		out.More = true
+		return false
+	}
+	out.Hits = append(out.Hits, h)
+	return true
+}
+
+// hit is node i as found; ix.mu is held.
+func (ix *index) hit(i int32) Hit {
+	var trail []Step
+	var names []string
+	for j := i; j >= 0; j = ix.nodes[j].parent {
+		trail = append(trail, Step{ix.nodes[j].id.String(), ix.nodes[j].name})
+		names = append(names, ix.nodes[j].name)
+	}
+	slices.Reverse(trail)
+	slices.Reverse(names)
+	n := ix.nodes[i]
+	return Hit{strings.Join(names, "/"), n.id.String(), n.size, trail}
+}
+
+// lookup is the objects w names, if it is a digest (ParseDigest) or 8 to 63 hex digits that
+// start identity hashes in the index; ix.mu is held.
+func (s *server) lookup(w string) (string, []reassemble.Hash, bool) {
+	if d, err := reassemble.ParseDigest(w); err == nil {
+		hs, err := s.a.Lookup(d)
+		return d.String(), hs, err == nil
+	}
+	if len(w) < 8 || len(w) >= 64 || strings.Trim(w, "0123456789abcdef") != "" {
+		return "", nil, false
+	}
+	var hs []reassemble.Hash
+	for h := range s.ix.byID {
+		if strings.HasPrefix(h.String(), w) {
+			hs = append(hs, h)
+		}
+	}
+	slices.SortFunc(hs, func(x, y reassemble.Hash) int { return strings.Compare(x.String(), y.String()) })
+	return "id:" + w + "…", hs, true
 }
 
 func all(s string, words []string) bool {

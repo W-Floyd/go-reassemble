@@ -123,6 +123,10 @@ func browseOne(t *testing.T, name string, archive, data []byte) {
 		{"FILE.txt", 1},
 		{"release dir", 1},
 		{"file.txt nothing", 0},
+		// By digest: the member's id, whole or its start; a digest no object has.
+		{m, 1},
+		{m[:12], 1},
+		{"md5:" + strings.Repeat("0", 32), 0},
 	} {
 		json.Unmarshal(get("/api/search?q="+url.QueryEscape(tt.q), "", 200), &res)
 		if len(res.Hits) != tt.hits {

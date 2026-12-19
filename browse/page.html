@@ -12,7 +12,7 @@
   <header class="flex items-baseline justify-between">
     <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
     <form @submit.prevent="location.hash = 'search=' + encodeURIComponent(query.trim())" class="flex-1 mx-6">
-      <input x-model="query" type="search" placeholder="Search paths in every ref" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
+      <input x-model="query" type="search" placeholder="Search paths in every ref, or a hash (md5:…, crc32:…@SIZE, an id or its first 8+ digits)" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
     </form>
     <a href="/docs" class="text-blue-700 hover:underline">API docs</a>
   </header>
@@ -32,6 +32,7 @@
     <section class="bg-white rounded-lg shadow-sm border border-slate-200">
       <div class="p-3 border-b border-slate-200 text-slate-600">
         <span x-text="found.hits.length.toLocaleString() + (found.more ? '+' : '') + ' found'"></span>
+        <span x-show="found.digest" class="font-mono" x-text="'by digest ' + found.digest"></span>
         <span x-show="!found.done" x-text="'· still indexing, ' + found.indexed.toLocaleString() + ' paths so far'"></span>
         <span x-show="found.done" x-text="'in ' + found.indexed.toLocaleString() + ' paths'"></span>
         <span x-show="found.error" class="text-red-700" x-text="'· indexing stopped: ' + found.error"></span>
@@ -40,7 +41,7 @@
         <tbody>
           <template x-for="h in found.hits" :key="h.path + h.id">
             <tr class="border-b border-slate-100 hover:bg-slate-50">
-              <td class="p-2 break-all"><a :href="hashOf(h.trail)" class="text-blue-700 hover:underline" x-text="h.path"></a></td>
+              <td class="p-2 break-all"><a :href="hashOf(h.trail)" class="text-blue-700 hover:underline" :class="h.path ? '' : 'font-mono'" x-text="h.path || h.id + ' (no ref reaches it)'"></a></td>
               <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(h.size)"></td>
             </tr>
           </template>

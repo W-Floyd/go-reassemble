@@ -134,7 +134,9 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			}
 			continue
 		}
-		if in := inputs[p.input]; in.Stored() {
+		// A stored input read in many pieces is still opened once: each open is a lookup and
+		// a file open, which across a tar's headers blob cost several times the build.
+		if in := inputs[p.input]; in.Stored() && reads[p.input] <= 1 {
 			if p.r, err = in.OpenRange(p.off, p.n); err != nil {
 				return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, err)
 			}

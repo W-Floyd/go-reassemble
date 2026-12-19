@@ -569,8 +569,16 @@ func TestCopySegmentsRangeMerges(t *testing.T) {
 // TestCopySegmentsRangeFragmented checks an input read in several pieces is opened once,
 // with ReaderAt, not once per piece, and still writes the bytes in order.
 func TestCopySegmentsRangeFragmented(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		testCopySegmentsRangeFragmented(t, stored)
+	}
+}
+
+// testCopySegmentsRangeFragmented: stored or built, an input read in several pieces is
+// opened once, each open of a stored one costing a lookup and a file open.
+func testCopySegmentsRangeFragmented(t *testing.T, stored bool) {
 	b := fill(3, 400)
-	in := &countInput{b: b}
+	in := &countInput{b: b, stored: stored}
 	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 60}, {Input: -1, Len: 60}, {Input: 0, Off: 120, Len: 40}, {Input: -1, Len: 10}, {Input: 0, Off: 300, Len: 40}}
 	var got bytes.Buffer
 	if err := reassemble.CopySegmentsRange(context.Background(), []reassemble.Input{in}, segs, 0, 210, &got); err != nil {
@@ -584,7 +592,7 @@ func TestCopySegmentsRangeFragmented(t *testing.T) {
 			len(g), len(want), i, g[i:min(i+8, len(g))], want[i:min(i+8, len(want))])
 	}
 	if in.n != 0 || in.nr != 1 {
-		t.Errorf("read with %d OpenRange and %d ReaderAt, want 0 and 1", in.n, in.nr)
+		t.Errorf("stored %v: read with %d OpenRange and %d ReaderAt, want 0 and 1", stored, in.n, in.nr)
 	}
 }
 
@@ -817,9 +825,10 @@ func (b sliceInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 
 // countInput is bytes not stored, counting its OpenRange and ReaderAt calls.
 type countInput struct {
-	b  []byte
-	n  int // OpenRange calls
-	nr int // ReaderAt calls
+	b      []byte
+	n      int // OpenRange calls
+	nr     int // ReaderAt calls
+	stored bool
 }
 
 func (o *countInput) Size() int64 { return int64(len(o.b)) }
@@ -827,7 +836,7 @@ func (o *countInput) Open() (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(o.b)), nil
 }
 func (o *countInput) ReaderAt() (io.ReaderAt, error) { o.nr++; return bytes.NewReader(o.b), nil }
-func (o *countInput) Stored() bool                   { return false }
+func (o *countInput) Stored() bool                   { return o.stored }
 
 func (o *countInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	o.n++

@@ -62,7 +62,13 @@ func (a *Archive) checkpoints() (stop func() error) {
 				errc <- nil
 				return
 			case <-t.C:
-				if err := c.Checkpoint(); err != nil {
+				var cl []func()
+				if a.work != nil {
+					cl = a.work.takeClaims() // before the commit: their writes are in it
+				}
+				err := c.Checkpoint()
+				releaseClaims(cl)
+				if err != nil {
 					errc <- err
 					return
 				}

@@ -1,8 +1,10 @@
 package reassemble
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -37,26 +39,10 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	prov := map[Hash]map[string]int{}
 	tgt := map[Hash]Target{}
 	err := a.store.AllRecipes(func(r *Recipe) error {
-		if r.Meta == nil {
-			return nil
-		}
-		if an := r.Meta.Analyzer; an == metaDelta || an == metaChunks {
-			// No analyzer's: a blob pack replaced, opaque to those that tried it.
-			tgt[r.Target.ID] = r.Target
-		}
-		for _, e := range r.Meta.Entries {
+		noteRecipe(r, prov, tgt)
+		for _, e := range r.Meta.entries() {
 			if in := r.Inputs[e.Input]; in.Ref != nil {
 				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind, Group: containerGroup(r)}
-			}
-		}
-		if id, err := ParseOpID(r.Meta.Analyzer); err == nil {
-			h := r.Target.ID
-			if prov[h] == nil {
-				prov[h] = map[string]int{}
-				tgt[h] = r.Target
-			}
-			if id.Version > prov[h][id.Name] {
-				prov[h][id.Name] = id.Version
 			}
 		}
 		return nil
@@ -64,49 +50,226 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	if err != nil {
 		return RescanReport{}, err
 	}
-	type blob struct {
-		h    Hash
-		size int64
-	}
-	var blobs []blob
+	var blobs []rescanItem
 	if err := a.store.Blobs(func(h Hash, size int64) error {
-		blobs = append(blobs, blob{h, size})
+		blobs = append(blobs, rescanItem{h, size})
 		return nil
 	}); err != nil {
 		return RescanReport{}, err
 	}
-	slices.SortFunc(blobs, func(x, y blob) int { return cmp.Compare(y.size, x.size) })
+	slices.SortFunc(blobs, func(x, y rescanItem) int { return cmp.Compare(y.size, x.size) })
 
 	var rep RescanReport
-	var todo []blob
+	var todo []rescanItem
 	for _, b := range blobs {
 		if rs, err := a.store.Recipes(b.h); err != nil {
 			return rep, err
 		} else if len(rs) > 0 {
 			continue // kept on purpose beside a recipe
 		}
-		tried, err := a.store.Tried(b.h, hints[b.h].Kind)
+		open, err := a.blobOpen(ans, b.h, hints[b.h])
 		if err != nil {
 			return rep, err
 		}
-		if slices.Contains(tried, rawKey) || !slices.ContainsFunc(ans.keys, func(k string) bool { return !slices.Contains(tried, k) }) {
+		if !open {
 			rep.Skipped++
 			continue
 		}
 		todo = append(todo, b)
 	}
+	if err := a.rescanBlobs(ctx, ans, todo, hints, &rep, false); err != nil {
+		return rep, err
+	}
+	jobs, skipped, err := a.builtJobs(ans, prov, tgt, hints)
+	if err != nil {
+		return rep, err
+	}
+	rep.Skipped += skipped
+	if err := a.rescanBuilt(ctx, jobs, prov, tgt, hints, &rep, false); err != nil {
+		return rep, err
+	}
+	return rep, nil
+}
+
+// RescanOf does for hs, and what decomposing them yields, what Rescan would, and nothing
+// for any other object: a blob not tried by every analyzer that applies is offered to them,
+// with the hint its container recorded, and deleted once a recipe verifies (unless
+// WithKeepBlobs); a decomposed object whose recipe an older analyzer version gave, or a blob
+// pack replaced, is revised. An object with nothing left to do, or synthetic, is Skipped;
+// one not stored is an error. Each object is a top task, named by its path where its
+// container recorded one. It runs beside a Rescan on another Archive of the store: one that
+// finds an object the other is decomposing waits for it, and skips it if it was.
+func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error) {
+	defer a.writing()()
+	ans := a.analyzers()
+	hints := map[Hash]Hint{}
+	prov := map[Hash]map[string]int{}
+	tgt := map[Hash]Target{}
+	var rep RescanReport
+	var blobs []rescanItem
+	var built []Hash
+	seen := map[Hash]bool{}
+	for _, h := range hs {
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		if syn, err := a.isSynthetic(h); err != nil {
+			return rep, err
+		} else if syn {
+			rep.Skipped++
+			continue
+		}
+		hint, err := a.containerHint(h)
+		if err != nil {
+			return rep, err
+		}
+		hints[h] = hint
+		rs, err := a.store.Recipes(h)
+		if err != nil {
+			return rep, err
+		}
+		size, berr := a.store.BlobSize(h)
+		switch {
+		case berr != nil && !errors.Is(berr, ErrNotFound):
+			return rep, berr
+		case berr != nil && len(rs) == 0:
+			return rep, fmt.Errorf("%w: %s", ErrNotFound, h)
+		case len(rs) == 0:
+			open, err := a.blobOpen(ans, h, hint)
+			if err != nil {
+				return rep, err
+			}
+			if !open {
+				rep.Skipped++
+				continue
+			}
+			blobs = append(blobs, rescanItem{h, size})
+			continue
+		}
+		for _, r := range rs {
+			noteRecipe(r, prov, tgt)
+		}
+		built = append(built, h)
+	}
+	slices.SortFunc(blobs, func(x, y rescanItem) int { return cmp.Compare(y.size, x.size) })
+	if err := a.rescanBlobs(ctx, ans, blobs, hints, &rep, true); err != nil {
+		return rep, err
+	}
+	jobs, skipped, err := a.builtJobs(ans, prov, tgt, hints)
+	if err != nil {
+		return rep, err
+	}
+	// Decomposed and up to date: builtJobs counts only packed ones it skips.
+	rep.Skipped += skipped
+	for _, h := range built {
+		if _, ok := tgt[h]; !ok || !slices.ContainsFunc(jobs, func(j rescanJob) bool { return j.h == h }) && prov[h] != nil {
+			rep.Skipped++
+		}
+	}
+	if err := a.rescanBuilt(ctx, jobs, prov, tgt, hints, &rep, true); err != nil {
+		return rep, err
+	}
+	return rep, nil
+}
+
+// noteRecipe records what r says for Rescan: the highest version of each analyzer that gave
+// its object a recipe (prov), and the digests to re-open an object a recipe came from an
+// analyzer or pack for (tgt).
+func noteRecipe(r *Recipe, prov map[Hash]map[string]int, tgt map[Hash]Target) {
+	if r.Meta == nil {
+		return
+	}
+	if an := r.Meta.Analyzer; an == metaDelta || an == metaChunks {
+		// No analyzer's: a blob pack replaced, opaque to those that tried it.
+		tgt[r.Target.ID] = r.Target
+	}
+	if id, err := ParseOpID(r.Meta.Analyzer); err == nil {
+		h := r.Target.ID
+		if prov[h] == nil {
+			prov[h] = map[string]int{}
+			tgt[h] = r.Target
+		}
+		if id.Version > prov[h][id.Name] {
+			prov[h][id.Name] = id.Version
+		}
+	}
+}
+
+// entries are m's entries, none for a nil m.
+func (m *Meta) entries() []Entry {
+	if m == nil {
+		return nil
+	}
+	return m.Entries
+}
+
+// containerHint is the hint a container's recipe recorded for h, as Rescan gives it: Hint{}
+// if none did.
+func (a *Archive) containerHint(h Hash) (Hint, error) {
+	parents, err := a.store.Parents(h)
+	if err != nil {
+		return Hint{}, err
+	}
+	slices.SortFunc(parents, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
+	for _, p := range parents {
+		rs, err := a.store.Recipes(p)
+		if err != nil {
+			return Hint{}, err
+		}
+		for _, r := range rs {
+			for _, e := range r.Meta.entries() {
+				if in := r.Inputs[e.Input]; in.Ref != nil && in.Ref.ID == h {
+					return Hint{Path: e.Path, Kind: e.Kind, Group: containerGroup(r)}, nil
+				}
+			}
+		}
+	}
+	return Hint{}, nil
+}
+
+// blobOpen says whether blob h, without a recipe, has an analyzer of ans left to try it.
+func (a *Archive) blobOpen(ans analyzers, h Hash, hint Hint) (bool, error) {
+	tried, err := a.store.Tried(h, hint.Kind)
+	if err != nil {
+		return false, err
+	}
+	return !slices.Contains(tried, rawKey) && slices.ContainsFunc(ans.keys, func(k string) bool { return !slices.Contains(tried, k) }), nil
+}
+
+type rescanItem struct {
+	h    Hash
+	size int64
+}
+
+// rescanBlobs decomposes todo's blobs, deleting each a recipe now builds (unless
+// WithKeepBlobs). With objTasks, each is a top task of its own.
+func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanItem, hints map[Hash]Hint, rep *RescanReport, objTasks bool) error {
 	var mu sync.Mutex
 	sizes := map[Hash]int64{}
 	for _, b := range todo {
 		sizes[b.h] = b.size
 	}
-	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(a *Archive, b blob, prog *progress, pool *idlePool) error {
-		if rs, err := a.store.Recipes(b.h); err != nil || len(rs) > 0 {
-			return err // decomposed earlier in this rescan, inside another
+	return concurrently(ctx, a, "rescanning", todo, func(b rescanItem) Hash { return b.h }, sizes, func(a *Archive, b rescanItem, prog *progress, pool *idlePool) error {
+		claimed := claimObject(a, b.h)
+		defer claimed.release()
+		if rs, err := a.store.Recipes(b.h); err != nil {
+			return err
+		} else if len(rs) > 0 { // decomposed earlier in this rescan, inside another, or by another rescan
+			mu.Lock()
+			rep.Skipped++
+			mu.Unlock()
+			return nil
+		}
+		octx := ctx
+		if objTasks {
+			var t *Task
+			octx, t = a.withTask(ctx, "object", taskName(b.h, hints[b.h]), b.size)
+			defer t.End()
 		}
 		s := a.newSession(ans)
 		s.idle = pool
-		ok, err := a.rescanBlob(ctx, b.h, hints[b.h], s, prog)
+		ok, err := a.rescanBlob(octx, b.h, hints[b.h], s, prog)
 		if err != nil {
 			return err
 		}
@@ -126,23 +289,24 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return rep, err
-	}
-	if err := a.rescanBuilt(ctx, ans, prov, tgt, hints, &rep); err != nil {
-		return rep, err
-	}
-	return rep, nil
 }
 
-// rescanBuilt re-analyzes each decomposed object with the analyzers whose version now
-// exceeds the one that gave it a recipe, so a later analyzer version decomposes what an
-// earlier one left in the residue; and each packed blob (in tgt, not prov) with the analyzers
-// that have not tried it, as Rescan does a blob. The object is built from what it already has,
-// and any recipe proposed is added beside the old; the planner and gc -prune-recipes decide
-// what the new recipe frees. Nothing is built until an analyzer has not already tried it, so a
-// settled store does no work.
-func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]map[string]int, tgt map[Hash]Target, hints map[Hash]Hint, rep *RescanReport) error {
+// taskName names an object's task: the path its container recorded, or its hash.
+func taskName(h Hash, hint Hint) string {
+	if hint.Path != "" {
+		return hint.Path
+	}
+	return h.String()
+}
+
+type rescanJob struct {
+	h   Hash
+	sub analyzers
+}
+
+// builtJobs lists the objects of tgt to analyze again, as rescanBuilt does, largest first, and
+// counts the packed ones with nothing left to try.
+func (a *Archive) builtJobs(ans analyzers, prov map[Hash]map[string]int, tgt map[Hash]Target, hints map[Hash]Hint) ([]rescanJob, int, error) {
 	type cand struct {
 		h    Hash
 		size int64
@@ -152,17 +316,13 @@ func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]
 		cands = append(cands, cand{h, t.Size})
 	}
 	slices.SortFunc(cands, func(x, y cand) int { return cmp.Compare(y.size, x.size) })
-
-	type job struct {
-		h   Hash
-		sub analyzers
-	}
-	var todo []job
+	var todo []rescanJob
+	skipped := 0
 	for _, c := range cands {
 		have := prov[c.h]
 		tried, err := a.store.Tried(c.h, hints[c.h].Kind)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		// Decomposed: only the analyzers whose version beats the recipe's, the same name.
 		// Packed: every analyzer. Either way, not already tried.
@@ -177,22 +337,50 @@ func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]
 		}
 		switch {
 		case have == nil && (len(sub.list) == 0 || slices.Contains(tried, rawKey)):
-			rep.Skipped++
+			skipped++
 		case have == nil:
 			// Its children are new: every analyzer, as for a blob. decompose skips those
 			// that tried the object itself.
-			todo = append(todo, job{c.h, ans})
+			todo = append(todo, rescanJob{c.h, ans})
 		case len(sub.list) > 0:
-			todo = append(todo, job{c.h, sub})
+			todo = append(todo, rescanJob{c.h, sub})
 		}
 	}
+	return todo, skipped, nil
+}
+
+// rescanBuilt re-analyzes each decomposed object with the analyzers whose version now
+// exceeds the one that gave it a recipe, so a later analyzer version decomposes what an
+// earlier one left in the residue; and each packed blob (in tgt, not prov) with the analyzers
+// that have not tried it, as Rescan does a blob (builtJobs). The object is built from what it
+// already has, and any recipe proposed is added beside the old; the planner and gc
+// -prune-recipes decide what the new recipe frees. Nothing is built until an analyzer has not
+// already tried it, so a settled store does no work. With objTasks, each object is a top task.
+func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Hash]map[string]int, tgt map[Hash]Target, hints map[Hash]Hint, rep *RescanReport, objTasks bool) error {
 	var mu sync.Mutex
 	sizes := map[Hash]int64{}
 	for _, j := range todo {
 		sizes[j.h] = tgt[j.h].Size
 	}
-	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(a *Archive, j job, prog *progress, pool *idlePool) error {
-		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog, pool)
+	return concurrently(ctx, a, "revising", todo, func(j rescanJob) Hash { return j.h }, sizes, func(a *Archive, j rescanJob, prog *progress, pool *idlePool) error {
+		claimed := claimObject(a, j.h)
+		defer claimed.release()
+		sub, err := a.untried(j, hints[j.h], prov[j.h] == nil)
+		if err != nil {
+			return err
+		} else if len(sub.list) == 0 { // revised meanwhile by another rescan
+			mu.Lock()
+			rep.Skipped++
+			mu.Unlock()
+			return nil
+		}
+		octx := ctx
+		if objTasks {
+			var t *Task
+			octx, t = a.withTask(ctx, "object", taskName(j.h, hints[j.h]), tgt[j.h].Size)
+			defer t.End()
+		}
+		ok, err := a.reanalyze(octx, j.h, tgt[j.h], hints[j.h], sub, prog, pool)
 		if err != nil {
 			return err
 		}
@@ -210,6 +398,60 @@ func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]
 		}
 		return nil
 	})
+}
+
+// untried is j's analyzers that neither tried its object nor gave it a recipe at their
+// version, as the store has it now: another rescan may have revised it since the job was
+// listed. A packed object keeps every analyzer, unless it has been decomposed since.
+func (a *Archive) untried(j rescanJob, hint Hint, packed bool) (analyzers, error) {
+	tried, err := a.store.Tried(j.h, hint.Kind)
+	if err != nil {
+		return analyzers{}, err
+	}
+	rs, err := a.store.Recipes(j.h)
+	if err != nil {
+		return analyzers{}, err
+	}
+	have := map[Hash]map[string]int{}
+	for _, r := range rs {
+		noteRecipe(r, have, map[Hash]Target{})
+	}
+	if packed {
+		if have[j.h] != nil {
+			return analyzers{}, nil
+		}
+		return j.sub, nil // every analyzer, for its children: decompose skips those that tried it
+	}
+	var sub analyzers
+	for i, an := range j.sub.list {
+		id := an.ID()
+		if v, ok := have[j.h][id.Name]; (!ok || id.Version > v) && !slices.Contains(tried, j.sub.keys[i]) {
+			sub.list = append(sub.list, an)
+			sub.keys = append(sub.keys, j.sub.keys[i])
+		}
+	}
+	return sub, nil
+}
+
+// rescanClaims are the objects a rescan of any Archive in this process is working on: two
+// on one store wait for each other's object rather than both decomposing it.
+var rescanClaims objLocks
+
+// objClaim is a rescan's hold on an object.
+type objClaim struct{ release func() }
+
+// claimObject waits until no other rescan in this process holds h, and holds it. Let go of,
+// it is held on until the batch's next commit, so the next rescan to take it reads what this
+// one did with it.
+func claimObject(a *Archive, h Hash) objClaim {
+	unlock := rescanClaims.lock(h)
+	return objClaim{func() {
+		if a.work != nil {
+			a.work.keepClaim(unlock)
+		} else {
+			unlock()
+		}
+	}}
 }
 
 // concurrently runs fn on items, in the order given, a.jobs at a time in one batch per

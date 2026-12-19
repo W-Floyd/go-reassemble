@@ -314,6 +314,31 @@ type work struct {
 	owner string
 	mu    sync.Mutex // across the store write, so a second pin of h waits for the first's
 	mine  map[Hash]bool
+
+	claimsMu sync.Mutex
+	claims   []func() // rescan claims let go of, released at the next commit (claimObject)
+}
+
+// keepClaim holds unlock, a rescan claim's release, until the work's next commit.
+func (w *work) keepClaim(unlock func()) {
+	w.claimsMu.Lock()
+	w.claims = append(w.claims, unlock)
+	w.claimsMu.Unlock()
+}
+
+// takeClaims returns the claims let go of so far, whose writes the next commit holds.
+func (w *work) takeClaims() []func() {
+	w.claimsMu.Lock()
+	defer w.claimsMu.Unlock()
+	cl := w.claims
+	w.claims = nil
+	return cl
+}
+
+func releaseClaims(cl []func()) {
+	for _, u := range cl {
+		u()
+	}
 }
 
 var workSeq atomic.Uint64

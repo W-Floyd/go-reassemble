@@ -59,6 +59,16 @@ func (a *Archive) syntheticSet() (map[Hash]bool, error) {
 }
 
 // markSynthetic notes h, just stored, as synthetic.
+// isSynthetic says whether h was made up by decomposing.
+func (a *Archive) isSynthetic(h Hash) (bool, error) {
+	a.synth.mu.Lock()
+	defer a.synth.mu.Unlock()
+	if err := a.loadSynthetic(); err != nil {
+		return false, err
+	}
+	return a.synth.m[h], nil
+}
+
 func (a *Archive) markSynthetic(h Hash) error {
 	a.synth.mu.Lock()
 	defer a.synth.mu.Unlock()

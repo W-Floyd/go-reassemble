@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
@@ -41,6 +42,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
+	"golang.org/x/sync/errgroup"
 )
 
 type file struct {
@@ -1273,15 +1275,18 @@ func TestRescan(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		packed bool // ingested as two releases, the older packed as a delta of the newer
+		chosen int  // of the gzips, in order, decomposed first by RescanOf
 	}{
-		{"stored whole", false},
-		{"packed before its analyzer existed", true},
+		{"stored whole", false, 0},
+		{"packed before its analyzer existed", true, 0},
+		{"stored whole, one chosen first", false, 1},
+		{"packed, two chosen first", true, 2},
 	} {
-		t.Run(tt.name, func(t *testing.T) { rescanOne(t, tt.packed) })
+		t.Run(tt.name, func(t *testing.T) { rescanOne(t, tt.packed, tt.chosen) })
 	}
 }
 
-func rescanOne(t *testing.T, packed bool) {
+func rescanOne(t *testing.T, packed bool, chosen int) {
 	old := reassemble.NewRegistry()
 	for _, op := range Ops() {
 		old.RegisterOp(op)
@@ -1326,10 +1331,55 @@ func rescanOne(t *testing.T, packed bool) {
 		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
 	}
 	a := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithIngestAliases(true))
+	var first reassemble.RescanReport
+	if chosen > 0 {
+		hs := make([]reassemble.Hash, chosen)
+		for i := range hs {
+			hs[i] = ds[i].ID
+		}
+		before := map[reassemble.Hash][]string{} // tried by the analyzers it was ingested with
+		for _, d := range ds {
+			before[d.ID], _ = st.Tried(d.ID, "")
+		}
+		var err error
+		if first, err = a.RescanOf(ctx, hs); err != nil {
+			t.Fatal(err)
+		}
+		for i, d := range ds {
+			rs, _ := st.Recipes(d.ID)
+			gz := slices.ContainsFunc(rs, func(r *reassemble.Recipe) bool { return r.Meta != nil && r.Meta.Analyzer == "gzip@1" })
+			tried, _ := st.Tried(d.ID, "")
+			if i < chosen && !gz || i >= chosen && (gz || !slices.Equal(tried, before[d.ID])) {
+				t.Errorf("after RescanOf of %d: gzip %d has a gzip recipe %v, tried by %v, before %v", chosen, i, gz, tried, before[d.ID])
+			}
+		}
+		// Done already: skipped, cheaply; so is a member's deflate stream, made up by
+		// decomposing; an object not stored is an error.
+		var stream reassemble.Hash
+		rs, _ := st.Recipes(ds[0].ID)
+		for _, r := range rs {
+			for _, e := range r.Meta.Entries {
+				if in := r.Inputs[e.Input]; in.Ref != nil && e.Kind == "deflate" {
+					stream = in.Ref.ID
+				}
+			}
+		}
+		if again, err := a.RescanOf(ctx, append(slices.Clone(hs), stream)); err != nil || again.Tried != 0 || again.Skipped != chosen+1 {
+			t.Errorf("RescanOf again, with a synthetic stream: %+v, %v", again, err)
+		}
+		if _, err := a.RescanOf(ctx, []reassemble.Hash{{1, 2, 3}}); !errors.Is(err, reassemble.ErrNotFound) {
+			t.Errorf("RescanOf of an object not stored: %v", err)
+		}
+	}
 	rep, err := a.Rescan(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if chosen > 0 && rep.Tried != len(ds)-chosen {
+		t.Errorf("rescan after RescanOf: %+v; want the other %d tried", rep, len(ds)-chosen)
+	}
+	rep.Decomposed += first.Decomposed
+	rep.Freed += first.Freed
 	for seed := range uint64(2) { // what rescan stored got its aliases, as ingest's would
 		dg := reassemble.NewDigester(reassemble.DefaultHash)
 		dg.Write(makeTar(corpus(seed + 1)))
@@ -1358,6 +1408,233 @@ func rescanOne(t *testing.T, packed bool) {
 		if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), datas[i]) {
 			t.Fatalf("rebuild after rescan: %v", err)
 		}
+	}
+}
+
+// TestRescanOfTasks: RescanOf decomposes a file a container stored untried, as a top task
+// named by the path the container recorded, and nothing else.
+func TestRescanOfTasks(t *testing.T) {
+	old := reassemble.NewRegistry()
+	for _, op := range Ops() {
+		old.RegisterOp(op)
+	}
+	old.RegisterAnalyzer(tarana.Analyzer{}, 1) // no gzip analyzer: the member is stored whole
+	st := memstore.New()
+	ctx := context.Background()
+	gz := makeGzip(makeTar(corpus(1)))
+	outer := makeTar([]file{{"pkg/inner.tar.gz", gz}, {"pkg/other.tar.gz", makeGzip(makeTar(corpus(2)))}})
+	d, err := newArchive(t, st, old).Ingest(ctx, bytes.NewReader(outer), reassemble.Hint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := func(b []byte) reassemble.Hash {
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
+		dg.Write(b)
+		return dg.Sum().ID
+	}
+	member, other := sum(gz), sum(makeGzip(makeTar(corpus(2))))
+	var mu sync.Mutex
+	var names []string
+	obs := func(e reassemble.Event) {
+		if e, ok := e.(reassemble.TaskStarted); ok && e.Status.Kind == "object" && e.Status.Parent == 0 {
+			mu.Lock()
+			names = append(names, e.Status.Name)
+			mu.Unlock()
+		}
+	}
+	before, _ := st.Tried(other, "") // by the analyzers the tar was ingested with
+	a := newArchive(t, st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
+	rep, err := a.RescanOf(ctx, []reassemble.Hash{member})
+	if err != nil || rep.Decomposed != 1 || rep.Freed != int64(len(gz)) {
+		t.Fatalf("RescanOf: %+v, %v", rep, err)
+	}
+	if !slices.Equal(names, []string{"pkg/inner.tar.gz"}) {
+		t.Errorf("object tasks %q", names)
+	}
+	if _, err := st.BlobSize(other); err != nil {
+		t.Errorf("the other member: %v", err)
+	}
+	if tried, _ := st.Tried(other, ""); !slices.Equal(tried, before) {
+		t.Errorf("the other member tried by %v, before %v", tried, before)
+	}
+	var got bytes.Buffer
+	if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), outer) {
+		t.Fatalf("rebuild: %v", err)
+	}
+}
+
+// rescanOfStore is a store of gzips ingested whole, for a rescan to decompose: on disk, so
+// each Archive's batches are SQLite's.
+func rescanOfStore(t *testing.T, gzips [][]byte) (*fsstore.Store, []reassemble.Digests) {
+	t.Helper()
+	st, err := fsstore.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	a := newArchive(t, st, Registry(), reassemble.WithEffort(reassemble.EffortStore))
+	var ds []reassemble.Digests
+	for i, g := range gzips {
+		d, err := a.Ingest(context.Background(), bytes.NewReader(g), reassemble.Hint{Path: fmt.Sprint(i, ".tar.gz")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds = append(ds, d)
+	}
+	return st, ds
+}
+
+// largeText is n bytes of text that compresses well and takes preflate a while.
+func largeText(seed uint64, n int) []byte {
+	r := rand.New(rand.NewPCG(seed, 9))
+	var b bytes.Buffer
+	for i := 0; b.Len() < n; i++ {
+		fmt.Fprintf(&b, "line %d of some plain text, repeated with a counter %x\n", i, r.Uint64()>>r.IntN(64))
+	}
+	return b.Bytes()[:n]
+}
+
+// TestRescanOfBeside runs RescanOf on an object while a Rescan on another Archive of the
+// store decomposes it too, each first: both return, the object has one recipe of the
+// analyzer, and everything builds.
+func TestRescanOfBeside(t *testing.T) {
+	var gzips [][]byte
+	for seed := range uint64(4) {
+		gzips = append(gzips, sysGzip(t, largeText(seed, (4-int(seed))<<20)))
+	}
+	for _, ofFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint("RescanOf first ", ofFirst), func(t *testing.T) {
+			st, ds := rescanOfStore(t, gzips)
+			ctx := context.Background()
+			target := ds[0].ID // the largest: the Rescan's first
+			whole := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf))
+			chosen := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf))
+			var g errgroup.Group
+			var of, all reassemble.RescanReport
+			run := func(first bool) {
+				if first == ofFirst {
+					g.Go(func() (err error) { of, err = chosen.RescanOf(ctx, []reassemble.Hash{target}); return err })
+				} else {
+					g.Go(func() (err error) { all, err = whole.Rescan(ctx); return err })
+				}
+			}
+			run(true)
+			time.Sleep(50 * time.Millisecond)
+			run(false)
+			if err := g.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			// Decomposed by it, or found decomposed by the other: skipped. Never by both.
+			if of.Decomposed+of.Skipped != 1 || of.Decomposed+all.Decomposed != len(ds) {
+				t.Errorf("RescanOf: %+v; Rescan: %+v; want %d decomposed between them", of, all, len(ds))
+			}
+			rs, err := st.Recipes(target)
+			if n := len(slices.DeleteFunc(rs, func(r *reassemble.Recipe) bool { return r.Meta == nil || r.Meta.Analyzer != "gzip@1" })); err != nil || n != 1 {
+				t.Errorf("target: %d gzip recipes, %v", n, err)
+			}
+			if notes, _ := st.Note("provisional"); len(notes) != 0 {
+				t.Errorf("provisional notes left: %v", notes)
+			}
+			fresh := newArchive(t, st, Registry())
+			for i, d := range ds {
+				var got bytes.Buffer
+				if err := fresh.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), gzips[i]) {
+					t.Errorf("gzip %d: rebuild: %v", i, err)
+				}
+			}
+		})
+	}
+}
+
+// largeGzip is a gzip of 96 MiB of text, whose decomposition takes a while: made once.
+var largeGzip = sync.OnceValue(func() []byte {
+	if _, err := exec.LookPath("gzip"); err != nil {
+		return makeGzip(largeText(7, 96<<20))
+	}
+	cmd := exec.Command("gzip", "-9", "-c")
+	cmd.Stdin = bytes.NewReader(largeText(7, 96<<20))
+	out, err := cmd.Output()
+	if err != nil {
+		panic(err)
+	}
+	return out
+})
+
+// TestRescanOfNotHeldUp runs RescanOf on a small object while a Rescan on another Archive of
+// the store decomposes a large one: their batches take the write lock in turn, so RescanOf
+// is done first.
+func TestRescanOfNotHeldUp(t *testing.T) {
+	small := sysGzip(t, makeTar(corpus(3)))
+	st, ds := rescanOfStore(t, [][]byte{largeGzip(), small})
+	ctx := context.Background()
+	started := make(chan struct{}, 1)
+	obs := func(e reassemble.Event) {
+		if e, ok := e.(reassemble.TaskStarted); ok && e.Status.Kind == "analyze" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+	}
+	// One object at a time: the large one, first, while RescanOf takes the small.
+	whole := newArchive(t, st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0), reassemble.WithConcurrency(1))
+	wholeDone := make(chan error, 1)
+	go func() { _, err := whole.Rescan(ctx); wholeDone <- err }()
+	<-started
+	at := time.Now()
+	rep, err := newArchive(t, st, Registry()).RescanOf(ctx, []reassemble.Hash{ds[1].ID})
+	if err != nil || rep.Decomposed != 1 {
+		t.Fatalf("RescanOf: %+v, %v", rep, err)
+	}
+	t.Logf("RescanOf took %v beside the Rescan", time.Since(at))
+	select {
+	case err := <-wholeDone:
+		t.Errorf("the Rescan ended first (%v): the test proves nothing", err)
+	default:
+	}
+	if err := <-wholeDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRescanOfCancel cancels RescanOf mid-object: it returns within a bound, and the object
+// still builds.
+func TestRescanOfCancel(t *testing.T) {
+	gz := largeGzip()
+	st, ds := rescanOfStore(t, [][]byte{gz})
+	started := make(chan struct{}, 1)
+	obs := func(e reassemble.Event) {
+		if e, ok := e.(reassemble.TaskStarted); ok && e.Status.Kind == "analyze" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+	}
+	a := newArchive(t, st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := a.RescanOf(ctx, []reassemble.Hash{ds[0].ID}); done <- err }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("RescanOf ended before analyzing: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	at := time.Now()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("RescanOf: %v, want canceled", err)
+		}
+		t.Logf("returned %v after the cancel", time.Since(at))
+	case <-time.After(2 * time.Second):
+		t.Fatal("RescanOf still running 2 s after the cancel")
+	}
+	var got bytes.Buffer
+	if err := newArchive(t, st, Registry()).Build(context.Background(), ds[0].ID, &got); err != nil || !bytes.Equal(got.Bytes(), gz) {
+		t.Fatalf("rebuild after the cancel: %v", err)
 	}
 }
 

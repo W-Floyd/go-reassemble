@@ -697,7 +697,9 @@ nothing new is learned: a key opens its sibling whichever is read first.
 **Rescan** runs ingest's steps 2–5 again on stored objects, for analyzers or analyzer
 versions that have not seen them. What it targets is under [Re-planning](#re-planning).
 This is how old objects benefit from a new format: register an analyzer, run
-`reassemble rescan`.
+`reassemble rescan`. `RescanOf` does the same for chosen objects only, such as the files
+someone is browsing, ahead of a whole-store rescan running beside it: an object one of them
+is working on, the other waits for, then skips.
 
 **GC** keeps everything a ref reaches through any of its recipes' inputs, and removes the
 rest: blobs, recipes, and the digest index, paths and analyses recorded for them. Keeping

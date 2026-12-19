@@ -1267,6 +1267,7 @@ func (a *Archive) batch(fn func(a *Archive) error) error {
 	if sb, ok := a.store.(ScopedBatcher); ok {
 		w := a.pins.startWork(a)
 		err := sb.BatchScope(func(s Store) error { return fn(&Archive{archive: a.archive, store: s, work: w}) })
+		releaseClaims(w.takeClaims()) // committed, or rolled back for another rescan to redo
 		a.pins.endWork(a, w, err == nil)
 		return err
 	}

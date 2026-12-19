@@ -26,9 +26,10 @@ const (
 	// 1 and 4 MiB chunks made deltas within 3% of each other; 4 MiB makes a quarter of the
 	// recipes.
 	deltaChunk = 4 << 20
-	// DefaultChunkMin is the size from which a target is diffed in chunks: where pack's
-	// probe began (WithDeltaProbe), which chunks replace.
-	DefaultChunkMin = 256 << 20
+	// DefaultChunkMin is the size from which a target is diffed in chunks: a few chunks, below
+	// which a split saves nothing. On the trial store, rechunking whole deltas from 16 MiB made
+	// them 2.8% larger (95.5 vs 92.9 MB, 66 targets).
+	DefaultChunkMin = 16 << 20
 
 	// A window is windowMargin either side of where most of the chunk's anchors found in the
 	// base say it sits; one with none, at most windowMax chunks (chunkwin.Place).

@@ -46,7 +46,7 @@ var tunables = []tunable{
 			}
 			return reassemble.WithAnchorMin(n), nil
 		}},
-	{"delta-chunks", "pack diffs targets this size and larger in chunks, each against a window of its base placed by anchors (see reassemble.DefaultChunkMin), and rechunks whole deltas it made before this was lowered; 0: whole", "256M",
+	{"delta-chunks", "pack diffs targets this size and larger in chunks, each against a window of its base placed by anchors (see reassemble.DefaultChunkMin), and rechunks whole deltas it made before this was lowered; 0: whole", "16M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			return reassemble.WithDeltaChunks(n), err

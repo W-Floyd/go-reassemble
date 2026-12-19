@@ -854,7 +854,7 @@ old.prog    = disassemble-elf-arm64@1(old.so)        # unpack: binary to encoded
 ### Chunked deltas, placed by anchors
 
 A delta built whole reads its whole base, held in memory, for any range of its target, and is
-diffed as one search, whose memory grows five times the base. From `DefaultChunkMin` (256
+diffed as one search, whose memory grows five times the base. From `DefaultChunkMin` (16
 MiB, `--tune delta-chunks`) pack instead cuts a target into 4 MiB chunks and stores it as a
 `splice@1` of `hdiffpatch@1` chunk deltas, each against a window of the base, a `splice@1` of
 base ranges (`chunkdelta.go`): a range builds only its chunks from a few MB of base, and the

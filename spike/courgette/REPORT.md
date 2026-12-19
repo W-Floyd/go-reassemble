@@ -143,3 +143,18 @@ not the program.
 
 String index needs `.debug_str` to decode and no table; its residue is the index shift after
 each inserted string. About 55 KB (bcmdhd) and 24 KB (vpu) saved per module pair.
+
+## 32-bit ARM kernel (`-raw32`)
+
+Two builds of one 23.6 MB inflated ARM kernel (3.18, four months apart), the whole file read as
+code. Plain `hdiffpatch` delta 789,521 bytes.
+
+| branches encoded | sites | adjusted (context) | |
+|---|---|---|---|
+| B, BL, BLX with any condition | 490,119 | 941,198 | 0.84x: one data word in eight matches |
+| B, BL, always executed | 244,445 | 648,020 | 1.22x |
+| the same, within 4 KiB left raw | 158,640 | 659,833 | 1.20x |
+
+Limiting the region to the first 10 MB (the code) gives the same 648,306; to 6 MB, 735,309. The
+saving is ~140 KB (18%) of a 23.6 MB object, a 6.8 MB compressed stream. Not tried: the symbol
+table's addresses (delta-coded, as `.gopclntab`), literal pools, Thumb.

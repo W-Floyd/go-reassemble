@@ -14,7 +14,7 @@
 // alone, and of the encoded programs, and checks that assembling each program gives the binary
 // back byte for byte.
 //
-//	go run ./spike/courgette [-26] [-near BYTES] OLD NEW [OLD NEW ...]    # -26: B/BL only
+//	go run ./spike/courgette [-raw32] [-26] [-near BYTES] OLD NEW [OLD NEW ...]    # -26: B/BL only
 package main
 
 import (
@@ -26,6 +26,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
@@ -46,6 +47,13 @@ var allKinds = []kind{
 }
 
 var kinds = allKinds
+
+// raw32 is the branch of 32-bit ARM code: B and BL, always executed (the condition field
+// 0xE: any condition matches one word in eight of data), a 24-bit word displacement. -raw32
+// reads the whole file as code, as a decompressed kernel is.
+var raw32 = []kind{{0xFE000000, 0xEA000000, 0, 24}}
+
+var rawMode bool
 
 func (k kind) field() uint32 { return (1<<k.bits - 1) << k.shift }
 
@@ -73,6 +81,13 @@ type region struct {
 
 // regions lists the executable sections of an ELF image, from its headers.
 func regions(bin []byte) ([]region, error) {
+	if rawMode {
+		n := len(bin) &^ 3
+		if v, err := strconv.Atoi(os.Getenv("RAWLIMIT")); err == nil && v < n {
+			n = v
+		}
+		return []region{{0, n, 0}}, nil
+	}
 	f, err := elf.NewFile(bytes.NewReader(bin))
 	if err != nil {
 		return nil, err
@@ -688,8 +703,10 @@ func run(oldPath, newPath string) error {
 	po, oldProg := plain(oldBin, rsO)
 	pn, _ := plain(newBin, rsN)
 	fmt.Printf("  %d and %d sites, %d and %d labels\n", len(po.sites), len(pn.sites), len(po.labels), len(pn.labels))
-	if err := sections(oldBin, newBin); err != nil {
-		return err
+	if !rawMode {
+		if err := sections(oldBin, newBin); err != nil {
+			return err
+		}
 	}
 	encs := encodings(oldBin, po, rsO, newBin, rsN, true)
 	for _, e := range append([]encoding{{"old", oldProg}}, encs...) {
@@ -709,6 +726,9 @@ func run(oldPath, newPath string) error {
 	fmt.Printf("  binaries:                %9d (%v)\n", whole, dt.Round(10*time.Millisecond))
 	if err := report(whole, oldProg, encs); err != nil {
 		return err
+	}
+	if rawMode {
+		return nil
 	}
 	return textOnly(oldBin, newBin, rsO, rsN)
 }
@@ -738,6 +758,10 @@ func textOnly(oldBin, newBin []byte, rsO, rsN []region) error {
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "-raw32" {
+		kinds, rawMode = raw32, true
+		args = args[1:]
+	}
 	if len(args) > 0 && args[0] == "-26" {
 		kinds = allKinds[:1]
 		args = args[1:]
@@ -747,7 +771,7 @@ func main() {
 		args = args[2:]
 	}
 	if len(args) < 2 || len(args)%2 != 0 {
-		fmt.Fprintln(os.Stderr, "usage: courgette [-26] [-near BYTES] OLD NEW [OLD NEW ...]")
+		fmt.Fprintln(os.Stderr, "usage: courgette [-raw32] [-26] [-near BYTES] OLD NEW [OLD NEW ...]")
 		os.Exit(2)
 	}
 	for i := 0; i+1 < len(args); i += 2 {

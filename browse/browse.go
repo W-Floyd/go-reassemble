@@ -83,6 +83,7 @@ func Handler(a *reassemble.Archive) http.Handler {
 	huma.Register(api, huma.Operation{OperationID: "refs", Method: http.MethodGet, Path: "/api/refs", Summary: "List refs"}, s.refs)
 	huma.Register(api, huma.Operation{OperationID: "object", Method: http.MethodGet, Path: "/api/objects/{id}", Summary: "Describe an object"}, s.object)
 	huma.Register(api, huma.Operation{OperationID: "search", Method: http.MethodGet, Path: "/api/search", Summary: "Find files by path, in every ref"}, s.search)
+	registerPlan(api, s)
 	huma.Register(api, huma.Operation{OperationID: "content", Method: http.MethodGet, Path: "/api/objects/{id}/content", Summary: "Read an object's bytes (Range requests honoured)"}, s.content)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

@@ -94,6 +94,46 @@
         </dl>
       </section>
 
+      <section class="bg-white rounded-lg shadow-sm border border-slate-200">
+        <div class="flex items-center justify-between p-3 border-b border-slate-200">
+          <h3 class="font-medium">Build plan <span class="font-normal text-slate-500">· the recipe chosen for each object, down to what is stored</span></h3>
+          <button type="button" x-show="!plan" @click="loadPlan()" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200">Show</button>
+        </div>
+        <div x-show="plan" class="p-2 font-mono text-xs overflow-x-auto">
+          <template x-for="r in planRows()" :key="r.key">
+            <div class="flex items-center gap-2 py-0.5 hover:bg-slate-50 whitespace-nowrap" :style="'padding-left:' + (r.depth * 1.25) + 'rem'">
+              <button type="button" class="w-4 text-slate-500" x-text="r.toggle" @click="r.toggle && toggle(r.key)"></button>
+              <template x-if="r.step">
+                <span class="flex items-center gap-2">
+                  <span x-show="r.name" class="text-slate-900" x-text="r.name"></span>
+                  <span class="px-1.5 rounded" :class="badge(r.step)" x-text="r.step.op || r.step.source"></span>
+                  <span x-show="r.step.analyzer" class="text-slate-500" x-text="r.step.analyzer"></span>
+                  <a :href="hashOf([{id: r.step.id, name: ''}])" class="text-blue-700 hover:underline" x-text="short(r.step.id)"></a>
+                  <span class="tabular-nums" x-text="bytes(r.step.size)"></span>
+                  <span class="text-slate-500 tabular-nums" x-show="r.step.source !== 'blob'" x-text="secs(r.step.cost)"></span>
+                  <span x-show="r.step.again" class="text-amber-700">(again: built once, above)</span>
+                  <span x-show="r.step.params" class="text-slate-400 truncate max-w-md" :title="r.step.params" x-text="r.step.params"></span>
+                </span>
+              </template>
+              <template x-if="r.input">
+                <span class="flex items-center gap-2 text-slate-500">
+                  <span x-show="r.input.inline" x-text="'inline, ' + bytes(r.input.size)"></span>
+                  <template x-if="!r.input.inline">
+                    <span class="flex items-center gap-2">
+                      <span x-show="r.input.name" class="text-slate-900" x-text="r.input.name"></span>
+                      <a :href="hashOf([{id: r.input.id, name: ''}])" class="text-blue-700 hover:underline" x-text="short(r.input.id)"></a>
+                      <span class="tabular-nums" x-text="bytes(r.input.size)"></span>
+                      <button type="button" @click="expand(r.input)" class="px-1.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700">expand</button>
+                    </span>
+                  </template>
+                </span>
+              </template>
+              <template x-if="r.more"><span class="text-slate-500" x-text="'+' + r.more.toLocaleString() + ' more inputs'"></span></template>
+            </div>
+          </template>
+        </div>
+      </section>
+
       <section x-show="obj.views.length" class="bg-white rounded-lg shadow-sm border border-slate-200 p-4">
         <h3 class="font-medium mb-2">Views</h3>
         <template x-for="v in obj.views">
@@ -124,7 +164,7 @@
 <script>
 function browse() {
   return {
-    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, limit: 2000, seq: 0, copied: false,
+    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, limit: 2000, seq: 0, copied: false, plan: null, closed: {},
     init() {
       window.addEventListener('hashchange', () => this.route());
       this.route();
@@ -142,7 +182,7 @@ function browse() {
         const v = decodeURIComponent(s), i = v.indexOf(':');
         return { id: v.slice(0, i), name: v.slice(i + 1) };
       }) : [];
-      this.error = ''; this.filter = ''; this.obj = null; this.found = null; this.loading = true;
+      this.error = ''; this.filter = ''; this.obj = null; this.found = null; this.plan = null; this.closed = {}; this.loading = true;
       // A route left before its answer came lets it go.
       const seq = ++this.seq;
       let obj = null, refs = this.refs, found = null, error = '';
@@ -168,6 +208,40 @@ function browse() {
       const name = (this.current().name || '').split('/').pop();
       return '/api/objects/' + this.obj.id + '/content?name=' + encodeURIComponent(name) + (download ? '&download=true' : '');
     },
+    async loadPlan() {
+      try { this.plan = await this.get('/api/objects/' + this.obj.id + '/plan?depth=4&fanout=100'); }
+      catch (e) { this.error = e.message; }
+    },
+    // An input past the depth loaded: its own plan, put in its place.
+    async expand(input) {
+      try { input.step = await this.get('/api/objects/' + input.id + '/plan?depth=3&fanout=100'); }
+      catch (e) { this.error = e.message; }
+    },
+    toggle(key) { this.closed[key] = !this.closed[key]; },
+    // The plan as rows, depth first: a step, or an input not loaded, or how many were left out.
+    planRows() {
+      const rows = [];
+      const walk = (step, depth, key, name) => {
+        const open = !this.closed[key];
+        const kids = (step.inputs || []).length > 0;
+        rows.push({ key, depth, step, name, toggle: kids ? (open ? '▾' : '▸') : '' });
+        if (!open) return;
+        (step.inputs || []).forEach((input, i) => {
+          const k = key + '.' + i;
+          if (input.step) walk(input.step, depth + 1, k, input.name);
+          else rows.push({ key: k, depth: depth + 1, input, toggle: '' });
+        });
+        if (step.omitted) rows.push({ key: key + '.more', depth: depth + 1, more: step.omitted, toggle: '' });
+      };
+      if (this.plan) walk(this.plan, 0, 'r');
+      return rows;
+    },
+    badge(step) {
+      if (step.source === 'blob' || step.source === 'held') return 'bg-emerald-100 text-emerald-800';
+      if (step.source === 'provisional') return 'bg-amber-100 text-amber-800';
+      return 'bg-indigo-100 text-indigo-800';
+    },
+    secs(s) { return s < 0.001 ? '<1 ms' : s < 1 ? '~' + Math.round(s * 1000) + ' ms' : '~' + s.toFixed(1) + ' s'; },
     async copy(text) {
       try {
         await navigator.clipboard.writeText(text);

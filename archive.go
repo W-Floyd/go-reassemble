@@ -611,6 +611,57 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	return n, nil
 }
 
+// PlanStep is one object of a build plan (Plan).
+type PlanStep struct {
+	ID   Hash
+	Size int64
+	// Source is how it is had: "blob" or "held" (read as stored, or as an ingest holds it),
+	// "recipe" (built by Recipe from Inputs), or "provisional" (built so, checked against
+	// bytes kept until a full read proves it).
+	Source string
+	Recipe *Recipe
+	Cost   float64     // estimated seconds to build, its inputs' included
+	Inputs []*PlanStep // as Recipe's inputs, nil where one is inline; shared where the plan reuses one
+}
+
+// Plan is how Build would build h now: the recipe chosen for each object, by estimated cost,
+// down to what is stored.
+func (a *Archive) Plan(h Hash) (*PlanStep, error) {
+	n, err := a.planner().plan(h)
+	if err != nil {
+		return nil, err
+	}
+	steps := map[*node]*PlanStep{}
+	var step func(n *node) *PlanStep
+	step = func(n *node) *PlanStep {
+		if s, ok := steps[n]; ok {
+			return s
+		}
+		s := &PlanStep{ID: n.hash, Size: n.size, Recipe: n.recipe, Cost: n.cost}
+		steps[n] = s
+		switch {
+		case n.provisional:
+			s.Source = "provisional"
+		case n.blob:
+			s.Source = "blob"
+		case n.held != nil:
+			s.Source = "held"
+		default:
+			s.Source = "recipe"
+		}
+		if n.recipe != nil {
+			s.Inputs = make([]*PlanStep, len(n.inputs))
+			for i, c := range n.inputs {
+				if c != nil {
+					s.Inputs[i] = step(c)
+				}
+			}
+		}
+		return s
+	}
+	return step(n), nil
+}
+
 // Build writes object h to w, verifying what it built against h, the identity hash.
 // On a mismatch w has already received bytes, and Build returns an error.
 func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -42,6 +43,19 @@ func TestBrowse(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) { browseOne(t, tt.name, tt.b, data) })
 	}
+}
+
+// reaches is whether p's plan holds id, had as source.
+func reaches(p *browse.PlanNode, id, source string) bool {
+	if p.ID == id && p.Source == source {
+		return true
+	}
+	for _, in := range p.Inputs {
+		if in.Step != nil && reaches(in.Step, id, source) {
+			return true
+		}
+	}
+	return false
 }
 
 func browseOne(t *testing.T, name string, archive, data []byte) {
@@ -140,6 +154,18 @@ func browseOne(t *testing.T, name string, archive, data []byte) {
 			h.Trail[0].ID != d.ID.String() || h.Trail[len(h.Trail)-1].ID != m {
 			t.Errorf("search %q: %+v", tt.q, h)
 		}
+	}
+	// The plan reaches the member, stored as a blob, through each recipe to it; at depth 1,
+	// only the root's inputs, unexpanded.
+	var plan browse.PlanNode
+	json.Unmarshal(get("/api/objects/"+d.ID.String()+"/plan?depth=64", "", 200), &plan)
+	if plan.Source != "recipe" || plan.Op == "" || !reaches(&plan, m, "blob") {
+		t.Errorf("plan %+v: no blob %s in it", plan, m)
+	}
+	plan = browse.PlanNode{}
+	json.Unmarshal(get("/api/objects/"+d.ID.String()+"/plan?depth=1", "", 200), &plan)
+	if len(plan.Inputs) == 0 || slices.ContainsFunc(plan.Inputs, func(in browse.PlanInput) bool { return in.Step != nil }) {
+		t.Errorf("plan at depth 1: %+v", plan)
 	}
 	get("/api/search", "", 422)
 	get("/api/objects/"+strings.Repeat("0", 64), "", 404)

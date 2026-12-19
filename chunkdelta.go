@@ -33,7 +33,17 @@ const (
 
 	// A window is windowMargin either side of where most of the chunk's anchors found in the
 	// base say it sits, plus regions of the rest, at most windowMax chunks (chunkwin.Place).
-	windowMargin = deltaChunk
+	// Four trial pairs, 0.6-2.0 GB (_scratch/chunkbench, 16 chunks at once, 40-thread Xeon):
+	//
+	//	margin    delta     CPU      base read
+	//	whole     381.5 MB  3,405 s  1x
+	//	4 MiB     384.7 MB  2,730 s  3.0-3.7x
+	//	1 MiB     382.7 MB  1,831 s  1.6-2.9x
+	//	256 KiB   381.9 MB  1,670 s  1.2-2.6x
+	//	64 KiB    381.8 MB  1,663 s  1.1-2.5x
+	//
+	// 256 KiB leaves room for a placement a little off for no measurable cost.
+	windowMargin = 256 << 10
 	windowMax    = 4
 )
 

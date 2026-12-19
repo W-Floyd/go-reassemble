@@ -1174,7 +1174,7 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	g.Go(func() error {
 		var batch []signed
 		put := func() error {
-			err := a.batch(func() error {
+			err := a.batch(func(a *Archive) error {
 				for _, s := range batch {
 					if err := a.putSignature(s.h, &s.sig, s.offs, s.keys); err != nil {
 						return err
@@ -1509,9 +1509,9 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 	pk.mu.Lock()
 	defer pk.mu.Unlock()
 	stored := false
-	err := a.batch(func() error {
+	err := a.batch(func(a *Archive) error {
 		stored = false
-		if err := pk.flush(); err != nil {
+		if err := pk.flush(a); err != nil {
 			return err
 		}
 		p := a.planner()
@@ -1554,9 +1554,9 @@ func (pk *packer) addTried(h Hash, key string) error {
 }
 
 // flush records pk.tried; mu is held.
-func (pk *packer) flush() error {
+func (pk *packer) flush(a *Archive) error {
 	for _, t := range pk.tried {
-		if err := pk.a.store.AddTried(t.h, triedDelta, []string{t.key}); err != nil {
+		if err := a.store.AddTried(t.h, triedDelta, []string{t.key}); err != nil {
 			return err
 		}
 	}

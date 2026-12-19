@@ -43,8 +43,14 @@ const LargeBlob = 64 << 10
 var ctx = context.Background()
 
 type Store struct {
+	*core
+	db     *db
+	parent *Store // of a view (BatchScope)
+}
+
+// core is what a store and its views share.
+type core struct {
 	dir     string
-	db      *db
 	id      reassemble.HashAlgo
 	written atomic.Int64
 	dropped atomic.Int64
@@ -127,7 +133,7 @@ func open(dir string, create *Settings) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, db: db}
+	s := &Store{core: &core{dir: dir}, db: db}
 	v, err := s.setting("hash")
 	if err == nil {
 		s.id, err = reassemble.ParseHashAlgo(v)

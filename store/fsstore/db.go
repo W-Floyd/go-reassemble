@@ -105,90 +105,165 @@ type querier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+// db is a handle on the store's file: the shared connections (base) and the batch its writes
+// belong to. The store's own handle has none, but for the one Store.Batch makes ambient;
+// a view (Store.BatchScope) has a batch of its own, so that separate work in one process
+// commits and rolls back separately.
 type db struct {
+	*base
+	own *batch
+}
+
+type base struct {
 	*sql.DB
-	// rd serves reads while no batch is open, several at once: DB is one connection, so that
-	// a batch's reads see its writes, and concurrent builds' blob reads queued on it (8,000
-	// small blobs read 64 ahead: 1 ms each, waiting).
+	// rd serves reads, several at once, outside any batch's transaction: they see what is
+	// committed. Each batch's transaction is on a connection of DB's of its own, so that a
+	// batch's reads see its writes and no other's.
 	rd *sql.DB
 	// ver is a connection of rd's kept for PRAGMA data_version, which counts commits by
-	// other connections, this process's writer included, as seen from that one connection.
+	// other connections, this process's writers included, as seen from that one connection.
 	ver   *sql.Conn
 	verMu sync.Mutex
 	// writes counts this process's writes and batch ends: a batch's reads see its uncommitted
 	// writes, and a rollback takes them back, neither of which data_version sees.
 	writes atomic.Uint64
-	// dirty are the objects whose blob or recipe rows the open batch has written: their reads
-	// stay on it, to see its writes; every other object's rows read the same on rd, the batch
-	// being the only writer, so builds within an ingest read on rd too.
+	// wlock queues this process's writers for SQLite's single write lock, first come first
+	// served: a batch holds it from its first write to its next commit (Checkpoint) or its
+	// end, so with several open they take turns at each commit, rather than the one that
+	// commits taking it again before the others, polling SQLite's busy handler, can.
+	wlock fairLock
+	// ambient is the batch Store.Batch opened: writes through the store's own handle join it.
+	ambient atomic.Pointer[batch]
+	batchMu sync.Mutex // one ambient batch at a time
+}
+
+// batch is a group of writes that commits or rolls back together. Its transaction, tx, is
+// begun by its first write, holding wlock, and ended by each commit (Checkpoint), so that
+// between commits the write lock is free for other writers: a long batch interleaves with
+// theirs rather than holding them off until it ends.
+//
+// Large blobs' bytes are files, outside the transaction; their rows are in it. A batch
+// syncs the files it wrote before committing, so no row (nor recipe) outlives its file
+// after a power loss, and deletes the files it removed only once the commit is durable,
+// so a rollback or a power loss cannot leave a row without its file, or an object with
+// neither its blob nor the recipe that replaced it.
+type batch struct {
+	id      uint64
+	beginMu sync.Mutex // one begin at a time, and not as the batch ends or commits
+	// stmtMu is held shared by each statement, and alone by a commit and the batch's end: a
+	// statement runs wholly inside a transaction, never on one ended under it (database/sql
+	// cancels such a statement's rows).
+	stmtMu sync.RWMutex
+	tx     atomic.Pointer[sql.Tx]
+	done   atomic.Bool // ended: later writes through its handle are the store's own
+	// dirty are the objects whose blob or recipe rows the batch has written: their reads
+	// stay on its transaction, to see its writes; every other object's rows read the same on
+	// rd, so builds within an ingest read on rd too.
 	dirtyMu sync.Mutex
 	dirty   map[reassemble.Hash]bool
-	batchMu sync.Mutex
-	// batching is set while a Batch runs. Its transaction, tx, is begun by its first write
-	// and ended by each commit (Checkpoint), so that between commits the write lock is free
-	// for other processes: a long batch interleaves with their writes rather than holding
-	// them off until it ends.
-	batching atomic.Bool
-	beginMu  sync.Mutex
-	// connMu is held by a statement on DB's one connection outside a transaction, and by
-	// begin while it takes that connection for one: begin then waits for stmtMu, which such
-	// a statement holds while it waits for the connection.
-	connMu sync.Mutex
-	tx     atomic.Pointer[sql.Tx]
-	// stmtMu is held shared by each statement, and alone by a batch's start and end: a
-	// statement from another goroutine runs wholly inside a batch or wholly outside it,
-	// never on a transaction ended under it (database/sql cancels such a statement's rows).
-	stmtMu sync.RWMutex
 
-	// Large blobs' bytes are files, outside the transaction; their rows are in it. A batch
-	// syncs the files it wrote before committing, so no row (nor recipe) outlives its file
-	// after a power loss, and deletes the files it removed only once the commit is durable,
-	// so a rollback or a power loss cannot leave a row without its file, or an object with
-	// neither its blob nor the recipe that replaced it.
 	pendingMu sync.Mutex
 	toSync    []string
 	toRemove  map[reassemble.Hash]bool
 }
 
+// fairLock is a mutex that hands itself to its waiters in the order they came, and may be
+// released by another goroutine than took it.
+type fairLock struct {
+	mu   sync.Mutex
+	held bool
+	q    []chan struct{}
+}
+
+func (l *fairLock) Lock() {
+	l.mu.Lock()
+	if !l.held {
+		l.held = true
+		l.mu.Unlock()
+		return
+	}
+	c := make(chan struct{})
+	l.q = append(l.q, c)
+	l.mu.Unlock()
+	<-c
+}
+
+func (l *fairLock) Unlock() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.q) == 0 {
+		l.held = false
+		return
+	}
+	close(l.q[0]) // it holds the lock now: held stays set
+	l.q = l.q[1:]
+}
+
+var batchSeq atomic.Uint64
+
+func newBatch() *batch { return &batch{id: batchSeq.Add(1)} }
+
+// cur is the batch d's writes belong to, if any.
+func (d *db) cur() *batch {
+	if b := d.own; b != nil && !b.done.Load() {
+		return b
+	}
+	if b := d.ambient.Load(); b != nil && !b.done.Load() {
+		return b
+	}
+	return nil
+}
+
 // deferSync and deferRemove check for a batch under pendingMu, which the batch's end holds
 // as it ends: what they add is either in its lists or done at once.
 func (d *db) deferSync(p string) bool {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	if !d.batching.Load() {
+	b := d.cur()
+	if b == nil {
 		return false
 	}
-	d.toSync = append(d.toSync, p)
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	if b.done.Load() {
+		return false
+	}
+	b.toSync = append(b.toSync, p)
 	return true
 }
 
 func (d *db) deferRemove(h reassemble.Hash) bool {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	if !d.batching.Load() {
+	b := d.cur()
+	if b == nil {
 		return false
 	}
-	if d.toRemove == nil {
-		d.toRemove = map[reassemble.Hash]bool{}
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	if b.done.Load() {
+		return false
 	}
-	d.toRemove[h] = true
+	if b.toRemove == nil {
+		b.toRemove = map[reassemble.Hash]bool{}
+	}
+	b.toRemove[h] = true
 	return true
 }
 
 func (d *db) cancelRemove(h reassemble.Hash) {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	delete(d.toRemove, h)
+	b := d.cur()
+	if b == nil {
+		return
+	}
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	delete(b.toRemove, h)
 }
 
-// endBatch ends the open batch for statements, and takes what it deferred.
-func (d *db) endBatch() ([]string, map[reassemble.Hash]bool) {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	d.tx.Store(nil)
-	d.batching.Store(false)
-	sync, remove := d.toSync, d.toRemove
-	d.toSync, d.toRemove = nil, nil
+// end marks b ended for statements, and takes what it deferred.
+func (b *batch) end() ([]string, map[reassemble.Hash]bool) {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	b.done.Store(true)
+	sync, remove := b.toSync, b.toRemove
+	b.toSync, b.toRemove = nil, nil
 	return sync, remove
 }
 
@@ -197,9 +272,8 @@ func openDB(dir string, create *Settings) (*db, error) {
 	if err != nil {
 		return nil, err
 	}
-	// One writer at a time anyway; one connection also means a batch's reads see its writes.
-	conn.SetMaxOpenConns(1)
-	d := &db{DB: conn}
+	// A connection for each open batch's transaction, and for a lone write.
+	d := &db{base: &base{DB: conn}}
 	if err := d.init(create); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
@@ -226,7 +300,13 @@ func (d *db) generation() (reassemble.Generation, error) {
 	if err := d.ver.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&v); err != nil {
 		return reassemble.Generation{}, err
 	}
-	return reassemble.Generation{v, d.writes.Load()}, nil
+	g := reassemble.Generation{v, d.writes.Load()}
+	// A batch's reads see its uncommitted writes, which no other batch's do: what it plans
+	// from them is its own, not the generation any other reads at.
+	if b := d.cur(); b != nil && b.tx.Load() != nil {
+		g[1] ^= b.id * 0x9e3779b97f4a7c15
+	}
+	return g, nil
 }
 
 const readPragmas = "?_pragma=busy_timeout(10000)&_pragma=query_only(1)&_pragma=cache_size(-32768)"
@@ -245,51 +325,57 @@ func (d *db) Close() error {
 	return err
 }
 
-// reader is where a read goes: the open batch, so it sees the batch's writes, else rd.
-// Callers hold stmtMu shared.
-func (d *db) reader() querier {
-	if tx := d.tx.Load(); tx != nil {
-		return tx
+// read runs f on where a read of hs's blob and recipe rows goes (all rows, if hs is nil): the
+// batch's transaction, so it sees the batch's writes, if the batch has written one of them,
+// else rd.
+func (d *db) read(hs []reassemble.Hash, f func(querier) error) error {
+	// An ended batch counts until its commit is done, which stmtMu waits for: a read of its
+	// rows then finds them on rd.
+	b := d.own
+	if b == nil {
+		b = d.ambient.Load()
 	}
-	return d.rd
+	if b == nil {
+		return f(d.rd)
+	}
+	b.stmtMu.RLock()
+	defer b.stmtMu.RUnlock()
+	if tx := b.tx.Load(); tx != nil && b.wrote(hs) {
+		return f(tx)
+	}
+	return f(d.rd)
 }
 
-// readerOf is where a read of only hs's blob and recipe rows goes: rd unless the open batch
-// has written one of them. Callers hold stmtMu shared.
-func (d *db) readerOf(hs []reassemble.Hash) querier {
-	tx := d.tx.Load()
-	if tx == nil {
-		return d.rd
+// wrote reports whether the batch has written the rows of one of hs, or of any if hs is nil.
+func (b *batch) wrote(hs []reassemble.Hash) bool {
+	if hs == nil {
+		return true
 	}
-	d.dirtyMu.Lock()
-	defer d.dirtyMu.Unlock()
+	b.dirtyMu.Lock()
+	defer b.dirtyMu.Unlock()
 	for _, h := range hs {
-		if d.dirty[h] {
-			return tx
+		if b.dirty[h] {
+			return true
 		}
 	}
-	return d.rd
+	return false
 }
 
 // clean forgets what the batch wrote, once committed or rolled back. stmtMu is held alone.
-func (d *db) clean() {
-	d.dirtyMu.Lock()
-	d.dirty = nil
-	d.dirtyMu.Unlock()
+func (b *batch) clean() {
+	b.dirtyMu.Lock()
+	b.dirty = nil
+	b.dirtyMu.Unlock()
 }
 
 // rowOf is row for a read of only hs's blob and recipe rows.
 func (d *db) rowOf(hs []reassemble.Hash, q string, args []any, dest ...any) error {
-	d.stmtMu.RLock()
-	defer d.stmtMu.RUnlock()
-	return d.readerOf(hs).QueryRowContext(ctx, q, args...).Scan(dest...)
+	return d.read(hs, func(on querier) error { return on.QueryRowContext(ctx, q, args...).Scan(dest...) })
 }
 
 // rowsOf is rows for a read of only hs's blob and recipe rows.
 func (d *db) rowsOf(hs []reassemble.Hash, q string, args []any, fn func(*sql.Rows) error) error {
-	d.stmtMu.RLock()
-	defer d.stmtMu.RUnlock()
-	return scanRows(d.readerOf(hs), q, args, fn)
+	return d.read(hs, func(on querier) error { return scanRows(on, q, args, fn) })
 }
 
 // init checks the file is a store, creating one with settings create if it is empty and
@@ -340,15 +426,6 @@ func (d *db) init(create *Settings) error {
 	return tx.Commit()
 }
 
-// q is the open batch, if any, so writes inside it are visible to reads inside it. Callers
-// hold stmtMu shared.
-func (d *db) q() querier {
-	if tx := d.tx.Load(); tx != nil {
-		return tx
-	}
-	return d.DB
-}
-
 func (d *db) exec(q string, args ...any) error {
 	_, err := d.write(nil, q, args...)
 	return err
@@ -368,98 +445,85 @@ func (d *db) execCount(q string, args ...any) (int64, error) {
 // a commit waits for, so a read that follows finds the rows in the transaction that has them.
 func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, error) {
 	for {
-		if d.batching.Load() && d.tx.Load() == nil {
-			if err := d.begin(); err != nil {
+		b := d.cur()
+		if b == nil {
+			d.wlock.Lock()
+			defer d.wlock.Unlock()
+			res, err := d.DB.ExecContext(ctx, q, args...)
+			d.writes.Add(1)
+			return res, err
+		}
+		if b.tx.Load() == nil {
+			if err := d.begin(b); errors.Is(err, errEnded) {
+				continue
+			} else if err != nil {
 				return nil, err
 			}
 		}
-		release, held := d.onConn()
-		d.stmtMu.RLock()
-		tx := d.tx.Load()
-		// Without a transaction, only on the connection with connMu, and not in a batch.
-		if tx == nil && (d.batching.Load() || !held) {
-			d.stmtMu.RUnlock()
-			release()
+		b.stmtMu.RLock()
+		tx := b.tx.Load()
+		if tx == nil { // committed meanwhile
+			b.stmtMu.RUnlock()
 			continue
 		}
-		res, err := d.q().ExecContext(ctx, q, args...)
-		release()
-		if err == nil && tx != nil && len(of) > 0 {
-			d.dirtyMu.Lock()
-			if d.dirty == nil {
-				d.dirty = map[reassemble.Hash]bool{}
+		res, err := tx.ExecContext(ctx, q, args...)
+		if err == nil && len(of) > 0 {
+			b.dirtyMu.Lock()
+			if b.dirty == nil {
+				b.dirty = map[reassemble.Hash]bool{}
 			}
 			for _, h := range of {
-				d.dirty[h] = true
+				b.dirty[h] = true
 			}
-			d.dirtyMu.Unlock()
+			b.dirtyMu.Unlock()
 		}
 		d.writes.Add(1)
-		d.stmtMu.RUnlock()
+		b.stmtMu.RUnlock()
 		return res, err
 	}
 }
 
-// onConn holds connMu if no transaction is open, so that a statement on the connection does
-// not start as begin takes it; release lets it go. A transaction may open or end before the
-// caller takes stmtMu: it checks held against what it finds then.
-func (d *db) onConn() (release func(), held bool) {
-	if d.tx.Load() != nil {
-		return func() {}, false
-	}
-	d.connMu.Lock()
-	return d.connMu.Unlock, true
-}
+// errEnded is begin's answer for a batch that has ended: the write goes where one does with
+// no batch.
+var errEnded = errors.New("fsstore: batch ended")
 
-// begin opens the batch's transaction, waiting for the write lock as long as the busy
-// timeout allows, without holding stmtMu: reads go on meanwhile.
-func (d *db) begin() error {
-	d.beginMu.Lock()
-	defer d.beginMu.Unlock()
-	if !d.batching.Load() || d.tx.Load() != nil {
+// begin opens b's transaction, waiting for the write lock, first in this process and then,
+// as long as the busy timeout allows, in others, without holding stmtMu: reads go on
+// meanwhile.
+func (d *db) begin(b *batch) error {
+	b.beginMu.Lock()
+	defer b.beginMu.Unlock()
+	if b.done.Load() {
+		return errEnded
+	}
+	if b.tx.Load() != nil {
 		return nil
 	}
-	d.connMu.Lock()
-	defer d.connMu.Unlock()
-	tx, err := d.Begin()
+	d.wlock.Lock()
+	tx, err := d.DB.Begin()
 	if err != nil {
+		d.wlock.Unlock()
 		return err
 	}
-	d.stmtMu.Lock()
-	d.tx.Store(tx)
-	d.stmtMu.Unlock()
+	b.stmtMu.Lock()
+	b.tx.Store(tx)
+	b.stmtMu.Unlock()
 	return nil
 }
 
 // row scans the one row q selects into dest.
 func (d *db) row(q string, args []any, dest ...any) error {
-	d.stmtMu.RLock()
-	defer d.stmtMu.RUnlock()
-	return d.reader().QueryRowContext(ctx, q, args...).Scan(dest...)
+	return d.read(nil, func(on querier) error { return on.QueryRowContext(ctx, q, args...).Scan(dest...) })
 }
 
-// rowMain is row on the writer's connection: for pragmas rd's read-only connections refuse.
+// rowMain is row on a writer's connection: for pragmas rd's read-only connections refuse.
 func (d *db) rowMain(q string, args []any, dest ...any) error {
-	for {
-		release, held := d.onConn()
-		d.stmtMu.RLock()
-		if d.tx.Load() == nil && !held { // committed meanwhile
-			d.stmtMu.RUnlock()
-			release()
-			continue
-		}
-		err := d.q().QueryRowContext(ctx, q, args...).Scan(dest...)
-		d.stmtMu.RUnlock()
-		release()
-		return err
-	}
+	return d.DB.QueryRowContext(ctx, q, args...).Scan(dest...)
 }
 
 // rows calls fn with each row q selects, to scan.
 func (d *db) rows(q string, args []any, fn func(*sql.Rows) error) error {
-	d.stmtMu.RLock()
-	defer d.stmtMu.RUnlock()
-	return scanRows(d.reader(), q, args, fn)
+	return d.read(nil, func(on querier) error { return scanRows(on, q, args, fn) })
 }
 
 func scanRows(on querier, q string, args []any, fn func(*sql.Rows) error) error {
@@ -477,21 +541,50 @@ func scanRows(on querier, q string, args []any, fn func(*sql.Rows) error) error 
 }
 
 // Batch commits fn's writes together, or none if it fails, but for those Checkpoint
-// committed meanwhile. Writes from other goroutines while it runs join it; their reads see
-// its writes. The write lock is taken by its first write and held until a Checkpoint or its
-// end, not for the whole batch.
+// committed meanwhile. Writes through s from other goroutines while it runs join it; their
+// reads see its writes. One Batch at a time; for work that must run beside others, each with
+// a batch of its own, see BatchScope. The write lock is taken by its first write and held
+// until a Checkpoint or its end, not for the whole batch.
 func (s *Store) Batch(fn func() error) error {
 	d := s.db
 	d.batchMu.Lock()
 	defer d.batchMu.Unlock()
-	d.batching.Store(true)
-	err := fn()
-	// Held through the commit: a statement outside the batch would wait for the one
+	b := newBatch()
+	d.ambient.Store(b)
+	defer d.ambient.CompareAndSwap(b, nil)
+	return s.finish(b, fn())
+}
+
+// BatchScope runs fn with a view of the store whose writes make a batch of their own: it
+// commits or rolls back with fn's result alone, whatever else is writing to the store, in
+// this process or another, and a Checkpoint of the view commits only its writes. Goroutines
+// fn starts that write through the view join its batch. Batches open at once take SQLite's
+// write lock in turn, first come first served, each holding it from its first write until its
+// next commit, so a batch that commits at intervals lets the others in between. Writes
+// through s itself, not the view, are not in any of them (but a Batch's, if one is open).
+// Called on a view, fn joins the view's batch.
+func (s *Store) BatchScope(fn func(reassemble.Store) error) error {
+	if b := s.db.own; b != nil && !b.done.Load() {
+		return fn(s)
+	}
+	root := s
+	if s.parent != nil {
+		root = s.parent
+	}
+	b := newBatch()
+	v := &Store{core: s.core, db: &db{base: s.db.base, own: b}, parent: root}
+	return s.finish(b, fn(v))
+}
+
+// finish ends b, committing it if err is nil, and removes the files it deleted.
+func (s *Store) finish(b *batch, err error) error {
+	d := s.db
+	// Held through the commit: a statement outside the batch would wait for the
 	// connection, which the commit would wait for.
-	d.beginMu.Lock()
-	d.stmtMu.Lock()
-	tx := d.tx.Load()
-	toSync, toRemove := d.endBatch()
+	b.beginMu.Lock()
+	b.stmtMu.Lock()
+	tx := b.tx.Load()
+	toSync, toRemove := b.end()
 	if err == nil {
 		err = syncPaths(toSync)
 	}
@@ -501,11 +594,15 @@ func (s *Store) Batch(fn func() error) error {
 		} else {
 			err = tx.Commit()
 		}
+		b.tx.Store(nil)
+		d.wlock.Unlock()
 	}
-	d.clean()
+	b.clean()
 	d.writes.Add(1)
-	d.stmtMu.Unlock()
-	d.beginMu.Unlock()
+	// Reads wait on stmtMu until the commit is done, so the ambient batch goes only now.
+	d.ambient.CompareAndSwap(b, nil)
+	b.stmtMu.Unlock()
+	b.beginMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -513,35 +610,40 @@ func (s *Store) Batch(fn func() error) error {
 }
 
 // Checkpoint commits the open batch's writes so far and frees the write lock until the
-// batch writes again, so a long batch stopped keeps its work and other processes' writes
-// get in between: a recipe is written after its inputs, so what one commits is whole, and
-// what the batch then never names is garbage for GC. Outside a batch, or with nothing
-// written since the last, it does nothing.
+// batch writes again, so a long batch stopped keeps its work and other writers get in
+// between: a recipe is written after its inputs, so what one commits is whole, and what the
+// batch then never names is garbage for GC. Outside a batch, or with nothing written since
+// the last, it does nothing. Through a view, it is the view's batch.
 func (s *Store) Checkpoint() error {
 	d := s.db
-	d.beginMu.Lock()
-	defer d.beginMu.Unlock()
-	d.stmtMu.Lock()
-	defer d.stmtMu.Unlock()
-	tx := d.tx.Load()
+	b := d.cur()
+	if b == nil {
+		return nil
+	}
+	b.beginMu.Lock()
+	defer b.beginMu.Unlock()
+	b.stmtMu.Lock()
+	defer b.stmtMu.Unlock()
+	tx := b.tx.Load()
 	if tx == nil {
 		return nil
 	}
 	// Files removed stay listed for the batch's end: removing them waits on a WAL
 	// checkpoint, which a transaction of the batch's would hold up.
-	d.pendingMu.Lock()
-	toSync := d.toSync
-	d.toSync = nil
-	d.pendingMu.Unlock()
+	b.pendingMu.Lock()
+	toSync := b.toSync
+	b.toSync = nil
+	b.pendingMu.Unlock()
 	if err := syncPaths(toSync); err != nil {
-		d.pendingMu.Lock() // not committed: the batch's end still owes them
-		d.toSync = append(toSync, d.toSync...)
-		d.pendingMu.Unlock()
+		b.pendingMu.Lock() // not committed: the batch's end still owes them
+		b.toSync = append(toSync, b.toSync...)
+		b.pendingMu.Unlock()
 		return err
 	}
 	err := tx.Commit()
-	d.tx.Store(nil)
-	d.clean() // committed, or, failed, rolled back: either way rd's view is the store's
+	b.tx.Store(nil)
+	d.wlock.Unlock()
+	b.clean() // committed, or, failed, rolled back: either way rd's view is the store's
 	return err
 }
 

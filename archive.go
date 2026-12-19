@@ -21,8 +21,30 @@ import (
 )
 
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
+//
+// Work that writes (Ingest, Rescan, Pack, GC, the alias steps) may run on one Archive from
+// several goroutines at once, each with a batch of its own (Store BatchScope), if the store
+// has them (ScopedBatcher): one's failure rolls back none of the others' writes. Inside such
+// work its Archive is a handle on the same archive whose store is the work's batch; goroutines
+// the work starts share it, so they share its batch, and its pins (pins.go) are its own.
+//
+// Where batches meet, each sees what the others have committed, never what they have not: a
+// Rescan lists the blobs committed when it starts, so an object an Ingest is storing is its
+// own until a commit (every second, or its end), and a rescan then offers it to the analyzers
+// like any other. An Ingest that finds a blob stored keeps going on it, whether or not a
+// Rescan beside it has replaced the blob with a recipe the rescan checked builds the same
+// bytes: before that commit the blob is read, after it the object is built, and both give
+// the same bytes. A rescan and an ingest storing the same object each store it, one
+// ignoring the other's identical row.
 type Archive struct {
-	store         Store
+	*archive
+	store Store // the store, or the batch of the work this handle is for
+	work  *work // the work this handle is for, with its own pins (pins.go); nil for the archive's own
+}
+
+// archive is what an Archive and the handles it makes for work share.
+type archive struct {
+	root          Store    // the store itself, for what must not be in any work's batch
 	id            HashAlgo // the store's
 	reg           *Registry
 	maxDepth      int
@@ -134,7 +156,7 @@ func WithTool(tool string) Option { return func(a *Archive) { a.tool = tool } }
 func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = now } }
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
-	a := &Archive{store: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now}
+	a := &Archive{store: store, archive: &archive{root: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now}}
 	a.pins = pins{owner: newPinOwner(), linger: DefaultPinLinger, readers: map[Hash]*reader{}}
 	WithLogger(discardLog)(a)
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
@@ -1233,11 +1255,24 @@ func closeInputs(inputs []Input) error {
 // CreateTemp gives ops scratch space from the store.
 func (a *Archive) CreateTemp() (TempFile, error) { return a.store.CreateTemp() }
 
-func (a *Archive) batch(fn func() error) error {
-	if b, ok := a.store.(Batcher); ok {
-		return b.Batch(fn)
+// batch runs fn in a batch of the store's of its own, if it has them, with the archive handle
+// whose store is that batch: fn writes through it, and so do the goroutines it starts. Called
+// on such a handle, fn joins its batch. Closures name their parameter a, to use it for
+// everything they do.
+func (a *Archive) batch(fn func(a *Archive) error) error {
+	if a.work != nil { // inside work: its batch
+		return fn(a)
 	}
-	return fn()
+	if sb, ok := a.store.(ScopedBatcher); ok {
+		w := a.pins.startWork(a)
+		err := sb.BatchScope(func(s Store) error { return fn(&Archive{archive: a.archive, store: s, work: w}) })
+		a.pins.endWork(a, w, err == nil)
+		return err
+	}
+	if b, ok := a.store.(Batcher); ok {
+		return b.Batch(func() error { return fn(a) })
+	}
+	return fn(a)
 }
 
 type inlineInput []byte

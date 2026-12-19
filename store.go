@@ -179,6 +179,14 @@ type Batcher interface {
 	Batch(fn func() error) error
 }
 
+// ScopedBatcher is a Store that can run work in a batch of its own, beside other work: fn
+// gets a view of the store whose writes commit or roll back with fn's result alone. The view
+// is a Checkpointer for its own batch, and a ScopedBatcher whose BatchScope, called inside
+// its batch, runs fn in that batch. Writes through the store itself are in no such batch.
+type ScopedBatcher interface {
+	BatchScope(fn func(Store) error) error
+}
+
 // Checkpointer is a Batcher that can commit an open batch's writes so far, keeping it open.
 type Checkpointer interface {
 	Checkpoint() error

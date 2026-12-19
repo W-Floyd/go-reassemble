@@ -585,7 +585,7 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 		a.logf("%s: kept whole: %d bytes, in chunks %d %s", d.ID, whole, size, took)
 		pk.mu.Lock()
 		defer pk.mu.Unlock()
-		return a.batch(func() error { return a.store.AddTried(d.ID, triedRechunk, []string{key}) })
+		return a.batch(func(a *Archive) error { return a.store.AddTried(d.ID, triedRechunk, []string{key}) })
 	}
 	if err := a.checkFound(ctx, p, c.found); err != nil {
 		a.logf("%s: rechunked delta does not rebuild it: %v", d.ID, err)
@@ -597,7 +597,7 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 	}
 	pk.mu.Lock()
 	defer pk.mu.Unlock()
-	if err := a.batch(func() error {
+	if err := a.batch(func(a *Archive) error {
 		if err := a.storeDelta(ctx, c.found); err != nil {
 			return err
 		}

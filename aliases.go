@@ -236,7 +236,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 		if len(pending) == 0 {
 			return nil
 		}
-		err := a.batch(func() error {
+		err := a.batch(func(a *Archive) error {
 			for _, r := range pending {
 				if err := a.store.AddAliases(r.h, r.size, r.as); err != nil {
 					return err

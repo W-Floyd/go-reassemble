@@ -84,7 +84,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 	actx, cancel := context.WithCancel(ctx)
 	var pool *idlePool
 	var src *source
-	err = a.batch(func() error {
+	err = a.batch(func(a *Archive) error {
 		var err error
 		if pool, err = a.startIdle(actx, hint.Path); err != nil {
 			return err

@@ -38,7 +38,7 @@ func TestDeltaDepth(t *testing.T) {
 		for _, r := range tt.recs {
 			st.recipes[r.Target.ID] = append(st.recipes[r.Target.ID], r)
 		}
-		a := &Archive{store: st, reg: reg}
+		a := &Archive{store: st, archive: &archive{reg: reg}}
 		if got := a.deltaDepth(Hash{tg}); got != tt.want {
 			t.Errorf("%s: depth %d, want %d", tt.name, got, tt.want)
 		}
@@ -106,7 +106,7 @@ func TestChunkable(t *testing.T) {
 		{"a window's base, one chunk", min, Digests{windowed, deltaChunk}, blob, false},
 		{"chunks off", 0, Digests{target, min}, blob, false},
 	} {
-		a := &Archive{store: st, reg: reg, chunkMin: tt.chunkMin}
+		a := &Archive{store: st, archive: &archive{reg: reg, chunkMin: tt.chunkMin}}
 		if got := a.chunkable(tt.d, tt.base); got != tt.want {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
 		}

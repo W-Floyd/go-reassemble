@@ -119,9 +119,6 @@ scoped by recipe ID. Left:
   The spike's numbers are in spike/courgette/REPORT.md.
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
-- Writes from another goroutine during `fsstore.Batch` join that batch, and roll back with
-  it: what ingest's concurrent children rely on. Concurrent `Ingest` calls on one store
-  share it too; give each its own batch.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.
   Measure on real hardware, and sync them concurrently if it pays.
 - A deflate stream with one block of more than `preflate.ChunkPlain` of plain text cannot be

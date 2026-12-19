@@ -10,7 +10,7 @@ import (
 // and an ETA, and leave the archive's list when they end; outside any task, reporting and
 // starting subtasks do nothing.
 func TestTasks(t *testing.T) {
-	a := &Archive{}
+	a := &Archive{archive: &archive{}}
 	WithLogger(discardLog)(a)
 	ctx, root := a.withTask(context.Background(), "ingest", "x.tar", 100)
 	cctx, child := StartTask(ctx, "object", "member", 0)

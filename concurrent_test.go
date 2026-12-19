@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -383,5 +385,231 @@ func TestCloseStopsRenewer(t *testing.T) {
 	}
 	if reassemble.Renewing(a) {
 		t.Error("a renewer after Close")
+	}
+}
+
+// ctlAna decomposes a "CTL"-headed object, whose fourth byte names it, into its header and two
+// halves, storing the first half and then calling the hook for that name: a point inside the
+// work where a test lets other work run, or fails this one.
+type ctlAna struct{ hooks *sync.Map }
+
+func (ctlAna) ID() reassemble.OpID { return reassemble.OpID{Name: "ctl", Version: 1} }
+func (ctlAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return len(head) > 4 && bytes.HasPrefix(head, []byte("CTL"))
+}
+func (c ctlAna) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	buf := make([]byte, obj.Size())
+	if _, err := obj.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	body := buf[4:]
+	hin, err := emit.Data(buf[:4])
+	if err != nil {
+		return nil, err
+	}
+	first, err := emit.Child(bytes.NewReader(body[:len(body)/2]), reassemble.Hint{Path: "first"})
+	if err != nil {
+		return nil, err
+	}
+	if h, ok := c.hooks.Load(buf[3]); ok {
+		if err := h.(func(context.Context) error)(ctx); err != nil {
+			return nil, err
+		}
+	}
+	second, err := emit.Child(bytes.NewReader(body[len(body)/2:]), reassemble.Hint{Path: "second"})
+	if err != nil {
+		return nil, err
+	}
+	return &reassemble.Proposal{Op: catOp{}.ID(), Params: struct{}{}, Inputs: []reassemble.InputSpec{hin, first, second}}, nil
+}
+
+type nopAna struct{}
+
+func (nopAna) ID() reassemble.OpID                       { return reassemble.OpID{Name: "nop", Version: 1} }
+func (nopAna) Sniff([]byte, int64, reassemble.Hint) bool { return false }
+func (nopAna) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, errors.New("nop")
+}
+
+// TestConcurrentWork runs an Ingest and a Rescan, and two Ingests, on one Archive at once,
+// each in a batch of its own: one's failure leaves the other's objects and refs standing and
+// the other able to finish, and a rescan replacing a blob an ingest found stored leaves the
+// object buildable.
+func TestConcurrentWork(t *testing.T) {
+	defer reassemble.SetCheckpointEvery(30 * time.Millisecond)()
+	obj := func(id byte, seed uint64) []byte { return append([]byte{'C', 'T', 'L', id}, noise(seed, 48<<10)...) }
+	// An object that fails its work: its hook waits for other, then cancels the work's context.
+	tests := []struct {
+		name string
+		run  func(t *testing.T, e *concEnv)
+	}{
+		{"ingest beside a rescan that fails", func(t *testing.T, e *concEnv) {
+			r, i := obj(1, 1), obj(2, 2)
+			rd := e.seed(t, r)
+			rctx, cancel := context.WithCancel(context.Background())
+			rescanning, ingesting := make(chan struct{}), make(chan struct{})
+			e.hook(1, func(context.Context) error { close(rescanning); <-ingesting; cancel(); return rctx.Err() })
+			e.hook(2, func(context.Context) error { close(ingesting); <-rescanning; return nil })
+			rescanned := e.rescan(rctx)
+			id, err := e.a.Ingest(context.Background(), bytes.NewReader(i), reassemble.Hint{Path: "i"})
+			if err != nil {
+				t.Fatalf("ingest beside a failing rescan: %v", err)
+			}
+			e.ref(t, "i", id.ID)
+			if err := <-rescanned; err == nil {
+				t.Error("the rescan was cancelled and did not fail")
+			}
+			e.builds(t, id.ID, i)
+			e.builds(t, rd.ID, r)
+			if _, err := e.st.BlobSize(rd.ID); err != nil {
+				t.Errorf("the failed rescan's replacement was kept: %v", err)
+			}
+		}},
+		{"rescan beside an ingest that fails", func(t *testing.T, e *concEnv) {
+			r, i := obj(1, 3), obj(2, 4)
+			rd := e.seed(t, r)
+			ictx, cancel := context.WithCancel(context.Background())
+			rescanning, ingesting := make(chan struct{}), make(chan struct{})
+			e.hook(2, func(context.Context) error { close(ingesting); <-rescanning; cancel(); return ictx.Err() })
+			e.hook(1, func(context.Context) error { close(rescanning); <-ingesting; return nil })
+			rescanned := e.rescan(context.Background())
+			if _, err := e.a.Ingest(ictx, bytes.NewReader(i), reassemble.Hint{Path: "i"}); err == nil {
+				t.Error("the ingest was cancelled and did not fail")
+			}
+			if err := <-rescanned; err != nil {
+				t.Fatalf("rescan beside a failing ingest: %v", err)
+			}
+			e.builds(t, rd.ID, r)
+			// The rescan decomposed it: the whole is built, not kept as a blob.
+			if _, err := e.st.BlobSize(rd.ID); err == nil {
+				t.Error("the rescanned blob is still stored whole")
+			}
+			if ok, _ := e.a.Exists(e.digest(i).ID); ok {
+				t.Error("the failed ingest's object is stored")
+			}
+		}},
+		{"two ingests, one fails", func(t *testing.T, e *concEnv) {
+			x, y := obj(1, 5), obj(2, 6)
+			xctx, cancel := context.WithCancel(context.Background())
+			xin, yin := make(chan struct{}), make(chan struct{})
+			e.hook(1, func(context.Context) error { close(xin); <-yin; cancel(); return xctx.Err() })
+			e.hook(2, func(context.Context) error { close(yin); <-xin; return nil })
+			failed := make(chan error, 1)
+			go func() {
+				_, err := e.a.Ingest(xctx, bytes.NewReader(x), reassemble.Hint{Path: "x"})
+				failed <- err
+			}()
+			d, err := e.a.Ingest(context.Background(), bytes.NewReader(y), reassemble.Hint{Path: "y"})
+			if err != nil {
+				t.Fatalf("ingest beside a failing ingest: %v", err)
+			}
+			if err := <-failed; err == nil {
+				t.Error("the cancelled ingest did not fail")
+			}
+			e.ref(t, "y", d.ID)
+			e.builds(t, d.ID, y)
+			if ok, _ := e.a.Exists(e.digest(x).ID); ok {
+				t.Error("the failed ingest's object is stored")
+			}
+		}},
+		{"rescan replaces a blob an ingest found stored", func(t *testing.T, e *concEnv) {
+			r := obj(1, 7)
+			rd := e.seed(t, r)
+			rescanning, release := make(chan struct{}), make(chan struct{})
+			e.hook(1, func(context.Context) error { close(rescanning); <-release; return nil })
+			rescanned := e.rescan(context.Background())
+			<-rescanning
+			// Found stored whole, with the rescan's replacement for it uncommitted.
+			d, err := e.a.Ingest(context.Background(), bytes.NewReader(r), reassemble.Hint{Path: "again"})
+			if err != nil || d.ID != rd.ID {
+				t.Fatalf("ingest of a stored blob: %v, %v", d.ID, err)
+			}
+			e.ref(t, "again", d.ID)
+			close(release)
+			if err := <-rescanned; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.st.BlobSize(rd.ID); err == nil {
+				t.Error("the blob was not replaced")
+			}
+			e.builds(t, rd.ID, r)
+			if _, err := e.a.Verify(context.Background(), rd.ID, true); err != nil {
+				t.Error(err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			hooks := &sync.Map{}
+			plain := reassemble.NewRegistry()
+			full := reassemble.NewRegistry()
+			for _, r := range []*reassemble.Registry{plain, full} {
+				if err := r.RegisterOp(catOp{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// ctl runs first, and nop after it: a cancelled context ends the work between them.
+			if err := errors.Join(full.RegisterAnalyzer(ctlAna{hooks}, 10), full.RegisterAnalyzer(nopAna{}, 5)); err != nil {
+				t.Fatal(err)
+			}
+			e := &concEnv{
+				st: st, hooks: hooks,
+				plain: newArchive(t, st, plain),
+				a:     newArchive(t, st, full, reassemble.WithLog(t.Logf), reassemble.WithConcurrency(2)),
+			}
+			tt.run(t, e)
+		})
+	}
+}
+
+type concEnv struct {
+	st    *fsstore.Store
+	hooks *sync.Map
+	plain *reassemble.Archive // no analyzer: what it ingests is stored whole
+	a     *reassemble.Archive
+}
+
+func (e *concEnv) hook(id byte, f func(context.Context) error) { e.hooks.Store(id, f) }
+
+func (e *concEnv) digest(b []byte) reassemble.Digests { return e.st.Identity().Digests(b) }
+
+// seed stores b whole and refs it.
+func (e *concEnv) seed(t *testing.T, b []byte) reassemble.Digests {
+	t.Helper()
+	d, err := e.plain.Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{Path: "seed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ref(t, fmt.Sprintf("seed/%x", d.ID[:4]), d.ID)
+	return d
+}
+
+func (e *concEnv) ref(t *testing.T, name string, h reassemble.Hash) {
+	t.Helper()
+	if err := e.st.SetRef(name, h); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rescan runs a rescan on e.a in the background.
+func (e *concEnv) rescan(ctx context.Context) <-chan error {
+	c := make(chan error, 1)
+	go func() {
+		_, err := e.a.Rescan(ctx)
+		c <- err
+	}()
+	return c
+}
+
+func (e *concEnv) builds(t *testing.T, h reassemble.Hash, want []byte) {
+	t.Helper()
+	var got bytes.Buffer
+	if err := e.a.Build(context.Background(), h, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+		t.Errorf("build %s: %d bytes, %v", h, got.Len(), err)
 	}
 }

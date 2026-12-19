@@ -123,7 +123,7 @@ func TestStreamProgressFrontier(t *testing.T) {
 		{"analysis behind the frontier's start", [][2]int64{{-1, 0}, {0, 20}}, 20, 20, [2]int64{0, 80}, false, 0},
 		{"analysis outside the pass", [][2]int64{{-1, 0}, {0, 100}}, 100, 100, [2]int64{30, 80}, true, 100},
 	} {
-		a := &Archive{}
+		a := &Archive{archive: &archive{}}
 		WithLogger(discardLog)(a)
 		ctx, task := a.withTask(context.Background(), "ingest", "x", 100)
 		p := &streamProgress{a: a, task: task, total: 100}

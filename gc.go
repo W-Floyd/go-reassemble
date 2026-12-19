@@ -99,7 +99,7 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 		if dry {
 			continue
 		}
-		err = a.batch(func() error {
+		err = a.batch(func(a *Archive) error {
 			for _, id := range drop {
 				if err := a.store.DeleteRecipe(h, id); err != nil {
 					return err
@@ -152,7 +152,7 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	collect := func() error {
+	collect := func(a *Archive) error {
 		now := a.now()
 		if !dry {
 			// First, so the batch holds the write lock for the reads below (see Batch).
@@ -223,7 +223,7 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 		return a.store.Forget(hs)
 	}
 	if dry {
-		return collect()
+		return collect(a)
 	}
 	return a.batch(collect)
 }

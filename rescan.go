@@ -100,7 +100,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	for _, b := range todo {
 		sizes[b.h] = b.size
 	}
-	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(b blob, prog *progress, pool *idlePool) error {
+	err = concurrently(ctx, a, "rescanning", todo, func(b blob) Hash { return b.h }, sizes, func(a *Archive, b blob, prog *progress, pool *idlePool) error {
 		if rs, err := a.store.Recipes(b.h); err != nil || len(rs) > 0 {
 			return err // decomposed earlier in this rescan, inside another
 		}
@@ -191,7 +191,7 @@ func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]
 	for _, j := range todo {
 		sizes[j.h] = tgt[j.h].Size
 	}
-	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress, pool *idlePool) error {
+	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(a *Archive, j job, prog *progress, pool *idlePool) error {
 		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog, pool)
 		if err != nil {
 			return err
@@ -216,7 +216,7 @@ func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]
 // group: a batch holds the store to itself, so separate ones would run one after another,
 // and a commit per group keeps an interrupted rescan's work. With WithIngestAliases, the
 // objects a group stores get their aliases as ingest's do, read while they are at hand.
-func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(T, *progress, *idlePool) error) error {
+func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(*Archive, T, *progress, *idlePool) error) error {
 	if len(items) == 0 {
 		return ctx.Err()
 	}
@@ -231,7 +231,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 	for len(items) > 0 {
 		group := items[:min(a.jobs, len(items))]
 		items = items[len(group):]
-		err := a.batch(func() (err error) {
+		err := a.batch(func(a *Archive) (err error) {
 			stop := a.checkpoints()
 			defer func() {
 				if cerr := stop(); err == nil {
@@ -254,7 +254,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 					prog.mix.begin(id(it))
 					defer prog.end(id(it))
 					defer prog.mix.end(id(it))
-					return fn(it, prog, pool)
+					return fn(a, it, prog, pool)
 				})
 			}
 			err = g.Wait()
@@ -373,7 +373,7 @@ func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, erro
 	slices.SortFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
 	var rep RescanReport
 	var mu sync.Mutex
-	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, func(h Hash, prog *progress, pool *idlePool) error {
+	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		old, err := a.recipesBy(h, matches)
 		if err != nil {
 			return err

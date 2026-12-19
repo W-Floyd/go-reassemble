@@ -3,6 +3,7 @@ package reassemble
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -46,6 +47,12 @@ type pins struct {
 	wmu     sync.Mutex
 	writing atomic.Int32  // write work in progress, changed under wmu
 	mine    map[Hash]bool // write pins taken since the last release
+	// works are the batches open (Archive.batch), each pinning under an owner of its own: a
+	// batch that rolls back takes only its own pins with it, and no other work has skipped
+	// writing a pin on account of one the rollback removed. lingering are those that ended,
+	// until when their pins last.
+	works     map[*work]struct{}
+	lingering map[string]time.Time
 
 	// rmu is held only for memory, never across a store call: a reader whose object is
 	// pinned never waits for another's first open, which may wait for another process.
@@ -121,11 +128,17 @@ func (a *Archive) ReleasePins() error {
 	}
 	p.wmu.Lock()
 	defer p.wmu.Unlock()
+	// What ended batches pinned lapses now; those still running keep theirs.
+	var errs []error
+	for o := range p.lingering {
+		errs = append(errs, a.store.RenewPins(o, now))
+		delete(p.lingering, o)
+	}
 	if p.writing.Load() > 0 {
-		return nil
+		return errors.Join(errs...)
 	}
 	p.mine = nil
-	return a.store.RenewPins(p.owner+"/w", now)
+	return errors.Join(append(errs, a.store.RenewPins(p.owner+"/w", now))...)
 }
 
 // pin keeps hs from GC for the archive's write work, and returns those it had not pinned
@@ -135,6 +148,9 @@ func (a *Archive) ReleasePins() error {
 func (a *Archive) pin(hs ...Hash) (fresh []Hash, err error) {
 	if len(hs) == 0 {
 		return nil, nil
+	}
+	if a.work != nil {
+		return a.work.pin(a, hs)
 	}
 	p := &a.pins
 	p.wmu.Lock()
@@ -159,6 +175,9 @@ func (a *Archive) pin(hs ...Hash) (fresh []Hash, err error) {
 // and later ones need not; one arriving while the first is writing it waits for it, so none
 // reads h unpinned, but a reader of another object does not wait.
 func (a *Archive) pinRead(h Hash) (release func(), err error) {
+	if a.work != nil {
+		return func() {}, a.work.pinRead(a, h)
+	}
 	p := &a.pins
 	p.rmu.Lock()
 	r := p.readers[h]
@@ -207,7 +226,7 @@ func (a *Archive) renewLocked() {
 	}
 	p.running = true
 	p.stop, p.done = make(chan struct{}), make(chan struct{})
-	go a.renew(p.stop, p.done)
+	go (&Archive{archive: a.archive, store: a.root}).renew(p.stop, p.done)
 }
 
 // renew renews the archive's pins every pinTTL/4 while there is write work or a reader,
@@ -239,7 +258,13 @@ func (a *Archive) renew(stop <-chan struct{}, done chan<- struct{}) {
 			read = append(read, h)
 		}
 		writing := p.writing.Load() > 0
-		if !writing && len(read) == 0 {
+		p.wmu.Lock()
+		var owners []string
+		for w := range p.works {
+			owners = append(owners, w.owner)
+		}
+		p.wmu.Unlock()
+		if !writing && len(read) == 0 && len(owners) == 0 {
 			p.running = false
 			p.rmu.Unlock()
 			return
@@ -248,6 +273,11 @@ func (a *Archive) renew(stop <-chan struct{}, done chan<- struct{}) {
 		var err error
 		if writing {
 			err = a.store.RenewPins(p.owner+"/w", now.Add(max(pinTTL, p.linger)))
+		}
+		for _, o := range owners {
+			if err == nil {
+				err = a.store.RenewPins(o, now.Add(max(pinTTL, p.linger)))
+			}
 		}
 		if err == nil && len(read) > 0 {
 			err = a.store.Pin(p.owner+"/r", read, now.Add(pinTTL))
@@ -275,5 +305,84 @@ func (a *Archive) Close() error {
 		close(stop)
 		<-done
 	}
+	return nil
+}
+
+// work is the pins of one batch of write work: what it stores or reads, and so depends on,
+// pinned under an owner of its own, in its batch, and kept alive while it runs.
+type work struct {
+	owner string
+	mu    sync.Mutex // across the store write, so a second pin of h waits for the first's
+	mine  map[Hash]bool
+}
+
+var workSeq atomic.Uint64
+
+func (p *pins) startWork(a *Archive) *work {
+	w := &work{owner: fmt.Sprintf("%s/w%d", p.owner, workSeq.Add(1)), mine: map[Hash]bool{}}
+	p.wmu.Lock()
+	if p.works == nil {
+		p.works = map[*work]struct{}{}
+	}
+	p.works[w] = struct{}{}
+	p.wmu.Unlock()
+	p.rmu.Lock()
+	a.renewLocked()
+	p.rmu.Unlock()
+	return w
+}
+
+// endWork lets w's pins lapse pinLinger from now, as the archive's own do: what an ingest
+// stored is pinned until its caller has set the refs it wants. A failed work's pins went
+// with its batch.
+func (p *pins) endWork(a *Archive, w *work, ok bool) {
+	now := a.now()
+	p.wmu.Lock()
+	delete(p.works, w)
+	linger := ok && len(w.mine) > 0
+	if linger {
+		if p.lingering == nil {
+			p.lingering = map[string]time.Time{}
+		}
+		p.lingering[w.owner] = now.Add(p.linger)
+	}
+	for o, until := range p.lingering {
+		if now.After(until) {
+			delete(p.lingering, o)
+		}
+	}
+	p.wmu.Unlock()
+	if linger {
+		if err := a.root.RenewPins(w.owner, now.Add(p.linger)); err != nil {
+			a.logf("pins: %v", err)
+		}
+	}
+}
+
+// pin is Archive.pin for work: written through a, in the work's batch.
+func (w *work) pin(a *Archive, hs []Hash) (fresh []Hash, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, h := range hs {
+		if !w.mine[h] {
+			w.mine[h] = true
+			fresh = append(fresh, h)
+		}
+	}
+	return fresh, a.store.Pin(w.owner, hs, a.now().Add(max(pinTTL, a.pins.linger)))
+}
+
+// pinRead pins h for the work, once: a read inside write work is covered like what it
+// stores, and no release is owed.
+func (w *work) pinRead(a *Archive, h Hash) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.mine[h] {
+		return nil
+	}
+	if err := a.store.Pin(w.owner, []Hash{h}, a.now().Add(max(pinTTL, a.pins.linger))); err != nil {
+		return err
+	}
+	w.mine[h] = true
 	return nil
 }

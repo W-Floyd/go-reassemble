@@ -89,6 +89,25 @@ scoped by recipe ID. Left:
 
 ## Do later
 
+- Files of back-to-back zlib streams, stored whole today: a `zlibseq@1` op (inputs [plain,
+  residue, index of uvarint gap/plain/compressed lengths]; params the one zlib setting;
+  ranges compress just the streams they reach) and an analyzer that scans for streams the
+  pinned zlib reproduces. A splice of `zlib@1` per stream is the same thing, but a 2 GB
+  tile file has ~500k streams: as many objects, a ~30 MB splice body, tiles under the delta
+  minimum. Trial store, sampled through serve:
+  - `.cad` (one, 2.0 GB): 99% zlib -1, 3,267-byte tiles, 16-byte gaps; plain text at the
+    store's zstd is 7% smaller than the file, and deltas against the next release.
+  - `.npkg` (five, 0.28 GB): 99% zlib -6, inflating 18-24x; plain text is 9% *larger* at
+    the store's zstd (65.3 vs 60.0 MB), and brands share 268 KB of 65 MB.
+  - Not worth it: the HAF family (~25 GB, custom records, no inner compression), UTF-16
+    `FORMAT_VERSION` .mpd/.scr/.sgt (8.6 GB), .vtdb2 (1.2 GB).
+  Decomposing should not hinge on a guess of worth: record the decomposition as a candidate
+  beside the whole blob (plain text a decode view of it, the residue and index small) with
+  its measured cost in the tried key, and let pack choose either side once a similar file's
+  plain text finds it as a base. Needs pack to sign views and use them as bases (it signs
+  and diffs only blobs without recipes today). Drafts, untracked: `_scratch/zlibseq-draft`
+  (the op, and `Inflater.InflatePrefix` with its test row), `_scratch/zseqprobe`.
+
 - go-rankflate's Go fast-encoder model (7e4e351): 1.27 streams cost 220 B
   whole but 45 KB at 1 MiB chunks (0.55%; 1.26.5: 3 KB), since a chunk's warm start from the 32
   KiB window leaves the 1.27 scan out of phase for 1-4 pieces (~1.5 KB a chunk). A bigger

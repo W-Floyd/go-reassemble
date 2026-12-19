@@ -19,7 +19,6 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
@@ -60,7 +59,7 @@ const (
 // WithDeltaMemory bounds the memory delta searches hold at once, across pack's workers (default 4 GiB), C allocations included. A pair needing more than the
 // whole budget is not encoded.
 func WithDeltaMemory(n int64) Option {
-	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, semaphore.NewWeighted(n) }
+	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, newMemBudget(n) }
 }
 
 // WithDeltaProbe sets the size from which a target is probed before its full diff
@@ -105,6 +104,13 @@ func WithAnchorMin(n int) Option { return func(a *Archive) { a.anchorMin = n } }
 // holds. Delta search budgets by it; without it, by a guess.
 type DeltaMemory interface {
 	EncodeMemory(base, target int64) int64
+}
+
+// ThreadedDiffer is a Differ that diffs on the threads it is given, and says what that holds:
+// a chunked delta's chunks, diffed side by side, take one each.
+type ThreadedDiffer interface {
+	DiffThreads(base, target []byte, threads int) ([]byte, any, error)
+	EncodeMemoryThreads(base, target int64, threads int) int64
 }
 
 // DeltaAllocator is a Differ that takes base and target in memory of its own, outside the
@@ -499,10 +505,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	if chunked {
 		r.weight = min(a.chunkedMemory(d.Size, bases[0].size, a.buildMemory(bases[0])), a.deltaBudget)
 	}
-	if err := a.deltaMem.Acquire(ctx, r.weight); err != nil {
+	if err := a.deltaMem.acquire(ctx, r.weight); err != nil {
 		return searchResult{}, err
 	}
-	defer a.deltaMem.Release(r.weight)
+	defer a.deltaMem.release(r.weight)
 	now := a.deltaHeld.Add(r.weight)
 	defer a.deltaHeld.Add(-r.weight)
 	for peak := a.deltaPeak.Load(); now > peak && !a.deltaPeak.CompareAndSwap(peak, now); peak = a.deltaPeak.Load() {

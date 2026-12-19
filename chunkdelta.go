@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"runtime"
 	"slices"
 	"time"
 
@@ -138,17 +137,21 @@ func (a *Archive) chunkedMemory(t, base int64, build int64) int64 {
 	return max(t+base+max(build, chunks), alone)
 }
 
-// chunkMemory is about what one chunk's diff holds: its window, the chunk, the differ's own.
+// chunkMemory is about what one chunk's diff holds: its window, the chunk, the differ's own,
+// on one thread if the differ can be told.
 func (a *Archive) chunkMemory() int64 {
 	const win = windowMax * deltaChunk
+	if td, ok := a.reg.Differ().(ThreadedDiffer); ok {
+		return win + deltaChunk + td.EncodeMemoryThreads(win, deltaChunk, 1)
+	}
 	return win + deltaChunk + a.encodeMemory(win, deltaChunk)
 }
 
-// chunkWorkers is how many chunks of a pair diff at once: a core each, as many as the delta
-// memory budget holds beside target and base.
+// chunkWorkers is how many chunks of a pair diff at once: as many as the archive works on
+// (WithConcurrency), and the delta memory budget holds beside target and base.
 func (a *Archive) chunkWorkers(t, base int64) int64 {
 	fit := (a.deltaBudget - t - base) / a.chunkMemory()
-	return max(1, min(int64(runtime.GOMAXPROCS(0)), (t+deltaChunk-1)/deltaChunk, fit))
+	return max(1, min(int64(a.jobs), (t+deltaChunk-1)/deltaChunk, fit))
 }
 
 // chunkDelta is one chunk's patch against its window.
@@ -181,7 +184,14 @@ func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []
 			// A chunk is part of target, never the whole: Diff copies it, rather than
 			// scrambling it as it would memory its differ allocated.
 			off, end := i*deltaChunk, min(len(target), (i+1)*deltaChunk)
-			p, params, err := differ.Diff(w, target[off:end])
+			var p []byte
+			var params any
+			var err error
+			if td, ok := differ.(ThreadedDiffer); ok {
+				p, params, err = td.DiffThreads(w, target[off:end], 1)
+			} else {
+				p, params, err = differ.Diff(w, target[off:end])
+			}
 			if err != nil {
 				return fmt.Errorf("chunk %d: %w", i, err)
 			}

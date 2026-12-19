@@ -15,8 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/semaphore"
 )
 
 // Archive builds and ingests objects in a store with a registry's ops and analyzers.
@@ -65,7 +63,7 @@ type Archive struct {
 	wideHash int64 // WithWideHash's
 
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
-	deltaMem    *semaphore.Weighted
+	deltaMem    *memBudget
 	deltaBudget int64
 	probeMin    int64   // WithDeltaProbe's
 	chunkMin    int64   // WithDeltaChunks'

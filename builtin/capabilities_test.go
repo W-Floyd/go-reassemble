@@ -171,14 +171,17 @@ target from the base through its op. A registry holds one.
 - **Memory**: says what Diff holds beyond base and target.
 - **Allocator**: takes base and target in memory of its own, without copying.
 - **Alone size**: measures a target compressed on its own without holding it.
+- **Threads**: diffs on the threads it is given, and says what that holds: a chunked
+  delta's chunks, diffed side by side, take one each.
 
 `)
-	head("Differ", "Memory", "Allocator", "Alone size", "Parallel")
+	head("Differ", "Memory", "Allocator", "Alone size", "Threads", "Parallel")
 	if d := reg.Differ(); d != nil {
 		_, mem := d.(reassemble.DeltaMemory)
 		_, alloc := d.(reassemble.DeltaAllocator)
 		_, alone := d.(reassemble.AloneSizer)
-		row("`"+d.Op().String()+"`", mark(mem), mark(alloc), mark(alone), parallel(d))
+		_, threads := d.(reassemble.ThreadedDiffer)
+		row("`"+d.Op().String()+"`", mark(mem), mark(alloc), mark(alone), mark(threads), parallel(d))
 	}
 
 	b.WriteString(`

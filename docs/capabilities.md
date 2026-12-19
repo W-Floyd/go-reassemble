@@ -77,10 +77,12 @@ target from the base through its op. A registry holds one.
 - **Memory**: says what Diff holds beyond base and target.
 - **Allocator**: takes base and target in memory of its own, without copying.
 - **Alone size**: measures a target compressed on its own without holding it.
+- **Threads**: diffs on the threads it is given, and says what that holds: a chunked
+  delta's chunks, diffed side by side, take one each.
 
-| Differ | Memory | Allocator | Alone size | Parallel |
-| --- | --- | --- | --- | --- |
-| `hdiffpatch@1` | ✓ | ✓ | ✓ | Diff and AloneSize on several threads |
+| Differ | Memory | Allocator | Alone size | Threads | Parallel |
+| --- | --- | --- | --- | --- | --- |
+| `hdiffpatch@1` | ✓ | ✓ | ✓ | ✓ | Diff and AloneSize on several threads |
 
 ## Stores
 

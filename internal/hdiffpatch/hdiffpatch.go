@@ -165,7 +165,7 @@ func DiffBuffers(old, new *Buffer, threads int) ([]byte, error) {
 	op, on := cbytes(old)
 	np, nn := cbytes(new)
 	// HDiffPatch's own allocations are counted at their peak, while it runs.
-	peak := DiffMemory(int64(on), int64(nn)) - int64(on) - int64(nn)
+	peak := DiffMemoryThreads(int64(on), int64(nn), threads) - int64(on) - int64(nn)
 	live.Add(peak)
 	defer live.Add(-peak)
 	if C.hdp_diff_mem(np, nn, op, on, Level, DictBits, MatchScore, FastBlock, C.int(max(threads, 1)), &out, &errb[0], C.size_t(len(errb))) != 0 {
@@ -305,7 +305,11 @@ func Patch(old io.ReaderAt, oldSize int64, patch io.Reader, patchSize int64, new
 // similar inputs of 16 to 256 MiB, 3.6×old for unrelated ones, under 0.1×old for inputs a
 // block match takes whole. From 64 MiB of old, the suffix array's 3-byte prefix table adds
 // 64 MiB (128 from 2 GiB).
-func DiffMemory(old, new int64) int64 {
+func DiffMemory(old, new int64) int64 { return DiffMemoryThreads(old, new, ZstdThreads) }
+
+// DiffMemoryThreads is DiffMemory for a Diff on threads threads: its zstd runs as many
+// workers, up to ZstdThreads.
+func DiffMemoryThreads(old, new int64, threads int) int64 {
 	k, table := int64(5), int64(0)
 	if old >= 64<<20 {
 		table = 64 << 20
@@ -313,7 +317,7 @@ func DiffMemory(old, new int64) int64 {
 	if old >= 2<<30 {
 		k, table = 9, 128<<20
 	}
-	return old + new + max(k*old+new/8+table, 2*new) + zstdMemory(ZstdThreads)
+	return old + new + max(k*old+new/8+table, 2*new) + zstdMemory(min(max(threads, 1), ZstdThreads))
 }
 
 // MaxThreads is the most threads a Diff searches with, and ZstdThreads the most its zstd

@@ -857,8 +857,9 @@ diffed as one search, whose memory grows five times the base. From `DefaultChunk
 MiB, `--tune delta-chunks`) pack instead cuts a target into 4 MiB chunks and stores it as a
 `splice@1` of `hdiffpatch@1` chunk deltas, each against a window of the base, a `splice@1` of
 base ranges (`chunkdelta.go`): a range builds only its chunks from a few MB of base, and the
-chunks diff in parallel, as many as the delta memory budget holds, each budgeted about
-270 MB whatever the pair's size. A spread sample of
+chunks diff in parallel, each on one thread, up to pack's concurrency and what the delta
+memory budget holds, each budgeted about 150 MB whatever the pair's size. The budget lets
+any search that fits go ahead of a large one waiting (`membudget.go`). A spread sample of
 chunks is diffed first, in place of the probe. Every op is Ranged; nothing new is frozen.
 Windows are placed by anchors: content-defined points (`internal/anchors`: the least 16-byte
 span hash in each 16 KiB window, keyed by the least span hash in the 256 bytes after it),

@@ -123,6 +123,19 @@ func (Differ) Diff(base, target []byte) ([]byte, any, error) {
 	return p, Params{}, err
 }
 
+// DiffThreads is Diff on threads threads, for diffs run side by side.
+func (Differ) DiffThreads(base, target []byte, threads int) ([]byte, any, error) {
+	diffing.Add(1)
+	defer diffing.Add(-1)
+	p, err := hdiffpatch.Diff(base, target, threads)
+	return p, Params{}, err
+}
+
+// EncodeMemoryThreads is what DiffThreads holds beyond base and target.
+func (Differ) EncodeMemoryThreads(base, target int64, threads int) int64 {
+	return hdiffpatch.DiffMemoryThreads(base, target, threads) - base - target
+}
+
 // Alloc gives memory outside the Go heap that Diff takes without copying, and scrambles.
 func (Differ) Alloc(n int) ([]byte, func()) {
 	b := hdiffpatch.NewBuffer(n)

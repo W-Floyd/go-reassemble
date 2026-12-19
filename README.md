@@ -168,6 +168,11 @@ called once its recipe is stored: a streamed container's views come after its on
 
 ## Compatibility
 
+Releases are v0.x: from v0.1.0 the data (op versions, the store layout, the recipes'
+encoding) is held to the rules below, so a store written by one release builds under every
+later one; the Go API may change in any v0.x release. v1.0.0 will follow once the API has
+held still.
+
 A recipe written today must build forever, so a released op version never changes. `go
 test` holds them to it:
 

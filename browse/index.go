@@ -2,7 +2,6 @@ package browse
 
 import (
 	"context"
-	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -62,7 +61,7 @@ func (ix *index) visit(st reassemble.Store, h reassemble.Hash, name string, size
 	ix.mu.Lock()
 	lower := strings.ToLower(name)
 	if parent >= 0 {
-		lower = path.Join(ix.nodes[parent].lower, lower)
+		lower = ix.nodes[parent].lower + "/" + lower
 	}
 	i := int32(len(ix.nodes))
 	ix.nodes = append(ix.nodes, node{name, lower, h, size, parent})
@@ -109,7 +108,8 @@ type Step struct {
 	Name string `json:"name"`
 }
 
-// Hit is a path a search found.
+// Hit is a path a search found: its ref's name and each container's member path, joined by
+// "/" as recorded, "." and ".." included.
 type Hit struct {
 	Path  string `json:"path"`
 	ID    string `json:"id"`
@@ -159,7 +159,7 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		}
 		slices.Reverse(trail)
 		slices.Reverse(names)
-		out.Hits = append(out.Hits, Hit{path.Join(names...), n.id.String(), n.size, trail})
+		out.Hits = append(out.Hits, Hit{strings.Join(names, "/"), n.id.String(), n.size, trail})
 	}
 	return &searchOutput{out}, nil
 }

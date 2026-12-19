@@ -13,16 +13,16 @@ import (
 // RescanReport says what a rescan changed.
 type RescanReport struct {
 	Tried, Decomposed int
-	Skipped           int   // blobs every analyzer had already left opaque
+	Skipped           int   // objects every analyzer had already left opaque
 	Revised           int   // decomposed objects a newer analyzer version gave a recipe
 	Freed             int64 // bytes of blobs deleted because a recipe now builds them
 }
 
 // Rescan offers stored objects to the analyzers again. It opens every blob, largest first,
 // so objects stored before an analyzer existed are decomposed; a blob whose new recipe
-// verifies is deleted, unless WithKeepBlobs. It then re-analyzes decomposed objects whose
-// recipe came from an older version of an analyzer that still accepts them, adding the new
-// recipe beside the old. Each object gets the hint its container recorded for it. Nothing is
+// verifies is deleted, unless WithKeepBlobs. It then builds and re-analyzes decomposed objects
+// whose recipe came from an older version of an analyzer that still accepts them, and blobs
+// pack replaced with deltas, adding the new recipe beside the old. Each object gets the hint its container recorded for it. Nothing is
 // opened again until an analyzer that has not tried it is registered, its version rises, or a
 // Fingerprinter's fingerprint changes.
 func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
@@ -37,6 +37,10 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	err := a.store.AllRecipes(func(r *Recipe) error {
 		if r.Meta == nil {
 			return nil
+		}
+		if an := r.Meta.Analyzer; an == metaDelta || an == metaChunks {
+			// No analyzer's: a blob pack replaced, opaque to those that tried it.
+			tgt[r.Target.ID] = r.Target
 		}
 		for _, e := range r.Meta.Entries {
 			if in := r.Inputs[e.Input]; in.Ref != nil {
@@ -123,19 +127,20 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	if err != nil {
 		return rep, err
 	}
-	if err := a.rescanVersions(ctx, ans, prov, tgt, hints, &rep); err != nil {
+	if err := a.rescanBuilt(ctx, ans, prov, tgt, hints, &rep); err != nil {
 		return rep, err
 	}
 	return rep, nil
 }
 
-// rescanVersions re-analyzes each decomposed object with the analyzers whose version now
+// rescanBuilt re-analyzes each decomposed object with the analyzers whose version now
 // exceeds the one that gave it a recipe, so a later analyzer version decomposes what an
-// earlier one left in the residue. The object is built from what it already has, offered only
-// to those newer versions, and any recipe they propose is added beside the old; the planner
-// and gc -prune-recipes decide what the new recipe frees. Nothing is built until a newer
-// version exists and has not already been tried, so a settled store does no work.
-func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Hash]map[string]int, tgt map[Hash]Target, hints map[Hash]Hint, rep *RescanReport) error {
+// earlier one left in the residue; and each packed blob (in tgt, not prov) with the analyzers
+// that have not tried it, as Rescan does a blob. The object is built from what it already has,
+// and any recipe proposed is added beside the old; the planner and gc -prune-recipes decide
+// what the new recipe frees. Nothing is built until an analyzer has not already tried it, so a
+// settled store does no work.
+func (a *Archive) rescanBuilt(ctx context.Context, ans analyzers, prov map[Hash]map[string]int, tgt map[Hash]Target, hints map[Hash]Hint, rep *RescanReport) error {
 	type cand struct {
 		h    Hash
 		size int64
@@ -157,16 +162,25 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 		if err != nil {
 			return err
 		}
-		// Only the analyzers whose version beats the recipe's, the same name, not already tried.
+		// Decomposed: only the analyzers whose version beats the recipe's, the same name.
+		// Packed: every analyzer. Either way, not already tried.
 		var sub analyzers
 		for i, an := range ans.list {
 			id := an.ID()
-			if v, ok := have[id.Name]; ok && id.Version > v && !slices.Contains(tried, ans.keys[i]) {
+			v, ok := have[id.Name]
+			if (have == nil || ok && id.Version > v) && !slices.Contains(tried, ans.keys[i]) {
 				sub.list = append(sub.list, an)
 				sub.keys = append(sub.keys, ans.keys[i])
 			}
 		}
-		if len(sub.list) > 0 {
+		switch {
+		case have == nil && (len(sub.list) == 0 || slices.Contains(tried, rawKey)):
+			rep.Skipped++
+		case have == nil:
+			// Its children are new: every analyzer, as for a blob. decompose skips those
+			// that tried the object itself.
+			todo = append(todo, job{c.h, ans})
+		case len(sub.list) > 0:
 			todo = append(todo, job{c.h, sub})
 		}
 	}
@@ -177,15 +191,21 @@ func (a *Archive) rescanVersions(ctx context.Context, ans analyzers, prov map[Ha
 	}
 	return concurrently(ctx, a, "revising", todo, func(j job) Hash { return j.h }, sizes, func(j job, prog *progress, pool *idlePool) error {
 		ok, err := a.reanalyze(ctx, j.h, tgt[j.h], hints[j.h], j.sub, prog, pool)
-		if err == nil {
-			prog.mix.outcome(j.h, ok)
-		}
-		if err != nil || !ok {
+		if err != nil {
 			return err
 		}
+		prog.mix.outcome(j.h, ok)
 		mu.Lock()
-		rep.Revised++
-		mu.Unlock()
+		defer mu.Unlock()
+		switch packed := prov[j.h] == nil; {
+		case packed:
+			rep.Tried++
+			if ok {
+				rep.Decomposed++
+			}
+		case ok:
+			rep.Revised++
+		}
 		return nil
 	})
 }

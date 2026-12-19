@@ -1254,22 +1254,44 @@ func TestObserver(t *testing.T) {
 	}
 }
 
-// TestRescan stores with only phase 1's analyzers, then rescans with all of them: the
-// gzip and its deflate stream decompose, their blobs are freed, and every ref still builds.
-// A rescan with no analyzer new to a blob does not open it.
+// TestRescan stores gzips with only the tar analyzer, then rescans with all of them: each gzip
+// and its deflate stream decompose, every ref still builds, and a rescan with no analyzer new
+// to an object does not open it. A blob that pack made a delta in between is built and
+// decomposed as well, its new recipe beside the delta.
 func TestRescan(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		packed bool // ingested as two releases, the older packed as a delta of the newer
+	}{
+		{"stored whole", false},
+		{"packed before its analyzer existed", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) { rescanOne(t, tt.packed) })
+	}
+}
+
+func rescanOne(t *testing.T, packed bool) {
 	old := reassemble.NewRegistry()
 	for _, op := range Ops() {
 		old.RegisterOp(op)
 	}
 	old.RegisterAnalyzer(tarana.Analyzer{}, 1)
+	old.SetDiffer(Registry().Differ())
 	st := memstore.New()
 	ctx := context.Background()
-	// Two, so a rescan decomposes them at once.
 	var datas [][]byte
+	for seed := range uint64(2) { // two, so a rescan decomposes them at once
+		files := corpus(seed + 1)
+		datas = append(datas, makeGzip(makeTar(files)))
+		if packed { // its later release: the tool edited, so the gzips differ past it
+			files = slices.Clone(files)
+			files[1].data = slices.Concat(files[1].data[:30_000], []byte("a small edit"), files[1].data[30_012:])
+			datas = append(datas, makeGzip(makeTar(files)))
+		}
+	}
 	var ds []reassemble.Digests
-	for seed := range uint64(2) {
-		data := makeGzip(makeTar(corpus(seed + 1)))
+	var blobs int64 // stored whole when rescan starts
+	for _, data := range datas {
 		d, err := newArchive(t, st, old).Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "x.tar.gz"})
 		if err != nil {
 			t.Fatal(err)
@@ -1277,7 +1299,17 @@ func TestRescan(t *testing.T) {
 		if _, err := st.BlobSize(d.ID); err != nil {
 			t.Fatal("without a gzip analyzer the file should be stored whole")
 		}
-		datas, ds = append(datas, data), append(ds, d)
+		ds = append(ds, d)
+	}
+	if packed {
+		if rep, err := newArchive(t, st, old, reassemble.WithLog(t.Logf)).Pack(ctx); err != nil || rep.Deltas != 2 {
+			t.Fatalf("pack: %+v, %v; want 2 deltas", rep, err)
+		}
+	}
+	for _, d := range ds {
+		if _, err := st.BlobSize(d.ID); err == nil {
+			blobs += d.Size
+		}
 	}
 	if rep, err := newArchive(t, st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
 		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
@@ -1294,15 +1326,19 @@ func TestRescan(t *testing.T) {
 			t.Errorf("tar %d: aliases %v, %v", seed, as, err)
 		}
 	}
-	if rep.Decomposed < 2 || rep.Freed < int64(len(datas[0])+len(datas[1])) {
-		t.Errorf("rescan: %+v", rep)
+	if rep.Decomposed < len(ds) || rep.Freed < blobs {
+		t.Errorf("rescan: %+v; want %d decomposed, %d bytes freed", rep, len(ds), blobs)
 	}
 	if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 || rep.Skipped == 0 {
 		t.Errorf("second rescan: %+v, %v", rep, err)
 	}
-	for _, d := range ds {
+	for i, d := range ds {
 		if _, err := st.BlobSize(d.ID); err == nil {
 			t.Error("the gzip's bytes are still stored")
+		}
+		rs, err := st.Recipes(d.ID)
+		if err != nil || !slices.ContainsFunc(rs, func(r *reassemble.Recipe) bool { return r.Meta != nil && r.Meta.Analyzer == "gzip@1" }) {
+			t.Errorf("gzip %d: no gzip recipe among %d (%v)", i, len(rs), err)
 		}
 	}
 	checkHeads(t, a, st)

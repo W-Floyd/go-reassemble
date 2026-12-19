@@ -843,7 +843,8 @@ func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rescan [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
-		Long:  "Decompose stored blobs with the current analyzers; --aliases as ingest's.",
+		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
+which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")

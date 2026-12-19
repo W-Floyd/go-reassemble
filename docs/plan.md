@@ -624,7 +624,8 @@ depend on a keyring, and `raw` for an op's own encoding (`Emitter.Raw`), which i
 analyzed. `rescan` targets:
 - blobs that the current version of some analyzer accepting them has not tried, which
   includes the opaque leaves earlier analysis left behind (a zip's deflate streams, before
-  a deflate analyzer exists);
+  a deflate analyzer exists), and blobs pack has since stored as deltas, which are built
+  to be analyzed, the new recipe beside the delta;
 - objects whose recipes all came from an older version of an analyzer that still accepts
   them: `tar@2` may decompose sparse files that `tar@1` left in the residue. The new
   recipe is added beside the old one, and the planner decides what the change frees.

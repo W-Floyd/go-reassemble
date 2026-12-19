@@ -33,7 +33,7 @@ func TestRefFS(t *testing.T) {
 		}},
 	}
 	rng := rand.New(rand.NewPCG(1, 2))
-	big := make([]byte, 700<<10) // three range-table groups
+	big := make([]byte, 4<<20+100<<10) // 17 range-table groups
 	for i := range big {
 		big[i] = byte(rng.IntN(256))
 	}
@@ -179,6 +179,62 @@ func TestRefFS(t *testing.T) {
 				}
 			})
 
+			t.Run("in order", func(t *testing.T) {
+				size := int64(len(big))
+				// each returns the bytes it read and the slice of big they should be
+				for _, tt := range []struct {
+					name     string
+					read     func(f fs.File) (got, want []byte, err error)
+					maxOpens int64
+				}{
+					{"Read 32 KiB at a time", func(f fs.File) ([]byte, []byte, error) {
+						got, err := readBy(f, 32<<10)
+						return got, big, err
+					}, 5},
+					{"ReadAt at increasing offsets", func(f fs.File) ([]byte, []byte, error) {
+						var got []byte
+						p := make([]byte, 100<<10)
+						for off := int64(0); off < size; off += int64(len(p)) {
+							n, err := f.(io.ReaderAt).ReadAt(p, off)
+							got = append(got, p[:n]...)
+							if err != nil && err != io.EOF {
+								return got, nil, err
+							}
+						}
+						return got, big, nil
+					}, 5},
+					{"Read, seek back, Read", func(f fs.File) ([]byte, []byte, error) {
+						if _, err := readBy(io.LimitReader(f, 2<<20), 32<<10); err != nil {
+							return nil, nil, err
+						}
+						if _, err := f.(io.Seeker).Seek(100, io.SeekStart); err != nil {
+							return nil, nil, err
+						}
+						got, err := readBy(f, 32<<10)
+						return got, big[100:], err
+					}, 9},
+					{"1 MiB ReadAt from the middle", func(f fs.File) ([]byte, []byte, error) {
+						p := make([]byte, 1<<20)
+						n, err := f.(io.ReaderAt).ReadAt(p, size/2)
+						return p[:n], big[size/2 : size/2+1<<20], err
+					}, 5}, // a group each, as before streaming
+				} {
+					f, err := rfs.Open("app/bin/tool")
+					if err != nil {
+						t.Fatal(err)
+					}
+					before := reassemble.RefFSOpens(rfs)
+					got, w, err := tt.read(f)
+					f.Close()
+					if err != nil || !bytes.Equal(got, w) {
+						t.Errorf("%s: %v, equal %v", tt.name, err, bytes.Equal(got, w))
+					}
+					if n := reassemble.RefFSOpens(rfs) - before; n > tt.maxOpens {
+						t.Errorf("%s: %d ranges opened, want at most %d", tt.name, n, tt.maxOpens)
+					}
+				}
+			})
+
 			t.Run("whole", func(t *testing.T) {
 				for _, r := range refs {
 					if r.name == "pkg/1/tool" {
@@ -277,5 +333,21 @@ func TestRefNames(t *testing.T) {
 				t.Errorf("%d refs stored, want %d", len(refs), n)
 			}
 		})
+	}
+}
+
+// readBy reads r to its end n bytes at a time, as http.ServeContent and io.Copy do.
+func readBy(r io.Reader, n int) ([]byte, error) {
+	var got []byte
+	p := make([]byte, n)
+	for {
+		m, err := r.Read(p)
+		got = append(got, p[:m]...)
+		if err == io.EOF {
+			return got, nil
+		}
+		if err != nil {
+			return got, err
+		}
 	}
 }

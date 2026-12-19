@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
@@ -37,6 +38,7 @@ type RefFS struct {
 	ctx      context.Context
 	nodes    map[string]*refNode
 	shadowed []string
+	opens    atomic.Int64 // OpenRange calls, for tests
 }
 
 // refBlock is the unit ReadAt reads and caches: chunktree's group, which a range is built out
@@ -149,7 +151,7 @@ func (f *RefFS) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
-	return &refFile{f: f, nd: nd, size: size}, nil
+	return &refFile{f: f, nd: nd, size: size, next: -1}, nil
 }
 
 func (f *RefFS) Stat(name string) (fs.FileInfo, error) {
@@ -261,7 +263,21 @@ type refFile struct {
 	cmu    sync.Mutex // guards the block last read
 	cblock int64
 	cdata  []byte
+
+	smu    sync.Mutex // guards the fields below
+	next   int64      // where the last read ended; -1 before the first, which is a group
+	stream io.ReadCloser
+	spos   int64 // where stream is
+	send   int64 // where stream ends
+	window int64 // the size of the next stream opened
+	done   bool  // closed: no stream to be opened
 }
+
+// refStreamStart is the first window a read in order opens; each one after doubles it. Each
+// OpenRange costs about a group's build however small, and a decomposed object's spans are
+// built out to the frames owning them, so reads in order want few, long ranges; a window that
+// starts small costs little when a reader stops early.
+const refStreamStart = 4 * refBlock
 
 // block returns block i of the file, of refBlock bytes, the last one shorter. Reads in
 // small pieces would otherwise each build and check a whole group.
@@ -275,6 +291,7 @@ func (r *refFile) block(i int64) ([]byte, error) {
 	r.cmu.Unlock()
 	off := i * refBlock
 	n := min(refBlock, r.size-off)
+	r.f.opens.Add(1)
 	rc, err := r.f.a.OpenRange(r.f.ctx, r.nd.hash, off, n)
 	if err != nil {
 		return nil, err
@@ -303,6 +320,15 @@ func (r *refFile) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 	want := min(int64(len(p)), r.size-off)
+	if n, ok, err := r.streamRead(p[:want], off); ok {
+		if err != nil {
+			return n, &fs.PathError{Op: "readat", Path: r.nd.name, Err: err}
+		}
+		if want < int64(len(p)) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
 	var n int64
 	for n < want {
 		d, err := r.block((off + n) / refBlock)
@@ -360,5 +386,76 @@ func (r *refFile) Close() error {
 		return fs.ErrClosed
 	}
 	r.closed = true
+	r.smu.Lock()
+	defer r.smu.Unlock()
+	r.dropStream()
+	r.done = true
 	return nil
+}
+
+// streamRead serves p, at off, from a stream of the object when the read follows on from the
+// last one, opening or extending it as needed; ok is false for a read out of order, which
+// drops the stream and is left to the cached group. A concurrent read in order that finds the
+// stream taken is out of order as well.
+func (r *refFile) streamRead(p []byte, off int64) (n int, ok bool, err error) {
+	r.smu.Lock()
+	if r.done || off != r.next && (r.stream == nil || off != r.spos) {
+		r.dropStream()
+		r.next = off + int64(len(p))
+		r.smu.Unlock()
+		return 0, false, nil
+	}
+	s, spos, send := r.stream, r.spos, r.send
+	if s != nil && off != spos {
+		s.Close()
+		s = nil
+	}
+	r.stream = nil
+	window := max(r.window, refStreamStart)
+	r.next = off + int64(len(p))
+	r.smu.Unlock()
+
+	for n < len(p) && err == nil {
+		if s == nil || spos == send {
+			if s != nil {
+				s.Close()
+			}
+			spos, send = off+int64(n), min(r.size, off+int64(n)+window)
+			r.f.opens.Add(1)
+			s, err = r.f.a.OpenRange(r.f.ctx, r.nd.hash, spos, send-spos)
+			if err != nil {
+				s = nil
+				break
+			}
+			window *= 2
+		}
+		var m int
+		m, err = io.ReadFull(s, p[n:min(len(p), n+int(send-spos))])
+		n += m
+		spos += int64(m)
+		if err != nil {
+			err = fmt.Errorf("short read at %d: %w", spos, err)
+		}
+	}
+
+	r.smu.Lock()
+	defer r.smu.Unlock()
+	switch {
+	case err != nil || r.done || r.stream != nil || r.next != off+int64(len(p)):
+		// failed, closed, or overtaken by another read while unlocked
+		if s != nil {
+			s.Close()
+		}
+	default:
+		r.stream, r.spos, r.send, r.window = s, spos, send, window
+	}
+	return n, true, err
+}
+
+// dropStream closes the stream, if any, and starts the window over; r.smu is held.
+func (r *refFile) dropStream() {
+	if r.stream != nil {
+		r.stream.Close()
+	}
+	r.stream, r.window = nil, 0
 }

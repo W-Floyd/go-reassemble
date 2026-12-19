@@ -105,24 +105,28 @@
               <button type="button" class="w-4 text-slate-500" x-text="r.toggle" @click="r.toggle && toggle(r.key)"></button>
               <template x-if="r.step">
                 <span class="flex items-center gap-2">
+                  <span x-show="r.role" class="text-slate-500 italic" x-text="r.role"></span>
                   <span x-show="r.name" class="text-slate-900" x-text="r.name"></span>
                   <span class="px-1.5 rounded" :class="badge(r.step)" x-text="r.step.op || r.step.source"></span>
                   <span x-show="r.step.analyzer" class="text-slate-500" x-text="r.step.analyzer"></span>
                   <a :href="hashOf([{id: r.step.id, name: ''}])" class="text-blue-700 hover:underline" x-text="short(r.step.id)"></a>
                   <span class="tabular-nums" x-text="bytes(r.step.size)"></span>
                   <span class="text-slate-500 tabular-nums" x-show="r.step.source !== 'blob'" x-text="secs(r.step.cost)"></span>
+                  <span x-show="r.step.pathCount" class="text-slate-700 truncate max-w-xl" :title="(r.step.paths || []).join('\n')" x-text="where(r.step)"></span>
                   <span x-show="r.step.again" class="text-amber-700">(again: built once, above)</span>
                   <span x-show="r.step.params" class="text-slate-400 truncate max-w-md" :title="r.step.params" x-text="r.step.params"></span>
                 </span>
               </template>
               <template x-if="r.input">
                 <span class="flex items-center gap-2 text-slate-500">
-                  <span x-show="r.input.inline" x-text="'inline, ' + bytes(r.input.size)"></span>
+                  <span x-show="r.input.inline" x-text="(r.input.role ? r.input.role + ', ' : '') + 'inline, ' + bytes(r.input.size)"></span>
                   <template x-if="!r.input.inline">
                     <span class="flex items-center gap-2">
+                      <span x-show="r.input.role" class="text-slate-500 italic" x-text="r.input.role"></span>
                       <span x-show="r.input.name" class="text-slate-900" x-text="r.input.name"></span>
                       <a :href="hashOf([{id: r.input.id, name: ''}])" class="text-blue-700 hover:underline" x-text="short(r.input.id)"></a>
                       <span class="tabular-nums" x-text="bytes(r.input.size)"></span>
+                      <span x-show="r.input.pathCount" class="text-slate-700 truncate max-w-xl" :title="(r.input.paths || []).join('\n')" x-text="where(r.input)"></span>
                       <button type="button" @click="expand(r.input)" class="px-1.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700">expand</button>
                     </span>
                   </template>
@@ -221,20 +225,25 @@ function browse() {
     // The plan as rows, depth first: a step, or an input not loaded, or how many were left out.
     planRows() {
       const rows = [];
-      const walk = (step, depth, key, name) => {
+      const walk = (step, depth, key, name, role) => {
         const open = !this.closed[key];
         const kids = (step.inputs || []).length > 0;
-        rows.push({ key, depth, step, name, toggle: kids ? (open ? '▾' : '▸') : '' });
+        rows.push({ key, depth, step, name, role, toggle: kids ? (open ? '▾' : '▸') : '' });
         if (!open) return;
         (step.inputs || []).forEach((input, i) => {
           const k = key + '.' + i;
-          if (input.step) walk(input.step, depth + 1, k, input.name);
+          if (input.step) walk(input.step, depth + 1, k, input.name, input.role);
           else rows.push({ key: k, depth: depth + 1, input, toggle: '' });
         });
         if (step.omitted) rows.push({ key: key + '.more', depth: depth + 1, more: step.omitted, toggle: '' });
       };
       if (this.plan) walk(this.plan, 0, 'r');
       return rows;
+    },
+    // where says where refs hold an object: its first path, and how many more.
+    where(o) {
+      const more = o.pathCount - 1;
+      return 'at ' + o.paths[0] + (more > 0 ? ' (+' + more.toLocaleString() + ' more)' : '');
     },
     badge(step) {
       if (step.source === 'blob' || step.source === 'held') return 'bg-emerald-100 text-emerald-800';

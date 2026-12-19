@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,24 +25,37 @@ import (
 // TestBrowse lists a ref, the archive it names, down through a compressed stream's content to
 // its members, and reads a member's bytes whole and by range.
 func TestBrowse(t *testing.T) {
-	data := []byte(strings.Repeat("some bytes of a member, ", 400))
-	var tb bytes.Buffer
-	tw := tar.NewWriter(&tb)
-	tw.WriteHeader(&tar.Header{Name: "dir/file.txt", Mode: 0o644, Size: int64(len(data))})
-	tw.Write(data)
-	tw.Close()
+	// Large enough to be packed (DefaultDeltaMin) and found by content.
+	data := make([]byte, 64<<10)
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range data {
+		data[i] = byte(r.Uint32())
+	}
+	tarOf := func(data []byte) []byte {
+		var tb bytes.Buffer
+		tw := tar.NewWriter(&tb)
+		tw.WriteHeader(&tar.Header{Name: "dir/file.txt", Mode: 0o644, Size: int64(len(data))})
+		tw.Write(data)
+		tw.Close()
+		return tb.Bytes()
+	}
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
-	zw.Write(tb.Bytes())
+	zw.Write(tarOf(data))
 	zw.Close()
+	// The same size: both signed, so each finds the other by content.
+	edited := slices.Clone(data)
+	copy(edited[30000:], "an edit")
 	for _, tt := range []struct {
-		name string
-		b    []byte
+		name  string
+		b     []byte
+		later []byte // a later release, ref v2, which pack makes the member a delta of
 	}{
-		{"r.tar", tb.Bytes()},
-		{"r.tar.gz", gz.Bytes()},
+		{"r.tar", tarOf(data), nil},
+		{"r.tar.gz", gz.Bytes(), nil},
+		{"r.tar, then a later release", tarOf(data), tarOf(edited)},
 	} {
-		t.Run(tt.name, func(t *testing.T) { browseOne(t, tt.name, tt.b, data) })
+		t.Run(tt.name, func(t *testing.T) { browseOne(t, tt.b, tt.later, data) })
 	}
 }
 
@@ -58,16 +72,31 @@ func reaches(p *browse.PlanNode, id, source string) bool {
 	return false
 }
 
-func browseOne(t *testing.T, name string, archive, data []byte) {
+func browseOne(t *testing.T, archive, later, data []byte) {
 	st := memstore.New()
 	a := reassemble.New(st, builtin.Registry())
 	defer a.Close()
-	d, err := a.Ingest(context.Background(), bytes.NewReader(archive), reassemble.Hint{Path: name})
+	ctx := context.Background()
+	d, err := a.Ingest(ctx, bytes.NewReader(archive), reassemble.Hint{Path: "r"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetRef("release", d.ID); err != nil {
 		t.Fatal(err)
+	}
+	refs := 1
+	if later != nil {
+		d2, err := a.Ingest(ctx, bytes.NewReader(later), reassemble.Hint{Path: "r"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef("v2", d2.ID); err != nil {
+			t.Fatal(err)
+		}
+		if rep, err := a.Pack(ctx); err != nil || rep.Deltas != 1 {
+			t.Fatalf("pack: %+v, %v", rep, err)
+		}
+		refs++
 	}
 	srv := httptest.NewServer(browse.Handler(a))
 	defer srv.Close()
@@ -88,10 +117,10 @@ func browseOne(t *testing.T, name string, archive, data []byte) {
 		}
 		return b
 	}
-	var refs []browse.Ref
-	json.Unmarshal(get("/api/refs", "", 200), &refs)
-	if len(refs) != 1 || refs[0].Name != "release" || refs[0].ID != d.ID.String() || refs[0].Size != int64(len(archive)) {
-		t.Fatalf("refs %+v", refs)
+	var rs []browse.Ref
+	json.Unmarshal(get("/api/refs", "", 200), &rs)
+	if len(rs) != refs || rs[0].Name != "release" || rs[0].ID != d.ID.String() || rs[0].Size != int64(len(archive)) {
+		t.Fatalf("refs %+v", rs)
 	}
 	// A gzip's one member is its stream, whose members are its content's.
 	var o browse.Object
@@ -134,7 +163,7 @@ func browseOne(t *testing.T, name string, archive, data []byte) {
 		q    string
 		hits int
 	}{
-		{"FILE.txt", 1},
+		{"FILE.txt", refs},
 		{"release dir", 1},
 		{"file.txt nothing", 0},
 		// By digest: the member's id, whole or its start; a digest no object has.
@@ -155,17 +184,31 @@ func browseOne(t *testing.T, name string, archive, data []byte) {
 			t.Errorf("search %q: %+v", tt.q, h)
 		}
 	}
-	// The plan reaches the member, stored as a blob, through each recipe to it; at depth 1,
+	// The plan reaches the member through each recipe to it; at depth 1,
 	// only the root's inputs, unexpanded.
 	var plan browse.PlanNode
 	json.Unmarshal(get("/api/objects/"+d.ID.String()+"/plan?depth=64", "", 200), &plan)
-	if plan.Source != "recipe" || plan.Op == "" || !reaches(&plan, m, "blob") {
-		t.Errorf("plan %+v: no blob %s in it", plan, m)
+	had := "blob"
+	if later != nil {
+		had = "recipe" // a delta of the later release's
+	}
+	if plan.Source != "recipe" || plan.Op == "" || !reaches(&plan, m, had) {
+		t.Errorf("plan %+v: no %s %s in it", plan, had, m)
 	}
 	plan = browse.PlanNode{}
 	json.Unmarshal(get("/api/objects/"+d.ID.String()+"/plan?depth=1", "", 200), &plan)
 	if len(plan.Inputs) == 0 || slices.ContainsFunc(plan.Inputs, func(in browse.PlanInput) bool { return in.Step != nil }) {
 		t.Errorf("plan at depth 1: %+v", plan)
+	}
+	// A delta's inputs are its base, held at the later release's path, and its patch.
+	if later != nil {
+		plan = browse.PlanNode{}
+		json.Unmarshal(get("/api/objects/"+m+"/plan", "", 200), &plan)
+		if len(plan.Inputs) != 2 || plan.Inputs[0].Role != "base" || plan.Inputs[1].Role != "patch" ||
+			len(plan.Inputs[0].Paths) != 1 || !strings.HasPrefix(plan.Inputs[0].Paths[0], "v2/") || plan.Inputs[1].PathCount != 0 ||
+			len(plan.Paths) != 1 || !strings.HasPrefix(plan.Paths[0], "release/") {
+			t.Errorf("delta's plan: %+v", plan)
+		}
 	}
 	get("/api/search", "", 422)
 	get("/api/objects/"+strings.Repeat("0", 64), "", 404)

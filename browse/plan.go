@@ -3,6 +3,7 @@ package browse
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -12,6 +13,9 @@ import (
 
 // maxParams is the most of a recipe's params a plan step shows.
 const maxParams = 2 << 10
+
+// maxPaths is the most paths a plan step lists of where refs hold it.
+const maxPaths = 3
 
 // PlanNode is one object of a build plan.
 type PlanNode struct {
@@ -25,17 +29,25 @@ type PlanNode struct {
 	// Inputs are the recipe's, up to fanout; each expanded to depth.
 	Inputs  []PlanInput `json:"inputs,omitempty"`
 	Omitted int         `json:"omitted,omitempty" doc:"inputs past fanout"`
+	// Paths are where refs hold it, from the index (up to maxPaths of PathCount); none for
+	// what is only an input (a patch, a container's residue).
+	Paths     []string `json:"paths,omitempty"`
+	PathCount int      `json:"pathCount,omitempty"`
 	// Again is set on a step the plan reached before, by another way: not expanded again.
 	Again bool `json:"again,omitempty"`
 }
 
 // PlanInput is one input of a recipe: an object, or bytes inline.
 type PlanInput struct {
-	ID     string    `json:"id,omitempty"`
-	Size   int64     `json:"size"`
-	Inline bool      `json:"inline,omitempty"`
-	Name   string    `json:"name,omitempty" doc:"its path in the container, if it is a member"`
-	Step   *PlanNode `json:"step,omitempty" doc:"how it is built; none past depth"`
+	ID     string `json:"id,omitempty"`
+	Size   int64  `json:"size"`
+	Inline bool   `json:"inline,omitempty"`
+	Name   string `json:"name,omitempty" doc:"its path in the container, if it is a member"`
+	Role   string `json:"role,omitempty" doc:"what it is to the recipe, where that is known: base, patch, chunk N"`
+	// Paths are where refs hold it, as PlanNode's.
+	Paths     []string  `json:"paths,omitempty"`
+	PathCount int       `json:"pathCount,omitempty"`
+	Step      *PlanNode `json:"step,omitempty" doc:"how it is built; none past depth"`
 }
 
 type planInput struct {
@@ -61,11 +73,53 @@ func (s *server) plan(_ context.Context, in *planInput) (*planOutput, error) {
 		return nil, notFound(err)
 	}
 	seen := map[*reassemble.PlanStep]bool{}
-	return &planOutput{*stepOf(p, in.Depth, in.Fanout, seen)}, nil
+	return &planOutput{*s.stepOf(p, in.Depth, in.Fanout, seen)}, nil
 }
 
-func stepOf(p *reassemble.PlanStep, depth, fanout int, seen map[*reassemble.PlanStep]bool) *PlanNode {
+// pathsOf is up to maxPaths of where refs hold h, as indexed so far, and how many there are.
+func (s *server) pathsOf(h reassemble.Hash) ([]string, int) {
+	ix := s.ix
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	at := ix.byID[h]
+	var out []string
+	for _, i := range at[:min(len(at), maxPaths)] {
+		out = append(out, ix.hit(i).Path)
+	}
+	return out, len(at)
+}
+
+// roles names what r's inputs are to it, where known: a delta op's base and patch, a
+// chunked delta's chunks, a chunk window's base (pack's recipes, by their meta).
+func (s *server) roles(r *reassemble.Recipe) func(i int) string {
+	analyzer := ""
+	if r.Meta != nil {
+		analyzer = r.Meta.Analyzer
+	}
+	delta := false
+	if id, err := r.OpID(); err == nil {
+		if op, ok := s.a.Registry().Op(id); ok {
+			_, delta = op.(reassemble.DeltaOp)
+		}
+	}
+	return func(i int) string {
+		switch {
+		case delta && i == 0:
+			return "base"
+		case delta && i == 1:
+			return "patch"
+		case analyzer == "delta-chunks":
+			return fmt.Sprintf("chunk %d", i+1)
+		case analyzer == "delta-window" && i == 0:
+			return "base"
+		}
+		return ""
+	}
+}
+
+func (s *server) stepOf(p *reassemble.PlanStep, depth, fanout int, seen map[*reassemble.PlanStep]bool) *PlanNode {
 	st := &PlanNode{ID: p.ID.String(), Size: p.Size, Source: p.Source, Cost: p.Cost}
+	st.Paths, st.PathCount = s.pathsOf(p.ID)
 	if r := p.Recipe; r != nil {
 		st.Op = r.Op
 		if r.Meta != nil {
@@ -94,18 +148,20 @@ func stepOf(p *reassemble.PlanStep, depth, fanout int, seen map[*reassemble.Plan
 			}
 		}
 	}
+	role := s.roles(p.Recipe)
 	for i, in := range p.Recipe.Inputs {
 		if i == fanout {
 			st.Omitted = len(p.Recipe.Inputs) - fanout
 			break
 		}
-		pi := PlanInput{Size: in.Size(), Name: names[i]}
+		pi := PlanInput{Size: in.Size(), Name: names[i], Role: role(i)}
 		if in.Ref == nil {
 			pi.Inline = true
 		} else {
 			pi.ID = in.Ref.ID.String()
+			pi.Paths, pi.PathCount = s.pathsOf(in.Ref.ID)
 			if depth > 1 && p.Inputs[i] != nil {
-				pi.Step = stepOf(p.Inputs[i], depth-1, fanout, seen)
+				pi.Step = s.stepOf(p.Inputs[i], depth-1, fanout, seen)
 			}
 		}
 		st.Inputs = append(st.Inputs, pi)

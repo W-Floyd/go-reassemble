@@ -51,6 +51,11 @@ var tunables = []tunable{
 			n, err := sizeOrZero(v)
 			return reassemble.WithDeltaChunks(n), err
 		}},
+	{"delta-min", "pack makes deltas of blobs this size and larger (see reassemble.DefaultDeltaMin); smaller ones are still bases", "16K",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			return reassemble.WithDeltaMin(n), err
+		}},
 	{"progress-every", "how often long passes (pack, aliases, verify, an ingest of a large object) log their progress", "5s",
 		func(v string) (reassemble.Option, error) {
 			d, err := time.ParseDuration(v)

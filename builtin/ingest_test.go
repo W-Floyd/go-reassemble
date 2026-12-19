@@ -1324,6 +1324,9 @@ func TestDeltas(t *testing.T) {
 	// Under screenMin, so pack diffs a target against every candidate it has.
 	part := rnd(95, 30_000)
 	partEdited := slices.Concat(part[:10_000], []byte("a small edit"), part[10_100:])
+	// Under DefaultDeltaMin: not searched at all, nor counted as unpacked.
+	tiny := rnd(97, 8<<10)
+	tinyEdited := slices.Concat(tiny[:4000], []byte("a small edit"), tiny[4100:])
 	largeEdited := slices.Concat(large[:1<<20], []byte("a small edit"), large[1<<20+100:])
 	largeHalf := slices.Concat(large[:1<<20], largeOther[:2<<20])
 	// A tenth shared: under the anchor cut, so pack diffs it not at all.
@@ -1401,6 +1404,7 @@ func TestDeltas(t *testing.T) {
 		{name: "large, dense scattered edits, by pack", v1: large, v2: largeDense, how: "pack", delta: 1, encoded: 1},
 		{name: "large, unrelated, by pack", v1: large, v2: largeOther, how: "pack"},
 		{name: "edited, renamed, by pack", v1: small, v2: edited, how: "pack", delta: 1, renamed: true, encoded: 1},
+		{name: "tiny, edited, by pack", v1: tiny, v2: tinyEdited, how: "pack", diffs: -1},
 		{name: "large, edited, renamed, by pack, 4 paths at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, renamed: true, paths: 4, jobs: 4, onDisk: true, encoded: 4},
 		// Found by content only through the 32-byte signature.
 		{name: "large, values changed, renamed, by pack", v1: large, v2: largeValues, how: "pack", delta: 1, renamed: true, encoded: 1, w64: true},

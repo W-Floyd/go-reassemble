@@ -19,7 +19,7 @@ type Stats struct {
 	Synthetic, SyntheticBlobs int
 	SyntheticStored           int64
 	GC                        GCReport // what gc would sweep now (a dry run)
-	// Unpacked blobs pack would consider (recorded at a path, within its size limit) have
+	// Unpacked blobs pack would consider (recorded at a path, within its size limits) have
 	// never been through it: pack's backlog. NoAliases are objects other than synthetic ones
 	// still lacking their aliases: the alias step's backlog.
 	Unpacked, NoAliases int
@@ -163,7 +163,7 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	}
 	for h := range pathed {
 		size, ok := blobs[h]
-		if !ok || size == 0 || size > maxDeltaInput {
+		if !ok || size == 0 || size < a.deltaMin || size > maxDeltaInput {
 			continue
 		}
 		if rs, err := a.store.Recipes(h); err != nil {

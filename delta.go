@@ -62,6 +62,16 @@ func WithDeltaMemory(n int64) Option {
 	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, newMemBudget(n) }
 }
 
+// DefaultDeltaMin is the smallest blob pack makes a delta of (WithDeltaMin). Below it a delta
+// saves little and costs a recipe, a patch blob and a build on every read: on a trial store
+// (2026-12-18) the 2,985 deltas of targets under 16 KiB replaced 9.5 MB, before compression,
+// with 0.4 MB of patches and 0.8 MB of recipe rows, 0.03% of the store; those under 1 KiB saved
+// nothing. Such a blob is still a base for others.
+const DefaultDeltaMin = 16 << 10
+
+// WithDeltaMin sets the smallest blob pack makes a delta of (DefaultDeltaMin).
+func WithDeltaMin(n int64) Option { return func(a *Archive) { a.deltaMin = n } }
+
 // WithDeltaProbe sets the size from which a target is probed before its full diff
 // (default 256 MiB): probeSlices slices of an eighth of it, spread over the target, are
 // diffed against the base, and the pair is dropped if their delta is not worth storing.
@@ -979,7 +989,7 @@ func (pk *packer) run(ctx context.Context) error {
 	}
 	sizes := map[Hash]int64{}
 	if err := a.store.Blobs(func(h Hash, size int64) error {
-		if _, ok := pk.age[h]; ok && size > 0 && size <= maxDeltaInput {
+		if _, ok := pk.age[h]; ok && size > 0 && size >= a.deltaMin && size <= maxDeltaInput {
 			sizes[h] = size
 		}
 		return nil

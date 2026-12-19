@@ -76,6 +76,12 @@ func TestChunkable(t *testing.T) {
 	splice := &node{hash: Hash{2}, size: 1 << 30, recipe: &Recipe{}, op: depthSpliceOp{}, inputs: []*node{blob, nil}}
 	whole := &node{hash: Hash{3}, size: 1 << 30, recipe: &Recipe{}, op: depthDeltaOp{}, inputs: []*node{blob, blob}}
 	overWhole := &node{hash: Hash{4}, size: 1 << 30, recipe: &Recipe{}, op: depthSpliceOp{}, inputs: []*node{whole}}
+	// A chunked delta: a splice of chunks, each a delta of its window, a splice of the base.
+	chunkOf := func(base *node) *node {
+		win := &node{hash: Hash{5}, size: deltaChunk, recipe: &Recipe{Meta: &Meta{Analyzer: metaWindow}}, op: depthSpliceOp{}, inputs: []*node{base}}
+		c := &node{hash: Hash{6}, size: deltaChunk, recipe: &Recipe{Meta: &Meta{Analyzer: metaChunk}}, op: depthDeltaOp{}, inputs: []*node{win, blob}}
+		return &node{hash: Hash{7}, size: 1 << 30, recipe: &Recipe{Meta: &Meta{Analyzer: metaChunks}}, op: depthSpliceOp{}, inputs: []*node{c, c}}
+	}
 	const min = 64 << 20
 	target, small, windowed := Hash{10}, Hash{11}, Hash{12}
 	st := depthStore{recipes: map[Hash][]*Recipe{
@@ -93,6 +99,8 @@ func TestChunkable(t *testing.T) {
 		{"large, a ranged base", min, Digests{target, min}, splice, true},
 		{"large, a whole delta base", min, Digests{target, min}, whole, false},
 		{"large, ranged over a whole delta", min, Digests{target, min}, overWhole, false},
+		{"large, a chunked delta base", min, Digests{target, min}, chunkOf(blob), true},
+		{"large, a chunked delta of a whole delta", min, Digests{target, min}, chunkOf(whole), false},
 		{"small", min, Digests{small, min / 2}, blob, false},
 		{"small, a window's base", min, Digests{windowed, min / 2}, blob, true},
 		{"a window's base, one chunk", min, Digests{windowed, deltaChunk}, blob, false},

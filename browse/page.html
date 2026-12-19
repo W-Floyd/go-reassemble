@@ -78,6 +78,7 @@
           <div class="flex gap-2">
             <a :href="contentURL(false)" target="_blank" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200">Open</a>
             <a :href="contentURL(true)" class="px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700">Download</a>
+            <button type="button" @click="copy(new URL(contentURL(true), location.href).href)" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200" x-text="copied ? 'Copied' : 'Copy link'" title="Copy the download link"></button>
           </div>
         </div>
         <dl class="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-1">
@@ -123,7 +124,7 @@
 <script>
 function browse() {
   return {
-    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, limit: 2000, seq: 0,
+    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, limit: 2000, seq: 0, copied: false,
     init() {
       window.addEventListener('hashchange', () => this.route());
       this.route();
@@ -166,6 +167,18 @@ function browse() {
     contentURL(download) {
       const name = (this.current().name || '').split('/').pop();
       return '/api/objects/' + this.obj.id + '/content?name=' + encodeURIComponent(name) + (download ? '&download=true' : '');
+    },
+    async copy(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Over plain HTTP from another host, a page has no clipboard API.
+        const t = document.createElement('textarea');
+        t.value = text; document.body.append(t); t.select();
+        document.execCommand('copy'); t.remove();
+      }
+      this.copied = true;
+      setTimeout(() => this.copied = false, 1500);
     },
     short(id) { return id ? id.slice(0, 12) : ''; },
     bytes(n) {

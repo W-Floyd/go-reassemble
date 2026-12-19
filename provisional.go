@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
@@ -142,19 +143,24 @@ func (a *Archive) holdSource(src *source, d Digests, rec *Recipe, hint Hint, dep
 	if err != nil {
 		return d, nil, err
 	}
-	if err := a.store.AddNote(provisionalNote, []string{provisionalValue(d.ID, id)}); err != nil {
-		return d, nil, err
-	}
-	if err := a.adopt(src, d); err != nil {
-		return d, nil, err
-	}
-	if err := a.recordHead(src, d); err != nil {
-		return d, nil, err
-	}
+	// Against settle: proven between this note and these bytes, it would delete the bytes
+	// under a note that outlives them, leaving a recipe neither provable nor built.
+	unlock := a.objLocks.lock(d.ID)
 	a.provMu.Lock()
-	a.prov[d.ID] = id
+	_, held := a.prov[d.ID]
 	a.provMu.Unlock()
-	if _, err := a.putRecipe(rec); err != nil {
+	if held {
+		unlock()
+		// An identical object analyzed alongside is held already, for this recipe or
+		// another: one provisional recipe an object, or proving one would leave the
+		// other's note without the bytes it is checked against. The first's settle
+		// releases one hold.
+		a.releaseHold(d.Size)
+		return a.adoptSource(src, d, hint, depth, s)
+	}
+	err = a.storeHeld(src, d, rec, id)
+	unlock()
+	if err != nil {
 		return d, nil, err
 	}
 	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
@@ -167,6 +173,25 @@ func (a *Archive) holdSource(src *source, d Digests, rec *Recipe, hint Hint, dep
 	return d, nil, a.record(s, hint, d.ID)
 }
 
+// storeHeld stores rec provisional, its note first, with d's bytes kept: holdSource's
+// writes, under its object's lock.
+func (a *Archive) storeHeld(src *source, d Digests, rec *Recipe, id Hash) error {
+	if err := a.store.AddNote(provisionalNote, []string{provisionalValue(d.ID, id)}); err != nil {
+		return err
+	}
+	if err := a.adopt(src, d); err != nil {
+		return err
+	}
+	if err := a.recordHead(src, d); err != nil {
+		return err
+	}
+	a.provMu.Lock()
+	a.prov[d.ID] = id
+	a.provMu.Unlock()
+	_, err := a.putRecipe(rec)
+	return err
+}
+
 // settle ends rec's provisional state: proven, its object's kept bytes go (unless
 // WithKeepBlobs); disproven, the recipe goes and the bytes stay.
 func (a *Archive) settle(rec *Recipe, proven bool, why error) error {
@@ -175,6 +200,8 @@ func (a *Archive) settle(rec *Recipe, proven bool, why error) error {
 		return err
 	}
 	h := rec.Target.ID
+	unlock := a.objLocks.lock(h) // against holdSource
+	defer unlock()
 	size, _ := a.store.BlobSize(h)
 	if proven {
 		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
@@ -435,4 +462,39 @@ func (k *keptWriter) Write(p []byte) (int, error) {
 	}
 	k.off += int64(len(p))
 	return len(p), nil
+}
+
+// objLocks orders work on one object that must not interleave, by its hash.
+type objLocks struct {
+	mu sync.Mutex
+	m  map[Hash]*objLock
+}
+
+type objLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+// lock locks h, and returns what unlocks it.
+func (l *objLocks) lock(h Hash) func() {
+	l.mu.Lock()
+	if l.m == nil {
+		l.m = map[Hash]*objLock{}
+	}
+	e := l.m[h]
+	if e == nil {
+		e = &objLock{}
+		l.m[h] = e
+	}
+	e.users++
+	l.mu.Unlock()
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		l.mu.Lock()
+		if e.users--; e.users == 0 {
+			delete(l.m, h)
+		}
+		l.mu.Unlock()
+	}
 }

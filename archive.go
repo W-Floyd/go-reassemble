@@ -74,6 +74,7 @@ type archive struct {
 	// kept for them, and the most that may be.
 	provMu    sync.Mutex
 	prov      map[Hash]Hash
+	objLocks  objLocks            // holdSource against settle
 	provRuns  map[Hash][][2]int64 // groups proven by ranges, loaded as they are added to
 	provHeld  atomic.Int64
 	proofHold int64

@@ -3,8 +3,11 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -155,19 +158,71 @@ func TestProvisional(t *testing.T) {
 	}
 }
 
-// A note an ingest cut short left, its recipe never stored, is dropped by the proof pass.
+// The proof pass of a later process settles notes left behind: one whose recipe an ingest cut
+// short never stored is dropped; one whose kept bytes went with a twin's proof (before
+// holdSource and settle took the object's lock) is proven by a build checked against its
+// identity hash, so the object builds again.
 func TestProvisionalNoteAlone(t *testing.T) {
-	st := memstore.New()
-	h := reassemble.HashBLAKE3.Sum([]byte("x"))
-	if err := st.AddNote("provisional", []string{h.String() + " " + h.String()}); err != nil {
-		t.Fatal(err)
-	}
-	arc := newArchive(t, st, reassemble.NewRegistry())
-	if _, err := arc.Prove(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if notes, _ := st.Note("provisional"); len(notes) != 0 {
-		t.Errorf("notes left: %v", notes)
+	obj := slices.Concat([]byte("OBJ head"), bytes.Repeat([]byte("a"), 3000))
+	ana := proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+		if !emit.HoldForProof(o.Size()) {
+			return nil, errors.New("no hold")
+		}
+		h, _ := emit.Data([]byte("OBJ head"))
+		in, err := emit.Child(io.NewSectionReader(o, 8, 3000), reassemble.Hint{})
+		if err != nil {
+			return nil, err
+		}
+		return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: []splice.Segment{{0, 0, 8}, {1, 0, 3000}}}, Inputs: []reassemble.InputSpec{h, in}, Provisional: true}, nil
+	}}
+	for _, tt := range []struct {
+		name  string
+		leave func(t *testing.T, st reassemble.Store, reg *reassemble.Registry) (h reassemble.Hash, builds bool)
+	}{
+		{"no recipe", func(t *testing.T, st reassemble.Store, _ *reassemble.Registry) (reassemble.Hash, bool) {
+			h := reassemble.HashBLAKE3.Sum([]byte("x"))
+			if err := st.AddNote("provisional", []string{h.String() + " " + h.String()}); err != nil {
+				t.Fatal(err)
+			}
+			return h, false
+		}},
+		{"recipe, bytes gone", func(t *testing.T, st reassemble.Store, reg *reassemble.Registry) (reassemble.Hash, bool) {
+			arc := reassemble.New(st, reg, reassemble.WithProofHold(1<<20), reassemble.WithIngestProofs(false))
+			defer arc.Close()
+			d, err := arc.Ingest(context.Background(), bytes.NewReader(obj), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.DeleteBlob(d.ID); err != nil {
+				t.Fatal(err)
+			}
+			return d.ID, true
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			reg := reassemble.NewRegistry()
+			reg.RegisterOp(splice.Op{})
+			if err := reg.RegisterAnalyzer(ana, 0); err != nil {
+				t.Fatal(err)
+			}
+			st := memstore.New()
+			h, builds := tt.leave(t, st, reg)
+			arc := newArchive(t, st, reg)
+			if _, err := arc.Prove(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if notes, _ := st.Note("provisional"); len(notes) != 0 {
+				t.Errorf("notes left: %v", notes)
+			}
+			if !builds {
+				return
+			}
+			var got bytes.Buffer
+			if err := arc.Build(ctx, h, &got); err != nil || !bytes.Equal(got.Bytes(), obj) {
+				t.Errorf("build after the proof: %v", err)
+			}
+		})
 	}
 }
 
@@ -272,5 +327,83 @@ func TestProvisionalInput(t *testing.T) {
 				t.Errorf("bytes kept %v, want %v", blobErr == nil, !tt.stored)
 			}
 		})
+	}
+}
+
+// TestProvisionalTwins ingests a container of identical children, each proposed provisional,
+// with ingest's proofs running alongside: a twin stored while another's proof settles must
+// not leave a note whose bytes the proof deleted, nor a second provisional recipe.
+func TestProvisionalTwins(t *testing.T) {
+	const twins = 64
+	child := slices.Concat([]byte("CHD head"), bytes.Repeat([]byte("a"), 3000), bytes.Repeat([]byte("b"), 3000))
+	parent := slices.Concat([]byte("PAR head"), bytes.Repeat(child, twins))
+	var n atomic.Int64
+	childAna := namedAna{proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+		if !emit.HoldForProof(o.Size()) {
+			return nil, errors.New("no hold")
+		}
+		h, _ := emit.Data([]byte("CHD head"))
+		ia, err := emit.Child(io.NewSectionReader(o, 8, 3000), reassemble.Hint{})
+		if err != nil {
+			return nil, err
+		}
+		ib, err := emit.Child(io.NewSectionReader(o, 3008, 3000), reassemble.Hint{})
+		if err != nil {
+			return nil, err
+		}
+		// Twins' recipes differ, as two analyses of one stream may: the head cut in two or not.
+		segs := []splice.Segment{{0, 0, 8}, {1, 0, 3000}, {2, 0, 3000}}
+		if n.Add(1)%2 == 0 {
+			segs = []splice.Segment{{0, 0, 4}, {0, 4, 4}, {1, 0, 3000}, {2, 0, 3000}}
+		}
+		return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: segs}, Inputs: []reassemble.InputSpec{h, ia, ib}, Provisional: true}, nil
+	}}, "child", "CHD"}
+	parentAna := namedAna{proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+		h, _ := emit.Data([]byte("PAR head"))
+		ins := []reassemble.InputSpec{h}
+		segs := []splice.Segment{{0, 0, 8}}
+		waits := make([]func() (reassemble.InputSpec, error), twins)
+		for i := range twins {
+			waits[i] = emit.ChildAsync(io.NewSectionReader(o, 8+int64(i*len(child)), int64(len(child))), reassemble.Hint{Path: fmt.Sprint(i)})
+		}
+		for i, w := range waits {
+			in, err := w()
+			if err != nil {
+				return nil, err
+			}
+			ins = append(ins, in)
+			segs = append(segs, splice.Segment{int64(i + 1), 0, int64(len(child))})
+		}
+		return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: segs}, Inputs: ins}, nil
+	}}, "parent", "PAR"}
+	for round := range 20 {
+		ctx := context.Background()
+		reg := reassemble.NewRegistry()
+		reg.RegisterOp(splice.Op{})
+		for _, an := range []reassemble.Analyzer{childAna, parentAna} {
+			if err := reg.RegisterAnalyzer(an, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := memstore.New()
+		arc := reassemble.New(st, reg, reassemble.WithProofHold(1<<30), reassemble.WithIngestProofs(true), reassemble.WithConcurrency(16))
+		d, err := arc.Ingest(ctx, bytes.NewReader(parent), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := arc.Prove(ctx); err != nil {
+			t.Fatal(err)
+		}
+		arc.Close()
+		fresh := reassemble.New(st, reg)
+		var got bytes.Buffer
+		err = fresh.Build(ctx, d.ID, &got)
+		fresh.Close()
+		if err != nil || !bytes.Equal(got.Bytes(), parent) {
+			t.Fatalf("round %d: build: %v", round, err)
+		}
+		if notes, _ := st.Note("provisional"); len(notes) != 0 {
+			t.Fatalf("round %d: provisional notes left: %v", round, notes)
+		}
 	}
 }

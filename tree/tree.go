@@ -35,7 +35,10 @@ CREATE INDEX IF NOT EXISTS files_ref ON files (ref);
 
 // decoders are ops whose first input is the object's content decoded, which is what
 // browsing wants under the object's name.
-var decoders = map[string]bool{"preflate": true, "zipcrypto": true, "aes-cbc": true, "zipvfs": true}
+var decoders = map[string]bool{"preflate": true, "rankflate": true, "zlib": true, "zipcrypto": true, "aes-cbc": true, "zipvfs": true}
+
+// Decodes is whether op (a name, without version) is one of decoders.
+func Decodes(op string) bool { return decoders[op] }
 
 // Mode is how much of the store a sync looks at again.
 type Mode int

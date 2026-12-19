@@ -89,6 +89,7 @@ reassemble --store DIR pack                    # delta blobs against other relea
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
 reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
 reassemble --store DIR recipe releases/v1
+reassemble --store DIR serve                   # browse it at http://127.0.0.1:8080 (development)
 ```
 
 Several processes can use one store at once: an ingest, a server reading, a pack or GC.

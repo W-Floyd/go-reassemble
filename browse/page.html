@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>reassemble browse</title>
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 text-sm">
+<div x-data="browse()" x-init="init()" class="max-w-6xl mx-auto p-6 space-y-4">
+  <header class="flex items-baseline justify-between">
+    <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
+    <a href="/docs" class="text-blue-700 hover:underline">API docs</a>
+  </header>
+
+  <nav class="flex flex-wrap gap-1 text-slate-600" x-show="trail.length">
+    <a href="#" class="text-blue-700 hover:underline">refs</a>
+    <template x-for="(t, i) in trail" :key="i">
+      <span>/ <a :href="hashOf(trail.slice(0, i + 1))" class="text-blue-700 hover:underline break-all" x-text="t.name || short(t.id)"></a></span>
+    </template>
+  </nav>
+
+  <p x-show="error" x-text="error" class="rounded bg-red-50 border border-red-200 text-red-800 p-3"></p>
+  <p x-show="loading" class="text-slate-500">Loading…</p>
+
+  <!-- Refs -->
+  <section x-show="!trail.length && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
+    <table class="w-full">
+      <thead class="text-left text-slate-500 border-b border-slate-200">
+        <tr><th class="p-2">Ref</th><th class="p-2 text-right">Size</th><th class="p-2">Object</th></tr>
+      </thead>
+      <tbody>
+        <template x-for="r in refs" :key="r.name">
+          <tr class="border-b border-slate-100 hover:bg-slate-50">
+            <td class="p-2"><a :href="hashOf([{id: r.id, name: r.name}])" class="text-blue-700 hover:underline" x-text="r.name"></a></td>
+            <td class="p-2 text-right tabular-nums" x-text="bytes(r.size)"></td>
+            <td class="p-2 font-mono text-slate-500" x-text="short(r.id)"></td>
+          </tr>
+        </template>
+        <tr x-show="!refs.length"><td colspan="3" class="p-2 text-slate-500">No refs.</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- Object -->
+  <template x-if="trail.length && obj && !loading">
+    <div class="space-y-4">
+      <section class="bg-white rounded-lg shadow-sm border border-slate-200 p-4 space-y-2">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 class="text-lg font-medium break-all" x-text="current().name || short(obj.id)"></h2>
+          <div class="flex gap-2">
+            <a :href="contentURL(false)" target="_blank" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200">Open</a>
+            <a :href="contentURL(true)" class="px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700">Download</a>
+          </div>
+        </div>
+        <dl class="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-1">
+          <dt class="text-slate-500">ID</dt><dd class="font-mono break-all" x-text="obj.id"></dd>
+          <dt class="text-slate-500">Size</dt><dd class="tabular-nums" x-text="bytes(obj.size) + ' (' + obj.size.toLocaleString() + ' bytes)'"></dd>
+          <dt class="text-slate-500">Stored</dt><dd x-text="obj.blob ? 'as bytes' : 'built by a recipe'"></dd>
+          <dt class="text-slate-500" x-show="obj.recipes.length">Recipes</dt>
+          <dd x-show="obj.recipes.length">
+            <template x-for="r in obj.recipes"><span class="inline-block mr-2 px-2 rounded bg-slate-100 font-mono" x-text="r.op + (r.analyzer ? ' · ' + r.analyzer : '') + ' · ' + r.inputs + ' in'"></span></template>
+          </dd>
+          <dt class="text-slate-500" x-show="obj.decoded">Decodes to</dt>
+          <dd x-show="obj.decoded"><a :href="hashOf([...trail, {id: obj.decoded, name: current().name + ' (decoded)'}])" class="font-mono text-blue-700 hover:underline" x-text="short(obj.decoded)"></a></dd>
+        </dl>
+      </section>
+
+      <section x-show="obj.views.length" class="bg-white rounded-lg shadow-sm border border-slate-200 p-4">
+        <h3 class="font-medium mb-2">Views</h3>
+        <template x-for="v in obj.views">
+          <div><a :href="hashOf([...trail, {id: v.id, name: v.name}])" class="text-blue-700 hover:underline" x-text="v.name"></a> <span class="text-slate-500" x-text="'by ' + v.by"></span></div>
+        </template>
+      </section>
+
+      <section x-show="obj.members.length" class="bg-white rounded-lg shadow-sm border border-slate-200">
+        <div class="flex items-center justify-between p-3 border-b border-slate-200">
+          <h3 class="font-medium" x-text="obj.members.length.toLocaleString() + (obj.members.length === 1 ? ' member' : ' members')"></h3>
+          <input x-model="filter" placeholder="Filter" class="border border-slate-300 rounded px-2 py-1 w-64">
+        </div>
+        <table class="w-full">
+          <tbody>
+            <template x-for="m in members()" :key="m.path + m.id">
+              <tr class="border-b border-slate-100 hover:bg-slate-50">
+                <td class="p-2 break-all"><a :href="hashOf([...trail, {id: m.id, name: m.path}])" class="text-blue-700 hover:underline" x-text="m.path"></a></td>
+                <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(m.size)"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+        <p x-show="members().length === limit" class="p-2 text-slate-500" x-text="'First ' + limit + ' shown: filter to narrow.'"></p>
+      </section>
+    </div>
+  </template>
+</div>
+<script>
+function browse() {
+  return {
+    refs: [], trail: [], obj: null, filter: '', error: '', loading: false, limit: 2000, seq: 0,
+    init() {
+      window.addEventListener('hashchange', () => this.route());
+      this.route();
+    },
+    // The hash is the trail: id:name segments, each URI-encoded, joined by "/".
+    hashOf(trail) {
+      return '#' + trail.map(t => encodeURIComponent(t.id + ':' + (t.name || ''))).join('/');
+    },
+    current() { return this.trail[this.trail.length - 1]; },
+    async route() {
+      const h = location.hash.slice(1);
+      this.trail = h ? h.split('/').map(s => {
+        const v = decodeURIComponent(s), i = v.indexOf(':');
+        return { id: v.slice(0, i), name: v.slice(i + 1) };
+      }) : [];
+      this.error = ''; this.filter = ''; this.obj = null; this.loading = true;
+      // A route left before its answer came lets it go.
+      const seq = ++this.seq;
+      let obj = null, refs = this.refs, error = '';
+      try {
+        if (this.trail.length) obj = await this.get('/api/objects/' + this.current().id);
+        else refs = await this.get('/api/refs');
+      } catch (e) { error = e.message; }
+      if (seq !== this.seq) return;
+      this.obj = obj; this.refs = refs; this.error = error; this.loading = false;
+    },
+    async get(url) {
+      const r = await fetch(url);
+      const b = await r.json();
+      if (!r.ok) throw new Error(b.detail || b.title || r.statusText);
+      return b;
+    },
+    members() {
+      const f = this.filter.toLowerCase();
+      return this.obj.members.filter(m => !f || m.path.toLowerCase().includes(f)).slice(0, this.limit);
+    },
+    contentURL(download) {
+      const name = (this.current().name || '').split('/').pop();
+      return '/api/objects/' + this.obj.id + '/content?name=' + encodeURIComponent(name) + (download ? '&download=true' : '');
+    },
+    short(id) { return id ? id.slice(0, 12) : ''; },
+    bytes(n) {
+      const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let i = 0;
+      while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+      return (i ? n.toFixed(1) : n) + ' ' + u[i];
+    },
+  };
+}
+</script>
+</body>
+</html>

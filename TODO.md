@@ -33,7 +33,13 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
    smaller base. A 64 KiB file whose next release is 93 bytes smaller became no delta, the
    newer one a delta of it instead (found writing TestBrowse). Let a signed target take its
    path's unsigned peers too, or sign below screenMin.
-6. Library observability and steering:
+6. Chunked deltas: a chunk whose patch comes out poor (against its alone size) while its
+   anchors found other shift groups is diffed again against the top four groups' windows.
+   On the trial's 15 whole deltas from 16 MiB (_scratch/winvariants), four windows took the
+   chunked total from 114.2 to 95.4 MB against 86.9 whole, one 63 MB target from 2.21 MB to
+   0.26 (whole 0.27); three scattered targets reach whole only against the whole base. Only
+   poor chunks pay the second diff and the wider base read, which multiplies frames decoded.
+7. Library observability and steering:
    a. hdiffpatch's diff has only its expected time: an atomic counter in its match loop
       (vendored `_search_cover`, run on several threads, several diffs at once), polled
       from Go, would give it a real one. Ops served at random (sqliteblob's `Random`)
@@ -51,14 +57,14 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
    write lock between commits, so writers queue (up to 10 min) rather than fail. Within one
    process, batches still run one at a time (`fsstore.Batch`'s batchMu): a pack waits out
    an ingest in the same process.
-7. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
+8. Decide: the tree writes a full copy of every compacted object (each ZIPVFS map
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
-8. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
+9. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
    667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
-9. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
+10. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
-10. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
+11. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
 

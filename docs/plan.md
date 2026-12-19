@@ -877,8 +877,9 @@ whose ranges read without building it whole (a blob, or Ranged ops down to blobs
 whole delta every window would build it. So a target already a window's base is chunked
 whatever its size, when pack later makes it a delta, and a target whose base is a whole delta
 is diffed whole. A whole delta pack would now chunk (the size lowered since it was made) is
-diffed again in chunks against the same base, and replaced if they come within 5% of its
-patch (and 128 bytes a chunk); one kept whole is not tried again against that base.
+diffed again in chunks against the same base, and replaced if they come within 20% of its
+patch (and 128 bytes a chunk); one kept whole is not tried again against that base at that
+allowance.
 Pack also drops a pair before its probe, diff and alone measurement when the base holds under
 `DefaultAnchorCut` (0.25) of the target's anchors, for a target of `DefaultAnchorMin` (16)
 anchors or more. On a trial pack (2026-12-18, 41 min on 16 workers), of 2,023 such pairs, a

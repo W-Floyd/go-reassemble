@@ -428,9 +428,11 @@ const triedRechunk = "#rechunk"
 
 // A target's chunks may be rechunkWorth of its whole patch, and rechunkHeader a chunk more,
 // and replace it: a range of a chunked delta builds a chunk or two, of a whole delta, its
-// base whole. The header is about what a chunk's patch holds whatever its content.
+// base whole. The header is about what a chunk's patch holds whatever its content. On the
+// trial store's 15 whole deltas from 16 MiB that 1.05 kept, 1.2 chunks 9 for 8.4 MB more
+// (67.7 to 76.1); the rest lose 30% to 11x, content scattered past any one window.
 const (
-	rechunkWorth  = 1.05
+	rechunkWorth  = 1.2
 	rechunkHeader = 128
 )
 
@@ -466,7 +468,8 @@ func (pk *packer) rechunk(ctx context.Context) error {
 	sizes := map[Hash]int64{}
 	for _, r := range rs {
 		d := Digests(r.Target)
-		key := deltaKey(a.reg.Differ().Op(), []Hash{r.Inputs[0].Ref.ID})
+		// The allowance is in the key: raised, what it kept whole is tried again.
+		key := fmt.Sprintf("%s worth %g", deltaKey(a.reg.Differ().Op(), []Hash{r.Inputs[0].Ref.ID}), rechunkWorth)
 		tried, err := a.store.Tried(d.ID, triedRechunk)
 		if err != nil {
 			return err

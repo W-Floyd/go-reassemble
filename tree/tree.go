@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -215,9 +216,23 @@ func query(db *sql.DB, q string, fn func(*sql.Rows) error) error {
 // object) and the directories, some of them empty, that must exist. A member whose name
 // another already holds, as a file or a directory, is logged to log and counted, not listed.
 func Walk(st *fsstore.Store, name string, h reassemble.Hash, log io.Writer) (files map[string]reassemble.Hash, dirs map[string]bool, clashes int, err error) {
+	if !safeRef(name) {
+		fmt.Fprintf(log, "clash: ref %s\n", name)
+		return nil, nil, 1, nil
+	}
 	w := &walker{st: st, log: log, files: map[string]reassemble.Hash{}, dirs: map[string]bool{}}
 	err = w.place(h, filepath.FromSlash(name))
 	return w.files, w.dirs, w.clashes, err
+}
+
+// safeRef reports whether ref name can be a path below the tree: not the manifest's own
+// files (SQLite's journal and WAL names share its prefix), and on Windows no separator or
+// drive syntax inside an element. A ref is otherwise a clean relative path (ValidRefName).
+func safeRef(name string) bool {
+	if reassemble.ValidRefName(name) != nil || strings.HasPrefix(strings.SplitN(name, "/", 2)[0], Manifest) {
+		return false
+	}
+	return runtime.GOOS != "windows" || !strings.ContainsAny(name, `\:`)
 }
 
 func (s *syncer) walk(name string, h reassemble.Hash) (map[string]reassemble.Hash, map[string]bool, error) {

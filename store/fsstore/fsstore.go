@@ -24,7 +24,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync/atomic"
 
@@ -800,11 +799,9 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 	return s.hashes(`SELECT id FROM aliases WHERE kind = ? AND digest = ?`, string(d.Kind), key)
 }
 
-var refName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$`)
-
 func (s *Store) SetRef(name string, h reassemble.Hash) error {
-	if !refName.MatchString(name) || strings.Contains(name, "..") {
-		return fmt.Errorf("fsstore: bad ref name %q", name)
+	if err := reassemble.ValidRefName(name); err != nil {
+		return fmt.Errorf("fsstore: %w", err)
 	}
 	return s.exec(`INSERT OR REPLACE INTO refs VALUES (?, ?)`, name, h[:])
 }

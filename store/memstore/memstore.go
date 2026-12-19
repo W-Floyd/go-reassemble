@@ -551,6 +551,9 @@ func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
 }
 
 func (s *Store) SetRef(name string, h reassemble.Hash) error {
+	if err := reassemble.ValidRefName(name); err != nil {
+		return fmt.Errorf("memstore: %w", err)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refs[name] = h

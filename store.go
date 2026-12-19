@@ -1,8 +1,12 @@
 package reassemble
 
 import (
+	"fmt"
 	"io"
+	"io/fs"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // Store keeps blobs, recipes, refs and the alias index. Writes are idempotent: putting
@@ -198,4 +202,19 @@ type Blob interface {
 type View struct {
 	Of, ID   Hash
 	Name, By string
+}
+
+// ValidRefName reports why name cannot be a ref, or nil. A ref is a slash-separated path
+// (fs.ValidPath: UTF-8, no empty, "." or ".." element, no leading or trailing slash) with no
+// control character, newline and NUL included: refs are printed one a line, and laid out on
+// disk by the tree package. Dots inside an element, spaces, and any other characters are
+// allowed.
+func ValidRefName(name string) error {
+	if !fs.ValidPath(name) || name == "." {
+		return fmt.Errorf("bad ref name %q: not a clean relative path", name)
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("bad ref name %q: control character", name)
+	}
+	return nil
 }

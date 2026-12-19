@@ -210,3 +210,72 @@ func TestRefFS(t *testing.T) {
 		})
 	}
 }
+
+// TestRefNames: any clean relative path of UTF-8 without control characters is a ref, in
+// every store; anything else is refused, and stays out of the store.
+func TestRefNames(t *testing.T) {
+	tests := []struct {
+		name string
+		ok   bool
+	}{
+		{"pkg/genesis/CA/2014_G80_9_2_in_touch_CAN/DH.CAN.SOP.xx.031/.lge.upgrade.xml", true},
+		{"pkg/genesis/CA/2014_16_G80_8_in_touch_CAN/ST.DH.CAN.E543.250408/Data/Common/Font/30_CubeB_forAndroid(2.3).ttf", true},
+		{"pkg/a b/with space", true},
+		{"pkg/日本語/é.txt", true},
+		{"a..b", true},
+		{"a/..b/c..", true},
+		{"-leading-dash", true},
+		{"../x", false},
+		{"a/../b", false},
+		{"/x", false},
+		{"x/", false},
+		{"a//b", false},
+		{".", false},
+		{"a/./b", false},
+		{"", false},
+		{"a\x00b", false},
+		{"a\nb", false},
+		{"a\x7fb", false},
+		{"a\xffb", false},
+	}
+	for _, mk := range []struct {
+		name string
+		open func(t *testing.T) reassemble.Store
+	}{
+		{"mem", func(*testing.T) reassemble.Store { return memstore.New() }},
+		{"fs", func(t *testing.T) reassemble.Store {
+			st, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			return st
+		}},
+	} {
+		t.Run(mk.name, func(t *testing.T) {
+			st := mk.open(t)
+			h := reassemble.Hash{1}
+			for _, tt := range tests {
+				err := st.SetRef(tt.name, h)
+				if (err == nil) != tt.ok {
+					t.Errorf("SetRef(%q): %v, want ok=%v", tt.name, err, tt.ok)
+				}
+				if tt.ok {
+					if got, err := st.Ref(tt.name); err != nil || got != h {
+						t.Errorf("Ref(%q): %v, %v", tt.name, got, err)
+					}
+				}
+			}
+			refs, _ := st.Refs()
+			n := 0
+			for _, tt := range tests {
+				if tt.ok {
+					n++
+				}
+			}
+			if len(refs) != n {
+				t.Errorf("%d refs stored, want %d", len(refs), n)
+			}
+		})
+	}
+}

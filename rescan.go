@@ -3,8 +3,10 @@ package reassemble
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -323,3 +325,109 @@ func (o *blobObject) ReadAt(p []byte, off int64) (int, error) { return o.b.ReadA
 func (o *blobObject) Size() int64                             { return o.d.Size }
 func (o *blobObject) Digests() Digests                        { return o.d }
 func (o *blobObject) Hint() Hint                              { return o.hint }
+
+// Redo offers every object analyzer (a name, or name@version) decomposed to the registered
+// analyzer of that name again, and replaces its recipes by that analyzer with the one it
+// proposes now: what a recipe's form gains (an index its ranges read by) reaches objects
+// stored before. The object is built from what it has; one the analyzer no longer
+// decomposes keeps its recipes. Tried counts the objects offered, Revised those replaced.
+func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, error) {
+	defer a.writing()()
+	name, _, _ := strings.Cut(analyzer, "@")
+	var sub analyzers
+	ans := a.analyzers()
+	for i, an := range ans.list {
+		if an.ID().Name == name {
+			sub.list = append(sub.list, an)
+			sub.keys = append(sub.keys, ans.keys[i])
+		}
+	}
+	if len(sub.list) == 0 {
+		return RescanReport{}, fmt.Errorf("reassemble: no analyzer %q registered", name)
+	}
+	matches := func(an string) bool { return strings.HasPrefix(an, name+"@") }
+	hints := map[Hash]Hint{}
+	tgt := map[Hash]Target{}
+	if err := a.store.AllRecipes(func(r *Recipe) error {
+		if r.Meta == nil {
+			return nil
+		}
+		for _, e := range r.Meta.Entries {
+			if in := r.Inputs[e.Input]; in.Ref != nil {
+				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind}
+			}
+		}
+		if matches(r.Meta.Analyzer) {
+			tgt[r.Target.ID] = r.Target
+		}
+		return nil
+	}); err != nil {
+		return RescanReport{}, err
+	}
+	var todo []Hash
+	sizes := map[Hash]int64{}
+	for h, t := range tgt {
+		todo = append(todo, h)
+		sizes[h] = t.Size
+	}
+	slices.SortFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
+	var rep RescanReport
+	var mu sync.Mutex
+	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, func(h Hash, prog *progress, pool *idlePool) error {
+		old, err := a.recipesBy(h, matches)
+		if err != nil {
+			return err
+		}
+		ok, err := a.reanalyze(ctx, h, tgt[h], hints[h], sub, prog, pool)
+		if err != nil {
+			return err
+		}
+		prog.mix.outcome(h, ok)
+		replaced := false
+		if ok {
+			now, err := a.recipesBy(h, matches)
+			if err != nil {
+				return err
+			}
+			fresh := false
+			for id := range now {
+				fresh = fresh || !old[id]
+			}
+			for id := range old {
+				if fresh { // a new one beside it: the old goes
+					if err := a.store.DeleteRecipe(h, id); err != nil {
+						return err
+					}
+					replaced = true
+				}
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		rep.Tried++
+		if replaced {
+			rep.Revised++
+		}
+		return nil
+	})
+	return rep, err
+}
+
+// recipesBy is the ids of h's recipes whose analyzer matches.
+func (a *Archive) recipesBy(h Hash, matches func(string) bool) (map[Hash]bool, error) {
+	rs, err := a.store.Recipes(h)
+	if err != nil {
+		return nil, err
+	}
+	out := map[Hash]bool{}
+	for _, r := range rs {
+		if r.Meta != nil && matches(r.Meta.Analyzer) {
+			id, err := r.ID()
+			if err != nil {
+				return nil, err
+			}
+			out[id] = true
+		}
+	}
+	return out, nil
+}

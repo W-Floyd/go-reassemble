@@ -1,11 +1,18 @@
 // Package aescbc is the aes-cbc@1 op: its input encrypted with AES, as an encrypted image
-// or package member was. inputs: [plaintext]; params:
+// or package member was. inputs: [plaintext] or, in CBC, [plaintext, checkpoints]; params:
 //
-//	{"key": hex, "iv": hex, "mode": "cbc"|"ecb", "iv_prefix": bool, "padding": "pkcs7"|"none"}
+//	{"key": hex, "iv": hex, "mode": "cbc"|"ecb", "iv_prefix": bool, "padding": "pkcs7"|"none",
+//	 "checkpoint": bytes}
 //
 // The key is in the recipe: stores are trusted. iv_prefix writes the IV as the output's
 // first block, as some formats carry it. With padding "none" the input must be whole
 // blocks. AES and CBC are standards, so this version needs no pinned implementation.
+//
+// CBC chains each block to the ciphertext block before it, so a range is encrypted from the
+// nearest point whose chaining block is known: the checkpoints input holds, for every
+// multiple k of checkpoint inside the ciphertext after any IV in front, the block ending
+// there, 16 bytes each in order. A build checks them as it passes; without them a range is
+// encrypted from the start. ECB needs none.
 package aescbc
 
 import (
@@ -32,6 +39,21 @@ type Params struct {
 	Mode     string `json:"mode"`
 	IVPrefix bool   `json:"iv_prefix,omitempty"`
 	Padding  string `json:"padding"`
+	// Checkpoint is the spacing of the checkpoints input, a multiple of the block size; 0:
+	// none.
+	Checkpoint int64 `json:"checkpoint,omitempty"`
+}
+
+// DefaultCheckpoint is the checkpoint spacing analysis records: a range encrypts at most this
+// much before it, and an index costs 16 bytes per 4 MiB.
+const DefaultCheckpoint = 4 << 20
+
+// Checkpoints is how many checkpoints a ciphertext of body bytes, after any IV in front, has.
+func (p Params) Checkpoints(body int64) int64 {
+	if p.Mode != "cbc" || p.Checkpoint <= 0 || body <= 0 {
+		return 0
+	}
+	return (body - 1) / p.Checkpoint
 }
 
 // OutputSize is the ciphertext's size for a plaintext of n bytes, or -1 if p cannot
@@ -86,8 +108,38 @@ func parse(params json.RawMessage) (parsed, error) {
 		return p, fmt.Errorf("unknown mode %q", p.Mode)
 	case p.Padding != "pkcs7" && p.Padding != "none":
 		return p, fmt.Errorf("unknown padding %q", p.Padding)
+	case p.Checkpoint < 0 || p.Checkpoint%aes.BlockSize != 0 || p.Checkpoint > 0 && p.Mode != "cbc":
+		return p, fmt.Errorf("checkpoint %d: want a multiple of %d, in cbc", p.Checkpoint, aes.BlockSize)
 	}
 	return p, nil
+}
+
+// prefix is the bytes in front of the ciphertext proper: the IV, if written there.
+func (p parsed) prefix() int64 {
+	if p.IVPrefix {
+		return aes.BlockSize
+	}
+	return 0
+}
+
+// checkInputs checks inputs' sizes against p and the output's size.
+func (p parsed) checkInputs(inputs []int64, size int64) error {
+	want := 1
+	if p.Checkpoint > 0 {
+		want = 2
+	}
+	if len(inputs) != want {
+		return fmt.Errorf("want %d inputs, got %d", want, len(inputs))
+	}
+	if got := p.OutputSize(inputs[0]); got != size {
+		return fmt.Errorf("%d bytes encrypt to %d, not %d", inputs[0], got, size)
+	}
+	if want == 2 {
+		if n := p.Checkpoints(size - p.prefix()); inputs[1] != n*aes.BlockSize {
+			return fmt.Errorf("%d bytes of checkpoints, want %d", inputs[1], n*aes.BlockSize)
+		}
+	}
+	return nil
 }
 
 func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
@@ -95,32 +147,98 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	if err != nil {
 		return err
 	}
-	if len(inputs) != 1 {
-		return fmt.Errorf("want one input, got %d", len(inputs))
+	return p.checkInputs(inputs, size)
+}
+
+func sizes(inputs []reassemble.Input) []int64 {
+	out := make([]int64, len(inputs))
+	for i, in := range inputs {
+		out[i] = in.Size()
 	}
-	if got := p.OutputSize(inputs[0]); got != size {
-		return fmt.Errorf("%d bytes encrypt to %d, not %d", inputs[0], got, size)
+	return out
+}
+
+// checkpoints reads inputs' checkpoints, nil if there are none.
+func checkpoints(inputs []reassemble.Input) ([]byte, error) {
+	if len(inputs) < 2 {
+		return nil, nil
 	}
-	return nil
+	r, err := inputs[1].Open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
 }
 
 func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
+	return encrypt(ctx, params, inputs, size, 0, size, w)
+}
+
+// BuildRange encrypts from the checkpoint before off (in ECB, off's block) to the range's end.
+func (Op) BuildRange(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
+	return encrypt(ctx, params, inputs, size, off, n, w)
+}
+
+func (Op) RangeCost() string {
+	return "cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks"
+}
+
+// encrypt writes [off, off+n) of the output, encrypting from the nearest point before it
+// whose chaining block is known, and checking every checkpoint it passes.
+func encrypt(ctx context.Context, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
 	p, err := parse(params)
 	if err != nil {
 		return err
 	}
-	n := inputs[0].Size()
-	if got := p.OutputSize(n); got != size {
-		return fmt.Errorf("%d bytes encrypt to %d, not %d", n, got, size)
+	if err := p.checkInputs(sizes(inputs), size); err != nil {
+		return err
 	}
-	r, err := inputs[0].Open()
+	cps, err := checkpoints(inputs)
 	if err != nil {
 		return err
 	}
-	defer r.Close()
+	if off < 0 || n < 0 {
+		return fmt.Errorf("aescbc: range [%d, +%d)", off, n)
+	}
+	n = min(n, size-off)
+	if n <= 0 {
+		return nil
+	}
+	bw := bufio.NewWriterSize(w, 1<<20)
+	pre := p.prefix()
+	if off < pre {
+		k := min(pre-off, n)
+		if _, err := bw.Write(p.iv[off : off+k]); err != nil {
+			return err
+		}
+		off, n = off+k, n-k
+	}
+	// From here, offsets are into the ciphertext after the prefix, block for block the
+	// plaintext's: from, the block encryption starts at; skip, what is written of it.
+	body, plainN := size-pre, inputs[0].Size()
+	off -= pre
+	from := off &^ (aes.BlockSize - 1)
+	chain := p.iv
+	if p.Mode == "cbc" {
+		from = 0
+		if k := off / max(p.Checkpoint, 1); cps != nil && k > 0 {
+			from = k * p.Checkpoint
+			chain = cps[(k-1)*aes.BlockSize : k*aes.BlockSize]
+		}
+	}
+	end := min(body, (off+n+aes.BlockSize-1)&^(aes.BlockSize-1))
+	skip, left := off-from, n
+	var r io.ReadCloser
+	if from < plainN {
+		if r, err = inputs[0].OpenRange(from, min(end, plainN)-from); err != nil {
+			return err
+		}
+		defer r.Close()
+	}
 	var enc func(dst, src []byte)
 	if p.Mode == "cbc" {
-		enc = cipher.NewCBCEncrypter(p.block, p.iv).CryptBlocks // chains across calls
+		enc = cipher.NewCBCEncrypter(p.block, chain).CryptBlocks // chains across calls
 	} else {
 		enc = func(dst, src []byte) {
 			for i := 0; i < len(src); i += aes.BlockSize {
@@ -128,45 +246,44 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 			}
 		}
 	}
-	bw := bufio.NewWriterSize(w, 1<<20)
-	if p.IVPrefix {
-		if _, err := bw.Write(p.iv); err != nil {
-			return err
-		}
-	}
-	buf := make([]byte, 1<<20)
-	for done := int64(0); ; {
+	buf := make([]byte, 1<<20, 1<<20+aes.BlockSize)
+	for at := from; at < end && left > 0; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		k, err := io.ReadFull(r, buf[:min(int64(len(buf)), n-done)])
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-		done += int64(k)
-		chunk := buf[:k]
-		if done == n {
-			if p.Padding == "pkcs7" {
-				pad := aes.BlockSize - k%aes.BlockSize
-				for range pad {
-					chunk = append(chunk, byte(pad))
-				}
-			}
-			enc(chunk, chunk)
-			if _, err := bw.Write(chunk); err != nil {
+		chunk := buf[:min(int64(len(buf)), end-at)]
+		plain := min(int64(len(chunk)), max(0, plainN-at))
+		if plain > 0 {
+			if _, err := io.ReadFull(r, chunk[:plain]); err != nil {
 				return err
 			}
-			return bw.Flush()
 		}
-		if k == 0 {
-			return io.ErrUnexpectedEOF
+		if int64(len(chunk)) > plain { // the pkcs7 pad, in the last block
+			pad := byte(body - plainN)
+			for i := plain; i < int64(len(chunk)); i++ {
+				chunk[i] = pad
+			}
 		}
-		// Not the end, so k is the whole buffer: whole blocks.
 		enc(chunk, chunk)
-		if _, err := bw.Write(chunk); err != nil {
+		if cps != nil {
+			// Checkpoints ending inside this chunk: each the block before k*Checkpoint.
+			for k := at/p.Checkpoint + 1; k*p.Checkpoint <= at+int64(len(chunk)) && k <= int64(len(cps))/aes.BlockSize; k++ {
+				c := k*p.Checkpoint - at
+				if !bytes.Equal(chunk[c-aes.BlockSize:c], cps[(k-1)*aes.BlockSize:k*aes.BlockSize]) {
+					return fmt.Errorf("aescbc: checkpoint %d is not the ciphertext there", k)
+				}
+			}
+		}
+		out := chunk[min(skip, int64(len(chunk))):]
+		skip -= int64(len(chunk)) - int64(len(out))
+		out = out[:min(int64(len(out)), left)]
+		if _, err := bw.Write(out); err != nil {
 			return err
 		}
+		left -= int64(len(out))
+		at += int64(len(chunk))
 	}
+	return bw.Flush()
 }
 
 // Invertible: Build of what Decrypt reads gives back the ciphertext it read, Decrypt having

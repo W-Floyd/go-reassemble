@@ -1808,8 +1808,40 @@ func TestDecrypt(t *testing.T) {
 			}
 			if opened {
 				var got aescbc.Params
-				if err := json.Unmarshal(rs[0].Params, &got); err != nil || got != p {
-					t.Errorf("params %+v, want %+v (%v)", got, p, err)
+				want := p
+				// CBC checkpoints, when the image spans one: its ranges then read from them.
+				if want.Checkpoint = aescbc.DefaultCheckpoint; want.Checkpoints(int64(len(enc))) == 0 {
+					want.Checkpoint = 0
+				}
+				if err := json.Unmarshal(rs[0].Params, &got); err != nil || got != want {
+					t.Errorf("params %+v, want %+v (%v)", got, want, err)
+				}
+				optest.RandomRanges(t, a, encHash, enc, 1, 8)
+				// Stored before checkpoints, as an older store holds it: redo gives them back.
+				old := *rs[0]
+				nocp := want
+				nocp.Checkpoint = 0
+				raw, _ := json.Marshal(nocp)
+				old.Params, _ = reassemble.Canonical(raw)
+				old.Inputs = old.Inputs[:1]
+				id, _ := rs[0].ID()
+				if _, err := st.PutRecipe(&old); err != nil {
+					t.Fatal(err)
+				}
+				if oldID, _ := old.ID(); oldID != id {
+					if err := st.DeleteRecipe(encHash, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				replaced := 0
+				if want.Checkpoint > 0 {
+					replaced = 1
+				}
+				if rep, err := a.Redo(ctx, "aes"); err != nil || rep.Tried != 1 || rep.Revised != replaced {
+					t.Errorf("redo: %+v, %v; want 1 redone, %d replaced", rep, err, replaced)
+				}
+				if rs, _ := st.Recipes(encHash); len(rs) != 1 || json.Unmarshal(rs[0].Params, &got) != nil || got != want {
+					t.Errorf("after redo: %d recipes, params %+v; want one, %+v", len(rs), got, want)
 				}
 				for _, f := range files {
 					if len(f.data) == 0 {

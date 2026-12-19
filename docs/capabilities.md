@@ -29,7 +29,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 
 | Op | Builds | Range read | Random | Decoder | Layout | Invertible | Delta | Est. MB/s | Parallel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | from the start |  |  |  | ✓ |  | 500 |  |
+| `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks |  |  |  | ✓ |  | 500 |  |
 | `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | the inputs' bytes in the range, reading only the runs that cover it |  |  | ✓ |  |  | 1000 |  |
 | `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  | holds base | 400 |  |
 | `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start |  | ✓ |  |  |  | 300 | Decode: go-rapidgzip workers |

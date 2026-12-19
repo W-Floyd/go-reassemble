@@ -434,11 +434,38 @@ func (a Analyzer) propose(obj reassemble.Object, d *decrypter, emit reassemble.E
 	if err != nil {
 		return nil, err
 	}
+	inputs := []reassemble.InputSpec{in}
+	// CBC checkpoints, copied from the ciphertext: a range then encrypts from the one before it.
+	params.Checkpoint = aescbc.DefaultCheckpoint
+	if n := params.Checkpoints(d.ctSize - d.base()); n > 0 {
+		cps := make([]byte, n*aes.BlockSize)
+		for k := range n {
+			if _, err := obj.ReadAt(cps[k*aes.BlockSize:(k+1)*aes.BlockSize], d.base()+(k+1)*params.Checkpoint-aes.BlockSize); err != nil {
+				return nil, err
+			}
+		}
+		var ci reassemble.InputSpec
+		if len(cps) <= reassemble.MaxInline {
+			ci, err = emit.Data(cps)
+		} else {
+			ci, err = emit.Raw(bytes.NewReader(cps))
+		}
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, ci)
+	} else {
+		params.Checkpoint = 0
+	}
 	return &reassemble.Proposal{
 		Op:      aescbc.ID,
 		Params:  params,
-		Inputs:  []reassemble.InputSpec{in},
+		Inputs:  inputs,
 		Entries: []reassemble.Entry{{Input: 0, Path: hint.Path}},
+		// With checkpoints the proof by inverse, which takes one input, cannot judge it; it
+		// holds anyway: Decrypt read the plaintext only once it was sure the plaintext
+		// encrypts back to obj, and the checkpoints are obj's own blocks.
+		Verified: len(inputs) > 1,
 	}, nil
 }
 

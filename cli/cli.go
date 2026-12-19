@@ -841,18 +841,22 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--aliases] [-v]",
+		Use:   "rescan [--redo ANALYZER] [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
-which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.`,
+which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
+--redo ANALYZER instead offers everything that analyzer (aes, or aes@1) decomposed to it again,
+replacing its recipes with what it proposes now: what a newer form of its recipe adds, such
+as an index for range reads, reaches what was stored before.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
-	cmd.RunE = c.run(func(args []string) error { return c.rescanBlobs(args, *aliases, *verbose) })
+	redo := cmd.Flags().String("redo", "", "re-propose what this analyzer decomposed, replacing its recipes")
+	cmd.RunE = c.run(func(args []string) error { return c.rescanBlobs(args, *redo, *aliases, *verbose) })
 	return cmd
 }
 
-func (c *command) rescanBlobs(args []string, aliases, verbose bool) error {
+func (c *command) rescanBlobs(args []string, redo string, aliases, verbose bool) error {
 	if len(args) != 0 {
 		return usageError{"rescan takes no arguments"}
 	}
@@ -865,6 +869,14 @@ func (c *command) rescanBlobs(args []string, aliases, verbose bool) error {
 		return err
 	}
 	start := time.Now()
+	if redo != "" {
+		rep, err := a.Redo(c.ctx, redo)
+		fmt.Fprintf(c.stdout, "%d objects redone, %d recipes replaced, %s\n", rep.Tried, rep.Revised, time.Since(start).Round(time.Millisecond))
+		if err != nil {
+			return err
+		}
+		return c.syncTrees(st, a, tree.Full)
+	}
 	rep, err := a.Rescan(c.ctx)
 	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes freed, %s\n",
 		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Freed, time.Since(start).Round(time.Millisecond))
@@ -891,7 +903,7 @@ when time allows. Flags as rescan's and pack's.`,
 			return usageError{"compact takes no arguments"}
 		}
 		c.effort = reassemble.EffortFull
-		if err := c.rescanBlobs(nil, *aliases, *verbose); err != nil {
+		if err := c.rescanBlobs(nil, "", *aliases, *verbose); err != nil {
 			return err
 		}
 		c.closeStore()

@@ -197,6 +197,9 @@ func TestCLI(t *testing.T) {
 		// opaque leaves once (opening nothing new); the one after that is idle.
 		{args: []string{"--store", store, "--secrets", secrets, "rescan"}, want: "0 decomposed"},
 		{args: []string{"--store", store, "--secrets", secrets, "rescan"}, want: "0 blobs tried"},
+		// Proposed again the same, nothing is replaced.
+		{args: []string{"--store", store, "rescan", "--redo", "tar"}, want: "objects redone, 0 recipes replaced"},
+		{args: []string{"--store", store, "rescan", "--redo", "nosuch"}, wantErr: `no analyzer "nosuch"`},
 		{args: []string{"--store", store, "compact"}, want: "blobs tried"},
 		{args: []string{"--store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"--store", store, "tree", filepath.Join(dir, "tree")},

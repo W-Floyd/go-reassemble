@@ -40,6 +40,15 @@ func (Analyzer) Parallel() string {
 	return "a stream of ParallelGroup or more: groups analyzed at once (ParallelWorkers)"
 }
 
+// KindFingerprint is preflate's backend for a stream: one left opaque is tried again by the
+// next.
+func (Analyzer) KindFingerprint(kind string) string {
+	if kind != Kind {
+		return ""
+	}
+	return preflate.Backend
+}
+
 func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 	return hint.Kind == Kind && size > 0
 }

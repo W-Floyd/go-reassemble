@@ -140,7 +140,7 @@ order ingest tries them.
 - **Streams**: decomposes from one pass over its object (a pipe), no spool.
 - **Views**: gives views of an object it decomposes (Viewer).
 - **Fingerprint**: what it tries depends on more than its version (a keyring); "refreshed":
-  on store notes too.
+  on store notes too; "by kind": for some hint kinds only (a backend's revision).
 - **Parallel**: what runs on several cores.
 
 `)
@@ -158,6 +158,9 @@ order ingest tries them.
 		}
 		if _, ok := an.(reassemble.Refresher); ok {
 			fp = "refreshed"
+		}
+		if _, ok := an.(reassemble.KindFingerprinter); ok {
+			fp = "by kind"
 		}
 		row("`"+an.ID().String()+"`", synopsis(an, analyzerLead), role, mark(streams), mark(views), fp, parallel(an))
 	}

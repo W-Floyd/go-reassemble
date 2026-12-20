@@ -54,7 +54,7 @@ order ingest tries them.
 - **Streams**: decomposes from one pass over its object (a pipe), no spool.
 - **Views**: gives views of an object it decomposes (Viewer).
 - **Fingerprint**: what it tries depends on more than its version (a keyring); "refreshed":
-  on store notes too.
+  on store notes too; "by kind": for some hint kinds only (a backend's revision).
 - **Parallel**: what runs on several cores.
 
 | Analyzer | Does | Role | Streams | Views | Fingerprint | Parallel |
@@ -68,7 +68,7 @@ order ingest tries them.
 | `cpio@1` | Decomposes cpio archives in the newc format ("070701", or "070702" with checksums), as Linux initramfs images use, into their regular files. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |
 | `zipvfs@1` | Decomposes a SQLite ZIPVFS database into its decompressed pages, as a plain SQLite database, and the rest (ops/zipvfs): the pages of a database that changed between releases differ, compressed, in nearly every byte, and a later analyzer can only look into the plain one. | Compact |  |  |  | pages decompressed on every core |
 | `sqliteblob@1` | Decomposes a SQLite database whose rows carry zlib streams into the streams' plain text and a skeleton of the rest (ops/sqliteblob): a map database rewritten for a release changes in every page, while most of its rows' content does not, and only the plain text shows that to a delta. | Compact |  |  |  | blobs on every core |
-| `deflate@1` | Decomposes a raw deflate stream, which a container (zip, gzip) emits with Hint.Kind "deflate", into its plain content and preflate corrections. | Expose |  |  |  | a stream of ParallelGroup or more: groups analyzed at once (ParallelWorkers) |
+| `deflate@1` | Decomposes a raw deflate stream, which a container (zip, gzip) emits with Hint.Kind "deflate", into its plain content and preflate corrections. | Expose |  |  | by kind | a stream of ParallelGroup or more: groups analyzed at once (ParallelWorkers) |
 | `zipcrypto@1` | Lets the archive store a password-protected zip member in decomposed form and rebuild it byte-for-byte, when the member's own password is available. | Expose |  |  | refreshed | password search on every core |
 
 ## Differ

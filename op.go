@@ -308,6 +308,14 @@ type Fingerprinter interface {
 	Fingerprint() string
 }
 
+// KindFingerprinter is an Analyzer whose results, for objects of some hint kinds, depend on
+// more than its version, such as a backend it calls: an object of such a kind it left opaque
+// is tried again once that kind's fingerprint changes. Tried records are kept by kind, so
+// objects of other kinds, which it declines, are not reopened. "" adds nothing to the key.
+type KindFingerprinter interface {
+	KindFingerprint(kind string) string
+}
+
 // NoteReader reads what analyzers have remembered in the store (Emitter.Remember).
 type NoteReader interface {
 	Note(ns string) ([]string, error)

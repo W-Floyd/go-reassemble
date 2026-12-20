@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"testing"
 
@@ -159,4 +160,15 @@ func (b memInput) Stored() bool                   { return true }
 func (b memInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	off = min(off, int64(len(b)))
 	return io.NopCloser(bytes.NewReader(b[off : off+min(n, int64(len(b))-off)])), nil
+}
+
+// Backend names the revision the library is built from.
+func TestBackend(t *testing.T) {
+	toml, err := os.ReadFile("ffi/Cargo.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(toml, []byte(`rev = "`+Backend)) {
+		t.Errorf("Backend %s is not the revision ffi/Cargo.toml pins", Backend)
+	}
 }

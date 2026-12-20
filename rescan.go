@@ -28,7 +28,7 @@ type RescanReport struct {
 // whose recipe came from an older version of an analyzer that still accepts them, and blobs
 // pack replaced with deltas, adding the new recipe beside the old. Each object gets the hint its container recorded for it. Nothing is
 // opened again until an analyzer that has not tried it is registered, its version rises, or a
-// Fingerprinter's fingerprint changes.
+// Fingerprinter's fingerprint (a KindFingerprinter's, for its kind) changes.
 func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	defer a.writing()()
 	ans := a.analyzers()
@@ -234,7 +234,7 @@ func (a *Archive) blobOpen(ans analyzers, h Hash, hint Hint) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return !slices.Contains(tried, rawKey) && slices.ContainsFunc(ans.keys, func(k string) bool { return !slices.Contains(tried, k) }), nil
+	return !slices.Contains(tried, rawKey) && ans.open(tried, hint.Kind), nil
 }
 
 type rescanItem struct {
@@ -330,7 +330,7 @@ func (a *Archive) builtJobs(ans analyzers, prov map[Hash]map[string]int, tgt map
 		for i, an := range ans.list {
 			id := an.ID()
 			v, ok := have[id.Name]
-			if (have == nil || ok && id.Version > v) && !slices.Contains(tried, ans.keys[i]) {
+			if (have == nil || ok && id.Version > v) && !slices.Contains(tried, ans.key(i, hints[c.h].Kind)) {
 				sub.list = append(sub.list, an)
 				sub.keys = append(sub.keys, ans.keys[i])
 			}
@@ -425,7 +425,7 @@ func (a *Archive) untried(j rescanJob, hint Hint, packed bool) (analyzers, error
 	var sub analyzers
 	for i, an := range j.sub.list {
 		id := an.ID()
-		if v, ok := have[j.h][id.Name]; (!ok || id.Version > v) && !slices.Contains(tried, j.sub.keys[i]) {
+		if v, ok := have[j.h][id.Name]; (!ok || id.Version > v) && !slices.Contains(tried, j.sub.key(i, hint.Kind)) {
 			sub.list = append(sub.list, an)
 			sub.keys = append(sub.keys, j.sub.keys[i])
 		}

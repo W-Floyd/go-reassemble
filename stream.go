@@ -177,7 +177,7 @@ func (a *Archive) streamerFor(head []byte, size int64, hint Hint, depth int, s *
 	for i, an := range s.list {
 		if an.Sniff(head, size, hint) {
 			st, _ := an.(Streamer)
-			return an, st, s.keys[i]
+			return an, st, s.key(i, hint.Kind)
 		}
 	}
 	return nil, nil, ""

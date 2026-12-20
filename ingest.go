@@ -174,7 +174,7 @@ func (a *Archive) retryOpaque(ctx context.Context, s *session) error {
 			if err != nil {
 				return err
 			}
-			if !slices.ContainsFunc(ans.keys, func(k string) bool { return !slices.Contains(tried, k) }) {
+			if !ans.open(tried, o.hint.Kind) {
 				s.mu.Lock()
 				s.opaque = append(s.opaque, o) // nothing new to try yet; a later round may
 				s.mu.Unlock()
@@ -260,6 +260,26 @@ func (c *ancestors) has(d Digests) bool {
 type analyzers struct {
 	list []Analyzer
 	keys []string
+}
+
+// key is analyzer i's tried key for an object of kind.
+func (ans analyzers) key(i int, kind string) string {
+	if f, ok := ans.list[i].(KindFingerprinter); ok {
+		if fp := f.KindFingerprint(kind); fp != "" {
+			return ans.keys[i] + "#" + fp
+		}
+	}
+	return ans.keys[i]
+}
+
+// open reports whether an analyzer has not tried an object of kind, given what tried it.
+func (ans analyzers) open(tried []string, kind string) bool {
+	for i := range ans.list {
+		if !slices.Contains(tried, ans.key(i, kind)) {
+			return true
+		}
+	}
+	return false
 }
 
 // analyzers are those a.effort runs: an analyzer left out is not recorded as tried, so a
@@ -491,7 +511,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		key := s.keys[i]
+		key := s.key(i, hint.Kind)
 		if slices.Contains(tried, key) {
 			continue
 		}

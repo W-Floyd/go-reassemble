@@ -32,6 +32,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
+	deflateana "github.com/W-Floyd/go-reassemble/analyze/deflate"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
@@ -2788,5 +2789,83 @@ func TestRescanExt4Metadata(t *testing.T) {
 	}
 	for _, r := range rejected {
 		t.Errorf("%s rejected %s: %v", r.Analyzer, r.Path, r.Err)
+	}
+}
+
+// oldDeflate is deflate@1 under an earlier preflate-rs: no backend in its key, and the
+// stream TestRescanBackend gives it panics.
+type oldDeflate struct{}
+
+func (oldDeflate) ID() reassemble.OpID { return deflateana.ID }
+func (oldDeflate) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
+	return deflateana.Analyzer{}.Sniff(head, size, hint)
+}
+func (oldDeflate) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, errors.New("preflate: panic: not implemented")
+}
+
+// TestRescanBackend: a deflate stream an earlier preflate-rs failed on is analyzed again by
+// a plain Rescan under the current one, and nothing else is reopened. Its first half is
+// stored blocks, so preflate's parameters have no hash chain for the second's references.
+func TestRescanBackend(t *testing.T) {
+	var text bytes.Buffer
+	r := rand.New(rand.NewPCG(3, 4))
+	for i := range 40000 {
+		fmt.Fprintf(&text, "line %d: %x %s\n", i, r.Uint64()>>r.IntN(64), []string{"alpha", "beta", "gamma"}[r.IntN(3)])
+	}
+	var gz bytes.Buffer
+	gz.Write([]byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff})
+	half := text.Len() / 2
+	w, _ := flate.NewWriter(&gz, flate.NoCompression)
+	w.Write(text.Bytes()[:half])
+	w.Flush()
+	w, _ = flate.NewWriter(&gz, flate.DefaultCompression)
+	w.Write(text.Bytes()[half:])
+	w.Close()
+	gz.Write(binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(text.Bytes())))
+	gz.Write(binary.LittleEndian.AppendUint32(nil, uint32(text.Len())))
+
+	old := Registry()
+	if err := old.ReplaceAnalyzer(oldDeflate{}); err != nil {
+		t.Fatal(err)
+	}
+	st := memstore.New()
+	ctx := context.Background()
+	d, err := newArchive(t, st, old).Ingest(ctx, bytes.NewReader(gz.Bytes()), reassemble.Hint{Path: "x.gz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not a deflate stream: deflate@1 declined it, which no backend changes.
+	if _, err := newArchive(t, st, old).Ingest(ctx, bytes.NewReader(bytes.Repeat([]byte("not a stream "), 1000)), reassemble.Hint{Path: "x.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	stream := func() reassemble.Hash {
+		rs, _ := st.Recipes(d.ID)
+		for _, r := range rs {
+			for _, e := range r.Meta.Entries {
+				if e.Kind == deflateana.Kind {
+					return r.Inputs[e.Input].Ref.ID
+				}
+			}
+		}
+		t.Fatal("no deflate stream")
+		return reassemble.Hash{}
+	}()
+	if _, err := st.BlobSize(stream); err != nil {
+		t.Fatalf("the old backend's stream: %v, want it stored whole", err)
+	}
+	if rep, err := newArchive(t, st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
+		t.Fatalf("rescan under the old backend: %+v, %v", rep, err)
+	}
+	a := newArchive(t, st, Registry())
+	if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 1 || rep.Decomposed != 1 {
+		t.Errorf("rescan under the new backend: %+v, %v; want the stream alone tried and decomposed", rep, err)
+	}
+	if rs, err := st.Recipes(stream); err != nil || len(rs) == 0 {
+		t.Errorf("stream: %d recipes, %v", len(rs), err)
+	}
+	var got bytes.Buffer
+	if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), gz.Bytes()) {
+		t.Errorf("rebuild: %v", err)
 	}
 }

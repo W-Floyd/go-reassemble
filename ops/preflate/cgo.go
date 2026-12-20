@@ -37,6 +37,10 @@ const maxRatio = 8
 // MaxPlain is the most plain text a deflate stream of size bytes may inflate to.
 func MaxPlain(size int64) int64 { return max(PlainLimit, maxRatio*size) }
 
+// Backend is the preflate-rs revision ffi/Cargo.toml pins, abbreviated: a stream it failed
+// on may be analyzed by the next.
+const Backend = "492d1ac9749d"
+
 // ChunkPlain is the most plain text one frame of corrections covers: memory stays bounded by
 // a frame, and preflate-rs analyzes and rebuilds each frame across cores.
 const ChunkPlain = 64 << 20

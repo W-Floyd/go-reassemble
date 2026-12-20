@@ -45,8 +45,10 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "files analyzed at once (ChildAsync)" }
 
-func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	return len(head) >= magicAt+2 && size >= 2*sbOffset && binary.LittleEndian.Uint16(head[magicAt:]) == ext4Magic
+// Sniff declines an image's own metadata child: it holds the superblock, not the blocks it
+// describes.
+func (Analyzer) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
+	return hint.Kind != KindMetadata && len(head) >= magicAt+2 && size >= 2*sbOffset && binary.LittleEndian.Uint16(head[magicAt:]) == ext4Magic
 }
 
 // fileRun maps Count blocks of the image, from Block, to input Input from InputBlock.

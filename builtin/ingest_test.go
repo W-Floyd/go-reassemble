@@ -2759,3 +2759,34 @@ func (l lockedWriter) Write(b []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(b)
 }
+
+// TestRescanExt4Metadata: an ext4 image's metadata child, with 4 KiB blocks, starts with the
+// superblock but lacks the blocks it describes; ext4@1 is never offered it, at ingest or by
+// Rescan.
+func TestRescanExt4Metadata(t *testing.T) {
+	if mke2fs() == "" {
+		t.Skip("no mke2fs")
+	}
+	img := makeExt4(t, corpus(1), "8M", "-t", "ext4", "-b", "4096")
+	st := memstore.New()
+	ctx := context.Background()
+	var rejected []reassemble.Rejected
+	var mu sync.Mutex
+	obs := reassemble.WithObserver(func(e reassemble.Event) {
+		if r, ok := e.(reassemble.Rejected); ok && strings.HasPrefix(r.Analyzer, "ext4@") {
+			mu.Lock()
+			rejected = append(rejected, r)
+			mu.Unlock()
+		}
+	})
+	a := newArchive(t, st, Registry(), obs, reassemble.WithEffort(reassemble.EffortFull))
+	if _, err := a.Ingest(ctx, bytes.NewReader(img), reassemble.Hint{Path: "system.img"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Rescan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rejected {
+		t.Errorf("%s rejected %s: %v", r.Analyzer, r.Path, r.Err)
+	}
+}

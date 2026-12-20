@@ -527,6 +527,10 @@ func (d *db) rows(q string, args []any, fn func(*sql.Rows) error) error {
 }
 
 func scanRows(on querier, q string, args []any, fn func(*sql.Rows) error) error {
+	return scanRowsCtx(ctx, on, q, args, fn)
+}
+
+func scanRowsCtx(ctx context.Context, on querier, q string, args []any, fn func(*sql.Rows) error) error {
 	rows, err := on.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err

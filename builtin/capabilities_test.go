@@ -197,9 +197,11 @@ these optional interfaces when its store has them.
   are kept between builds.
 - **Plan lookup**: answers planning's lookups for many objects in one call.
 - **Stored size**: says what each blob takes on disk.
+- **Walks**: streams its recipes and blobs, stopping when asked.
+- **Counts**: counts Stats' per-object figures in a few queries.
 
 `)
-	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size")
+	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size", "Walks", "Counts")
 	names := make([]string, 0, len(stores))
 	for n := range stores {
 		names = append(names, n)
@@ -212,7 +214,9 @@ these optional interfaces when its store has them.
 		_, gen := st.(reassemble.Generationer)
 		_, plan := st.(reassemble.PlanLookup)
 		_, sized := st.(reassemble.StoredSizer)
-		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(plan), mark(sized))
+		_, walks := st.(reassemble.Walker)
+		_, counts := st.(reassemble.StatsCounter)
+		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(plan), mark(sized), mark(walks), mark(counts))
 	}
 	return b.Bytes(), undeclared
 }

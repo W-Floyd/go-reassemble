@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -104,4 +105,33 @@ func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, op
 	a := reassemble.New(st, reg, opts...)
 	tb.Cleanup(func() { a.Close() })
 	return a
+}
+
+// byObject hides a store's StatsCounter and RecipeWalker, so Stats asks it an object at a
+// time, as it did before them.
+type byObject struct {
+	reassemble.Store
+	reassemble.StoredSizer
+}
+
+// checkedStats is a.Stats, checked against Stats asked of st an object at a time and against
+// a gc dry run.
+func checkedStats(t *testing.T, ctx context.Context, a *reassemble.Archive, st reassemble.Store, reg *reassemble.Registry) (reassemble.Stats, error) {
+	t.Helper()
+	s, err := a.Stats(ctx)
+	if err != nil {
+		return s, err
+	}
+	if gc, err := a.GC(ctx, reassemble.GCOptions{DryRun: true}); err != nil || gc != s.GC {
+		t.Errorf("stats' gc %+v; a dry run %+v (%v)", s.GC, gc, err)
+	}
+	if _, ok := st.(reassemble.StatsCounter); ok {
+		want, err := newArchive(t, byObject{st, st.(reassemble.StoredSizer)}, reg).Stats(ctx)
+		got := s
+		got.ProvisionalHeld = 0 // the archive's own
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("stats %+v;\nan object at a time %+v (%v)", got, want, err)
+		}
+	}
+	return s, nil
 }

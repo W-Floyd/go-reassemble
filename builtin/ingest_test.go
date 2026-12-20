@@ -1871,7 +1871,7 @@ func TestDeltas(t *testing.T) {
 				}
 			}
 			if tt.how == "pack" {
-				before, err := a.Stats(ctx)
+				before, err := checkedStats(t, ctx, a, st, reg)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1891,7 +1891,7 @@ func TestDeltas(t *testing.T) {
 					}
 					return nil
 				})
-				if after, err := a.Stats(ctx); err != nil || after.Synthetic-before.Synthetic != len(made) {
+				if after, err := checkedStats(t, ctx, a, st, reg); err != nil || after.Synthetic-before.Synthetic != len(made) {
 					t.Errorf("pack made %d objects up, %d synthetic (%v)", len(made), after.Synthetic-before.Synthetic, err)
 				}
 				t.Logf("pack: %+v", rep)
@@ -1935,7 +1935,7 @@ func TestDeltas(t *testing.T) {
 				if err := a.ReleasePins(); err != nil {
 					t.Fatal(err)
 				}
-				if s, err := a.Stats(ctx); err != nil || s.Deltas.Count != rep.Deltas || s.Deltas.Bytes != rep.Added || s.Refs != 0 || s.GC.Swept != s.Objects || s.Unpacked != 0 {
+				if s, err := checkedStats(t, ctx, a, st, reg); err != nil || s.Deltas.Count != rep.Deltas || s.Deltas.Bytes != rep.Added || s.Refs != 0 || s.GC.Swept != s.Objects || s.Unpacked != 0 {
 					t.Errorf("stats: %d deltas of %d bytes, gc sweeps %d of %d objects, %d unpacked (%v); want %d deltas of %d bytes, all, none", s.Deltas.Count, s.Deltas.Bytes, s.GC.Swept, s.Objects, s.Unpacked, err, rep.Deltas, rep.Added)
 				}
 				// Nothing new: what was searched in vain is not searched again.

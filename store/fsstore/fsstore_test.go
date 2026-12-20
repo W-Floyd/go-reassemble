@@ -2,6 +2,7 @@ package fsstore
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -619,6 +620,15 @@ func TestTotalsLegacy(t *testing.T) {
 	var walked int64
 	if err := s.StoredSizes(func(_ reassemble.Hash, n int64) error { walked += n; return nil }); err != nil {
 		t.Fatal(err)
+	}
+	// CountStats and StoredSizesOf stat what they lack too.
+	var of int64
+	hs := slices.Collect(maps.Keys(want))
+	if err := s.StoredSizesOf(context.Background(), hs, func(_ reassemble.Hash, n int64) error { of += n; return nil }); err != nil || of != walked {
+		t.Errorf("stored sizes of all: %d (%v); stat walk %d", of, err, walked)
+	}
+	if c, err := s.CountStats(context.Background(), reassemble.StatsQuery{}); err != nil || c.Stored != walked || c.Blobs != 3 {
+		t.Errorf("counted %+v (%v); stat walk %d", c, err, walked)
 	}
 	if err := s.BackfillTotals(); err != nil {
 		t.Fatal(err)

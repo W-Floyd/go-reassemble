@@ -114,16 +114,23 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 	return nil
 }
 
-// sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
-// anything. It reads the recipe graph first, then, in the batch that deletes, the refs and
-// pins and what is stored: work that pins an object and then checks it exists (pin) either
-// pinned it before the batch, which keeps it, or finds it gone after. A recipe or blob
-// stored since the graph was read is pinned, with its inputs, by whoever stored it.
-func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
-	type recipeID struct{ target, id Hash }
-	var recipes []recipeID
-	inputs := map[Hash][]Hash{}
-	err := a.store.AllRecipes(func(r *Recipe) error {
+// recipeGraph is what a sweep reads of the recipes: each one's target, and its ID for a sweep
+// that deletes, and each object's inputs.
+type recipeGraph struct {
+	ids     bool
+	targets []Hash
+	recipes []Hash // IDs, if ids
+	inputs  map[Hash][]Hash
+}
+
+func newRecipeGraph(ids bool) *recipeGraph {
+	return &recipeGraph{ids: ids, inputs: map[Hash][]Hash{}}
+}
+
+// add adds r, unless its ID is in dropped. An ID is a hash of the recipe encoded again, so
+// it is taken only when needed.
+func (g *recipeGraph) add(r *Recipe, dropped map[Hash]bool) error {
+	if g.ids || len(dropped) > 0 {
 		id, err := r.ID()
 		if err != nil {
 			return err
@@ -131,18 +138,37 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 		if dropped[id] {
 			return nil
 		}
-		h := r.Target.ID
-		recipes = append(recipes, recipeID{h, id})
-		for _, in := range r.Inputs {
-			if in.Ref != nil {
-				inputs[h] = append(inputs[h], in.Ref.ID)
-			}
+		if g.ids {
+			g.recipes = append(g.recipes, id)
 		}
-		return nil
-	})
-	if err != nil {
+	}
+	h := r.Target.ID
+	g.targets = append(g.targets, h)
+	for _, in := range r.Inputs {
+		if in.Ref != nil {
+			g.inputs[h] = append(g.inputs[h], in.Ref.ID)
+		}
+	}
+	return nil
+}
+
+// sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
+// anything.
+func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
+	g := newRecipeGraph(!dry)
+	if err := a.eachRecipe(ctx, func(r *Recipe) error { return g.add(r, dropped) }); err != nil {
 		return err
 	}
+	return a.sweepGraph(ctx, dry, g, rep)
+}
+
+// sweepGraph is sweep from the recipe graph, read first; then, in the batch that deletes, it
+// reads the refs and pins and what is stored: work that pins an object and then checks it
+// exists (pin) either pinned it before the batch, which keeps it, or finds it gone after. A
+// recipe or blob stored since the graph was read is pinned, with its inputs, by whoever
+// stored it.
+func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep *GCReport) error {
+	inputs := g.inputs
 	if err := a.store.ViewRows(func(v View) error {
 		inputs[v.Of] = append(inputs[v.Of], v.ID)
 		return nil
@@ -173,7 +199,12 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 		for _, h := range refs {
 			stack = append(stack, h)
 		}
-		for len(stack) > 0 {
+		for n := 0; len(stack) > 0; n++ {
+			if n%(1<<16) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			h := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			if live[h] {
@@ -183,15 +214,18 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 			stack = append(stack, inputs[h]...)
 		}
 		gone := map[Hash]bool{}
-		var deadRecipes []recipeID
-		for _, r := range recipes {
-			if !live[r.target] {
-				deadRecipes = append(deadRecipes, r)
-				gone[r.target] = true
+		var deadRecipes []int // into g's
+		for i, h := range g.targets {
+			if !live[h] {
+				deadRecipes = append(deadRecipes, i)
+				gone[h] = true
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var deadBlobs []Hash
-		if err := a.store.Blobs(func(h Hash, size int64) error {
+		if err := a.eachBlob(ctx, func(h Hash, size int64) error {
 			if !live[h] {
 				deadBlobs = append(deadBlobs, h)
 				gone[h] = true
@@ -205,8 +239,8 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 		if dry || len(gone) == 0 {
 			return nil
 		}
-		for _, r := range deadRecipes {
-			if err := a.store.DeleteRecipe(r.target, r.id); err != nil {
+		for _, i := range deadRecipes {
+			if err := a.store.DeleteRecipe(g.targets[i], g.recipes[i]); err != nil {
 				return err
 			}
 		}

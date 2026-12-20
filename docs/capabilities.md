@@ -98,8 +98,10 @@ these optional interfaces when its store has them.
   are kept between builds.
 - **Plan lookup**: answers planning's lookups for many objects in one call.
 - **Stored size**: says what each blob takes on disk.
+- **Walks**: streams its recipes and blobs, stopping when asked.
+- **Counts**: counts Stats' per-object figures in a few queries.
 
-| Store | What | Batches | Checkpoints | Generations | Plan lookup | Stored size |
-| --- | --- | --- | --- | --- | --- | --- |
-| `fsstore` | A reassemble.Store on disk, in a directory that several processes may share. | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `memstore` | A reassemble.Store in memory, for tests and fixtures. |  |  | ✓ | ✓ |  |
+| Store | What | Batches | Checkpoints | Generations | Plan lookup | Stored size | Walks | Counts |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fsstore` | A reassemble.Store on disk, in a directory that several processes may share. | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `memstore` | A reassemble.Store in memory, for tests and fixtures. |  |  | ✓ | ✓ |  |  |  |

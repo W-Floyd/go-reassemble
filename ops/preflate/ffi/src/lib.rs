@@ -4,6 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
+use std::sync::Once;
 
 use preflate_rs::{
     ExitCode, ParallelRecreateStreamProcessor, PreflateConfig, PreflateStreamProcessor, TokenPredictorParameters,
@@ -32,8 +33,16 @@ unsafe fn input<'a>(p: *const u8, n: usize) -> &'a [u8] {
     if n == 0 { &[] } else { unsafe { slice::from_raw_parts(p, n) } }
 }
 
+/// Silences the default panic hook: a panic, on the caller's thread or a worker's (joined
+/// onto it), reaches the caller as guard's message, so the stderr line only adds noise.
+fn quiet() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+}
+
 /// Runs f, turning an error or a panic into a message in *err and a non-zero return.
 fn guard(err: *mut PfBuf, f: impl FnOnce() -> Result<(), String>) -> i32 {
+    quiet();
     let msg = match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => return 0,
         Ok(Err(e)) => e,

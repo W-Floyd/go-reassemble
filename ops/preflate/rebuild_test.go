@@ -41,6 +41,18 @@ func TestRebuildFrom(t *testing.T) {
 		w.Close()
 		return b.Bytes()
 	}
+	// switched is the text's first half at level, its second at the default level.
+	switched := func(level int) []byte {
+		var b bytes.Buffer
+		half := text.Len() / 2
+		w, _ := flate.NewWriter(&b, level)
+		w.Write(text.Bytes()[:half])
+		w.Flush()
+		w, _ = flate.NewWriter(&b, flate.DefaultCompression)
+		w.Write(text.Bytes()[half:])
+		w.Close()
+		return b.Bytes()
+	}
 	for _, tt := range []struct {
 		name      string
 		data      []byte
@@ -50,6 +62,10 @@ func TestRebuildFrom(t *testing.T) {
 		{"zlib -9", zlib(9), true},
 		{"zlib -1", zlib(1), false},
 		{"go flate default", goflate(flate.DefaultCompression), false},
+		// The first frame has no references, so the parameters have no hash chain; the
+		// later frames' references are escaped.
+		{"stored, then go flate", switched(flate.NoCompression), true},
+		{"huffman only, then go flate", switched(flate.HuffmanOnly), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var plain bytes.Buffer

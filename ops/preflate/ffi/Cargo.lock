@@ -79,7 +79,7 @@ checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 [[package]]
 name = "preflate-rs"
 version = "0.8.0"
-source = "git+https://github.com/W-Floyd/preflate-rs?rev=bceb911e0669e283a3a09818c2745a9ed068b566#bceb911e0669e283a3a09818c2745a9ed068b566"
+source = "git+https://github.com/W-Floyd/preflate-rs?rev=492d1ac9749d80024c031f31ab5748e3e1c48973#492d1ac9749d80024c031f31ab5748e3e1c48973"
 dependencies = [
  "bitcode",
  "byteorder",

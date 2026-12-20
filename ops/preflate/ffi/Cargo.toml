@@ -15,8 +15,9 @@ crate-type = ["staticlib"]
 # some whole-stream corrections), and accept an empty or lone 1-bit Huffman code (as zlib
 # does; Go's level 9 emits one), and resume analysis at a block boundary, validator included,
 # for chunks analyzed at once (same corrections), and resume recreation at any chunk of a
-# position-determined stream. The golden fixtures hold preflate@1 to this output.
-preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "bceb911e0669e283a3a09818c2745a9ed068b566" }
+# position-determined stream, and escape distances where the parameters have no hash chain
+# (a later chunk's references, which panicked). The golden fixtures hold preflate@1 to this output.
+preflate-rs = { git = "https://github.com/W-Floyd/preflate-rs", rev = "492d1ac9749d80024c031f31ab5748e3e1c48973" }
 
 [profile.release]
 panic = "unwind"

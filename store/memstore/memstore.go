@@ -779,3 +779,81 @@ func (s *Store) Parents(h reassemble.Hash) ([]reassemble.Hash, error) {
 	}
 	return out, nil
 }
+
+// firstMembers is every container's members; s.mu is held.
+func (s *Store) firstMembers() []reassemble.Membership {
+	targets := slices.SortedFunc(maps.Keys(s.recipes), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
+	var out []reassemble.Membership
+	for _, t := range targets {
+		ids := slices.SortedFunc(maps.Keys(s.recipes[t]), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
+		rs := make([]*reassemble.Recipe, len(ids))
+		for i, id := range ids {
+			rs[i] = s.recipes[t][id]
+		}
+		out = append(out, reassemble.FirstMembers(rs)...)
+	}
+	return out
+}
+
+func (s *Store) MembersMatching(sub string, fn func(reassemble.Membership) bool) error {
+	s.mu.Lock()
+	ms := s.firstMembers()
+	s.mu.Unlock()
+	sub = strings.ToLower(sub)
+	for _, m := range ms {
+		if strings.Contains(strings.ToLower(m.Path), sub) && !fn(m) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []reassemble.Membership
+	for _, m := range s.firstMembers() {
+		if m.Member == h {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) RefsMatching(sub string, fn func(string, reassemble.Hash) bool) error {
+	s.mu.Lock()
+	names := slices.Sorted(maps.Keys(s.refs))
+	refs := maps.Clone(s.refs)
+	s.mu.Unlock()
+	sub = strings.ToLower(sub)
+	for _, n := range names {
+		if strings.Contains(strings.ToLower(n), sub) && !fn(n, refs[n]) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *Store) IDsWithPrefix(prefix string, limit int) ([]reassemble.Hash, error) {
+	lo, hi, err := reassemble.PrefixRange(prefix)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	seen := map[reassemble.Hash]bool{}
+	for _, m := range s.firstMembers() {
+		seen[m.Member] = true
+	}
+	for _, h := range s.refs {
+		seen[h] = true
+	}
+	s.mu.Unlock()
+	var out []reassemble.Hash
+	for h := range seen {
+		if bytes.Compare(h[:], lo[:]) >= 0 && bytes.Compare(h[:], hi[:]) <= 0 {
+			out = append(out, h)
+		}
+	}
+	slices.SortFunc(out, func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
+	return out[:min(len(out), limit)], nil
+}

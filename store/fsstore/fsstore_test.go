@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -647,4 +648,114 @@ func TestTotalsLegacy(t *testing.T) {
 	}
 	delete(want, big)
 	checkTotals(t, s, want)
+}
+
+// TestMembers keeps the member index at each container's first recipe with entries, by ID,
+// through recipes added and deleted, objects forgotten, and a store from before the index.
+func TestMembers(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	h := func(b byte) reassemble.Hash { return reassemble.Hash{b, 0xab, 0xcd} }
+	ct, a, b, c := h(1), h(2), h(3), h(4)
+	recipe := func(params string, entries map[string]reassemble.Hash) *reassemble.Recipe {
+		r := &reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: ct, Size: 10}, Op: "splice@1", Params: []byte(params), Meta: &reassemble.Meta{}}
+		for _, p := range slices.Sorted(maps.Keys(entries)) {
+			r.Meta.Entries = append(r.Meta.Entries, reassemble.Entry{Input: len(r.Inputs), Path: p})
+			r.Inputs = append(r.Inputs, reassemble.RefTo(entries[p], 5))
+		}
+		return r
+	}
+	rA := recipe(`{"a":1}`, map[string]reassemble.Hash{"Dir/Alpha.txt": a, "beta": b})
+	rB := recipe(`{"b":2}`, map[string]reassemble.Hash{"gamma": c})
+	idA, _ := rA.ID()
+	idB, _ := rB.ID()
+	first, second := rA, rB
+	firstID := idA
+	if bytes.Compare(idB[:], idA[:]) < 0 {
+		first, second, firstID = rB, rA, idB
+	}
+	listed := func(r *reassemble.Recipe) []string {
+		var out []string
+		for _, m := range reassemble.FirstMembers([]*reassemble.Recipe{r}) {
+			out = append(out, m.Path)
+		}
+		return out
+	}
+	put := func(r *reassemble.Recipe) func() error { return func() error { _, err := s.PutRecipe(r); return err } }
+	tests := []struct {
+		name string
+		do   func() error
+		want []string // paths listed, sorted
+	}{
+		{"a recipe", put(rA), listed(rA)},
+		{"another of it: the first by ID", put(rB), listed(first)},
+		{"the first deleted", func() error { return s.DeleteRecipe(ct, firstID) }, listed(second)},
+		{"a recipe with no entries", put(&reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: h(9), Size: 1}, Op: "splice@1", Params: []byte(`{}`), Inputs: []reassemble.InputSpec{reassemble.RefTo(a, 5)}}), listed(second)},
+		{"forgotten", func() error { return s.Forget([]reassemble.Hash{ct}) }, nil},
+		{"both again", func() error {
+			s.DeleteRecipe(ct, idA)
+			s.DeleteRecipe(ct, idB)
+			return errors.Join(put(rA)(), put(rB)())
+		}, listed(first)},
+		// As made before the index: filled from the recipes on opening.
+		{"from before the index", func() error {
+			for _, q := range []string{`DROP TRIGGER members_insert`, `DROP TRIGGER members_delete`, `DROP TABLE member_paths`, `DROP TABLE members`} {
+				if _, err := s.db.Exec(q); err != nil {
+					return err
+				}
+			}
+			if err := s.Close(); err != nil {
+				return err
+			}
+			s, err = Open(dir)
+			return err
+		}, listed(first)},
+	}
+	for _, tt := range tests {
+		if err := tt.do(); err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		var got []string
+		if err := s.MembersMatching("", func(m reassemble.Membership) bool { got = append(got, m.Path); return true }); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, tt.want) {
+			t.Fatalf("%s: listed %q, want %q", tt.name, got, tt.want)
+		}
+	}
+
+	// Queries, on what the last step left: rA's or rB's members.
+	if err := s.SetRef("Release/One", ct); err != nil {
+		t.Fatal(err)
+	}
+	member, path := c, "gamma"
+	if first == rA {
+		member, path = a, "Dir/Alpha.txt"
+	}
+	matches := func(sub string) (n int) {
+		s.MembersMatching(sub, func(reassemble.Membership) bool { n++; return true })
+		return n
+	}
+	refs := func(sub string) (n int) {
+		s.RefsMatching(sub, func(string, reassemble.Hash) bool { n++; return true })
+		return n
+	}
+	ms, err := s.MembershipsOf(member)
+	ids, ierr := s.IDsWithPrefix(member.String()[:7], 10)
+	refIDs, rerr := s.IDsWithPrefix(ct.String()[:8], 10)
+	switch {
+	case err != nil || len(ms) != 1 || ms[0].Container != ct || ms[0].Path != path:
+		t.Errorf("memberships of %s: %+v, %v", path, ms, err)
+	case matches(strings.ToUpper(path[1:5])) != 1 || matches(path[:2]) != 1 || matches("zzz") != 0:
+		t.Errorf("matching %q: case ignored, trigram and short", path)
+	case refs("release/o") != 1 || refs("nope") != 0:
+		t.Error("refs matching")
+	case ierr != nil || !slices.Equal(ids, []reassemble.Hash{member}) || rerr != nil || !slices.Equal(refIDs, []reassemble.Hash{ct}):
+		t.Errorf("ids with a member's prefix %v (%v), a ref's %v (%v)", ids, ierr, refIDs, rerr)
+	}
 }

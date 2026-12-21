@@ -4,107 +4,84 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"sync"
+
+	"github.com/danielgtaylor/huma/v2"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-// maxDepth bounds how deep the index walks containers in containers.
+// maxDepth bounds how far a walk climbs containers in containers.
 const maxDepth = 32
 
-// index is every path the refs lay out, as tree does, walked once when the server starts:
-// the store's own path index is normalized for pairing releases.
-type index struct {
-	mu    sync.RWMutex
-	nodes []node
-	byID  map[reassemble.Hash][]int32 // where each object is in nodes
-	done  bool
-	err   error
+// maxCandidates bounds the paths and refs a search reads before it stops short: one whose
+// words are all common would otherwise walk the whole store to find few hits.
+const maxCandidates = 20000
+
+// walker climbs from an object to the refs that hold it, through the store's member index:
+// each container's members, and the objects that decode to a container, whose members its
+// members are (membersOf).
+type walker struct {
+	st      reassemble.Store
+	mi      reassemble.MemberIndex
+	holders map[reassemble.Hash][]reassemble.Hash
 }
 
-type node struct {
-	name   string // a ref's name, or a member's path in its container
-	lower  string // the whole path, from the ref, lower case
-	id     reassemble.Hash
-	size   int64
-	parent int32 // -1 for a ref
-}
-
-func (ix *index) build(st reassemble.Store) {
-	err := ix.walk(st)
-	ix.mu.Lock()
-	ix.done, ix.err = true, err
-	ix.mu.Unlock()
-}
-
-func (ix *index) walk(st reassemble.Store) error {
-	refs, err := st.Refs()
-	if err != nil {
-		return err
+func newWalker(st reassemble.Store) (*walker, error) {
+	mi, ok := st.(reassemble.MemberIndex)
+	if !ok {
+		return nil, huma.Error501NotImplemented("this store keeps no member index")
 	}
-	names := make([]string, 0, len(refs))
-	for n := range refs {
-		names = append(names, n)
+	return &walker{st: st, mi: mi, holders: map[reassemble.Hash][]reassemble.Hash{}}, nil
+}
+
+// holdersOf is c and the objects that decode to it, at any remove: each lists c's members.
+func (w *walker) holdersOf(c reassemble.Hash) []reassemble.Hash {
+	if hs, ok := w.holders[c]; ok {
+		return hs
 	}
-	slices.Sort(names)
-	for _, n := range names {
-		size, _ := sizeOf(st, refs[n])
-		if err := ix.visit(st, refs[n], n, size, -1, map[reassemble.Hash]bool{}); err != nil {
-			return err
+	out, seen := []reassemble.Hash{c}, map[reassemble.Hash]bool{c: true}
+	for i := 0; i < len(out); i++ {
+		ps, _ := w.st.Parents(out[i])
+		for _, p := range ps {
+			if seen[p] {
+				continue
+			}
+			if rs, _ := w.st.Recipes(p); len(rs) > 0 {
+				if d, ok := decoded(rs); ok && d == out[i] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
 		}
 	}
-	return nil
+	w.holders[c] = out
+	return out
 }
 
-// visit indexes h, named name under parent, and what it holds; open holds its ancestors, a
-// container met again inside itself not walked twice.
-func (ix *index) visit(st reassemble.Store, h reassemble.Hash, name string, size int64, parent int32, open map[reassemble.Hash]bool) error {
-	ix.mu.Lock()
-	lower := strings.ToLower(name)
-	if parent >= 0 {
-		lower = ix.nodes[parent].lower + "/" + lower
+// up calls fn with each trail from a ref down to x, x named where it is held, then below;
+// fn returning false stops it, and up reports whether it was stopped.
+func (w *walker) up(x reassemble.Hash, below []Step, depth int, open map[reassemble.Hash]bool, fn func([]Step) bool) bool {
+	if depth > maxDepth || open[x] {
+		return true
 	}
-	i := int32(len(ix.nodes))
-	ix.nodes = append(ix.nodes, node{name, lower, h, size, parent})
-	if ix.byID == nil {
-		ix.byID = map[reassemble.Hash][]int32{}
+	open[x] = true
+	defer delete(open, x)
+	refs, _ := w.st.RefsOf(x)
+	for _, r := range refs {
+		if !fn(append([]Step{{x.String(), r}}, below...)) {
+			return false
+		}
 	}
-	ix.byID[h] = append(ix.byID[h], i)
-	depth := 0
-	for p := parent; p >= 0; p = ix.nodes[p].parent {
-		depth++
-	}
-	ix.mu.Unlock()
-	if open[h] || depth >= maxDepth {
-		return nil
-	}
-	rs, err := st.Recipes(h)
-	if err != nil {
-		return err
-	}
-	_, ms, err := membersOf(st, h, rs)
-	if err != nil || len(ms) == 0 {
-		return err
-	}
-	open[h] = true
-	defer delete(open, h)
+	ms, _ := w.mi.MembershipsOf(x)
 	for _, m := range ms {
-		if err := ix.visit(st, m.id, m.path, m.size, i, open); err != nil {
-			return err
+		step := append([]Step{{x.String(), m.Path}}, below...)
+		for _, y := range w.holdersOf(m.Container) {
+			if !w.up(y, step, depth+1, open, fn) {
+				return false
+			}
 		}
 	}
-	return nil
-}
-
-func sizeOf(st reassemble.Store, h reassemble.Hash) (int64, error) {
-	if n, err := st.BlobSize(h); err == nil {
-		return n, nil
-	}
-	rs, err := st.Recipes(h)
-	if err != nil || len(rs) == 0 {
-		return 0, err
-	}
-	return rs[0].Target.Size, nil
+	return true
 }
 
 // Step is one object on the way to a search result, as the page's trail names it.
@@ -126,101 +103,121 @@ type Hit struct {
 type Results struct {
 	// Digest is the digest the query was taken as, if any: its hits are where the objects
 	// with it are, or the objects alone where no ref reaches them.
-	Digest  string `json:"digest,omitempty"`
-	Hits    []Hit  `json:"hits"`
-	More    bool   `json:"more" doc:"more matched than limit"`
-	Indexed int    `json:"indexed" doc:"paths indexed so far"`
-	Done    bool   `json:"done" doc:"whether indexing has finished; until then, results are of what is indexed"`
-	Error   string `json:"error,omitempty" doc:"why indexing stopped early"`
+	Digest string `json:"digest,omitempty"`
+	Hits   []Hit  `json:"hits"`
+	More   bool   `json:"more" doc:"more may match than were returned: the limit was reached, or the search stopped short"`
 }
 
 type searchInput struct {
-	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored; or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes"`
+	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes"`
 	Limit int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
 }
 
 type searchOutput struct{ Body Results }
 
 func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, error) {
+	w, err := newWalker(s.a.Store())
+	if err != nil {
+		return nil, err
+	}
 	words := strings.Fields(strings.ToLower(in.Q))
-	ix := s.ix
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	out := Results{Hits: []Hit{}, Indexed: len(ix.nodes), Done: ix.done}
-	if ix.err != nil {
-		out.Error = ix.err.Error()
+	out := Results{Hits: []Hit{}}
+	seen := map[string]bool{}
+	// add takes trail as a hit if its path holds every word; false once out is full.
+	add := func(trail []Step) bool {
+		names := make([]string, len(trail))
+		for i, t := range trail {
+			names[i] = t.Name
+		}
+		path := strings.Join(names, "/")
+		if seen[path] || !all(strings.ToLower(path), words) {
+			return true
+		}
+		if len(out.Hits) == in.Limit {
+			out.More = true
+			return false
+		}
+		seen[path] = true
+		id := trail[len(trail)-1].ID
+		h, _ := reassemble.ParseHash(id)
+		size, _ := s.a.Size(h)
+		out.Hits = append(out.Hits, Hit{path, id, size, trail})
+		return true
 	}
 	if len(words) == 1 {
-		if d, hs, ok := s.lookup(words[0]); ok {
+		if d, hs, ok, err := s.lookup(w.mi, words[0]); err != nil {
+			return nil, err
+		} else if ok {
 			out.Digest = d
-		objects:
+			words = nil // where the objects are, whatever their paths
 			for _, h := range hs {
-				at := ix.byID[h]
-				if len(at) == 0 {
-					size, _ := s.a.Size(h)
-					if !ix.add(&out, Hit{ID: h.String(), Size: size, Trail: []Step{{h.String(), ""}}}, in.Limit) {
-						break
-					}
+				found := false
+				more := w.up(h, nil, 0, map[reassemble.Hash]bool{}, func(t []Step) bool { found = true; return add(t) })
+				if !more {
+					break
 				}
-				for _, i := range at {
-					if !ix.add(&out, ix.hit(i), in.Limit) {
-						break objects
-					}
+				if !found && !add([]Step{{h.String(), ""}}) {
+					break
 				}
 			}
 			return &searchOutput{out}, nil
 		}
 	}
-	for i := range ix.nodes {
-		if all(ix.nodes[i].lower, words) && !ix.add(&out, ix.hit(int32(i)), in.Limit) {
+	// A hit holds one of the words in its own name: each word's matches, longest word first,
+	// are climbed to their refs and kept if their whole path holds every word.
+	byLen := slices.Clone(words)
+	slices.SortStableFunc(byLen, func(a, b string) int { return len(b) - len(a) })
+	read := 0
+	more := func() bool {
+		if read++; read > maxCandidates {
+			out.More = true
+			return false
+		}
+		return true
+	}
+	for _, word := range byLen {
+		going := true
+		if err := w.mi.RefsMatching(word, func(name string, h reassemble.Hash) bool {
+			going = more() && add([]Step{{h.String(), name}})
+			return going
+		}); err != nil {
+			return nil, err
+		}
+		if !going {
+			break
+		}
+		if err := w.mi.MembersMatching(word, func(m reassemble.Membership) bool {
+			if going = more(); !going {
+				return false
+			}
+			for _, y := range w.holdersOf(m.Container) {
+				if going = w.up(y, []Step{{m.Member.String(), m.Path}}, 0, map[reassemble.Hash]bool{}, add); !going {
+					return false
+				}
+			}
+			return true
+		}); err != nil {
+			return nil, err
+		}
+		if !going {
 			break
 		}
 	}
 	return &searchOutput{out}, nil
 }
 
-// add adds h to out unless out has limit hits, and reports whether it did.
-func (ix *index) add(out *Results, h Hit, limit int) bool {
-	if len(out.Hits) == limit {
-		out.More = true
-		return false
-	}
-	out.Hits = append(out.Hits, h)
-	return true
-}
-
-// hit is node i as found; ix.mu is held.
-func (ix *index) hit(i int32) Hit {
-	var trail []Step
-	var names []string
-	for j := i; j >= 0; j = ix.nodes[j].parent {
-		trail = append(trail, Step{ix.nodes[j].id.String(), ix.nodes[j].name})
-		names = append(names, ix.nodes[j].name)
-	}
-	slices.Reverse(trail)
-	slices.Reverse(names)
-	n := ix.nodes[i]
-	return Hit{strings.Join(names, "/"), n.id.String(), n.size, trail}
-}
-
 // lookup is the objects w names, if it is a digest (ParseDigest) or 8 to 63 hex digits that
-// start identity hashes in the index; ix.mu is held.
-func (s *server) lookup(w string) (string, []reassemble.Hash, bool) {
+// start identity hashes of members or refs' objects.
+func (s *server) lookup(mi reassemble.MemberIndex, w string) (string, []reassemble.Hash, bool, error) {
 	if d, err := reassemble.ParseDigest(w); err == nil {
 		hs, err := s.a.Lookup(d)
-		return d.String(), hs, err == nil
+		return d.String(), hs, err == nil, nil
 	}
 	if len(w) < 8 || len(w) >= 64 || strings.Trim(w, "0123456789abcdef") != "" {
-		return "", nil, false
+		return "", nil, false, nil
 	}
-	var hs []reassemble.Hash
-	for h := range s.ix.byID {
-		if strings.HasPrefix(h.String(), w) {
-			hs = append(hs, h)
-		}
-	}
-	slices.SortFunc(hs, func(x, y reassemble.Hash) int { return strings.Compare(x.String(), y.String()) })
-	return "id:" + w + "…", hs, true
+	hs, err := mi.IDsWithPrefix(w, 5000)
+	return "id:" + w + "…", hs, true, err
 }
 
 func all(s string, words []string) bool {

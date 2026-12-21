@@ -56,7 +56,9 @@ func TestBrowse(t *testing.T) {
 		{"r.tar.gz", gz.Bytes(), nil},
 		{"r.tar, then a later release", tarOf(data), tarOf(edited)},
 	} {
-		t.Run(tt.name, func(t *testing.T) { browseOne(t, tt.b, tt.later, data) })
+		for _, st := range []string{"mem", "fs"} {
+			t.Run(st+"/"+tt.name, func(t *testing.T) { browseOne(t, newStore(t, st), tt.b, tt.later, data) })
+		}
 	}
 }
 
@@ -73,8 +75,21 @@ func reaches(p *browse.PlanNode, id, source string) bool {
 	return false
 }
 
-func browseOne(t *testing.T, archive, later, data []byte) {
-	st := memstore.New()
+// newStore is a store of kind, mem or fs: browse reads fsstore's member index, and memstore's
+// computed from its recipes.
+func newStore(t *testing.T, kind string) reassemble.Store {
+	if kind == "mem" {
+		return memstore.New()
+	}
+	s, err := fsstore.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 	a := reassemble.New(st, builtin.Registry())
 	defer a.Close()
 	ctx := context.Background()
@@ -154,12 +169,9 @@ func browseOne(t *testing.T, archive, later, data []byte) {
 			t.Errorf("range %q: %d bytes, not the member's", tt.rng, len(got))
 		}
 	}
-	// Search, once indexing is done: every word, case ignored, anywhere in the path from the
-	// ref.
+	// Search: every word, case ignored, anywhere in the path from the ref, one in the hit's
+	// own name.
 	var res browse.Results
-	for !res.Done {
-		json.Unmarshal(get("/api/search?q=x", "", 200), &res)
-	}
 	for _, tt := range []struct {
 		q    string
 		hits int
@@ -234,19 +246,8 @@ func TestRefDirs(t *testing.T) {
 		{"b/", []string{"y"}, []string{"b/x"}},
 		{"none/", nil, nil},
 	}
-	stores := map[string]func() reassemble.Store{
-		"mem": func() reassemble.Store { return memstore.New() },
-		"fs": func() reassemble.Store {
-			s, err := fsstore.Init(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { s.Close() })
-			return s
-		},
-	}
-	for sname, newStore := range stores {
-		st := newStore()
+	for _, sname := range []string{"mem", "fs"} {
+		st := newStore(t, sname)
 		a := reassemble.New(st, builtin.Registry())
 		defer a.Close()
 		d, err := a.Ingest(context.Background(), strings.NewReader("hello"), reassemble.Hint{})

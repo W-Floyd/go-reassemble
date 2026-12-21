@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -843,8 +844,33 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		}
 	}
 	// The first one stored keeps its meta.
-	_, err = s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	res, err := s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	if err != nil {
+		return id, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 && len(reassemble.FirstMembers([]*reassemble.Recipe{r})) > 0 {
+		err = s.syncMembers(r.Target.ID)
+	}
 	return id, err
+}
+
+// syncMembers makes target's member rows its first recipe's entries, by ID, that has any:
+// a recipe added or removed may change which that is.
+func (s *Store) syncMembers(target reassemble.Hash) error {
+	rs, err := s.Recipes(target)
+	if err != nil {
+		return err
+	}
+	of := []reassemble.Hash{target}
+	if _, err := s.db.write(of, `DELETE FROM members WHERE container = ?`, target[:]); err != nil {
+		return err
+	}
+	for _, m := range reassemble.FirstMembers(rs) {
+		if _, err := s.db.write(of, `INSERT INTO members (container, path, member) VALUES (?, ?, ?)`, target[:], m.Path, m.Member[:]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
@@ -867,6 +893,9 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
+	if err := s.exec(`DELETE FROM members WHERE container IN (SELECT id FROM gone)`); err != nil {
+		return err
+	}
 	return s.exec(`DELETE FROM views WHERE of IN (SELECT id FROM gone)`)
 }
 
@@ -874,7 +903,106 @@ func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 	if _, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:]); err != nil {
 		return err
 	}
-	return s.exec(`DELETE FROM recipe_inputs WHERE target = ? AND recipe = ?`, target[:], id[:])
+	if err := s.exec(`DELETE FROM recipe_inputs WHERE target = ? AND recipe = ?`, target[:], id[:]); err != nil {
+		return err
+	}
+	var listed int
+	if err := s.db.rowOf([]reassemble.Hash{target}, `SELECT count(*) FROM (SELECT 1 FROM members WHERE container = ? LIMIT 1)`, []any{target[:]}, &listed); err != nil || listed == 0 {
+		return err
+	}
+	return s.syncMembers(target)
+}
+
+// errStop ends a scan its callback has had enough of.
+var errStop = errors.New("fsstore: stop")
+
+func (s *Store) MembersMatching(sub string, fn func(reassemble.Membership) bool) error {
+	// The trigram index answers a phrase of three or more characters, case ignored; a shorter
+	// one is a scan.
+	q, arg := `SELECT m.container, m.path, m.member FROM member_paths p JOIN members m ON m.seq = p.rowid WHERE member_paths MATCH ?`, any(`"`+strings.ReplaceAll(sub, `"`, `""`)+`"`)
+	if utf8.RuneCountInString(sub) < 3 {
+		q, arg = `SELECT container, path, member FROM members WHERE instr(lower(path), ?) > 0`, strings.ToLower(sub)
+	}
+	err := s.db.rows(q, []any{arg}, func(rows *sql.Rows) error {
+		var c, m []byte
+		var path string
+		if err := rows.Scan(&c, &path, &m); err != nil {
+			return err
+		}
+		ch, err := hashOf(c)
+		if err != nil {
+			return err
+		}
+		mh, err := hashOf(m)
+		if err != nil {
+			return err
+		}
+		if !fn(reassemble.Membership{Container: ch, Path: path, Member: mh}) {
+			return errStop
+		}
+		return nil
+	})
+	if errors.Is(err, errStop) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
+	var out []reassemble.Membership
+	err := s.db.rows(`SELECT container, path FROM members WHERE member = ? ORDER BY container, path`, []any{h[:]}, func(rows *sql.Rows) error {
+		var c []byte
+		var path string
+		if err := rows.Scan(&c, &path); err != nil {
+			return err
+		}
+		ch, err := hashOf(c)
+		out = append(out, reassemble.Membership{Container: ch, Path: path, Member: h})
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) RefsMatching(sub string, fn func(string, reassemble.Hash) bool) error {
+	err := s.db.rows(`SELECT name, id FROM refs WHERE instr(lower(name), ?) > 0 ORDER BY name`, []any{strings.ToLower(sub)}, func(rows *sql.Rows) error {
+		var name string
+		var b []byte
+		if err := rows.Scan(&name, &b); err != nil {
+			return err
+		}
+		h, err := hashOf(b)
+		if err != nil {
+			return err
+		}
+		if !fn(name, h) {
+			return errStop
+		}
+		return nil
+	})
+	if errors.Is(err, errStop) {
+		return nil
+	}
+	return err
+}
+
+// IDsWithPrefix reads the range of identity hashes the prefix covers from the members' and
+// refs' indexes.
+func (s *Store) IDsWithPrefix(prefix string, limit int) ([]reassemble.Hash, error) {
+	lo, hi, err := reassemble.PrefixRange(prefix)
+	if err != nil {
+		return nil, err
+	}
+	var out []reassemble.Hash
+	err = s.db.rows(`SELECT member FROM members WHERE member BETWEEN ?1 AND ?2 UNION SELECT id FROM refs WHERE id BETWEEN ?1 AND ?2 ORDER BY 1 LIMIT ?3`, []any{lo[:], hi[:], limit}, func(rows *sql.Rows) error {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return err
+		}
+		h, err := hashOf(b)
+		out = append(out, h)
+		return err
+	})
+	return out, err
 }
 
 // Parents returns the objects with a recipe that takes h as an input.

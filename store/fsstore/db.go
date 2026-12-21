@@ -100,6 +100,101 @@ func migrateTotals(tx *sql.Tx) error {
 	return err
 }
 
+// membersTable and membersIndexes are each container's members (reassemble.FirstMembers),
+// for search: rows a container, not a path from every ref, so a container many refs share
+// costs its members once. seq keeps rowids stable for member_paths, a trigram index of the
+// paths, which triggers keep in step.
+const membersTable = `
+CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL);
+`
+
+const membersIndexes = `
+CREATE INDEX IF NOT EXISTS members_container ON members (container);
+CREATE INDEX IF NOT EXISTS members_member ON members (member);
+CREATE VIRTUAL TABLE IF NOT EXISTS member_paths USING fts5(path, content='members', content_rowid='seq', tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS members_insert AFTER INSERT ON members BEGIN
+  INSERT INTO member_paths (rowid, path) VALUES (NEW.seq, NEW.path);
+END;
+CREATE TRIGGER IF NOT EXISTS members_delete AFTER DELETE ON members BEGIN
+  INSERT INTO member_paths (member_paths, rowid, path) VALUES ('delete', OLD.seq, OLD.path);
+END;
+`
+
+// migrateMembers gives a store made before the members table one, filled from its recipes, in
+// init's transaction: the table exists only filled. The indexes come after the rows, which
+// builds them in one pass: 8 minutes for a store of 2.98M members, once.
+func migrateMembers(tx *sql.Tx) error {
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'members'`).Scan(&n); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(membersTable); err != nil {
+		return err
+	}
+	if n == 0 {
+		if err := fillMembers(tx); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE VIRTUAL TABLE member_paths USING fts5(path, content='members', content_rowid='seq', tokenize='trigram');
+INSERT INTO member_paths (member_paths) VALUES ('rebuild')`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(membersIndexes)
+	return err
+}
+
+// fillMembers inserts each container's members from its recipes, a page of targets at a time:
+// a page is read before its rows are written.
+func fillMembers(tx *sql.Tx) error {
+	ins, err := tx.Prepare(`INSERT INTO members (container, path, member) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer ins.Close()
+	after := []byte{}
+	for {
+		var page []*reassemble.Recipe
+		rows, err := tx.Query(`SELECT target, id, body FROM recipes WHERE target IN (SELECT DISTINCT target FROM recipes WHERE target > ? ORDER BY target LIMIT 1000) ORDER BY target, id`, after)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var target, id, z []byte
+			if err := rows.Scan(&target, &id, &z); err != nil {
+				rows.Close()
+				return err
+			}
+			r, err := decodeRecipe(target, id, z)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			page = append(page, r)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			return nil
+		}
+		for i := 0; i < len(page); {
+			j := i
+			for j < len(page) && page[j].Target.ID == page[i].Target.ID {
+				j++
+			}
+			for _, m := range reassemble.FirstMembers(page[i:j]) {
+				if _, err := ins.Exec(m.Container[:], m.Path, m.Member[:]); err != nil {
+					return err
+				}
+			}
+			i = j
+		}
+		last := page[len(page)-1].Target.ID
+		after = last[:]
+	}
+}
+
 // applicationID marks the file as a store ("rasm").
 const applicationID = 0x7261736d
 
@@ -351,7 +446,7 @@ func (d *db) check() error {
 	if version != Format {
 		return fmt.Errorf("format %d, not %d: open it writable once to migrate it", version, Format)
 	}
-	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema, -1) {
+	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes, -1) {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = ?`, m[1]).Scan(&n); err != nil {
 			return err
@@ -453,6 +548,9 @@ func (d *db) init(create *Settings) error {
 		if err := migrateTotals(tx); err != nil {
 			return err
 		}
+		if err := migrateMembers(tx); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?), ('aliases-optional', ?)`, string(create.Hash), joinKinds(create.Aliases), joinKinds(create.OptionalAliases)); err != nil {
 			return err
 		}
@@ -473,6 +571,9 @@ func (d *db) init(create *Settings) error {
 		return err
 	}
 	if err := migrateTotals(tx); err != nil {
+		return err
+	}
+	if err := migrateMembers(tx); err != nil {
 		return err
 	}
 	return tx.Commit()

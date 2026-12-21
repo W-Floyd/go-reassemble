@@ -164,6 +164,63 @@ type Store interface {
 	DropPins(now time.Time) error
 }
 
+// Membership is one entry of a container's member listing: the entries of its first recipe,
+// by ID, that has any, as Recipes orders them.
+type Membership struct {
+	Container Hash
+	Path      string
+	Member    Hash
+}
+
+// MemberIndex is a Store that indexes containers' members and refs' names for search,
+// rather than having them walked from the refs.
+type MemberIndex interface {
+	// MembersMatching calls fn with each membership whose path holds s, case ignored, until
+	// fn returns false.
+	MembersMatching(s string, fn func(Membership) bool) error
+	// MembershipsOf returns where h is a member.
+	MembershipsOf(h Hash) ([]Membership, error)
+	// RefsMatching calls fn with each ref whose name holds s, case ignored, until fn returns
+	// false.
+	RefsMatching(s string, fn func(name string, h Hash) bool) error
+	// IDsWithPrefix returns up to limit members and refs' objects whose identity hash starts
+	// with the hex digits prefix, sorted.
+	IDsWithPrefix(prefix string, limit int) ([]Hash, error)
+}
+
+// PrefixRange is the identity hashes starting with the hex digits prefix, as the least and
+// the greatest.
+func PrefixRange(prefix string) (lo, hi Hash, err error) {
+	if len(prefix) == 0 || len(prefix) > 2*len(lo) {
+		return lo, hi, fmt.Errorf("reassemble: %d hex digits", len(prefix))
+	}
+	if err := decodeHex(lo[:], prefix+strings.Repeat("0", 2*len(lo)-len(prefix))); err != nil {
+		return lo, hi, err
+	}
+	err = decodeHex(hi[:], prefix+strings.Repeat("f", 2*len(hi)-len(prefix)))
+	return lo, hi, err
+}
+
+// FirstMembers is the entries of the first of rs that has any: what MemberIndex lists of
+// their target.
+func FirstMembers(rs []*Recipe) []Membership {
+	for _, r := range rs {
+		if r.Meta == nil {
+			continue
+		}
+		var out []Membership
+		for _, e := range r.Meta.Entries {
+			if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
+				out = append(out, Membership{r.Target.ID, e.Path, r.Inputs[e.Input].Ref.ID})
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
 // Generation identifies a state of a store's blobs and recipes: equal generations, equal
 // answers to BlobSize, Recipes and LookupForPlan.
 type Generation [2]uint64

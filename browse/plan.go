@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -29,7 +30,8 @@ type PlanNode struct {
 	// Inputs are the recipe's, up to fanout; each expanded to depth.
 	Inputs  []PlanInput `json:"inputs,omitempty"`
 	Omitted int         `json:"omitted,omitempty" doc:"inputs past fanout"`
-	// Paths are where refs hold it, from the index (up to maxPaths of PathCount); none for
+	// Paths are where refs hold it, from the store's member index (up to maxPaths of
+	// PathCount, which counts to maxPathCount); none for
 	// what is only an input (a patch, a container's residue).
 	Paths     []string `json:"paths,omitempty"`
 	PathCount int      `json:"pathCount,omitempty"`
@@ -76,17 +78,29 @@ func (s *server) plan(_ context.Context, in *planInput) (*planOutput, error) {
 	return &planOutput{*s.stepOf(p, in.Depth, in.Fanout, seen)}, nil
 }
 
-// pathsOf is up to maxPaths of where refs hold h, as indexed so far, and how many there are.
+// maxPathCount is the most paths of an object a plan counts.
+const maxPathCount = 1000
+
+// pathsOf is up to maxPaths of where refs hold h, and how many there are, up to
+// maxPathCount.
 func (s *server) pathsOf(h reassemble.Hash) ([]string, int) {
-	ix := s.ix
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	at := ix.byID[h]
-	var out []string
-	for _, i := range at[:min(len(at), maxPaths)] {
-		out = append(out, ix.hit(i).Path)
+	w, err := newWalker(s.a.Store())
+	if err != nil {
+		return nil, 0
 	}
-	return out, len(at)
+	var out []string
+	n := 0
+	w.up(h, nil, 0, map[reassemble.Hash]bool{}, func(t []Step) bool {
+		if n++; len(out) < maxPaths {
+			names := make([]string, len(t))
+			for i, st := range t {
+				names[i] = st.Name
+			}
+			out = append(out, strings.Join(names, "/"))
+		}
+		return n < maxPathCount
+	})
+	return out, n
 }
 
 // roles names what r's inputs are to it, where known: a delta op's base and patch, a

@@ -33,9 +33,6 @@
       <div class="p-3 border-b border-slate-200 text-slate-600">
         <span x-text="found.hits.length.toLocaleString() + (found.more ? '+' : '') + ' found'"></span>
         <span x-show="found.digest" class="font-mono" x-text="'by digest ' + found.digest"></span>
-        <span x-show="!found.done" x-text="'· still indexing, ' + found.indexed.toLocaleString() + ' paths so far'"></span>
-        <span x-show="found.done" x-text="'in ' + found.indexed.toLocaleString() + ' paths'"></span>
-        <span x-show="found.error" class="text-red-700" x-text="'· indexing stopped: ' + found.error"></span>
       </div>
       <table class="w-full">
         <tbody>

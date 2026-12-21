@@ -70,14 +70,12 @@ type Object struct {
 }
 
 type server struct {
-	a  *reassemble.Archive
-	ix *index
+	a *reassemble.Archive
 }
 
 // Handler serves a's store.
 func Handler(a *reassemble.Archive) http.Handler {
-	s := &server{a: a, ix: &index{}}
-	go s.ix.build(a.Store())
+	s := &server{a: a}
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("reassemble browse", "1"))
 	huma.Register(api, huma.Operation{OperationID: "refs", Method: http.MethodGet, Path: "/api/refs", Summary: "List the refs under a prefix, one level of their names"}, s.refs)
@@ -242,18 +240,21 @@ func membersOf(st reassemble.Store, h reassemble.Hash, rs []*reassemble.Recipe) 
 			return content, nil, err
 		}
 	}
+	// The first recipe with any member, as reassemble.FirstMembers: what the store indexes.
 	var out []member
 	for _, r := range rs {
-		if r.Meta == nil || len(r.Meta.Entries) == 0 {
+		if r.Meta == nil {
 			continue
 		}
 		for _, e := range r.Meta.Entries {
-			if e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
+			if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
 				in := r.Inputs[e.Input].Ref
 				out = append(out, member{e.Path, in.ID, in.Size})
 			}
 		}
-		break
+		if len(out) > 0 {
+			break
+		}
 	}
 	return content, out, nil
 }

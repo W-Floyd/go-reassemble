@@ -45,3 +45,66 @@ func TestTasks(t *testing.T) {
 		t.Error("a task outside any archive's")
 	}
 }
+
+// workDone weighs a task's subtasks by their bytes, ended ones included, and scales what it
+// found by how far it has read: a decrypting analyzer that read its object at once is as far
+// as its child, a container read halfway at most halfway.
+func TestWorkDone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// build starts tasks under top (100 bytes) and returns them, to be ended after
+		build func(ctx context.Context) []*Task
+		want  float64
+	}{
+		{"nothing reported", func(context.Context) []*Task { return nil }, 0},
+		{"read halfway, no children", func(ctx context.Context) []*Task {
+			Report(ctx, 50, 0)
+			return nil
+		}, 0.5},
+		{"decrypted at once, child a quarter through", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "aes@1", 100)
+			an.Set(100, 0)
+			_, child := StartTask(actx, "object", "plain", 100)
+			child.Set(25, 0)
+			return []*Task{child, an}
+		}, 0.25},
+		{"container read halfway, one of two members done", func(ctx context.Context) []*Task {
+			Report(ctx, 50, 0)
+			_, m1 := StartTask(ctx, "object", "a", 30)
+			m1.End()
+			_, m2 := StartTask(ctx, "object", "b", 30)
+			return []*Task{m2}
+		}, 0.25},
+		{"members found unread count nothing", func(ctx context.Context) []*Task {
+			_, m := StartTask(ctx, "object", "a", 30)
+			_, n := StartTask(ctx, "pages", "b", 0)
+			return []*Task{m, n}
+		}, 0},
+	} {
+		a := &Archive{archive: &archive{progressEvery: time.Hour}}
+		WithLogger(discardLog)(a)
+		h := Hash{1}
+		prog := newProgress(a, "rescanning", []Hash{h}, map[Hash]int64{h: 100})
+		prog.begin(h)
+		ctx, top := a.withTask(context.Background(), "object", "x", 100)
+		prog.track(h, top)
+		started := tc.build(ctx)
+		if got := a.workDone([]*Task{top})[top]; got < tc.want-0.001 || got > tc.want+0.001 {
+			t.Errorf("%s: %.3f done, want %.3f", tc.name, got, tc.want)
+		}
+		// The pass counts it done as far, and so does the blob's own task.
+		prog.log()
+		if d := prog.task.status(time.Now()).Done; d != int64(tc.want*100) || top.status(time.Now()).Done < d {
+			t.Errorf("%s: the pass is %d bytes done, the blob's task %d", tc.name, d, top.status(time.Now()).Done)
+		}
+		for _, s := range started {
+			s.End()
+		}
+		top.End()
+		prog.end(h)
+		prog.stop()
+		if d := prog.task.status(time.Now()).Done; d != 100 {
+			t.Errorf("%s: ended, the pass is %d bytes done", tc.name, d)
+		}
+	}
+}

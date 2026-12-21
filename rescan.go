@@ -266,6 +266,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 			var t *Task
 			octx, t = a.withTask(ctx, "object", taskName(b.h, hints[b.h]), b.size)
 			defer t.End()
+			prog.track(b.h, t)
 		}
 		s := a.newSession(ans)
 		s.idle = pool
@@ -379,6 +380,7 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 			var t *Task
 			octx, t = a.withTask(ctx, "object", taskName(j.h, hints[j.h]), tgt[j.h].Size)
 			defer t.End()
+			prog.track(j.h, t)
 		}
 		ok, err := a.reanalyze(octx, j.h, tgt[j.h], hints[j.h], sub, prog, pool)
 		if err != nil {

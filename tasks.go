@@ -32,6 +32,9 @@ type Task struct {
 	behind   bool // done counts work its reads ran ahead of (ReportBehind)
 	children int  // subtasks started: what is known so far of its shape
 	finished int  // of them, ended
+	// finishedBytes is the Total of its ended subtasks counted in bytes: work done under it
+	// that no subtask in flight shows any more.
+	finishedBytes int64
 }
 
 // TaskStatus is a snapshot of a Task, as Archive.Tasks gives it.
@@ -194,6 +197,16 @@ func (t *Task) Set(done, total int64) {
 	t.mu.Unlock()
 }
 
+// raise sets done to n if that is more.
+func (t *Task) raise(n int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.done = max(t.done, n)
+	t.mu.Unlock()
+}
+
 // Add counts n more units done.
 func (t *Task) Add(n int64) {
 	if t == nil {
@@ -254,6 +267,9 @@ func (t *Task) End() {
 	if p != nil {
 		p.mu.Lock()
 		p.finished++
+		if unit == "bytes" {
+			p.finishedBytes += total
+		}
 		p.mu.Unlock()
 	}
 	if t.a.reported(unit, total) {
@@ -293,6 +309,63 @@ func (a *Archive) Tasks() []TaskStatus {
 		out[i] = t.status(now)
 	}
 	slices.SortFunc(out, func(x, y TaskStatus) int { return cmp.Compare(x.ID, y.ID) }) // a parent starts first
+	return out
+}
+
+// workDone estimates how far the work under each of tops has got, 0 to 1. A task's own Done
+// of Total says how far it has read; what it emitted is worked on in subtasks, whose bytes
+// weigh their share, those ended included. A container's subtasks are found as it is read,
+// so they stand for the part read: a decrypting or inflating analyzer reads its object in
+// seconds and its children take the time.
+func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
+	type node struct {
+		done, total, finished int64
+		bytes                 bool
+		kids                  []uint64
+	}
+	a.tasks.mu.Lock()
+	nodes := make(map[uint64]*node, len(a.tasks.m))
+	for id, t := range a.tasks.m {
+		t.mu.Lock()
+		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes"}
+		t.mu.Unlock()
+	}
+	for id, t := range a.tasks.m {
+		if p := nodes[t.parent]; p != nil && t.parent != 0 {
+			p.kids = append(p.kids, id)
+		}
+	}
+	a.tasks.mu.Unlock()
+	var f func(id uint64, depth int) float64
+	f = func(id uint64, depth int) float64 {
+		n := nodes[id]
+		own := -1.0
+		if n.total > 0 && n.done > 0 {
+			own = min(float64(n.done)/float64(n.total), 1)
+		}
+		known, got := float64(n.finished), float64(n.finished)
+		if depth < 64 {
+			for _, k := range n.kids {
+				if c := nodes[k]; c.bytes && c.total > 0 {
+					known += float64(c.total)
+					got += float64(c.total) * f(k, depth+1)
+				}
+			}
+		}
+		if known == 0 {
+			return max(own, 0)
+		}
+		if own > 0 {
+			return own * got / known
+		}
+		return got / known
+	}
+	out := make(map[*Task]float64, len(tops))
+	for _, t := range tops {
+		if t != nil && nodes[t.id] != nil {
+			out[t] = f(t.id, 0)
+		}
+	}
 	return out
 }
 

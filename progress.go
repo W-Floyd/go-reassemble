@@ -14,17 +14,21 @@ type progress struct {
 	verb string
 	// estimate, if set, gives the time left and fields saying why, in place of the
 	// estimate from bytes done
-	estimate   func() (time.Duration, []slog.Attr)
-	mix        *mixEstimator // a rescan's, which the pass reports outcomes to
-	task       *Task
-	sizes      map[Hash]int64
-	start      time.Time
-	n, bytes   int64 // in all
-	mu         sync.Mutex
-	doneN      int64
-	doneBytes  int64
-	inFlight   map[Hash]time.Time
-	reached    map[Hash]int64 // the furthest offset read of each in flight, if reported
+	estimate  func() (time.Duration, []slog.Attr)
+	mix       *mixEstimator // a rescan's, which the pass reports outcomes to
+	task      *Task
+	sizes     map[Hash]int64
+	start     time.Time
+	n, bytes  int64 // in all
+	mu        sync.Mutex
+	doneN     int64
+	doneBytes int64
+	inFlight  map[Hash]time.Time
+	reached   map[Hash]int64 // the furthest offset read of each in flight, if reported
+	// tasks are in-flight blobs' own tasks (track), and credit the bytes of each counted
+	// done from them so far: the pass's Done moves between blobs' ends.
+	tasks      map[Hash]*Task
+	credit     map[Hash]int64
 	quit, gone chan struct{}
 }
 
@@ -40,7 +44,7 @@ func WithProgressEvery(d time.Duration) Option {
 }
 
 func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *progress {
-	p := &progress{a: a, verb: verb, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
+	p := &progress{a: a, verb: verb, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, tasks: map[Hash]*Task{}, credit: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
 	for _, h := range blobs {
 		p.bytes += sizes[h]
 	}
@@ -79,6 +83,18 @@ func (p *progress) begin(h Hash) {
 	p.mu.Unlock()
 }
 
+// track takes t, blob h's task, as the measure of how far h has got.
+func (p *progress) track(h Hash, t *Task) {
+	if p == nil || t == nil {
+		return
+	}
+	p.mu.Lock()
+	if _, ok := p.inFlight[h]; ok {
+		p.tasks[h] = t
+	}
+	p.mu.Unlock()
+}
+
 func (p *progress) end(h Hash) {
 	if p == nil {
 		return
@@ -86,11 +102,39 @@ func (p *progress) end(h Hash) {
 	p.mu.Lock()
 	delete(p.inFlight, h)
 	delete(p.reached, h)
+	delete(p.tasks, h)
+	delete(p.credit, h)
 	p.doneN++
 	p.doneBytes += p.sizes[h]
-	done := p.doneBytes
+	done := p.done()
 	p.mu.Unlock()
 	p.task.Set(done, 0)
+}
+
+// done is the bytes done: of blobs ended, and credited of those in flight. mu is held.
+func (p *progress) done() int64 {
+	n := p.doneBytes
+	for _, c := range p.credit {
+		n += c
+	}
+	return n
+}
+
+// creditInFlight credits each blob in flight with what its task tree has got through
+// (Archive.workDone), never less than before nor all of it before it ends, and shows that
+// on its task. mu is held.
+func (p *progress) creditInFlight() {
+	tops := make([]*Task, 0, len(p.tasks))
+	for _, t := range p.tasks {
+		tops = append(tops, t)
+	}
+	f := p.a.workDone(tops)
+	for h, t := range p.tasks {
+		size := p.sizes[h]
+		c := max(p.credit[h], min(int64(f[t]*float64(size)), size*99/100))
+		p.credit[h] = c
+		t.raise(c)
+	}
 }
 
 // readerAt reports the reads of r, blob h's bytes, as how far into h the work has got. A nil
@@ -131,13 +175,16 @@ func (p *progress) stop() {
 func (p *progress) log() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.creditInFlight()
+	done := p.done()
+	p.task.Set(done, 0)
 	elapsed := time.Since(p.start)
-	ev := Progress{Op: p.verb, Done: p.doneBytes, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
+	ev := Progress{Op: p.verb, Done: done, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
 	switch {
 	case p.estimate != nil && p.doneN < p.n:
 		ev.ETA, ev.Basis = p.estimate()
-	case p.estimate == nil && p.doneBytes > 0 && p.doneBytes < p.bytes:
-		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-p.doneBytes) / float64(p.doneBytes))
+	case p.estimate == nil && done > 0 && done < p.bytes:
+		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-done) / float64(done))
 	}
 	ev.LargestDone = -1
 	if len(p.inFlight) > 0 {
@@ -148,7 +195,10 @@ func (p *progress) log() {
 			}
 		}
 		ev.Largest, ev.LargestElapsed = p.sizes[big], time.Since(p.inFlight[big])
-		if r, ok := p.reached[big]; ok {
+		// Its work, where its task shows it; else how far it has been read.
+		if c, ok := p.credit[big]; ok {
+			ev.LargestDone = c
+		} else if r, ok := p.reached[big]; ok {
 			ev.LargestDone = r
 		}
 	}

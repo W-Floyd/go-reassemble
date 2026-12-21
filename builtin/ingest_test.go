@@ -1384,7 +1384,7 @@ func rescanOne(t *testing.T, packed bool, chosen int) {
 		for _, hintOnly := range []bool{true, false} {
 			reg := old.Clone()
 			var sniffed atomic.Int64
-			stub := sniffStub{fmt.Sprintf("stub-%v", hintOnly), hintOnly, &sniffed}
+			stub := sniffStub{name: fmt.Sprintf("stub-%v", hintOnly), hintOnly: hintOnly, sniffed: &sniffed}
 			var an reassemble.Analyzer = stub
 			if hintOnly {
 				an = hintOnlyStub{stub}
@@ -2988,14 +2988,19 @@ func TestRescanBackend(t *testing.T) {
 	}
 }
 
-// sniffStub sniffs nothing; hintOnly marks it as looking at the hint alone.
+// sniffStub sniffs nothing; hintOnly marks it as looking at the hint alone. Its version and
+// SniffVersion are 1 unless set.
 type sniffStub struct {
-	name     string
-	hintOnly bool
-	sniffed  *atomic.Int64
+	name                  string
+	hintOnly              bool
+	sniffed               *atomic.Int64
+	version, sniffVersion int
 }
 
-func (s sniffStub) ID() reassemble.OpID { return reassemble.OpID{Name: s.name, Version: 1} }
+func (s sniffStub) ID() reassemble.OpID {
+	return reassemble.OpID{Name: s.name, Version: max(s.version, 1)}
+}
+func (s sniffStub) SniffVersion() int { return max(s.sniffVersion, 1) }
 func (s sniffStub) Sniff([]byte, int64, reassemble.Hint) bool {
 	s.sniffed.Add(1)
 	return false
@@ -3025,37 +3030,47 @@ func (c *tempCounter) CreateTemp() (reassemble.TempFile, error) {
 func (hintOnlyStub) SniffsHintOnly() {}
 
 // TestKnownByBytes: aes and zipcrypto prove a key by what other analyzers recognize in the
-// bytes, and fold those analyzers into their fingerprints. One that sniffs the hint alone is
-// neither asked nor folded in: registering it re-tries nothing.
+// bytes, and fold what those recognize into their fingerprints. One that sniffs the hint
+// alone is neither asked nor folded in, and an analyzer's version is not folded in: neither
+// registering the one nor bumping the other re-tries anything.
 func TestKnownByBytes(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		hintOnly bool
+		name          string
+		before, after *sniffStub // registered: nil for none
+		changes       bool
 	}{
-		{"by bytes", false},
-		{"by hint only", true},
+		{"added by bytes", nil, &sniffStub{name: "stub"}, true},
+		{"added by hint only", nil, &sniffStub{name: "stub", hintOnly: true}, false},
+		{"version bumped", &sniffStub{name: "stub"}, &sniffStub{name: "stub", version: 2}, false},
+		{"sniff version bumped", &sniffStub{name: "stub"}, &sniffStub{name: "stub", sniffVersion: 2}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			reg := Registry()
-			a, z := aesana.New(reg, nil), zipcryptoana.New(reg, nil)
-			before := []string{a.Fingerprint(), z.Fingerprint()}
 			var sniffed atomic.Int64
-			var an reassemble.Analyzer = sniffStub{"stub", tt.hintOnly, &sniffed}
-			if tt.hintOnly {
-				an = hintOnlyStub{an.(sniffStub)}
+			fps := func(s *sniffStub) ([]string, aesana.Analyzer, zipcryptoana.Analyzer) {
+				reg := Registry()
+				if s != nil {
+					s.sniffed = &sniffed
+					var an reassemble.Analyzer = *s
+					if s.hintOnly {
+						an = hintOnlyStub{*s}
+					}
+					if err := reg.RegisterAnalyzer(an, 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+				a, z := aesana.New(reg, nil), zipcryptoana.New(reg, nil)
+				return []string{a.Fingerprint(), z.Fingerprint()}, a, z
 			}
-			if err := reg.RegisterAnalyzer(an, 1); err != nil {
-				t.Fatal(err)
-			}
-			after := []string{a.Fingerprint(), z.Fingerprint()}
+			before, _, _ := fps(tt.before)
+			after, a, z := fps(tt.after)
 			for i, name := range []string{"aes", "zipcrypto"} {
-				if (before[i] != after[i]) == tt.hintOnly {
+				if (before[i] != after[i]) != tt.changes {
 					t.Errorf("%s's fingerprint %s, then %s", name, before[i], after[i])
 				}
 			}
 			a.Known(make([]byte, 512), 512)
 			z.Known(make([]byte, 512), 512)
-			if (sniffed.Load() == 0) != tt.hintOnly {
+			if (sniffed.Load() == 0) != tt.after.hintOnly {
 				t.Errorf("sniffed %d times", sniffed.Load())
 			}
 		})

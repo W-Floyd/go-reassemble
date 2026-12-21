@@ -178,7 +178,7 @@ func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
 		var ids []string
 		for _, a := range reg.ByteAnalyzers() {
 			if a.ID() != ID {
-				ids = append(ids, a.ID().String())
+				ids = append(ids, reassemble.SniffKey(a))
 			}
 		}
 		return ids
@@ -196,9 +196,10 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) SniffsNoise() {}
 
-// Fingerprint changes with the keyring (loaded and recalled), and with the analyzers whose
-// formats prove a key: any can open a blob that was left opaque. Names are left out, so
-// renaming a secret retries nothing.
+// Fingerprint changes with the keyring (loaded and recalled), and with what the analyzers
+// whose formats prove a key recognize (reassemble.SniffKey): any can open a blob that was
+// left opaque. Secrets' names and analyzers' versions are left out, so renaming a secret or
+// fixing a decomposition retries nothing.
 func (a Analyzer) Fingerprint() string {
 	h := sha256.New()
 	for _, s := range slices.Concat(a.Secrets, a.Recalled) {

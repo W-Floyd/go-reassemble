@@ -310,6 +310,22 @@ type Fingerprinter interface {
 	Fingerprint() string
 }
 
+// SniffVersioner is an Analyzer that numbers what its Sniff accepts apart from its version,
+// raising SniffVersion only when that changes: aes and zipcrypto prove keys by what other
+// analyzers recognize, so they re-try what they left opaque only then. Without it, 1.
+type SniffVersioner interface {
+	SniffVersion() int
+}
+
+// SniffKey names what an's Sniff accepts: its name and SniffVersion, not its version.
+func SniffKey(an Analyzer) string {
+	v := 1
+	if s, ok := an.(SniffVersioner); ok {
+		v = s.SniffVersion()
+	}
+	return fmt.Sprintf("%s/%d", an.ID().Name, v)
+}
+
 // KindFingerprinter is an Analyzer whose results, for objects of some hint kinds, depend on
 // more than its version, such as a backend it calls: an object of such a kind it left opaque
 // is tried again once that kind's fingerprint changes. Tried records are kept by kind, so

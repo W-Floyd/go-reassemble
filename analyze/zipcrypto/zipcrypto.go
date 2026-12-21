@@ -90,7 +90,7 @@ func New(reg *reassemble.Registry, passwords []string) Analyzer {
 		KnownBy: func() []string {
 			var ids []string
 			for _, a := range others() {
-				ids = append(ids, a.ID().String())
+				ids = append(ids, reassemble.SniffKey(a))
 			}
 			return ids
 		},
@@ -108,9 +108,10 @@ func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
 	return a
 }
 
-// Fingerprint changes with the passwords, the reach of the search, and the analyzers that
-// confirm a stored member's date: any of them can open a member that stayed opaque before,
-// so a change re-tries it on rescan.
+// Fingerprint changes with the passwords, the reach of the search, and what the analyzers
+// that confirm a stored member's date recognize (reassemble.SniffKey): any of them can open
+// a member that stayed opaque before, so a change re-tries it on rescan. Their versions are
+// left out: a fix to how one decomposes opens nothing new.
 func (a Analyzer) Fingerprint() string {
 	h := sha256.New()
 	for _, p := range a.Passwords {

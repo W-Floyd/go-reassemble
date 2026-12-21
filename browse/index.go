@@ -145,6 +145,26 @@ func (q query) filtered() bool {
 	return q.ext != "" || q.in != "" || q.min > 0 || q.max >= 0 || len(q.res) > 0 || len(n.words)+len(n.exts)+len(n.ins)+len(n.sizes)+len(n.res) > 0
 }
 
+// owns reports whether a hit whose own name is name, of size, can pass: the filters that
+// judge the hit alone, before any walk to its refs.
+func (q query) owns(name string, size int64) bool {
+	own := strings.ToLower(name)
+	if q.ext != "" && !strings.HasSuffix(own, "."+q.ext) || size < q.min || q.max >= 0 && size > q.max {
+		return false
+	}
+	for _, re := range q.res {
+		if !re.MatchString(name) {
+			return false
+		}
+	}
+	for _, w := range q.not.words {
+		if strings.Contains(own, w) {
+			return false
+		}
+	}
+	return !q.not.excludes("", own, name, "\x00", size)
+}
+
 // excludes reports whether a hit at path, its own name own (name as it is) and of size,
 // matches a negated term; path and own are lower case, ref is its ref's name as it is.
 func (n exclude) excludes(path, own, name, ref string, size int64) bool {
@@ -441,7 +461,13 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 			if going = more(); !going {
 				return false
 			}
+			if !q.owns(m.Path, m.Size) {
+				return true // judged by its own name and size: no path from a ref would pass
+			}
 			// An object taken already, distinct, is not walked again.
+			if in.Distinct && seen[m.Member.String()] {
+				return true
+			}
 			for _, y := range w.holdersOf(m.Container) {
 				if in.Distinct && seen[m.Member.String()] {
 					break

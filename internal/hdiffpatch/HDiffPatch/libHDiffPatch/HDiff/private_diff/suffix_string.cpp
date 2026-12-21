@@ -165,6 +165,13 @@ namespace {
             const T* mid=rbegin+(len>>1);
             const TChar* ss=src_begin+(*mid);
             size_t eq_len=(left_eq<=right_eq)?left_eq:right_eq;
+            if ((size_t)(src_end-ss)<eq_len){
+                //a suffix shorter than a range table's key ends the bucket before its own
+                //  chars' (src_end[-1] after [c-1,255]): it sorts after str, and its chars stop
+                //  before eq_len, where comparing would read past src_end.
+                rend=mid;
+                continue;
+            }
         #ifdef _SA_SORTBY_STD_SORT
             const int kMaxCmpLength_forLimitRangeDiff=kMaxCmpLength_sort; 
         #else
@@ -302,6 +309,11 @@ namespace {
                 const TChar* ss=src_begin+(*b.mid);
                 const TChar* bstr=b.str;
                 size_t eq_len=(b.left_eq<=b.right_eq)?b.left_eq:b.right_eq;
+                if ((size_t)(src_end-ss)<eq_len){ //as _lower_bound
+                    b.rend=b.mid;
+                    ++j;
+                    continue;
+                }
                 size_t cmp_len=((src_end-ss)<(str_end-bstr))?(src_end-ss):(str_end-bstr);
                 cmp_len=(cmp_len<kMaxCmpLength_forLimitRangeDiff)?cmp_len:kMaxCmpLength_forLimitRangeDiff;
                 while ((eq_len<cmp_len)&&((ss[eq_len])==(bstr[eq_len]))){

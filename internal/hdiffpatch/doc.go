@@ -2,9 +2,9 @@
 // similar files: its in-memory diff (a suffix array over the old bytes) made smaller deltas
 // than any zstd option on every real pair measured (docs/plan.md, Deltas).
 //
-// HDiffPatch/ is github.com/W-Floyd/HDiffPatch at dd68b3ae570098ccce8a093517b8f28467d8a849:
+// HDiffPatch/ is github.com/W-Floyd/HDiffPatch at 42477e35615468cf20d6fe489c96e642714ba2f3:
 // github.com/sisong/HDiffPatch at 06961361340085ddb2a551775dc402172b8ca67c (v5.1.3 and two
-// commits, 2026-10-22) and the fork's search change below, MIT (HDiffPatch/LICENSE). Vendored
+// commits, 2026-10-22) and the fork's two changes below, MIT (HDiffPatch/LICENSE). Vendored
 // is what hdiffz's Makefile builds for diff and patch with MT=1 ZSTD=1 and every other option
 // off: libHDiffPatch/HDiff (less match_inplace, the in-place patch), HPatch's patch.c and headers
 // (hpatch_mt's header only: patching is single-threaded, _HPATCH_IS_USED_MULTITHREAD=0),
@@ -19,7 +19,9 @@
 // positions up ahead in batches, which TSuffixString::lower_bounds runs 32 at a time with
 // prefetches to overlap their misses, and from 64 MiB of old a 64 MiB table over 3 leading
 // bytes narrows each search before its first probe. A 2 GB target against a 940 MB base
-// searched in 44s instead of 83s on 8 threads. Go's build cache does not hash the included
+// searched in 44s instead of 83s on 8 threads. Its other change is a fix to upstream: a
+// search's compare read up to 2 bytes past old's end, a fault when old ended at a page's
+// end. Go's build cache does not hash the included
 // sources: vendorsum.go does, and TestVendorSum fails until it is updated after an edit.
 //
 // zstd is internal/libzstd's (1.5.7), linked from there rather than vendored twice: Go

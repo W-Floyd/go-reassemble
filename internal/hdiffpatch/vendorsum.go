@@ -1,4 +1,4 @@
 package hdiffpatch
 
 // vendorSum is the hash of HDiffPatch/ and libsais/ (TestVendorSum).
-const vendorSum = "0cd50dbe2878f6776c0b475119ab98c09d42f1b3cda1e1389ac856c7a5012fba"
+const vendorSum = "d45c1dc8b41eb536d3ba5ac83dc7b3f19688dbd38a83f5ac98ac333fa0a4f66e"

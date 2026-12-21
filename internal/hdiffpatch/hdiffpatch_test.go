@@ -3,9 +3,33 @@ package hdiffpatch
 import (
 	"bytes"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"syscall"
 	"testing"
+	"unsafe"
 )
+
+// guarded is b in a Buffer that ends flush against an unreadable page, so that a read past
+// its end faults.
+func guarded(t *testing.T, b []byte) *Buffer {
+	if len(b) == 0 {
+		return nil
+	}
+	ps := os.Getpagesize()
+	pages := (len(b) + ps - 1) / ps
+	m, err := syscall.Mmap(-1, 0, (pages+1)*ps, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mprotect(m[pages*ps:], syscall.PROT_NONE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Munmap(m) })
+	s := m[pages*ps-len(b) : pages*ps]
+	copy(s, b)
+	return &Buffer{p: unsafe.Pointer(&s[0]), n: len(b)}
+}
 
 func noise(r *rand.Rand, n int) []byte {
 	b := make([]byte, n)
@@ -29,7 +53,8 @@ func records(r *rand.Rand, n int) []byte {
 }
 
 // TestRoundTrip diffs pairs both ways (in memory and streamed) and patches each back: every
-// patch must rebuild the target byte for byte, and a small edit must make a small patch.
+// patch must rebuild the target byte for byte, and a small edit must make a small patch. The
+// in-memory diff must read neither input past its end.
 func TestRoundTrip(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	base := noise(r, 1<<20)
@@ -51,6 +76,10 @@ func TestRoundTrip(t *testing.T) {
 		}
 		return b
 	}
+	// The search starts a compare past the bytes a range table keys on, but a bucket ends with
+	// the suffix one byte shorter than its key: old's last byte, after (byte-1, 0xff). New is
+	// over 3 times old, which the search then takes whole.
+	tail := slices.Concat(big[:3<<20-1], []byte{0x80})
 	tests := []struct {
 		name     string
 		old, new []byte
@@ -69,10 +98,11 @@ func TestRoundTrip(t *testing.T) {
 		{"one byte", []byte{1}, []byte{2}, 0},
 		{"batched search", big[:3<<20], chunks(big[:3<<20]), 128 << 10},
 		{"prefix table", big, chunks(big), 128 << 10},
+		{"last suffix", tail, bytes.Repeat([]byte{0x7f, 0xff, 0xff, 0xff}, 10<<18), 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mem, err := Diff(tt.old, tt.new, 2)
+			mem, err := DiffBuffers(guarded(t, tt.old), guarded(t, tt.new), 2)
 			if err != nil {
 				t.Fatal(err)
 			}

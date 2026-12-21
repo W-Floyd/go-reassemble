@@ -25,6 +25,10 @@ import (
 
 var ID = reassemble.OpID{Name: "hdiffpatch", Version: 1}
 
+func init() {
+	reassemble.RegisterNative(func() reassemble.Native { return reassemble.Native{Live: hdiffpatch.Live()} })
+}
+
 type Params struct{}
 
 type Op struct{}

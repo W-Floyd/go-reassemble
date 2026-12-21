@@ -110,6 +110,12 @@ var tunables = []tunable{
 			deflate.SetInflateAhead(n)
 			return nil, err
 		}},
+	{"preflate-memory", "memory preflate's analyzers may take at once outside the Go heap, by estimate (up to 450 MB an analyzer, verifying); past it they wait", "16G",
+		func(v string) (reassemble.Option, error) {
+			n, err := parseSize(v)
+			preflate.SetMemory(n)
+			return nil, err
+		}},
 	{"preflate-group", "plain text a group spans, about: it ends at the first block boundary past this; streams smaller than this are analyzed in order", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := parseSize(v)

@@ -61,3 +61,6 @@ int pf_recreator_finish(pf_recreator *r, pf_buf *out, pf_buf *err);
 void pf_recreator_free(pf_recreator *r);
 
 void pf_free(pf_buf b);
+
+// The bytes preflate-rs holds allocated now, across every analyzer and recreator.
+size_t pf_live(void);

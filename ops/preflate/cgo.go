@@ -135,6 +135,7 @@ func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 		}()
 	}
 	a := C.pf_analyzer_new(C.size_t(chunk), 0, 1) // checked by v, rebuilding, or by the caller
+	charge := cost(chunk, verify, size)
 	defer C.pf_analyzer_free(a)
 	var frames bytes.Buffer
 	var total int64 // plain text so far
@@ -153,7 +154,12 @@ func stream(r io.ReaderAt, size int64, chunk int, plain io.Writer, maxCorrection
 		var p *C.uint8_t
 		var plen, consumed C.size_t
 		var done C.int
-		switch C.pf_analyzer_feed(a, ptr(data), C.size_t(len(data)), &corr, &p, &plen, &consumed, &done, &e) {
+		native.acquire(charge)
+		rc := call(func() C.int {
+			return C.pf_analyzer_feed(a, ptr(data), C.size_t(len(data)), &corr, &p, &plen, &consumed, &done, &e)
+		})
+		native.release(charge)
+		switch rc {
 		case 0:
 		case 2: // no whole block in the window: widen it
 			if int64(len(data)) == size-n {
@@ -483,3 +489,6 @@ func Recreate(plain, corrections []byte) ([]byte, error) {
 	_, err := Rebuild(bytes.NewReader(plain), bytes.NewReader(corrections), &out)
 	return out.Bytes(), err
 }
+
+// Native is the bytes preflate-rs holds allocated now, which the Go runtime does not see.
+func Native() int64 { return int64(C.pf_live()) }

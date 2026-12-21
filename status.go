@@ -12,6 +12,7 @@ type Status struct {
 	// AliasPinned of AliasPin bytes of scratch copies are kept for the alias workers.
 	AliasPinned, AliasPin int64
 	PeakRSS               int64
+	Native                Native
 }
 
 // OpStatus is one long pass in flight: an ingest or verify of a large object, a pack, a
@@ -30,7 +31,7 @@ func (a *Archive) Status() Status {
 		SlotsUsed: len(a.slots), Slots: cap(a.slots),
 		DeltaHeld: a.deltaHeld.Load(), DeltaBudget: a.deltaBudget,
 		AliasPinned: a.aliasPinned.Load(), AliasPin: a.aliasPin,
-		PeakRSS: peakRSS(),
+		PeakRSS: peakRSS(), Native: nativeMemory(),
 	}
 	for _, t := range a.Tasks() {
 		if t.Parent == 0 {

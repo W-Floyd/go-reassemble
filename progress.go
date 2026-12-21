@@ -132,7 +132,7 @@ func (p *progress) log() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	elapsed := time.Since(p.start)
-	ev := Progress{Op: p.verb, Done: p.doneBytes, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Elapsed: elapsed, Time: time.Now()}
+	ev := Progress{Op: p.verb, Done: p.doneBytes, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
 	switch {
 	case p.estimate != nil && p.doneN < p.n:
 		ev.ETA, ev.Basis = p.estimate()

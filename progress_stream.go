@@ -133,7 +133,7 @@ func (p *streamProgress) done() int64 {
 
 func (p *streamProgress) log() {
 	done, armedAt := p.worked()
-	ev := Progress{Op: p.cmd, Object: p.name, Done: done, Total: p.total, PeakRSS: peakRSS(), Elapsed: time.Since(p.start), Time: time.Now()}
+	ev := Progress{Op: p.cmd, Object: p.name, Done: done, Total: p.total, PeakRSS: peakRSS(), Native: nativeMemory(), Elapsed: time.Since(p.start), Time: time.Now()}
 	if p.objects != nil {
 		ev.Objects = p.objects.Load()
 	}

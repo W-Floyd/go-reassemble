@@ -22,20 +22,28 @@ func (p Params) Free() { C.pf_params_free(p.p) }
 // Analyzer analyzes a deflate stream's chunks, from its start or from a block boundary
 // (Resume), each chunk recompressed and compared with the stream as it goes (verify), on a
 // thread behind the analysis: the part of a stream analyzed apart checks itself.
-type Analyzer struct{ a *C.pf_analyzer }
+type Analyzer struct {
+	a    *C.pf_analyzer
+	cost int64 // charged to native
+}
 
 // NewAnalyzer is an analyzer from a stream's start; parallel spreads each chunk's
-// prediction across a thread a core.
+// prediction across a thread a core. It waits for its share of SetMemory's budget, held
+// until Free.
 func NewAnalyzer(verify, parallel bool) *Analyzer {
-	return &Analyzer{C.pf_analyzer_new(C.size_t(ChunkPlain), cbool(verify), cbool(parallel))}
+	n := cost(ChunkPlain, verify, -1)
+	native.acquire(n)
+	return &Analyzer{C.pf_analyzer_new(C.size_t(ChunkPlain), cbool(verify), cbool(parallel)), n}
 }
 
 // Resume is an analyzer at the block boundary skipBits into the next data it is given
 // (Warm first), position bytes into the stream's plain text, after dict (at least its last
-// 32 KiB).
+// 32 KiB). It waits for its share of SetMemory's budget, held until Free.
 func Resume(p Params, verify, parallel bool, dict []byte, position uint64, skipBits uint) *Analyzer {
+	n := cost(ChunkPlain, verify, -1)
+	native.acquire(n)
 	return &Analyzer{C.pf_analyzer_resume(p.p, C.size_t(ChunkPlain), cbool(verify), cbool(parallel),
-		ptr(dict), C.size_t(len(dict)), C.uint64_t(position), C.uint32_t(skipBits))}
+		ptr(dict), C.size_t(len(dict)), C.uint64_t(position), C.uint32_t(skipBits)), n}
 }
 
 func cbool(b bool) C.int {
@@ -46,7 +54,10 @@ func cbool(b bool) C.int {
 }
 
 // Free releases a.
-func (a *Analyzer) Free() { C.pf_analyzer_free(a.a) }
+func (a *Analyzer) Free() {
+	C.pf_analyzer_free(a.a)
+	native.release(a.cost)
+}
 
 // Params are those a's first chunk estimated, if it has analyzed one: a copy, to Free.
 func (a *Analyzer) Params() (Params, bool) {
@@ -60,7 +71,7 @@ func (a *Analyzer) Params() (Params, bool) {
 func (a *Analyzer) Warm(data []byte) (int, error) {
 	var consumed C.size_t
 	var e C.pf_buf
-	if C.pf_analyzer_warm(a.a, ptr(data), C.size_t(len(data)), &consumed, &e) != 0 {
+	if call(func() C.int { return C.pf_analyzer_warm(a.a, ptr(data), C.size_t(len(data)), &consumed, &e) }) != 0 {
 		return 0, errors.New("preflate: " + string(take(e)))
 	}
 	return int(consumed), nil
@@ -110,7 +121,9 @@ func (a *Analyzer) Range(r io.ReaderAt, size, start, end int64, skip uint, frame
 		var p *C.uint8_t
 		var plen, consumed C.size_t
 		var done C.int
-		switch C.pf_analyzer_feed(a.a, ptr(data), C.size_t(len(data)), &corr, &p, &plen, &consumed, &done, &e) {
+		switch call(func() C.int {
+			return C.pf_analyzer_feed(a.a, ptr(data), C.size_t(len(data)), &corr, &p, &plen, &consumed, &done, &e)
+		}) {
 		case 0:
 		case 2: // no whole block in the window: widen it
 			if int64(len(data)) == limit-n {

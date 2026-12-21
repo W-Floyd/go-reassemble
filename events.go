@@ -32,6 +32,7 @@ type Progress struct {
 	Largest, LargestDone int64
 	LargestElapsed       time.Duration
 	PeakRSS              int64
+	Native               Native
 	Elapsed              time.Duration
 	ETA                  time.Duration // 0: unknown
 	Basis                []slog.Attr   // what ETA was estimated from, as the estimator names it
@@ -116,6 +117,9 @@ func (a *Archive) logEvent(e Event) {
 		}
 		if e.PeakRSS > 0 {
 			attrs = append(attrs, slog.Int64("peak_rss", e.PeakRSS))
+		}
+		if e.Native != (Native{}) {
+			attrs = append(attrs, slog.Int64("native", e.Native.Live), slog.Int64("native_charged", e.Native.Charged))
 		}
 		if e.ETA > 0 {
 			attrs = append(attrs, slog.Int64("eta_s", int64(e.ETA.Seconds())))

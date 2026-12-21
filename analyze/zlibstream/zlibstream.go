@@ -5,8 +5,11 @@
 package zlibstream
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
+	"io"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
@@ -22,14 +25,30 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "streams analyzed at once (ChildAsync)" }
 
-// Sniff takes a zlib header: deflate (CM 8) with a window of at most 32 KiB, its check bits
-// right, and no preset dictionary, which a stream could not be inflated without. One file in
-// 31 starting with a byte of CM 8 passes; Analyze inflates it to be sure.
+// Sniff takes a zlib header (deflate, CM 8, with a window of at most 32 KiB, its check bits
+// right, and no preset dictionary, which a stream could not be inflated without) whose stream
+// inflates as far as head holds it, to its Adler-32 if it ends there. The header alone passes
+// one random file in about 2,000: too weak for the AES analyzer, which takes a key whose
+// plaintext some analyzer sniffs, and tries thousands. Random bytes past it fail to inflate
+// within a few bytes.
 // A raw deflate stream, known as one, can start with bytes that pass for a header.
 func (Analyzer) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
-	_, _, err := header(head)
-	return size >= 2+2+4 && err == nil && hint.Kind != deflate.Kind // the shortest stream is 2 bytes
+	if size < 2+2+4 || hint.Kind == deflate.Kind { // the shortest stream is 2 bytes
+		return false
+	}
+	if _, _, err := header(head); err != nil {
+		return false
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(head))
+	if err != nil {
+		return false
+	}
+	_, err = io.Copy(io.Discard, io.LimitReader(zr, sniffInflate))
+	return err == nil || errors.Is(err, io.ErrUnexpectedEOF) && int64(len(head)) < size
 }
+
+// sniffInflate bounds what Sniff inflates.
+const sniffInflate = 1 << 20
 
 func header(b []byte) (int, string, error) {
 	if len(b) < 2 {

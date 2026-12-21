@@ -67,6 +67,11 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
 11. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
+12. The anchor index costs a row (~100 B with `anchors_id`) and, once the table outgrows the
+   cache, a WAL page (~4.3 KB, measured) per 8 KiB of every signed blob: ~20 GB for 1.1 TiB
+   on the live store. Index a key-hash subset of a large object's keys (as many as a 64 KiB
+   object's ~7 suffice, spike/baserecall), weighting votes by the subset's rate; migrate by
+   deleting the unsampled rows.
 
 ## Ranged builds
 

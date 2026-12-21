@@ -495,11 +495,13 @@ func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
 	return bytes.Clone(s.sigs[h]), nil
 }
 
-func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64) error {
+func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, replace bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dropAnchors(h)
-	s.keysOf[h] = slices.Clone(keys)
+	if replace {
+		s.dropAnchors(h)
+	}
+	s.keysOf[h] = append(s.keysOf[h], keys...)
 	for _, k := range keys {
 		if s.anchors[k] == nil {
 			s.anchors[k] = map[reassemble.Hash]struct{}{}

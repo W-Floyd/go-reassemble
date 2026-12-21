@@ -298,15 +298,31 @@ func (a *Archive) storedAnchors(h Hash) (anchors.Set, error) {
 	return anchors.SetOf(keys), nil
 }
 
-func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint64) error {
+// anchorChunk is the most anchor keys written between commits: each lands on a page of its
+// own in a large store's index, so a batch of large objects' millions held the write lock
+// for hours, its log growing to GBs, while pins, renewed every pinTTL/4, lapsed.
+var anchorChunk = 1 << 16
+
+// putSignature records h's anchors, in chunks of anchorChunk keys with step called after
+// each, then its signature: an object whose anchors are cut short has none, and is signed
+// again.
+func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint64, step func(n int) error) error {
 	b, err := s.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	if err := a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys()); err != nil {
-		return err
+	for i := 0; i == 0 || i < len(keys); i += anchorChunk {
+		c := keys[i:min(i+anchorChunk, len(keys))]
+		if err := a.store.AddAnchors(h, c, i == 0); err != nil {
+			return err
+		}
+		if step != nil {
+			if err := step(len(c)); err != nil {
+				return err
+			}
+		}
 	}
-	return a.store.AddAnchors(h, keys)
+	return a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys())
 }
 
 // fits is whether a base of b bytes is worth trying for a target of t, by size alone.
@@ -557,7 +573,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			// Signed for later searches by content, as pack signs what it stores.
 			s := minhash.Sum(target)
 			r.signed++
-			if err := a.putSignature(d.ID, &s, tOffs, tKeys); err != nil {
+			if err := a.putSignature(d.ID, &s, tOffs, tKeys, nil); err != nil {
 				return searchResult{}, err
 			}
 		}
@@ -1172,28 +1188,45 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	}
 	go func() { workers.Wait(); close(out) }()
 	g.Go(func() error {
-		var batch []signed
-		put := func() error {
-			err := a.batch(func(a *Archive) error {
-				for _, s := range batch {
-					if err := a.putSignature(s.h, &s.sig, s.offs, s.keys); err != nil {
-						return err
-					}
+		return a.batch(func(a *Archive) error {
+			cp, _ := a.store.(Checkpointer)
+			held := 0 // keys written since the last commit
+			commit := func() error {
+				if held = 0; cp == nil {
+					return nil
 				}
-				return nil
-			})
-			pk.rep.Signed += len(batch)
-			batch = batch[:0]
-			return err
-		}
-		for s := range out {
-			if batch = append(batch, s); len(batch) == 256 {
-				if err := put(); err != nil {
+				return cp.Checkpoint()
+			}
+			step := func(n int) error {
+				if err := gctx.Err(); err != nil {
 					return err
 				}
+				if held += n; held >= anchorChunk {
+					return commit()
+				}
+				return nil
 			}
-		}
-		return put()
+			for {
+				var s signed
+				var ok bool
+				select {
+				case s, ok = <-out:
+				default:
+					// None ready: commit rather than hold the write lock while blobs are read.
+					if err := commit(); err != nil {
+						return err
+					}
+					s, ok = <-out
+				}
+				if !ok {
+					return gctx.Err()
+				}
+				if err := a.putSignature(s.h, &s.sig, s.offs, s.keys, step); err != nil {
+					return err
+				}
+				pk.rep.Signed++
+			}
+		})
 	})
 	return g.Wait()
 }

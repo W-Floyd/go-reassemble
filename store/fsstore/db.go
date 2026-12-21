@@ -784,16 +784,28 @@ func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
 		`) GROUP BY id ORDER BY COUNT(*) DESC, id LIMIT ?`, args...)
 }
 
-func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64) error {
-	if err := s.exec(`DELETE FROM anchors WHERE id = ?`, h[:]); err != nil {
-		return err
-	}
-	for _, k := range keys {
-		if err := s.exec(`INSERT INTO anchors VALUES (?, ?) ON CONFLICT DO NOTHING`, int64(k), h[:]); err != nil {
+// AddAnchors inserts the keys in one statement, sorted, so they visit the index's pages in
+// order.
+func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, replace bool) error {
+	if replace {
+		if err := s.exec(`DELETE FROM anchors WHERE id = ?`, h[:]); err != nil {
 			return err
 		}
 	}
-	return nil
+	if len(keys) == 0 {
+		return nil
+	}
+	ks := make([]int64, len(keys))
+	for i, k := range keys {
+		ks[i] = int64(k)
+	}
+	slices.Sort(ks)
+	j, err := json.Marshal(slices.Compact(ks))
+	if err != nil {
+		return err
+	}
+	// WHERE true: an upsert's SELECT would otherwise parse ON as a join's.
+	return s.exec(`INSERT INTO anchors SELECT value, ? FROM json_each(?) WHERE true ON CONFLICT DO NOTHING`, h[:], string(j))
 }
 
 // AnchorHolders takes the keys as one JSON array: a large object's run past SQLite's limit

@@ -9,3 +9,11 @@ func SetCheckpointEvery(d time.Duration) (restore func()) {
 	checkpointEvery = d
 	return func() { checkpointEvery = old }
 }
+
+// SetAnchorChunk sets the most anchor keys pack writes between commits, and returns what
+// restores it.
+func SetAnchorChunk(n int) (restore func()) {
+	old := anchorChunk
+	anchorChunk = n
+	return func() { anchorChunk = old }
+}

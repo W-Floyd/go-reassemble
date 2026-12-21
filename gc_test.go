@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -229,7 +230,7 @@ func TestGC(t *testing.T) {
 			st.AddAliases(b.ID, b.Size, []reassemble.Alias{{Kind: reassemble.KindMD5, Digest: bMD5[:]}}),
 			st.AddPath("b.bin", b.ID), st.AddPath("b.bin", a.ID),
 			st.AddHead(headB, b.Size, b.ID), st.AddHead(headB, b.Size, a.ID),
-			st.AddSignature(b.ID, []byte("b"), []uint64{1, 2}), st.AddSignature(a.ID, []byte("a"), []uint64{2}),
+			st.AddSignature(b.ID, []byte("b"), []byte("b's anchors"), []uint64{1, 2}), st.AddSignature(a.ID, []byte("a"), nil, []uint64{2}),
 			st.AddAnchors(b.ID, []uint64{9}, 1), st.AddAnchors(b.ID, []uint64{1, 2, 3}, 1), st.AddAnchors(a.ID, []uint64{2}, 4),
 			st.AddTried(b.ID, "", []string{"x@1"})); err != nil {
 			t.Fatal(err)
@@ -311,6 +312,20 @@ func TestGC(t *testing.T) {
 				heads, _ := s.st.Heads(headB, 12)
 				tried, _ := s.st.Tried(s.b, "")
 				sig, _ := s.st.Signature(s.b)
+				sigAnchors, _ := s.st.SignatureAnchors(s.b)
+				type signedRow struct {
+					size     int
+					anchored bool
+				}
+				signed := map[reassemble.Hash]signedRow{}
+				s.st.Signed(func(h reassemble.Hash, size int, anchored bool) error {
+					signed[h] = signedRow{size, anchored}
+					return nil
+				})
+				wantSigned := map[reassemble.Hash]signedRow{s.a: {1, false}}
+				if !bGone {
+					wantSigned[s.b] = signedRow{1, true}
+				}
 				similar, _ := s.st.Similar([]uint64{1, 2}, 10)
 				holders, _ := s.st.AnchorHolders([]uint64{1, 2, 3}, 8, 10)
 				// Key 2 is held by a and b: over a cap of 1, it counts for neither.
@@ -318,11 +333,12 @@ func TestGC(t *testing.T) {
 				replaced, _ := s.st.AnchorHolders([]uint64{9}, 8, 10)
 				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) ||
 					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone ||
-					(sig == nil) != bGone || slices.Contains(similar, s.b) == bGone || !slices.Contains(similar, s.a) ||
+					(sig == nil) != bGone || (sigAnchors == nil) != bGone || !maps.Equal(signed, wantSigned) ||
+					slices.Contains(similar, s.b) == bGone || !slices.Contains(similar, s.a) ||
 					!bGone && similar[0] != s.b || // most band keys shared first
 					slices.Contains(holders, s.b) == bGone || !slices.Contains(holders, s.a) || holders[0] != s.a || // its one key stands for 4, b's three for one each
 					slices.Contains(capped, s.a) == !bGone || len(replaced) > 0 {
-					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, similar %v, anchor holders %v (capped %v)", hs, paths, heads, tried, sig, similar, holders, capped)
+					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, its anchors %q, signed %v, similar %v, anchor holders %v (capped %v)", hs, paths, heads, tried, sig, sigAnchors, signed, similar, holders, capped)
 				}
 				// Parents lists what still has a recipe taking the input: a is kept's input by both
 				// its recipes, but listed once; "H" only by the dominated one; c only by loose.

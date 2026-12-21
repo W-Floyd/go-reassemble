@@ -82,12 +82,18 @@ type Store interface {
 	// PathRows calls fn with every pair AddPath recorded, oldest first.
 	PathRows(fn func(key string, h Hash) error) error
 
-	// AddSignature records h's content signature, opaque to the store, and the band keys an
-	// object with a similar one shares. A signature is a function of h's bytes and its
+	// AddSignature records h's content signature and its anchors, opaque to the store, and
+	// the band keys an object with a similar one shares. A signature is a function of h's bytes and its
 	// format: adding one again replaces it, so a stale format's is renewed.
-	AddSignature(h Hash, sig []byte, bands []uint64) error
-	// Signature returns what AddSignature recorded for h, nil if nothing.
+	AddSignature(h Hash, sig, anchors []byte, bands []uint64) error
+	// Signature returns the sig AddSignature recorded for h, nil if nothing.
 	Signature(h Hash) ([]byte, error)
+	// SignatureAnchors returns the anchors AddSignature recorded for h, nil if none: an
+	// object's anchors run to MBs, read apart from its sig.
+	SignatureAnchors(h Hash) ([]byte, error)
+	// Signed calls fn with each object signed, its sig's size, and whether anchors are
+	// recorded beside it, reading neither.
+	Signed(fn func(h Hash, size int, anchored bool) error) error
 	// AddAnchors records a sample of the anchor keys of h's bytes (internal/anchors), each
 	// standing for scale of them, for AnchorHolders; adding them again replaces them.
 	AddAnchors(h Hash, keys []uint64, scale int) error

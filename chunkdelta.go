@@ -61,13 +61,21 @@ var spliceOp = OpID{Name: "splice", Version: 1}
 // diffs every target whole.
 func WithDeltaChunks(n int64) Option { return func(a *Archive) { a.chunkMin = n } }
 
-// anchorPoints returns h's stored anchors, nil if none.
+// anchorPoints returns h's stored anchors, nil if none: beside its signature, or after the
+// minhashes in one written before they were apart.
 func (a *Archive) anchorPoints(h Hash) ([]int, []uint64, error) {
-	b, err := a.store.Signature(h)
-	if err != nil || len(b) <= 2*minhash.Size {
+	b, err := a.store.SignatureAnchors(h)
+	if err == nil && b == nil {
+		if b, err = a.store.Signature(h); len(b) > 2*minhash.Size {
+			b = b[2*minhash.Size:]
+		} else {
+			b = nil
+		}
+	}
+	if err != nil || b == nil {
 		return nil, nil, err
 	}
-	offs, keys, err := anchors.Decode(b[2*minhash.Size:])
+	offs, keys, err := anchors.Decode(b)
 	if err != nil {
 		return nil, nil, nil
 	}

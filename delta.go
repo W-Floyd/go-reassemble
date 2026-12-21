@@ -276,10 +276,10 @@ type searchResult struct {
 // its anchors (anchors.Encode), for how much of a target a base holds: both from the one read
 // of its bytes pack's signing makes.
 
-// signature returns h's stored minhash signatures, nil if none (or stale, from another format).
+// signature returns h's stored minhash signatures, nil if none.
 func (a *Archive) signature(h Hash) (*minhash.Sigs, error) {
 	b, err := a.store.Signature(h)
-	if err != nil || len(b) <= 2*minhash.Size {
+	if err != nil || len(b) < 2*minhash.Size {
 		return nil, err
 	}
 	s := new(minhash.Sigs)
@@ -316,12 +316,64 @@ func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint6
 	if err := a.indexAnchors(h, keys); err != nil {
 		return err
 	}
-	return a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys())
+	return a.store.AddSignature(h, b, anchors.Encode(offs, keys), s.BandKeys())
 }
 
 func (a *Archive) indexAnchors(h Hash, keys []uint64) error {
 	kept, scale := anchors.Sample(keys, anchorSample)
 	return a.store.AddAnchors(h, kept, scale)
+}
+
+// signedWithAnchors is whether a signature, as Signed reports it, holds anchors: beside it,
+// or after the minhashes in a row written before they were apart. One with neither, from
+// before anchors were stored, is signed again.
+func signedWithAnchors(size int, anchored bool) bool {
+	return anchored || size > 2*minhash.Size
+}
+
+// splitSignatures moves the anchors of each signature written with them after its minhashes
+// into their own place, so reading a signature reads no anchors: 2.4 GB over 44k signatures
+// on one store, every pack. Nothing is read but the signatures.
+func (pk *packer) splitSignatures(ctx context.Context) error {
+	a := pk.a
+	var todo []Hash
+	if err := a.store.Signed(func(h Hash, size int, anchored bool) error {
+		if !anchored && size > 2*minhash.Size {
+			todo = append(todo, h)
+		}
+		return nil
+	}); err != nil || len(todo) == 0 {
+		return err
+	}
+	ctx, t := a.countTask(ctx, "split", "signatures", "objects", int64(len(todo)))
+	defer t.End()
+	start := time.Now()
+	err := a.batch(func(a *Archive) error {
+		cp, _ := a.store.(Checkpointer)
+		for i, h := range todo {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			b, err := a.store.Signature(h)
+			if err != nil {
+				return err
+			}
+			if len(b) > 2*minhash.Size {
+				if err := a.store.AddSignature(h, b[:2*minhash.Size], b[2*minhash.Size:], nil); err != nil {
+					return err
+				}
+			}
+			t.Set(int64(i+1), 0)
+			if cp != nil && i%signCommit == signCommit-1 {
+				if err := cp.Checkpoint(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	a.logf("pack: anchors split from %d signatures in %v", len(todo), time.Since(start).Round(time.Millisecond))
+	return err
 }
 
 // anchorIndexNote holds the sampling the anchor index was built with: a store indexed
@@ -1076,6 +1128,9 @@ func (pk *packer) run(ctx context.Context) error {
 		}
 		blobs = append(blobs, h)
 	}
+	if err := pk.splitSignatures(ctx); err != nil {
+		return err
+	}
 	if err := pk.reindex(ctx, objs); err != nil {
 		return err
 	}
@@ -1177,14 +1232,16 @@ func (pk *packer) basesOf(h Hash) ([]Hash, map[Hash]string, error) {
 // reading them in parallel.
 func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) error {
 	a := pk.a
+	done := map[Hash]bool{}
+	if err := a.store.Signed(func(h Hash, size int, anchored bool) error {
+		done[h] = signedWithAnchors(size, anchored)
+		return nil
+	}); err != nil {
+		return err
+	}
 	var todo []Hash
 	for _, h := range blobs {
-		if sizes[h] < screenMin {
-			continue
-		}
-		if s, err := a.signature(h); err != nil {
-			return err
-		} else if s == nil {
+		if sizes[h] >= screenMin && !done[h] {
 			todo = append(todo, h)
 		}
 	}

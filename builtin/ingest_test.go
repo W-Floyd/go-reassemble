@@ -1898,8 +1898,10 @@ func TestDeltas(t *testing.T) {
 				s2.W64[0], s2.W64[1] = s1.W64[0], s1.W64[1]
 				for v, s := range []minhash.Sigs{s1, s2} {
 					b, _ := s.MarshalBinary()
-					b = append(b, anchors.Encode(anchors.Points(tools[v][0]))...) // as pack signs
-					if err := st.AddSignature(ref(tools[v][0]).Ref.ID, b, s.BandKeys()); err != nil {
+					// Anchors after the minhashes, as a store from before they were apart holds
+					// them: pack splits them out.
+					b = append(b, anchors.Encode(anchors.Points(tools[v][0]))...)
+					if err := st.AddSignature(ref(tools[v][0]).Ref.ID, b, nil, s.BandKeys()); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -1935,12 +1937,14 @@ func TestDeltas(t *testing.T) {
 						if len(tool) < 64<<10 {
 							continue
 						}
+						// Its anchors apart from its minhashes, which are read without them.
 						b, err := st.Signature(ref(tool).Ref.ID)
-						if err != nil || len(b) <= 2*minhash.Size {
+						if err != nil || len(b) != 2*minhash.Size {
 							t.Fatalf("release %d's tool: a signature of %d bytes, %v", v+1, len(b), err)
 						}
-						if offs, _, err := anchors.Decode(b[2*minhash.Size:]); err != nil || len(offs) == 0 {
-							t.Errorf("release %d's tool: %d anchors stored, %v", v+1, len(offs), err)
+						ab, err := st.SignatureAnchors(ref(tool).Ref.ID)
+						if offs, _, derr := anchors.Decode(ab); err != nil || derr != nil || len(offs) == 0 {
+							t.Errorf("release %d's tool: %d anchors stored, %v, %v", v+1, len(offs), err, derr)
 						}
 					}
 				}

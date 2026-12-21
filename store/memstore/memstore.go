@@ -30,16 +30,18 @@ type Store struct {
 	refs    map[string]reassemble.Hash
 	paths   []pathRow
 	sigs    map[reassemble.Hash][]byte
-	tables  map[reassemble.Hash][]byte
-	bands   map[uint64][]reassemble.Hash
-	anchors map[uint64]map[reassemble.Hash]struct{}
-	keysOf  map[reassemble.Hash][]uint64
-	scales  map[reassemble.Hash]int
-	heads   map[headKey][]reassemble.Hash
-	tried   map[triedKey][]string
-	notes   map[string][]string
-	views   []reassemble.View
-	pins    map[pinKey]time.Time
+	// sigAnchors are the anchors recorded beside sigs.
+	sigAnchors map[reassemble.Hash][]byte
+	tables     map[reassemble.Hash][]byte
+	bands      map[uint64][]reassemble.Hash
+	anchors    map[uint64]map[reassemble.Hash]struct{}
+	keysOf     map[reassemble.Hash][]uint64
+	scales     map[reassemble.Hash]int
+	heads      map[headKey][]reassemble.Hash
+	tried      map[triedKey][]string
+	notes      map[string][]string
+	views      []reassemble.View
+	pins       map[pinKey]time.Time
 }
 
 type pinKey struct {
@@ -79,23 +81,24 @@ func New() *Store { return NewWith(reassemble.DefaultHash) }
 // NewWith returns an empty store naming objects by id.
 func NewWith(id reassemble.HashAlgo) *Store {
 	return &Store{
-		id:      id,
-		blobs:   map[reassemble.Hash][]byte{},
-		recipes: map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe{},
-		kinds:   reassemble.AllAliasKinds(),
-		aliases: map[reassemble.Hash][]reassemble.Alias{},
-		index:   map[aliasKey][]aliasRow{},
-		refs:    map[string]reassemble.Hash{},
-		pins:    map[pinKey]time.Time{},
-		sigs:    map[reassemble.Hash][]byte{},
-		tables:  map[reassemble.Hash][]byte{},
-		bands:   map[uint64][]reassemble.Hash{},
-		anchors: map[uint64]map[reassemble.Hash]struct{}{},
-		keysOf:  map[reassemble.Hash][]uint64{},
-		scales:  map[reassemble.Hash]int{},
-		heads:   map[headKey][]reassemble.Hash{},
-		tried:   map[triedKey][]string{},
-		notes:   map[string][]string{},
+		id:         id,
+		blobs:      map[reassemble.Hash][]byte{},
+		recipes:    map[reassemble.Hash]map[reassemble.Hash]*reassemble.Recipe{},
+		kinds:      reassemble.AllAliasKinds(),
+		aliases:    map[reassemble.Hash][]reassemble.Alias{},
+		index:      map[aliasKey][]aliasRow{},
+		refs:       map[string]reassemble.Hash{},
+		pins:       map[pinKey]time.Time{},
+		sigs:       map[reassemble.Hash][]byte{},
+		sigAnchors: map[reassemble.Hash][]byte{},
+		tables:     map[reassemble.Hash][]byte{},
+		bands:      map[uint64][]reassemble.Hash{},
+		anchors:    map[uint64]map[reassemble.Hash]struct{}{},
+		keysOf:     map[reassemble.Hash][]uint64{},
+		scales:     map[reassemble.Hash]int{},
+		heads:      map[headKey][]reassemble.Hash{},
+		tried:      map[triedKey][]string{},
+		notes:      map[string][]string{},
 	}
 }
 
@@ -320,6 +323,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool { return gone[v.Of] || gone[v.ID] })
 	for h := range gone {
 		delete(s.sigs, h)
+		delete(s.sigAnchors, h)
 		s.dropAnchors(h)
 		delete(s.tables, h)
 	}
@@ -464,10 +468,15 @@ func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
 	return nil
 }
 
-func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) error {
+func (s *Store) AddSignature(h reassemble.Hash, sig, anchors []byte, bands []uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sigs[h] = bytes.Clone(sig)
+	if anchors == nil {
+		delete(s.sigAnchors, h)
+	} else {
+		s.sigAnchors[h] = bytes.Clone(anchors)
+	}
 	for _, b := range bands {
 		if !slices.Contains(s.bands[b], h) {
 			s.bands[b] = append(s.bands[b], h)
@@ -495,6 +504,33 @@ func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return bytes.Clone(s.sigs[h]), nil
+}
+
+func (s *Store) SignatureAnchors(h reassemble.Hash) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.sigAnchors[h]), nil
+}
+
+func (s *Store) Signed(fn func(h reassemble.Hash, size int, anchored bool) error) error {
+	type row struct {
+		h        reassemble.Hash
+		size     int
+		anchored bool
+	}
+	s.mu.Lock()
+	var rows []row
+	for h, sig := range s.sigs {
+		_, ok := s.sigAnchors[h]
+		rows = append(rows, row{h, len(sig), ok})
+	}
+	s.mu.Unlock()
+	for _, r := range rows {
+		if err := fn(r.h, r.size, r.anchored); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, scale int) error {

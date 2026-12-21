@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS recipes (target BLOB NOT NULL, id BLOB NOT NULL, body
 CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, id BLOB NOT NULL, UNIQUE (key, id));
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
 CREATE TABLE IF NOT EXISTS signatures (id BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sig_anchors (id BLOB PRIMARY KEY, anchors BLOB NOT NULL); -- rowid: MBs, which a WITHOUT ROWID row's every seek would read
 CREATE TABLE IF NOT EXISTS bands (band INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (band, id)) WITHOUT ROWID;
 DROP TABLE IF EXISTS anchors; -- every key of every object: anchor_keys holds a sample, rebuilt from signatures
 CREATE TABLE IF NOT EXISTS anchor_keys (key INTEGER NOT NULL, id BLOB NOT NULL, scale INTEGER NOT NULL, PRIMARY KEY (key, id)) WITHOUT ROWID;
@@ -739,8 +740,15 @@ func (s *Store) PathRows(fn func(string, reassemble.Hash) error) error {
 	return nil
 }
 
-func (s *Store) AddSignature(h reassemble.Hash, sig []byte, bands []uint64) error {
+func (s *Store) AddSignature(h reassemble.Hash, sig, anchors []byte, bands []uint64) error {
 	if err := s.exec(`INSERT INTO signatures VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET sig = excluded.sig`, h[:], sig); err != nil {
+		return err
+	}
+	q, args := `DELETE FROM sig_anchors WHERE id = ?`, []any{h[:]}
+	if anchors != nil {
+		q, args = `INSERT INTO sig_anchors VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET anchors = excluded.anchors`, append(args, anchors)
+	}
+	if err := s.exec(q, args...); err != nil {
 		return err
 	}
 	for _, b := range bands {
@@ -765,12 +773,49 @@ func (s *Store) ChunkTable(h reassemble.Hash) ([]byte, error) {
 }
 
 func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
-	var sig []byte
-	err := s.db.row(`SELECT sig FROM signatures WHERE id = ?`, []any{h[:]}, &sig)
+	return s.blobColumn(`SELECT sig FROM signatures WHERE id = ?`, h)
+}
+
+func (s *Store) SignatureAnchors(h reassemble.Hash) ([]byte, error) {
+	return s.blobColumn(`SELECT anchors FROM sig_anchors WHERE id = ?`, h)
+}
+
+func (s *Store) blobColumn(q string, h reassemble.Hash) ([]byte, error) {
+	var b []byte
+	err := s.db.row(q, []any{h[:]}, &b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return sig, err
+	return b, err
+}
+
+// Signed reads lengths, which SQLite has from a row's header: no value is loaded.
+func (s *Store) Signed(fn func(h reassemble.Hash, size int, anchored bool) error) error {
+	type row struct {
+		h        reassemble.Hash
+		size     int
+		anchored bool
+	}
+	var rows []row // read first: fn may write
+	err := s.db.rows(`SELECT s.id, length(s.sig), a.id IS NOT NULL FROM signatures s LEFT JOIN sig_anchors a ON a.id = s.id`, nil, func(r *sql.Rows) error {
+		var b []byte
+		var x row
+		err := r.Scan(&b, &x.size, &x.anchored)
+		if err == nil {
+			x.h, err = hashOf(b)
+		}
+		rows = append(rows, x)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if err := fn(r.h, r.size, r.anchored); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {

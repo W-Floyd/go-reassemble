@@ -835,7 +835,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
-	for _, t := range []string{"aliases", "paths", "signatures", "bands", "anchor_keys", "heads", "analyzed", "views", "chunktables"} {
+	for _, t := range []string{"aliases", "paths", "signatures", "sig_anchors", "bands", "anchor_keys", "heads", "analyzed", "views", "chunktables"} {
 		if err := s.exec(`DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM gone)`); err != nil {
 			return err
 		}

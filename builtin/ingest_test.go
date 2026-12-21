@@ -1823,13 +1823,17 @@ func TestDeltas(t *testing.T) {
 				}
 				t.Logf(format, args...)
 			}
-			// Pack's tasks as they end: a chunked pair's counts its chunks.
-			var packTasks []reassemble.TaskStatus
+			// Tasks as they start and end: each pack's steps under its blob's task.
+			kindOf := map[uint64]string{}
+			var ended []reassemble.TaskStatus
 			obs := func(e reassemble.Event) {
-				if te, ok := e.(reassemble.TaskEnded); ok && te.Status.Kind == "pack" {
-					mu.Lock()
-					packTasks = append(packTasks, te.Status)
-					mu.Unlock()
+				mu.Lock()
+				defer mu.Unlock()
+				switch e := e.(type) {
+				case reassemble.TaskStarted:
+					kindOf[e.Status.ID] = e.Status.Kind
+				case reassemble.TaskEnded:
+					ended = append(ended, e.Status)
 				}
 			}
 			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithConcurrency(max(tt.jobs, 1)), reassemble.WithObserver(obs), reassemble.WithProgressMin(0)}
@@ -1925,15 +1929,26 @@ func TestDeltas(t *testing.T) {
 					t.Fatal(err)
 				}
 				mu.Lock()
-				counted := false
-				for _, ts := range packTasks {
-					if ts.Done > ts.Total {
-						t.Errorf("pack's task of %s counted %d of %d bytes", ts.Name, ts.Done, ts.Total)
+				whole := map[string]bool{} // steps that ended counting all they had
+				for _, ts := range ended {
+					switch ts.Kind {
+					case "read", "screen", "probe", "diff", "chunks", "alone", "verify", "store":
+					default:
+						continue
 					}
-					counted = counted || ts.Done == ts.Total && ts.Total > 0
+					if p := kindOf[ts.Parent]; p != "pack" {
+						t.Errorf("a %s step under a %q task, not its blob's", ts.Kind, p)
+					}
+					if ts.Done > ts.Total {
+						t.Errorf("%s %s counted %d of %d %s", ts.Kind, ts.Name, ts.Done, ts.Total, ts.Unit)
+					}
+					whole[ts.Kind] = whole[ts.Kind] || ts.Total > 0 && ts.Done == ts.Total
 				}
-				if want := tt.chunks && !tt.rechunk; counted != want {
-					t.Errorf("a pair's task counted all its chunks: %v, want %v", counted, want)
+				if want := tt.chunks && !tt.rechunk; whole["chunks"] != want {
+					t.Errorf("a pair's chunks step counted all its windows: %v, want %v", whole["chunks"], want)
+				}
+				if want := rep.Deltas > 0; whole["verify"] != want || whole["store"] != want {
+					t.Errorf("verify and store steps whole: %v, %v; want %v (%d deltas)", whole["verify"], whole["store"], want, rep.Deltas)
 				}
 				mu.Unlock()
 				// What pack made up, patches and a chunked delta's windows and chunks, is

@@ -526,27 +526,36 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	if tsig != nil {
-		tk, err := a.storedAnchors(d.ID)
+		err := func() error {
+			_, st := a.countTask(ctx, "screen", "", "candidates", int64(len(cands)))
+			defer st.End()
+			tk, err := a.storedAnchors(d.ID)
+			if err != nil {
+				return err
+			}
+			for i := range cands {
+				s, err := a.signature(cands[i].n.hash)
+				if err != nil {
+					return err
+				}
+				if s != nil {
+					cands[i].sim = tsig.Similarity(s)
+				}
+				// Anchors see content minhash's windows miss: an edit every 30 bytes leaves none
+				// of its 32- and 64-byte windows, and about half of the anchors' 16-byte spans
+				// (spike/baserecall).
+				if bk, err := a.storedAnchors(cands[i].n.hash); err != nil {
+					return err
+				} else if bk != nil && len(tk) >= a.anchorMin {
+					shared, total := anchors.Shared(bk, tk)
+					cands[i].share = float64(shared) / float64(total)
+				}
+				st.Add(1)
+			}
+			return nil
+		}()
 		if err != nil {
 			return searchResult{}, err
-		}
-		for i := range cands {
-			s, err := a.signature(cands[i].n.hash)
-			if err != nil {
-				return searchResult{}, err
-			}
-			if s != nil {
-				cands[i].sim = tsig.Similarity(s)
-			}
-			// Anchors see content minhash's windows miss: an edit every 30 bytes leaves none
-			// of its 32- and 64-byte windows, and about half of the anchors' 16-byte spans
-			// (spike/baserecall).
-			if bk, err := a.storedAnchors(cands[i].n.hash); err != nil {
-				return searchResult{}, err
-			} else if bk != nil && len(tk) >= a.anchorMin {
-				shared, total := anchors.Shared(bk, tk)
-				cands[i].share = float64(shared) / float64(total)
-			}
 		}
 	}
 	// score ranks candidates: the more of the target either measure says the base holds.
@@ -655,10 +664,28 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	freeTarget := sync.OnceFunc(free)
 	defer freeTarget()
 	read := func() error {
-		if _, err := obj.ReadAt(target, 0); err != nil && err != io.EOF {
-			return err
+		_, rt := a.withTask(ctx, "read", d.ID.String(), d.Size)
+		defer rt.End()
+		for off := 0; off < len(target); {
+			k := min(len(target)-off, 64<<20)
+			if _, err := obj.ReadAt(target[off:off+k], int64(off)); err != nil && err != io.EOF {
+				return err
+			}
+			off += k
+			rt.Add(int64(k))
 		}
 		return nil
+	}
+	// buildBase builds n into base, a step of its own.
+	buildBase := func(n *node, base []byte) error {
+		bctx, bt := a.withTask(ctx, "read", n.hash.String(), n.size)
+		defer bt.End()
+		w := &sliceWriter{b: base}
+		_, err := a.run(bctx, n, &taskWriter{w, bt})
+		if err == nil && w.n != len(base) {
+			err = fmt.Errorf("built %d bytes, want %d", w.n, len(base))
+		}
+		return err
 	}
 	if err := read(); err != nil {
 		return searchResult{}, err
@@ -700,12 +727,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			}
 		}
 		base, freeBase := a.alloc(n.size)
-		w := &sliceWriter{b: base}
-		_, err := a.run(ctx, n, w)
-		if err == nil && w.n != len(base) {
-			err = fmt.Errorf("built %d bytes, want %d", w.n, len(base))
-		}
-		if err != nil {
+		if err := buildBase(n, base); err != nil {
 			freeBase()
 			a.logf("%s: delta base %s: %v", d.ID, n.hash, err)
 			r.conclusive = false
@@ -745,7 +767,9 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 		t = time.Now()
 		if d.Size >= a.probeMin {
+			_, pt := a.withTask(ctx, "probe", n.hash.String(), n.size)
 			worth, ratio, err := a.probe(differ, base, target)
+			pt.End()
 			diffTime += time.Since(t)
 			if err != nil {
 				freeBase()
@@ -759,12 +783,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 				continue
 			}
 			// Built again: the probe's diff may have scrambled it.
-			w := &sliceWriter{b: base}
-			_, err = a.run(ctx, n, w)
-			if err == nil && w.n != len(base) {
-				err = fmt.Errorf("built %d bytes, want %d", w.n, len(base))
-			}
-			if err != nil {
+			if err := buildBase(n, base); err != nil {
 				freeBase()
 				a.logf("%s: delta base %s: %v", d.ID, n.hash, err)
 				r.conclusive = false
@@ -772,7 +791,12 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			}
 			t = time.Now()
 		}
+		_, dt := a.withTask(ctx, "diff", n.hash.String(), d.Size)
+		if f, ok := ctx.Value(diffCostKey{}).(func(int64) time.Duration); ok {
+			dt.Expect(f(d.Size + n.size)) // HDiffPatch's progress cannot be seen
+		}
 		delta, params, err := differ.Diff(base, target)
+		dt.End()
 		diffTime += time.Since(t)
 		freeBase()
 		if err != nil {
@@ -797,7 +821,9 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	var alone int64
 	if as, ok := differ.(AloneSizer); ok {
 		freeTarget()
-		alone, err = as.AloneSize(io.NewSectionReader(obj, 0, d.Size), d.Size)
+		_, at := a.withTask(ctx, "alone", d.ID.String(), d.Size)
+		alone, err = as.AloneSize(&taskReader{io.NewSectionReader(obj, 0, d.Size), at}, d.Size)
+		at.End()
 	} else if err = read(); err == nil {
 		var b []byte
 		b, _, err = differ.Diff(nil, target)
@@ -841,6 +867,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	r.found = f
 	return r, nil
 }
+
+// diffCostKey carries what pack expects a whole diff of so many bytes of target and base to
+// take, for its step's task.
+type diffCostKey struct{}
 
 // budget waits for n bytes of the delta memory budget, counting them towards its peak
 // (PackReport.MemoryPeak) until release.
@@ -1492,7 +1522,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 					return gctx.Err()
 				}
 				prog.begin(blobs[i])
-				bctx, bt := pk.a.withTask(gctx, "pack", blobs[i].String(), sizes[blobs[i]])
+				bctx, bt := pk.a.withTask(context.WithValue(gctx, diffCostKey{}, est.wholeDiff), "pack", blobs[i].String(), sizes[blobs[i]])
 				est.begin(i, bt) // a whole diff's progress cannot be seen
 				err := pk.blob(bctx, blobs[i])
 				bt.End()
@@ -1650,6 +1680,8 @@ func deltaKey(op OpID, cands []Hash) string {
 // was stored.
 func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound) error {
 	a := pk.a
+	_, st := a.withTask(ctx, "store", h.String(), f.size)
+	defer st.End()
 	pk.mu.Lock()
 	defer pk.mu.Unlock()
 	stored := false
@@ -1678,6 +1710,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 	if err != nil || !stored {
 		return err
 	}
+	st.Set(f.size, 0)
 	pk.rep.Deltas++
 	pk.rep.Added += f.size
 	if !a.keepBlobs {

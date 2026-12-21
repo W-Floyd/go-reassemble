@@ -230,6 +230,13 @@ func (e *packEstimator) end(i int) (expected, took time.Duration) {
 	return e.first[i], d
 }
 
+// wholeDiff is what a whole diff of n bytes of target and base is expected to take.
+func (e *packEstimator) wholeDiff(n int64) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.fit[0].at(float64(n))
+}
+
 // cost is how long blob i is expected to take, from what its class has taken so far, weighed
 // against the priors.
 func (e *packEstimator) cost(i int) time.Duration {

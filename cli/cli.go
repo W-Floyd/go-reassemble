@@ -34,6 +34,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/aes"
+	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -843,22 +844,38 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--redo ANALYZER] [--aliases] [-v]",
+		Use:   "rescan [--redo ANALYZER | --redo-preflate] [--dry-run] [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
 --redo ANALYZER instead offers everything that analyzer (aes, or aes@1) decomposed to it again,
 replacing its recipes with what it proposes now: what a newer form of its recipe adds, such
-as an index for range reads, reaches what was stored before.`,
+as an index for range reads, reaches what was stored before. --redo-preflate offers the
+deflate streams of --tune rankflate-from and up left on preflate to rankflate alone, replacing
+each recipe rankflate now makes and keeping the rest. --dry-run counts what a redo would offer.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	redo := cmd.Flags().String("redo", "", "re-propose what this analyzer decomposed, replacing its recipes")
-	cmd.RunE = c.run(func(args []string) error { return c.rescanBlobs(args, *redo, *aliases, *verbose) })
+	redoPreflate := cmd.Flags().Bool("redo-preflate", false, "move deflate streams of rankflate-from and up from preflate to rankflate where it now decomposes them")
+	dryRun := cmd.Flags().Bool("dry-run", false, "with --redo or --redo-preflate, count what would be offered")
+	cmd.RunE = c.run(func(args []string) error {
+		var o reassemble.RedoOptions
+		switch {
+		case *redoPreflate && *redo != "":
+			return usageError{"--redo and --redo-preflate together"}
+		case *redoPreflate:
+			*redo, o = "deflate", deflate.RedoPreflate()
+		case *dryRun && *redo == "":
+			return usageError{"--dry-run without --redo or --redo-preflate"}
+		}
+		o.DryRun = *dryRun
+		return c.rescanBlobs(args, *redo, o, *aliases, *verbose)
+	})
 	return cmd
 }
 
-func (c *command) rescanBlobs(args []string, redo string, aliases, verbose bool) error {
+func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptions, aliases, verbose bool) error {
 	if len(args) != 0 {
 		return usageError{"rescan takes no arguments"}
 	}
@@ -872,8 +889,12 @@ func (c *command) rescanBlobs(args []string, redo string, aliases, verbose bool)
 	}
 	start := time.Now()
 	if redo != "" {
-		rep, err := a.Redo(c.ctx, redo)
-		fmt.Fprintf(c.stdout, "%d objects redone, %d recipes replaced, %s\n", rep.Tried, rep.Revised, time.Since(start).Round(time.Millisecond))
+		rep, err := a.RedoWith(c.ctx, redo, o)
+		if o.DryRun {
+			fmt.Fprintf(c.stdout, "%d objects, %d bytes, would be redone\n", rep.Selected, rep.SelectedBytes)
+			return err
+		}
+		fmt.Fprintf(c.stdout, "%d objects redone, %d recipes replaced, %d kept, %s\n", rep.Tried, rep.Revised, rep.Tried-rep.Revised, time.Since(start).Round(time.Millisecond))
 		if err != nil {
 			return err
 		}
@@ -905,7 +926,7 @@ when time allows. Flags as rescan's and pack's.`,
 			return usageError{"compact takes no arguments"}
 		}
 		c.effort = reassemble.EffortFull
-		if err := c.rescanBlobs(nil, "", *aliases, *verbose); err != nil {
+		if err := c.rescanBlobs(nil, "", reassemble.RedoOptions{}, *aliases, *verbose); err != nil {
 			return err
 		}
 		c.closeStore()

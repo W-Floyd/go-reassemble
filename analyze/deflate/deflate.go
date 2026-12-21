@@ -32,7 +32,10 @@ const maxCorrections = 0.25
 // stream that needs none, which would hold every stream under ~150 bytes past the share.
 const minCorrections = 64
 
-type Analyzer struct{}
+type Analyzer struct {
+	// RankflateOnly proposes rankflate's recipe or none: no zlib, no preflate. RedoPreflate's.
+	RankflateOnly bool
+}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
@@ -53,7 +56,10 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 	return hint.Kind == Kind && size > 0
 }
 
-func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+func (an Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	if an.RankflateOnly {
+		return byRankflate(ctx, obj, emit)
+	}
 	if obj.Size() <= ZlibUpTo {
 		if p, err := byZlib(obj, emit); p != nil || err != nil {
 			return p, err

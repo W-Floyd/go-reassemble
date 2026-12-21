@@ -15,6 +15,7 @@ import (
 	rf "github.com/W-Floyd/go-rankflate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/rankflate"
 )
 
@@ -219,4 +220,18 @@ func (c *priorCache) add(g *priorGroup, p rf.Prior) {
 	}
 	g.priors = append(g.priors, p)
 	slices.SortStableFunc(g.priors, func(a, b rf.Prior) int { return cmp.Compare(a.Share, b.Share) })
+}
+
+// RedoPreflate is what Archive.RedoWith takes to move to rankflate the streams deflate
+// left on preflate that it would now try rankflate on first (RankflateFrom and up): rankflate
+// failed on many before go-rapidgzip split blocks past its chunk bound. Each is offered to
+// rankflate alone, and keeps its preflate recipe where rankflate fails again.
+func RedoPreflate() reassemble.RedoOptions {
+	op := preflate.ID.String()
+	return reassemble.RedoOptions{
+		Select: func(r *reassemble.Recipe) bool {
+			return r.Op == op && RankflateFrom > 0 && r.Target.Size >= RankflateFrom
+		},
+		Analyzer: Analyzer{RankflateOnly: true},
+	}
 }

@@ -20,6 +20,9 @@ type RescanReport struct {
 	Skipped           int   // objects every analyzer had already left opaque
 	Revised           int   // decomposed objects a newer analyzer version gave a recipe
 	Freed             int64 // bytes of blobs deleted because a recipe now builds them
+	// Selected objects of SelectedBytes in all are those RedoWith offers (or would).
+	Selected      int
+	SelectedBytes int64
 }
 
 // Rescan offers stored objects to the analyzers again. It opens every blob, largest first,
@@ -638,20 +641,47 @@ func (o *blobObject) Hint() Hint                              { return o.hint }
 // stored before. The object is built from what it has; one the analyzer no longer
 // decomposes keeps its recipes. Tried counts the objects offered, Revised those replaced.
 func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, error) {
+	return a.RedoWith(ctx, analyzer, RedoOptions{})
+}
+
+// RedoOptions narrow Redo.
+type RedoOptions struct {
+	// Select picks which of the analyzer's recipes are redone (nil: all): an object is offered
+	// for those alone, and only they are replaced.
+	Select func(*Recipe) bool
+	// Analyzer, if set, is offered the objects in place of the registered analyzer: a mode of
+	// it, of its ID, that proposes only what is worth replacing them with.
+	Analyzer Analyzer
+	// DryRun offers nothing: Selected and SelectedBytes count what would be.
+	DryRun bool
+}
+
+// RedoWith is Redo narrowed by o. Selected and SelectedBytes count the objects it offers.
+func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) (RescanReport, error) {
 	defer a.writing()()
 	name, _, _ := strings.Cut(analyzer, "@")
 	var sub analyzers
-	ans := a.analyzers()
-	for i, an := range ans.list {
-		if an.ID().Name == name {
-			sub.list = append(sub.list, an)
-			sub.keys = append(sub.keys, ans.keys[i])
+	if o.Analyzer != nil {
+		if o.Analyzer.ID().Name != name {
+			return RescanReport{}, fmt.Errorf("reassemble: redoing %s with %s", name, o.Analyzer.ID())
+		}
+		sub.list, sub.keys = []Analyzer{o.Analyzer}, []string{analyzerKey(o.Analyzer)}
+	} else {
+		ans := a.analyzers()
+		for i, an := range ans.list {
+			if an.ID().Name == name {
+				sub.list = append(sub.list, an)
+				sub.keys = append(sub.keys, ans.keys[i])
+			}
 		}
 	}
 	if len(sub.list) == 0 {
 		return RescanReport{}, fmt.Errorf("reassemble: no analyzer %q registered", name)
 	}
 	matches := func(an string) bool { return strings.HasPrefix(an, name+"@") }
+	selected := func(r *Recipe) bool {
+		return r.Meta != nil && matches(r.Meta.Analyzer) && (o.Select == nil || o.Select(r))
+	}
 	hints := map[Hash]Hint{}
 	tgt := map[Hash]Target{}
 	if err := a.store.AllRecipes(func(r *Recipe) error {
@@ -663,7 +693,7 @@ func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, erro
 				hints[in.Ref.ID] = Hint{Path: e.Path, Kind: e.Kind, Group: containerGroup(r)}
 			}
 		}
-		if matches(r.Meta.Analyzer) {
+		if selected(r) {
 			tgt[r.Target.ID] = r.Target
 		}
 		return nil
@@ -672,35 +702,43 @@ func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, erro
 	}
 	var todo []Hash
 	sizes := map[Hash]int64{}
+	var rep RescanReport
 	for h, t := range tgt {
 		todo = append(todo, h)
 		sizes[h] = t.Size
+		rep.Selected++
+		rep.SelectedBytes += t.Size
+	}
+	if o.DryRun {
+		return rep, nil
 	}
 	slices.SortFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
-	var rep RescanReport
 	var mu sync.Mutex
 	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
-		old, err := a.recipesBy(h, matches)
+		octx, t := a.withTask(ctx, "object", taskName(h, hints[h]), sizes[h])
+		defer t.End()
+		prog.track(h, t)
+		before, err := a.recipesWhere(h, func(r *Recipe) bool { return r.Meta != nil && matches(r.Meta.Analyzer) })
 		if err != nil {
 			return err
 		}
-		ok, err := a.reanalyze(ctx, h, tgt[h], hints[h], sub, prog, pool)
+		ok, err := a.reanalyze(octx, h, tgt[h], hints[h], sub, prog, pool)
 		if err != nil {
 			return err
 		}
 		prog.mix.outcome(h, ok)
 		replaced := false
 		if ok {
-			now, err := a.recipesBy(h, matches)
+			now, err := a.recipesWhere(h, func(r *Recipe) bool { return r.Meta != nil && matches(r.Meta.Analyzer) })
 			if err != nil {
 				return err
 			}
 			fresh := false
 			for id := range now {
-				fresh = fresh || !old[id]
+				fresh = fresh || before[id] == nil
 			}
-			for id := range old {
-				if fresh { // a new one beside it: the old goes
+			for id, r := range before {
+				if fresh && selected(r) { // a new one beside it: the old goes
 					if err := a.store.DeleteRecipe(h, id); err != nil {
 						return err
 					}
@@ -719,20 +757,20 @@ func (a *Archive) Redo(ctx context.Context, analyzer string) (RescanReport, erro
 	return rep, err
 }
 
-// recipesBy is the ids of h's recipes whose analyzer matches.
-func (a *Archive) recipesBy(h Hash, matches func(string) bool) (map[Hash]bool, error) {
+// recipesWhere is h's recipes that keep picks, by id.
+func (a *Archive) recipesWhere(h Hash, keep func(*Recipe) bool) (map[Hash]*Recipe, error) {
 	rs, err := a.store.Recipes(h)
 	if err != nil {
 		return nil, err
 	}
-	out := map[Hash]bool{}
+	out := map[Hash]*Recipe{}
 	for _, r := range rs {
-		if r.Meta != nil && matches(r.Meta.Analyzer) {
+		if keep(r) {
 			id, err := r.ID()
 			if err != nil {
 				return nil, err
 			}
-			out[id] = true
+			out[id] = r
 		}
 	}
 	return out, nil

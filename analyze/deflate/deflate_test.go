@@ -335,3 +335,86 @@ func TestRankflatePriors(t *testing.T) {
 		})
 	}
 }
+
+// RedoPreflate moves to rankflate the streams left on preflate that rankflate now takes
+// first, and nothing else; a stream it still cannot take keeps its preflate recipe.
+func TestRedoPreflate(t *testing.T) {
+	var text bytes.Buffer
+	r := rand.New(rand.NewPCG(7, 8))
+	for i := range 20000 {
+		fmt.Fprintf(&text, "line %d of some plain text, repeated with a counter %x\n", i, r.Uint64()>>r.IntN(64))
+	}
+	var gz bytes.Buffer
+	w, _ := gzip.NewWriterLevel(&gz, gzip.DefaultCompression)
+	w.Write(text.Bytes())
+	w.Close()
+	for _, tt := range []struct {
+		name     string
+		from     int64 // RankflateFrom for the redo: 1, or above the stream
+		fail     bool  // the redo's analyzer proposes nothing
+		selected int
+		op       string // the stream's recipe after
+	}{
+		{"taken by rankflate", 1, false, 1, "rankflate@1"},
+		{"under rankflate-from", 1 << 40, false, 0, "preflate@1"},
+		{"rankflate fails again", 1, true, 1, "preflate@1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			defer deflate.SetParallel(0, 0, 0)()
+			restore := deflate.SetRankflate(0, 0)
+			defer restore()
+			st := memstore.New()
+			a := newArchive(t, st, builtin.Registry(), reassemble.WithProofHold(0))
+			ctx := context.Background()
+			d, err := a.Ingest(ctx, bytes.NewReader(gz.Bytes()), reassemble.Hint{Path: "x.gz"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := func() (ops []string, size int64) {
+				st.AllRecipes(func(r *reassemble.Recipe) error {
+					if r.Meta != nil && strings.HasPrefix(r.Meta.Analyzer, "deflate@") {
+						ops, size = append(ops, r.Op), r.Target.Size
+					}
+					return nil
+				})
+				return ops, size
+			}
+			if ops, _ := stream(); !slices.Equal(ops, []string{"preflate@1"}) {
+				t.Fatalf("ingested as %q, want preflate@1", ops)
+			}
+			deflate.SetRankflate(tt.from, 64<<10)
+			o := deflate.RedoPreflate()
+			o.DryRun = true
+			rep, err := a.RedoWith(ctx, "deflate", o)
+			_, size := stream()
+			if err != nil || rep.Selected != tt.selected || rep.SelectedBytes != int64(tt.selected)*size || rep.Tried != 0 {
+				t.Fatalf("dry run: %+v, %v; want %d selected of %d bytes each, none tried", rep, err, tt.selected, size)
+			}
+			if tt.fail {
+				o.Analyzer = failing{}
+			}
+			o.DryRun = false
+			rep, err = a.RedoWith(ctx, "deflate", o)
+			revised := 0
+			if tt.op != "preflate@1" {
+				revised = 1
+			}
+			if err != nil || rep.Tried != tt.selected || rep.Revised != revised {
+				t.Errorf("redo: %+v, %v; want %d tried, %d revised", rep, err, tt.selected, revised)
+			}
+			if ops, _ := stream(); !slices.Equal(ops, []string{tt.op}) {
+				t.Errorf("after redo: %q, want %s", ops, tt.op)
+			}
+			optest.RandomRanges(t, a, d.ID, gz.Bytes(), 1, 4)
+		})
+	}
+}
+
+// failing is deflate@1 proposing nothing.
+type failing struct{}
+
+func (failing) ID() reassemble.OpID                       { return deflate.ID }
+func (failing) Sniff([]byte, int64, reassemble.Hint) bool { return true }
+func (failing) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, fmt.Errorf("no")
+}

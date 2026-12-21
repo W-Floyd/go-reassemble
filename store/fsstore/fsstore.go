@@ -942,19 +942,69 @@ func (s *Store) RefsOf(h reassemble.Hash) ([]string, error) {
 	return out, err
 }
 
-// RefsWithPrefix is a range scan of the name index: [prefix, prefix with its last byte
-// raised by one), as LIKE would need escaping and may not use the index.
+// prefixEnd is the least name past every name starting with prefix: prefix with its last
+// byte below 0xff raised by one, or "" for no bound.
+func prefixEnd(prefix string) string {
+	end := []byte(prefix)
+	for len(end) > 0 && end[len(end)-1] == 0xff {
+		end = end[:len(end)-1]
+	}
+	if len(end) == 0 {
+		return ""
+	}
+	end[len(end)-1]++
+	return string(end)
+}
+
+// RefChildren lists the ref names under prefix one level down, split on "/": the elements
+// that have refs below them, and the refs named prefix + an element. It skips each
+// directory's refs by the name index, a seek a child, so a prefix holding many refs in few
+// directories costs little.
+func (s *Store) RefChildren(prefix string) (dirs []string, refs map[string]reassemble.Hash, err error) {
+	refs = map[string]reassemble.Hash{}
+	q, end := `SELECT name, id FROM refs WHERE name >= ?`, prefixEnd(prefix)
+	if end != "" {
+		q += ` AND name < ?`
+	}
+	q += ` ORDER BY name LIMIT 1`
+	err = s.db.read(nil, func(on querier) error {
+		for from := prefix; ; {
+			args := []any{from}
+			if end != "" {
+				args = append(args, end)
+			}
+			var name string
+			var b []byte
+			switch err := on.QueryRowContext(ctx, q, args...).Scan(&name, &b); {
+			case errors.Is(err, sql.ErrNoRows):
+				return nil
+			case err != nil:
+				return err
+			}
+			if el, _, isDir := strings.Cut(name[len(prefix):], "/"); isDir {
+				dirs = append(dirs, el)
+				from = prefix + el + "0" // past el + "/": '0' follows '/'
+				continue
+			}
+			h, err := hashOf(b)
+			if err != nil {
+				return err
+			}
+			refs[name] = h
+			from = name + "\x00"
+		}
+	})
+	return dirs, refs, err
+}
+
+// RefsWithPrefix is a range scan of the name index: [prefix, prefixEnd(prefix)), as LIKE
+// would need escaping and may not use the index.
 func (s *Store) RefsWithPrefix(prefix string) (map[string]reassemble.Hash, error) {
 	q, args := `SELECT name, id FROM refs`, []any(nil)
 	if prefix != "" {
-		end := []byte(prefix)
-		for len(end) > 0 && end[len(end)-1] == 0xff {
-			end = end[:len(end)-1]
-		}
 		q, args = q+` WHERE name >= ?`, []any{prefix}
-		if len(end) > 0 {
-			end[len(end)-1]++
-			q, args = q+` AND name < ?`, append(args, string(end))
+		if end := prefixEnd(prefix); end != "" {
+			q, args = q+` AND name < ?`, append(args, end)
 		}
 	}
 	out := map[string]reassemble.Hash{}

@@ -50,23 +50,34 @@
     </section>
   </template>
 
-  <!-- Refs -->
+  <!-- Refs: one level of their names at a time -->
   <section x-show="!trail.length && !found && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
+    <div class="p-3 border-b border-slate-200 text-slate-600 break-all">
+      <a href="#" class="text-blue-700 hover:underline">refs</a>
+      <template x-for="(p, i) in prefixParts()" :key="i">
+        <span>/ <a :href="'#refs=' + encodeURIComponent(prefixParts().slice(0, i + 1).join('/') + '/')" class="text-blue-700 hover:underline" x-text="p"></a></span>
+      </template>
+      <span class="text-slate-500" x-text="'· ' + refs.dirs.length.toLocaleString() + ' folders, ' + refs.refs.length.toLocaleString() + ' refs'"></span>
+    </div>
     <table class="w-full">
-      <thead class="text-left text-slate-500 border-b border-slate-200">
-        <tr><th class="p-2">Ref</th><th class="p-2 text-right">Size</th><th class="p-2">Object</th></tr>
-      </thead>
       <tbody>
-        <template x-for="r in refs" :key="r.name">
+        <template x-for="d in refRows().dirs" :key="'d' + d">
           <tr class="border-b border-slate-100 hover:bg-slate-50">
-            <td class="p-2"><a :href="hashOf([{id: r.id, name: r.name}])" class="text-blue-700 hover:underline" x-text="r.name"></a></td>
+            <td class="p-2" colspan="3"><a :href="'#refs=' + encodeURIComponent(prefix + d + '/')" class="text-blue-700 hover:underline" x-text="d + '/'"></a></td>
+          </tr>
+        </template>
+        <template x-for="r in refRows().refs" :key="r.name">
+          <tr class="border-b border-slate-100 hover:bg-slate-50">
+            <td class="p-2 break-all"><a :href="hashOf([{id: r.id, name: r.name}])" class="text-blue-700 hover:underline" x-text="r.name.slice(prefix.length)"></a></td>
             <td class="p-2 text-right tabular-nums" x-text="bytes(r.size)"></td>
             <td class="p-2 font-mono text-slate-500" x-text="short(r.id)"></td>
           </tr>
         </template>
-        <tr x-show="!refs.length"><td colspan="3" class="p-2 text-slate-500">No refs.</td></tr>
+        <tr x-show="!refs.dirs.length && !refs.refs.length"><td colspan="3" class="p-2 text-slate-500">No refs.</td></tr>
       </tbody>
     </table>
+    <p x-show="shown < refs.dirs.length + refs.refs.length" class="p-2 text-slate-500" x-text="shown.toLocaleString() + ' of ' + (refs.dirs.length + refs.refs.length).toLocaleString() + ' shown'"
+       x-init="const o = new IntersectionObserver(es => { if (es[0].isIntersecting && shown < refs.dirs.length + refs.refs.length) { shown += page; $nextTick(() => { o.unobserve($el); o.observe($el); }); } }, {rootMargin: '800px'}); o.observe($el)"></p>
   </section>
 
   <!-- Object -->
@@ -170,7 +181,7 @@
 <script>
 function browse() {
   return {
-    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, copied: false, plan: null, closed: {},
+    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, copied: false, plan: null, closed: {},
     init() {
       window.addEventListener('hashchange', () => this.route());
       this.$watch('filter', () => { this.shown = this.page; });
@@ -185,7 +196,8 @@ function browse() {
       const h = location.hash.slice(1);
       const q = h.startsWith('search=') ? decodeURIComponent(h.slice(7)) : null;
       if (q !== null) this.query = q;
-      this.trail = h && q === null ? h.split('/').map(s => {
+      const prefix = h.startsWith('refs=') ? decodeURIComponent(h.slice(5)) : null;
+      this.trail = h && q === null && prefix === null ? h.split('/').map(s => {
         const v = decodeURIComponent(s), i = v.indexOf(':');
         return { id: v.slice(0, i), name: v.slice(i + 1) };
       }) : [];
@@ -196,10 +208,10 @@ function browse() {
       try {
         if (q !== null) found = await this.get('/api/search?limit=500&q=' + encodeURIComponent(q));
         else if (this.trail.length) obj = await this.get('/api/objects/' + this.current().id);
-        else refs = await this.get('/api/refs');
+        else refs = await this.get('/api/refs?prefix=' + encodeURIComponent(prefix || ''));
       } catch (e) { error = e.message; }
       if (seq !== this.seq) return;
-      this.obj = obj; this.refs = refs; this.found = found; this.error = error; this.loading = false;
+      this.obj = obj; this.refs = refs; this.prefix = prefix || ''; this.found = found; this.error = error; this.loading = false;
     },
     async get(url) {
       const r = await fetch(url);
@@ -214,6 +226,12 @@ function browse() {
     members() {
       return this.matching().slice(0, this.shown);
     },
+    // refRows are the folders, then the refs, as far as shown.
+    refRows() {
+      const dirs = this.refs.dirs.slice(0, this.shown);
+      return { dirs, refs: this.refs.refs.slice(0, this.shown - dirs.length) };
+    },
+    prefixParts() { return this.prefix.split('/').filter(Boolean); },
     contentURL(download) {
       const name = (this.current().name || '').split('/').pop();
       return '/api/objects/' + this.obj.id + '/content?name=' + encodeURIComponent(name) + (download ? '&download=true' : '');

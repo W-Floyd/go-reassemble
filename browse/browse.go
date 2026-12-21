@@ -80,7 +80,7 @@ func Handler(a *reassemble.Archive) http.Handler {
 	go s.ix.build(a.Store())
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("reassemble browse", "1"))
-	huma.Register(api, huma.Operation{OperationID: "refs", Method: http.MethodGet, Path: "/api/refs", Summary: "List refs"}, s.refs)
+	huma.Register(api, huma.Operation{OperationID: "refs", Method: http.MethodGet, Path: "/api/refs", Summary: "List the refs under a prefix, one level of their names"}, s.refs)
 	huma.Register(api, huma.Operation{OperationID: "object", Method: http.MethodGet, Path: "/api/objects/{id}", Summary: "Describe an object"}, s.object)
 	huma.Register(api, huma.Operation{OperationID: "search", Method: http.MethodGet, Path: "/api/search", Summary: "Find files by path, in every ref"}, s.search)
 	registerPlan(api, s)
@@ -92,23 +92,74 @@ func Handler(a *reassemble.Archive) http.Handler {
 	return mux
 }
 
-type refsOutput struct{ Body []Ref }
+type refsInput struct {
+	Prefix string `query:"prefix" doc:"the folder to list: names start with it and a /; empty for the top"`
+}
 
-func (s *server) refs(context.Context, *struct{}) (*refsOutput, error) {
-	refs, err := s.a.Store().Refs()
+// RefDir is the refs under a prefix, one level down: names split on "/".
+type RefDir struct {
+	Dirs []string `json:"dirs" doc:"the next elements of the names longer than one, sorted"`
+	Refs []Ref    `json:"refs" doc:"the refs named the prefix and one element, by name"`
+}
+
+type refsOutput struct{ Body RefDir }
+
+// refChildren is a store that lists one level of ref names without reading the refs below.
+type refChildren interface {
+	RefChildren(prefix string) (dirs []string, refs map[string]reassemble.Hash, err error)
+}
+
+func (s *server) refs(_ context.Context, in *refsInput) (*refsOutput, error) {
+	if in.Prefix != "" && !strings.HasSuffix(in.Prefix, "/") {
+		in.Prefix += "/"
+	}
+	var dirs []string
+	var refs map[string]reassemble.Hash
+	var err error
+	if rc, ok := s.a.Store().(refChildren); ok {
+		dirs, refs, err = rc.RefChildren(in.Prefix)
+	} else {
+		dirs, refs, err = childrenOf(s.a.Store(), in.Prefix)
+	}
 	if err != nil {
 		return nil, err
 	}
-	out := &refsOutput{Body: []Ref{}}
+	out := &refsOutput{Body: RefDir{Dirs: dirs, Refs: []Ref{}}}
+	if out.Body.Dirs == nil {
+		out.Body.Dirs = []string{}
+	}
+	slices.Sort(out.Body.Dirs)
 	for name, h := range refs {
 		size, err := s.a.Size(h)
 		if err != nil {
 			return nil, err
 		}
-		out.Body = append(out.Body, Ref{name, h.String(), size})
+		out.Body.Refs = append(out.Body.Refs, Ref{name, h.String(), size})
 	}
-	slices.SortFunc(out.Body, func(x, y Ref) int { return strings.Compare(x.Name, y.Name) })
+	slices.SortFunc(out.Body.Refs, func(x, y Ref) int { return strings.Compare(x.Name, y.Name) })
 	return out, nil
+}
+
+// childrenOf is RefChildren from every ref under prefix.
+func childrenOf(st reassemble.Store, prefix string) ([]string, map[string]reassemble.Hash, error) {
+	all, err := st.RefsWithPrefix(prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	var dirs []string
+	refs := map[string]reassemble.Hash{}
+	seen := map[string]bool{}
+	for name, h := range all {
+		el, _, isDir := strings.Cut(name[len(prefix):], "/")
+		switch {
+		case !isDir:
+			refs[name] = h
+		case !seen[el]:
+			seen[el] = true
+			dirs = append(dirs, el)
+		}
+	}
+	return dirs, refs, nil
 }
 
 type idInput struct {

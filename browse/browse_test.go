@@ -19,6 +19,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/browse"
 	"github.com/W-Floyd/go-reassemble/builtin"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -117,10 +118,10 @@ func browseOne(t *testing.T, archive, later, data []byte) {
 		}
 		return b
 	}
-	var rs []browse.Ref
-	json.Unmarshal(get("/api/refs", "", 200), &rs)
-	if len(rs) != refs || rs[0].Name != "release" || rs[0].ID != d.ID.String() || rs[0].Size != int64(len(archive)) {
-		t.Fatalf("refs %+v", rs)
+	var rd browse.RefDir
+	json.Unmarshal(get("/api/refs", "", 200), &rd)
+	if rs := rd.Refs; len(rs) != refs || len(rd.Dirs) != 0 || rs[0].Name != "release" || rs[0].ID != d.ID.String() || rs[0].Size != int64(len(archive)) {
+		t.Fatalf("refs %+v", rd)
 	}
 	// A gzip's one member is its stream, whose members are its content's.
 	var o browse.Object
@@ -215,5 +216,72 @@ func browseOne(t *testing.T, archive, later, data []byte) {
 	get("/api/objects/nothex", "", 400)
 	if !bytes.Contains(get("/", "", 200), []byte("alpinejs")) {
 		t.Error("no page at /")
+	}
+}
+
+// TestRefDirs lists refs a level at a time, by fsstore's index and by every ref's name
+// elsewhere: a name both a ref and a folder is listed as both.
+func TestRefDirs(t *testing.T) {
+	names := []string{"a", "a/b", "a/c/d", "a/c/e", "a/c0", "a/c/f/g", "b/x", "b/y/z", "top"}
+	tests := []struct {
+		prefix     string
+		dirs, refs []string
+	}{
+		{"", []string{"a", "b"}, []string{"a", "top"}},
+		{"a/", []string{"c"}, []string{"a/b", "a/c0"}},
+		{"a/c/", []string{"f"}, []string{"a/c/d", "a/c/e"}},
+		{"a/c", []string{"f"}, []string{"a/c/d", "a/c/e"}},
+		{"b/", []string{"y"}, []string{"b/x"}},
+		{"none/", nil, nil},
+	}
+	stores := map[string]func() reassemble.Store{
+		"mem": func() reassemble.Store { return memstore.New() },
+		"fs": func() reassemble.Store {
+			s, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Close() })
+			return s
+		},
+	}
+	for sname, newStore := range stores {
+		st := newStore()
+		a := reassemble.New(st, builtin.Registry())
+		defer a.Close()
+		d, err := a.Ingest(context.Background(), strings.NewReader("hello"), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if err := st.SetRef(n, d.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv := httptest.NewServer(browse.Handler(a))
+		defer srv.Close()
+		for _, tt := range tests {
+			t.Run(sname+"/"+tt.prefix, func(t *testing.T) {
+				res, err := http.Get(srv.URL + "/api/refs?prefix=" + url.QueryEscape(tt.prefix))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				var rd browse.RefDir
+				if err := json.NewDecoder(res.Body).Decode(&rd); err != nil {
+					t.Fatal(err)
+				}
+				var refs []string
+				for _, r := range rd.Refs {
+					refs = append(refs, r.Name)
+					if r.Size != 5 {
+						t.Fatalf("%s: size %d", r.Name, r.Size)
+					}
+				}
+				if !slices.Equal(rd.Dirs, append([]string{}, tt.dirs...)) || !slices.Equal(refs, tt.refs) {
+					t.Fatalf("dirs %q refs %q, want %q %q", rd.Dirs, refs, tt.dirs, tt.refs)
+				}
+			})
+		}
 	}
 }

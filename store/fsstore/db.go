@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -135,6 +136,7 @@ type base struct {
 	// end, so with several open they take turns at each commit, rather than the one that
 	// commits taking it again before the others, polling SQLite's busy handler, can.
 	wlock fairLock
+	ro    bool // OpenReadOnly's: both connections are read-only, and writes fail before them
 	// ambient is the batch Store.Batch opened: writes through the store's own handle join it.
 	ambient atomic.Pointer[batch]
 	batchMu sync.Mutex // one ambient batch at a time
@@ -270,19 +272,28 @@ func (b *batch) end() ([]string, map[reassemble.Hash]bool) {
 	return sync, remove
 }
 
-func openDB(dir string, create *Settings) (*db, error) {
-	conn, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "store.db")+dsnPragmas)
+func openDB(dir string, create *Settings, ro bool) (*db, error) {
+	file, pragmas, rdPragmas := "file:"+filepath.Join(dir, "store.db"), dsnPragmas, readPragmas
+	if ro {
+		pragmas, rdPragmas = roPragmas, roPragmas
+	}
+	conn, err := sql.Open("sqlite", file+pragmas)
 	if err != nil {
 		return nil, err
 	}
 	// A connection for each open batch's transaction, and for a lone write.
-	d := &db{base: &base{DB: conn}}
-	if err := d.init(create); err != nil {
+	d := &db{base: &base{DB: conn, ro: ro}}
+	if ro {
+		err = d.check()
+	} else {
+		err = d.init(create)
+	}
+	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
 	}
 	// WAL lets readers run beside the writer; a smaller page cache each, there being several.
-	if d.rd, err = sql.Open("sqlite", "file:"+filepath.Join(dir, "store.db")+readPragmas); err != nil {
+	if d.rd, err = sql.Open("sqlite", file+rdPragmas); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -313,6 +324,44 @@ func (d *db) generation() (reassemble.Generation, error) {
 }
 
 const readPragmas = "?_pragma=busy_timeout(10000)&_pragma=query_only(1)&_pragma=cache_size(-32768)"
+
+// roPragmas open store.db read-only (mode=ro): it still reads the write-ahead log, through
+// the shared-memory index beside it, which is not the store's data.
+const roPragmas = "?mode=ro&_pragma=busy_timeout(10000)&_pragma=query_only(1)&_pragma=cache_size(-32768)"
+
+// ErrReadOnly is a write to a store opened by OpenReadOnly.
+var ErrReadOnly = errors.New("fsstore: the store is open read-only")
+
+// schemaNames are what init creates: tables, indexes and triggers.
+var schemaNames = regexp.MustCompile(`IF NOT EXISTS (\w+)`)
+
+// check is init for a read-only store: it migrates nothing, so the store must have what
+// this build's schema has.
+func (d *db) check() error {
+	var app, version int
+	if err := d.QueryRow(`PRAGMA application_id`).Scan(&app); err != nil {
+		return err
+	}
+	if err := d.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if app != applicationID {
+		return fmt.Errorf("not a store")
+	}
+	if version != Format {
+		return fmt.Errorf("format %d, not %d: open it writable once to migrate it", version, Format)
+	}
+	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema, -1) {
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = ?`, m[1]).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("it predates %s: open it writable once to migrate it", m[1])
+		}
+	}
+	return nil
+}
 
 // readConns bounds rd's reads, ver aside: enough for build-ahead's concurrent blob reads.
 var readConns = min(8, runtime.GOMAXPROCS(0))
@@ -447,6 +496,9 @@ func (d *db) execCount(q string, args ...any) (int64, error) {
 // are the objects whose blob or recipe rows q writes: marked in the same hold of stmtMu, which
 // a commit waits for, so a read that follows finds the rows in the transaction that has them.
 func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, error) {
+	if d.ro {
+		return nil, ErrReadOnly
+	}
 	for {
 		b := d.cur()
 		if b == nil {

@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -125,6 +127,7 @@ func TestCLI(t *testing.T) {
 		tree    string               // a tree under dir: each member of the archive is in it, under x.tar in locked
 		has     map[string][]byte    // files under dir and their bytes
 		reg     *reassemble.Registry // in place of builtin's
+		same    string               // a store this step must leave as it was, file for file
 	}{
 		{args: []string{"ingest", "--no-ref", archive}, wantErr: "no store"},
 		{args: []string{"--store", store, "init", "--aliases", "all", "--optional-aliases", "none"}},
@@ -230,6 +233,13 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) removed"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"--store", store, "verify", "--all", "--aliases"}, want: "ok "},
+		// Read-only, reads work and writes fail, and the store's files stay as they were.
+		{args: []string{"--store", store, "--read-only", "get", "-o", out, "rel/1"}, file: out, same: store},
+		{args: []string{"--store", store, "--read-only", "verify", "--all"}, want: "ok ", same: store},
+		{args: []string{"--store", store, "--read-only", "stats"}, want: "refs        4", same: store},
+		{args: []string{"--store", store, "--read-only", "lookup", "md5:" + hex.EncodeToString(sum[:])}, want: "md5:" + hex.EncodeToString(sum[:]), same: store},
+		{args: []string{"--store", store, "--read-only", "ingest", "--ref", "ro", loose}, wantErr: "read-only", same: store},
+		{args: []string{"--store", store, "--read-only", "gc"}, wantErr: "read-only", same: store},
 		{args: []string{"--store", store, "pack", "--mem", "64M"}, want: "blobs tried"},
 		{args: []string{"--store", store, "ingest", "--ref", "v2", noise2}, log: "1 refs walked, 4 unchanged; 1 linked"},
 		// Pack makes one release's noise a delta: its links go, for a copy built from it.
@@ -261,6 +271,10 @@ func TestCLI(t *testing.T) {
 		for k, v := range s.env {
 			t.Setenv(k, v)
 		}
+		var before map[string]string
+		if s.same != "" {
+			before = snapshot(t, s.same)
+		}
 		var stdout, stderr bytes.Buffer
 		reg := s.reg
 		if reg == nil {
@@ -280,6 +294,11 @@ func TestCLI(t *testing.T) {
 			t.Errorf("%s: stdout %q lacks %q", name, stdout.String(), s.want)
 		case !strings.Contains(stderr.String(), s.log):
 			t.Errorf("%s: stderr %q lacks %q", name, stderr.String(), s.log)
+		}
+		if s.same != "" {
+			if after := snapshot(t, s.same); !maps.Equal(before, after) {
+				t.Errorf("%s: the store changed: %v, then %v", name, before, after)
+			}
 		}
 		for p, data := range s.has {
 			if got, err := os.ReadFile(filepath.Join(dir, p)); err != nil || !bytes.Equal(got, data) {
@@ -307,6 +326,36 @@ func TestCLI(t *testing.T) {
 			}
 		}
 	}
+}
+
+// snapshot is every file under dir by path: its size, mode, modification time and hash.
+// SQLite's write-ahead log and its index are left out, and dir itself, which they are made in:
+// a reader of the log takes its place in the index.
+func snapshot(t *testing.T, dir string) map[string]string {
+	m := map[string]string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == dir || strings.HasSuffix(p, "-wal") || strings.HasSuffix(p, "-shm") {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		h := ""
+		if fi.Mode().IsRegular() {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			h = fmt.Sprintf("%x", md5.Sum(b))
+		}
+		m[p] = fmt.Sprintf("%d %v %d %s", fi.Size(), fi.Mode(), fi.ModTime().UnixNano(), h)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // describe reads a progress record as status shows it.

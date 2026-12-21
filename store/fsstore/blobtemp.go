@@ -62,7 +62,12 @@ type frameJob struct {
 
 var frameBufs = sync.Pool{New: func() any { b := make([]byte, 0, chunkSize); return &b }}
 
-func (s *Store) CreateBlobTemp() (reassemble.TempFile, error) { return &blobTemp{s: s}, nil }
+func (s *Store) CreateBlobTemp() (reassemble.TempFile, error) {
+	if s.db.ro {
+		return nil, ErrReadOnly
+	}
+	return &blobTemp{s: s}, nil
+}
 
 func (t *blobTemp) Write(p []byte) (int, error) {
 	if t.sealed.Load() || t.done {

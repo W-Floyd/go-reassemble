@@ -150,6 +150,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.logFormat = g.String("log-format", "text", "log records as text or json (JSON Lines)")
 	c.global.search = g.Bool("search", false, "search for zip passwords once the lists fail")
 	c.global.allowUnbuildable = g.Bool("allow-unbuildable", false, "open a store whose recipes name ops this build lacks (a warning, not an error)")
+	c.global.readOnly = g.Bool("read-only", false, "open the store without writing to it; reads pin nothing, so a GC elsewhere can fail them")
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
@@ -167,7 +168,7 @@ type command struct {
 	global struct {
 		store, secrets, tune, cpuProfile, debugAddr, effort, log, logFormat *string
 		jobs, searchMaxLen, searchNumericMaxLen                             *int
-		search, allowUnbuildable                                            *bool
+		search, allowUnbuildable, readOnly                                  *bool
 	}
 	storeDir       string
 	jobs           int                 // -j; 0 is the archive's default
@@ -322,7 +323,11 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 	if c.storeDir == "" {
 		return nil, nil, usageError{"no store: pass --store DIR or set REASSEMBLE_STORE"}
 	}
-	st, err := fsstore.Open(c.storeDir)
+	open := fsstore.Open
+	if *c.global.readOnly {
+		open = fsstore.OpenReadOnly
+	}
+	st, err := open(c.storeDir)
 	if err != nil {
 		return nil, nil, err
 	}

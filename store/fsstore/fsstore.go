@@ -51,6 +51,7 @@ type Store struct {
 // core is what a store and its views share.
 type core struct {
 	dir     string
+	tmp     string // scratch space: the store's tmp, or one of its own for a read-only store
 	id      reassemble.HashAlgo
 	written atomic.Int64
 	dropped atomic.Int64
@@ -104,7 +105,7 @@ func InitWith(dir string, set Settings) (*Store, error) {
 	if set.OptionalAliases == nil {
 		set.OptionalAliases = reassemble.DefaultOptionalAliasKinds()
 	}
-	s, err := open(dir, &set)
+	s, err := open(dir, &set, false)
 	if err == nil && s.id != set.Hash {
 		s.Close()
 		return nil, fmt.Errorf("fsstore: %s names objects by %s, not %s", dir, s.id, set.Hash)
@@ -113,27 +114,46 @@ func InitWith(dir string, set Settings) (*Store, error) {
 }
 
 // Open opens an existing store.
-func Open(dir string) (*Store, error) { return open(dir, nil) }
+func Open(dir string) (*Store, error) { return open(dir, nil, false) }
 
-func open(dir string, create *Settings) (*Store, error) {
+// OpenReadOnly opens an existing store, of this build's schema, without writing to it: not
+// its database, its blobs or its tmp, nor folding its write-ahead log in on Close. A write
+// fails with ErrReadOnly. Its scratch files go to a directory of its own under the system's,
+// removed on Close. Its reads pin nothing, so a GC by a process writing to the store can
+// delete what one is reading, which then fails.
+func OpenReadOnly(dir string) (*Store, error) { return open(dir, nil, true) }
+
+func open(dir string, create *Settings, ro bool) (s *Store, err error) {
 	if create == nil {
 		if _, err := os.Stat(filepath.Join(dir, "store.db")); err != nil {
 			return nil, fmt.Errorf("fsstore: %s is not a store: %w", dir, err)
 		}
 	}
-	for _, d := range []string{"blobs", "tmp"} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+	tmp := filepath.Join(dir, "tmp")
+	if ro {
+		if tmp, err = os.MkdirTemp("", "fsstore-ro-*"); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err != nil {
+				os.RemoveAll(tmp)
+			}
+		}()
+	} else {
+		for _, d := range []string{"blobs", "tmp"} {
+			if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+				return nil, err
+			}
+		}
+		if err := removeOrphans(tmp); err != nil {
 			return nil, err
 		}
 	}
-	if err := removeOrphans(filepath.Join(dir, "tmp")); err != nil {
-		return nil, err
-	}
-	db, err := openDB(dir, create)
+	db, err := openDB(dir, create, ro)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{core: &core{dir: dir}, db: db}
+	s = &Store{core: &core{dir: dir, tmp: tmp}, db: db}
 	v, err := s.setting("hash")
 	if err == nil {
 		s.id, err = reassemble.ParseHashAlgo(v)
@@ -149,6 +169,9 @@ func (s *Store) Identity() reassemble.HashAlgo { return s.id }
 
 // Close folds the write-ahead log back into store.db; the store must not be used afterwards.
 func (s *Store) Close() error {
+	if s.db.ro {
+		return errors.Join(s.db.Close(), os.RemoveAll(s.tmp))
+	}
 	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	if cerr := s.db.Close(); err == nil {
 		err = cerr
@@ -157,7 +180,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Dir() string     { return s.dir }
-func (s *Store) TempDir() string { return filepath.Join(s.dir, "tmp") }
+func (s *Store) TempDir() string { return s.tmp }
 
 func shard(root, hex string) string { return filepath.Join(root, hex[:2], hex) }
 
@@ -532,6 +555,10 @@ func (t *tempFile) Discard() error {
 func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{s: s}, nil }
 
 func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
+	if s.db.ro {
+		tf.Discard()
+		return ErrReadOnly
+	}
 	var size int64
 	switch t := tf.(type) {
 	case *tempFile:

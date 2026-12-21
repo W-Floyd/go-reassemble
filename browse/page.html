@@ -160,7 +160,9 @@
             </template>
           </tbody>
         </table>
-        <p x-show="members().length === limit" class="p-2 text-slate-500" x-text="'First ' + limit + ' shown: filter to narrow.'"></p>
+        <!-- Renders the next page as it nears the view; observed again so a sentinel still in view loads another. -->
+        <p x-show="shown < matching().length" class="p-2 text-slate-500" x-text="shown.toLocaleString() + ' of ' + matching().length.toLocaleString() + ' shown'"
+           x-init="const o = new IntersectionObserver(es => { if (es[0].isIntersecting && shown < matching().length) { shown += page; $nextTick(() => { o.unobserve($el); o.observe($el); }); } }, {rootMargin: '800px'}); o.observe($el)"></p>
       </section>
     </div>
   </template>
@@ -168,9 +170,10 @@
 <script>
 function browse() {
   return {
-    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, limit: 2000, seq: 0, copied: false, plan: null, closed: {},
+    refs: [], trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, copied: false, plan: null, closed: {},
     init() {
       window.addEventListener('hashchange', () => this.route());
+      this.$watch('filter', () => { this.shown = this.page; });
       this.route();
     },
     // The hash is the trail: id:name segments, each URI-encoded, joined by "/".
@@ -186,7 +189,7 @@ function browse() {
         const v = decodeURIComponent(s), i = v.indexOf(':');
         return { id: v.slice(0, i), name: v.slice(i + 1) };
       }) : [];
-      this.error = ''; this.filter = ''; this.obj = null; this.found = null; this.plan = null; this.closed = {}; this.loading = true;
+      this.error = ''; this.filter = ''; this.shown = this.page; this.obj = null; this.found = null; this.plan = null; this.closed = {}; this.loading = true;
       // A route left before its answer came lets it go.
       const seq = ++this.seq;
       let obj = null, refs = this.refs, found = null, error = '';
@@ -204,9 +207,12 @@ function browse() {
       if (!r.ok) throw new Error(b.detail || b.title || r.statusText);
       return b;
     },
-    members() {
+    matching() {
       const f = this.filter.toLowerCase();
-      return this.obj.members.filter(m => !f || m.path.toLowerCase().includes(f)).slice(0, this.limit);
+      return this.obj.members.filter(m => !f || m.path.toLowerCase().includes(f));
+    },
+    members() {
+      return this.matching().slice(0, this.shown);
     },
     contentURL(download) {
       const name = (this.current().name || '').split('/').pop();

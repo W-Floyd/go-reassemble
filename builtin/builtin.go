@@ -15,6 +15,7 @@ import (
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	zipvfsana "github.com/W-Floyd/go-reassemble/analyze/zipvfs"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
@@ -29,7 +30,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer

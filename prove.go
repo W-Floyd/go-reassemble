@@ -116,6 +116,12 @@ type Inverse interface {
 // read from, as its tests check: decryption, which a key, IV and framing fix.
 type Invertible interface{ Invertible() }
 
+// Framed is an Invertible op whose output is its inverse's input framed by a head and a tail
+// of the object read: its recipe's second input, which a proof compares with the object's.
+type Framed interface {
+	Framed(params json.RawMessage) (head, tail int64, err error)
+}
+
 // origin is where a child's bytes came from: pieces of a reader, or an op's inverse of one.
 type origin struct {
 	from   io.ReaderAt
@@ -179,7 +185,10 @@ func (e *emitter) originsOf(h Hash) []origin {
 // an Invertible op's input must be its own inverse of obj. A recipe it cannot judge is
 // built instead.
 func (a *Archive) prove(ctx context.Context, rec *Recipe, op Op, obj Object, em *emitter) (bool, error) {
-	if _, ok := op.(Invertible); ok && len(rec.Inputs) == 1 && rec.Inputs[0].Ref != nil {
+	if _, ok := op.(Invertible); ok && len(rec.Inputs) >= 1 && rec.Inputs[0].Ref != nil {
+		if len(rec.Inputs) > 1 && !framedAsRead(rec, op, obj) {
+			return false, nil
+		}
 		for _, o := range em.originsOf(rec.Inputs[0].Ref.ID) {
 			if o.params == nil || !same(o.from, obj) || o.op != op.ID() {
 				continue
@@ -233,6 +242,22 @@ func (a *Archive) prove(ctx context.Context, rec *Recipe, op Op, obj Object, em 
 		return true, fmt.Errorf("reassemble: %s lays out %d bytes, want %d", rec.Op, x, rec.Target.Size)
 	}
 	return true, nil
+}
+
+// framedAsRead reports whether rec, of a Framed op, has an inline frame that is obj's own
+// head and tail: then, its first input being the op's inverse of obj, it builds obj.
+func framedAsRead(rec *Recipe, op Op, obj Object) bool {
+	f, ok := op.(Framed)
+	if !ok || len(rec.Inputs) != 2 || rec.Inputs[1].Ref != nil {
+		return false
+	}
+	head, tail, err := f.Framed(rec.Params)
+	frame := rec.Inputs[1].Data
+	if err != nil || head+tail != int64(len(frame)) || head+tail > obj.Size() {
+		return false
+	}
+	return sameAt(bytes.NewReader(frame), 0, obj, 0, head) == nil &&
+		sameAt(bytes.NewReader(frame), head, obj, obj.Size()-tail, tail) == nil
 }
 
 // proveSegment checks s, at output offset x, holds obj's bytes there.

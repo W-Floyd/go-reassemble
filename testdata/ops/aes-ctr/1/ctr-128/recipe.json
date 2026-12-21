@@ -1,0 +1,18 @@
+{
+  "inputs": [
+    {
+      "id": "5fc2b0f7a217334d5c0418e50b45f14fea32450dc39c5964684bd8ddbf12fa32",
+      "size": 30000
+    }
+  ],
+  "op": "aes-ctr@1",
+  "params": {
+    "iv": "1349a3998807d01fb1bb740088944fed",
+    "key": "fe4ac6954eadcfef2598a6a5532fa3ce"
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "2630f396c1fb8d2ffdf56c979e1cc4baf5e93f7e9f14a916d18b4109e6100797",
+    "size": 30000
+  }
+}

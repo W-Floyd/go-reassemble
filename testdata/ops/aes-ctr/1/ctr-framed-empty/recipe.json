@@ -1,0 +1,23 @@
+{
+  "inputs": [
+    {
+      "id": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "size": 0
+    },
+    {
+      "data": "/zb2K984gJKknr9qYarO0Jnn18y3FbzMmBtR2a3zMwCB49/YmuvhK43UaSA3wTYSkfOYSdo/SO/gVjBDYVO2mXNKlvuhwHIjKZftERwnnHmxs1aBTgAoYsqbTZfvUpaqDwof/KazhgESRqdC0hfyf4kPmjWNJcD7wpgmTV8rVeyAgSDFLrdDlI/uCPF0cxbV/eWzzMDSlPMsmXLZvPayEeoWRyfDTMzsZDzOjDRBPST7bDTymqz+q6+SbEvVVGNpVob/OfcQSeACeJOMly84IHLGnaIV51ai22EgnRlvB3hkpKLgR5NAPbgqNKv43z65aqeuYXWEfh+TpSi5oZQ33HksJadhmXr3dVPiRVpal2R7F4yW3JVSMwM12Hv2sCN8Mp5y/EjZJXvdC5X+5UbAOW+Yok22HeC0xAL8RD3/lwVGP2mJzgW9953ALa3mW5dy"
+    }
+  ],
+  "op": "aes-ctr@1",
+  "params": {
+    "head": 72,
+    "iv": "1349a3998807d01fb1bb740088944fed",
+    "key": "fe4ac6954eadcfef2598a6a5532fa3ce",
+    "tail": 264
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "5917b11a1358487d8040e215aece1efb61fdef207740f7d302d32638979f9e75",
+    "size": 336
+  }
+}

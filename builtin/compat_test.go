@@ -33,6 +33,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -378,6 +379,29 @@ func fixtures(t *testing.T) []fixture {
 		aesCase("ecb-pkcs7", key16, aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, fixText),
 		aesCase("cbc-empty", key16, aescbc.Params{IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "pkcs7"}, empty),
 	)
+	// aes-ctr: crypto/cipher's CTR from the keystream's start, framed here.
+	ctrCase := func(name string, key []byte, p aesctr.Params, frame, plain []byte) fixture {
+		p.Key, p.IV = hex.EncodeToString(key), hex.EncodeToString(iv)
+		blk, err := aes.NewCipher(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct := append(make([]byte, p.Offset), plain...)
+		cipher.NewCTR(blk, iv).XORKeyStream(ct, ct)
+		want := slices.Concat(frame[:p.Head], ct[p.Offset:], frame[p.Head:])
+		ins := []reassemble.InputSpec{ref(plain)}
+		if len(frame) > 0 {
+			ins = append(ins, reassemble.InputSpec{Data: frame})
+		}
+		return fixture{name, recipe(aesctr.ID, p, ins...), [][]byte{plain}, want, false}
+	}
+	ctrFrame := rnd(33, 72+264)
+	fs = append(fs,
+		ctrCase("ctr-128", key16, aesctr.Params{}, nil, fixText),
+		ctrCase("ctr-256-offset", key32, aesctr.Params{Offset: 37}, nil, fixText),
+		ctrCase("ctr-framed", key16, aesctr.Params{Head: 72, Tail: 264}, ctrFrame, fixText),
+		ctrCase("ctr-framed-empty", key16, aesctr.Params{Head: 72, Tail: 264}, ctrFrame, empty),
+	)
 	// zipcrypto: want from encryptZip, as an independent check.
 	zhdr := []byte("0123456789a\xc3")
 	zipCase := func(name, pw string, plain []byte) fixture {
@@ -401,6 +425,12 @@ func fixtures(t *testing.T) []fixture {
 		}
 		p := aescbc.Params{Key: hex.EncodeToString(key16), IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "pkcs7"}
 		fs = append(fs, fixture{"openssl-cbc", recipe(aescbc.ID, p, ref(fixText)), [][]byte{fixText}, ct, false})
+		cmd = exec.Command("openssl", "enc", "-aes-128-ctr", "-K", hex.EncodeToString(key16), "-iv", hex.EncodeToString(iv))
+		cmd.Stdin = bytes.NewReader(fixText)
+		if ct, err = cmd.Output(); err != nil {
+			t.Fatal(err)
+		}
+		fs = append(fs, fixture{"openssl-ctr", recipe(aesctr.ID, aesctr.Params{Key: hex.EncodeToString(key16), IV: hex.EncodeToString(iv)}, ref(fixText)), [][]byte{fixText}, ct, false})
 	}
 	// A stream from zlib by way of the system gzip, the commonest compressor in the wild.
 	if _, err := exec.LookPath("gzip"); err == nil {

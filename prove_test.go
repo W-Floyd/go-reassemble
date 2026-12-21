@@ -12,6 +12,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -32,6 +33,12 @@ func (u unbuiltLayout) Layout(params json.RawMessage, inputs []reassemble.Input,
 type unbuiltInverse struct{ unbuilt }
 
 func (unbuiltInverse) Invertible() {}
+
+type unbuiltFramed struct{ unbuiltInverse }
+
+func (u unbuiltFramed) Framed(params json.RawMessage) (int64, int64, error) {
+	return u.Op.(reassemble.Framed).Framed(params)
+}
 
 // proposeAna proposes what its test row makes of the object.
 type proposeAna struct {
@@ -80,6 +87,31 @@ func TestProve(t *testing.T) {
 
 	key, iv := bytes.Repeat([]byte{7}, 16), bytes.Repeat([]byte{9}, 16)
 	params := aescbc.Params{Key: hex.EncodeToString(key), IV: hex.EncodeToString(iv), Mode: "cbc", Padding: "none"}
+	// The object as an encrypted container: "OBJ head" its head, b's last 4 bytes its tail.
+	ctr := aesctr.Params{Key: hex.EncodeToString(key), IV: hex.EncodeToString(iv), Head: aOff, Tail: 4}
+	framed := func(frame func(o reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, error)) func(reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+		return func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+			plain, err := aesctr.Decrypt(ctr, o, o.Size())
+			if err != nil {
+				return nil, err
+			}
+			ins, err := children(emit, io.NewSectionReader(plain, 0, plain.Size()))
+			if err != nil {
+				return nil, err
+			}
+			f, err := frame(o, emit)
+			if err != nil {
+				return nil, err
+			}
+			return &reassemble.Proposal{Op: aesctr.ID, Params: ctr, Inputs: append(ins, f)}, nil
+		}
+	}
+	frameOf := func(o reassemble.Object) []byte {
+		f := make([]byte, aOff+4)
+		o.ReadAt(f[:aOff], 0)
+		o.ReadAt(f[aOff:], o.Size()-4)
+		return f
+	}
 	tests := []struct {
 		name    string
 		propose func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error)
@@ -187,12 +219,25 @@ func TestProve(t *testing.T) {
 			other.IV = hex.EncodeToString(key)
 			return &reassemble.Proposal{Op: aescbc.ID, Params: other, Inputs: ins}, nil
 		}, false},
+		{"decrypted by the op, framed as read", framed(func(o reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, error) {
+			return emit.Data(frameOf(o))
+		}), true},
+		{"framed with other bytes", framed(func(o reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, error) {
+			f := frameOf(o)
+			f[len(f)-1] ^= 1
+			return emit.Data(f)
+		}), false},
+		// Compared only inline: a child frame is built, which these ops cannot.
+		{"framed by a child", framed(func(o reassemble.Object, emit reassemble.Emitter) (reassemble.InputSpec, error) {
+			return emit.Child(bytes.NewReader(frameOf(o)), reassemble.Hint{})
+		}), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reg := reassemble.NewRegistry()
 			reg.RegisterOp(unbuiltLayout{unbuilt{splice.Op{}}})
 			reg.RegisterOp(unbuiltInverse{unbuilt{aescbc.Op{}}})
+			reg.RegisterOp(unbuiltFramed{unbuiltInverse{unbuilt{aesctr.Op{}}}})
 			if err := reg.RegisterAnalyzer(proposeAna{tt.propose}, 0); err != nil {
 				t.Fatal(err)
 			}

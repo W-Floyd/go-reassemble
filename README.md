@@ -28,6 +28,7 @@ putting the container back together lets that content be shared. The design is i
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack` | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |
+| AES-CTR containers | `aes-ctr@1`: key, IV and counter offset kept in the recipe; the container's head and tail are its frame input | op only: an embedder's analyzer finds the key |
 | zip members under the traditional cipher | `zipcrypto@1`: password kept in the recipe, from a `--secrets` password list, a yymmdd date, or an opt-in `--search` | working (stored, deflated); WinZip AES not yet |
 
 A deflate stream is decomposed into its content and preflate's corrections when those are

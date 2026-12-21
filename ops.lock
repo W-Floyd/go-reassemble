@@ -57,3 +57,8 @@ f9e9de4425dfc1fe3785c73bffff18603d367ac9e8ca74e15e6b04755f62b2d6  rankflate/1/zl
 a7d92c6440d5bfb250aa23e5f3cb38887b313f385a9d095902d39a92cda56ef9  rankflate/1/zlib-6-chunks/recipe.json
 a221dc6c5e7ad2ffa2cd17b6504d0a80dc2136690f2bac2f38092d810b4c65b8  inflate/1/zlib-6-indexed/inputs/92ed3dcdfe0249e99a2621245c2b7a02b0903b3af2f72c7a4d817c20456c4bab
 d71085a5c340dc9e31a183fb1b53d5bf52ea615ca23cd251f76688b5575d03d8  inflate/1/zlib-6-indexed/recipe.json
+c3e60794d61144329e9d16f3a1be26c60ca73386705c11a80f55828170d60a1b  aes-ctr/1/ctr-128/recipe.json
+fcc262f7dddff1d7754ec776fc82d47b25ff9d2294a60019f5893489fcc47394  aes-ctr/1/ctr-256-offset/recipe.json
+547e21f5224b15c1677ca5abba494e09b3ba474778582d0982db7e636a716e75  aes-ctr/1/ctr-framed-empty/recipe.json
+2645faf05793d388c818775ade871003cc41c88b48b53d4c76bbd5b603fa7f0a  aes-ctr/1/ctr-framed/recipe.json
+c3e60794d61144329e9d16f3a1be26c60ca73386705c11a80f55828170d60a1b  aes-ctr/1/openssl-ctr/recipe.json

@@ -152,6 +152,26 @@ func innerName(fname, outer string) string {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return Members(ctx, obj, emit, Framing{Header: header, Trailer: 8, Padded: true, Name: innerName})
+}
+
+// Framing is a format of members each wrapping a raw deflate stream: gzip's, or zlib's.
+type Framing struct {
+	// Header returns the length of the member header at the start of b, and the name it
+	// gives what the member decompresses to, if any.
+	Header func(b []byte) (int, string, error)
+	// Trailer is the bytes after each member's stream.
+	Trailer int64
+	// Padded: zero bytes between members are skipped, as some gzip tools append them.
+	Padded bool
+	// Name is what a member decompresses to, from its header's name and the file's.
+	Name func(fname, outer string) string
+}
+
+// Members decomposes obj, members of f back to back, into a splice@1 of their headers and
+// trailers and each member's raw deflate stream, which the deflate analyzer decomposes in
+// turn. Bytes after the last member are kept as they are.
+func Members(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, f Framing) (*reassemble.Proposal, error) {
 	size := obj.Size()
 	var b splice.Builder
 	var done int64
@@ -171,7 +191,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			return nil, err
 		}
 		n, _ := obj.ReadAt(head, off)
-		h, fname, err := header(head[:n])
+		h, fname, err := f.Header(head[:n])
 		if err != nil {
 			if off == 0 {
 				return nil, err
@@ -179,7 +199,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			break // trailing bytes that are not another member go in the residue
 		}
 		start := off + int64(h)
-		hint := reassemble.Hint{Path: innerName(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true, Group: group}
+		hint := reassemble.Hint{Path: f.Name(fname, obj.Hint().Path), Kind: deflate.Kind, Synthetic: true, Group: group}
 		// Most gzips are one member ending at the file's end. Its stream is guessed to be all
 		// but the trailer and analyzed at once; the deflate analyzer's own inflate reports
 		// where it ends, which a second inflate of an 18.5 GB map tar.gz's stream would take
@@ -187,7 +207,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		// left for GC; one never reported (stored already, or failed first) is scanned for.
 		var guess func() (reassemble.InputSpec, error)
 		var wrong atomic.Bool
-		guessLen := size - 8 - start
+		guessLen := size - f.Trailer - start
 		sl := int64(-1)
 		if off == 0 && guessLen >= speculateAbove {
 			ends := make(chan int64, 1)
@@ -214,7 +234,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 				wrong.Store(true) // its reads fail from here: nothing of it is stored
 			}
 		}
-		if start+sl+8 > size {
+		if start+sl+f.Trailer > size {
 			return nil, fmt.Errorf("member at %d has no trailer", off)
 		}
 		if err := literal(start); err != nil {
@@ -226,8 +246,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		b.Entry(b.Pending(in, sl), reassemble.Entry{Path: hint.Path, Kind: hint.Kind})
 		done = start + sl
-		off = done + 8
-		for off < size { // zero padding some tools append
+		off = done + f.Trailer
+		for f.Padded && off < size { // zero padding some tools append
 			var z [1]byte
 			if _, err := obj.ReadAt(z[:], off); err != nil || z[0] != 0 {
 				break

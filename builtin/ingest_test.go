@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -255,6 +256,15 @@ func makeBootImage(ramdisk []byte) []byte {
 	return append(append(h, pad(kernel)...), pad(ramdisk)...)
 }
 
+// makeZlib is b as one zlib stream at level (zlib.BestSpeed writes 78 01).
+func makeZlib(b []byte, level int) []byte {
+	var out bytes.Buffer
+	w, _ := zlib.NewWriterLevel(&out, level)
+	w.Write(b)
+	w.Close()
+	return out.Bytes()
+}
+
 func makeGzip(b []byte) []byte {
 	var out bytes.Buffer
 	w := gzip.NewWriter(&out)
@@ -407,6 +417,9 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "zipvfs database of a sqlite database, slots last page first", data: zvSQLBack, wantOp: "zipvfs@1"},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
+		{name: "zlib stream of a tar", data: makeZlib(makeTar(files), zlib.DefaultCompression), wantOp: "splice@1", members: 3, passes: 1},
+		// A package's parts compressed a block at a time: streams back to back, to the end.
+		{name: "zlib streams back to back", data: append(makeZlib(makeTar(files[:2]), zlib.BestSpeed), makeZlib(makeTar(files[2:]), zlib.BestSpeed)...), wantOp: "splice@1", members: 3, passes: 2},
 		{name: "tar.gz padded with zeros", data: append(makeGzip(makeTar(files)), make([]byte, 512)...), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "tar.gz by system gzip", data: sysGzip(t, makeTar(files)), wantOp: "splice@1", members: 3, passes: 1},
 		// Over preflate's default effort limit, which refused level 9 past a few MB of code.

@@ -26,6 +26,7 @@ putting the container back together lets that content be shared. The design is i
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | other block-aligned filesystem images | `blockmap@1` and an `hdiffpatch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
+| files of zlib streams back to back | `splice@1` of each stream's 2-byte header and Adler-32 around its deflate stream, decomposed as gzip's | working |
 | deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack` | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |
 | AES-CTR containers | `aes-ctr@1`: key, IV and counter offset kept in the recipe; the container's head and tail are its frame input | op only: an embedder's analyzer finds the key |

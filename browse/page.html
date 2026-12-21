@@ -162,7 +162,7 @@
           <tbody>
             <template x-for="m in members()" :key="m.path + m.id">
               <tr class="border-b border-slate-100 hover:bg-slate-50">
-                <td class="p-2 break-all"><a :href="hashOf([...trail, {id: m.id, name: m.path}])" class="text-blue-700 hover:underline" x-text="m.path"></a></td>
+                <td class="p-2 break-all"><a :href="hashOf([...trail, {id: m.id, name: m.path}])" class="text-blue-700 hover:underline" :class="m.path ? '' : 'italic'" x-text="m.path || '(unnamed) ' + short(m.id)"></a></td>
                 <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(m.size)"></td>
               </tr>
             </template>

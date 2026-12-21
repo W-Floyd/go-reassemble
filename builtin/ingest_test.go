@@ -2880,7 +2880,7 @@ func (l lockedWriter) Write(b []byte) (int, error) {
 }
 
 // TestRescanExt4Metadata: an ext4 image's metadata child, with 4 KiB blocks, starts with the
-// superblock but lacks the blocks it describes; ext4@1 is never offered it, at ingest or by
+// superblock but lacks the blocks it describes; the ext4 analyzer is never offered it, at ingest or by
 // Rescan.
 func TestRescanExt4Metadata(t *testing.T) {
 	if mke2fs() == "" {

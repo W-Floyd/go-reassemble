@@ -22,7 +22,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 )
 
-var ID = reassemble.OpID{Name: "ext4", Version: 1}
+var ID = reassemble.OpID{Name: "ext4", Version: 2}
 
 // KindMetadata marks the child holding an image's non-file blocks, so that rescan and
 // delta search treat it apart from the files.

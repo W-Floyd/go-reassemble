@@ -904,6 +904,17 @@ func (s *Store) Ref(name string) (reassemble.Hash, error) {
 
 func (s *Store) Refs() (map[string]reassemble.Hash, error) { return s.RefsWithPrefix("") }
 
+func (s *Store) RefsOf(h reassemble.Hash) ([]string, error) {
+	var out []string
+	err := s.db.rows(`SELECT name FROM refs WHERE id = ? ORDER BY name`, []any{h[:]}, func(rows *sql.Rows) error {
+		var name string
+		err := rows.Scan(&name)
+		out = append(out, name)
+		return err
+	})
+	return out, err
+}
+
 // RefsWithPrefix is a range scan of the name index: [prefix, prefix with its last byte
 // raised by one), as LIKE would need escaping and may not use the index.
 func (s *Store) RefsWithPrefix(prefix string) (map[string]reassemble.Hash, error) {

@@ -210,6 +210,8 @@ type Analyzer interface {
 	ID() OpID
 	// Sniff reports whether Analyze is worth trying, from the first bytes, size and hint.
 	Sniff(head []byte, size int64, hint Hint) bool
+	// Analyze returns nil and no error for an object it only observes (what it emitted, such
+	// as notes, stays): nothing is rejected, and the analyzers after it still try.
 	Analyze(ctx context.Context, obj Object, emit Emitter) (*Proposal, error)
 }
 

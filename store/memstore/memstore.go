@@ -606,6 +606,19 @@ func (s *Store) RefsWithPrefix(prefix string) (map[string]reassemble.Hash, error
 	return out, nil
 }
 
+func (s *Store) RefsOf(h reassemble.Hash) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for k, v := range s.refs {
+		if v == h {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

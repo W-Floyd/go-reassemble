@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -145,5 +147,60 @@ func TestRescanNewerVersion(t *testing.T) {
 	}
 	if rep2.Revised != 0 {
 		t.Errorf("second rescan revised %d, want 0", rep2.Revised)
+	}
+}
+
+// noteAna only observes: it notes a "KEY"-named object's bytes and proposes nothing.
+type noteAna struct{}
+
+func (noteAna) ID() reassemble.OpID { return reassemble.OpID{Name: "note", Version: 1} }
+func (noteAna) Sniff(_ []byte, _ int64, hint reassemble.Hint) bool {
+	return hint.Path == "KEY"
+}
+func (noteAna) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	buf := make([]byte, obj.Size())
+	if _, err := obj.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	return nil, emit.Remember("test.key", string(buf))
+}
+
+// TestObservingAnalyzer: an analyzer that returns no proposal and no error has observed the
+// object. Nothing is rejected, the analyzers after it still try, and it counts as tried.
+func TestObservingAnalyzer(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	reg := reassemble.NewRegistry()
+	if err := errors.Join(reg.RegisterOp(catOp{}), reg.RegisterAnalyzer(noteAna{}, 20), reg.RegisterAnalyzer(pkgAna{version: 1, parts: 2}, 10)); err != nil {
+		t.Fatal(err)
+	}
+	var rejected []reassemble.Rejected
+	a := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithObserver(func(e reassemble.Event) {
+		if r, ok := e.(reassemble.Rejected); ok {
+			rejected = append(rejected, r)
+		}
+	}))
+	for _, tt := range []struct {
+		obj     string
+		decomps bool // pkg@1 decomposed it after note@1
+	}{
+		{"PKGxxxxyyyy", true},
+		{"secret", false},
+	} {
+		d, err := a.Ingest(ctx, bytes.NewReader([]byte(tt.obj)), reassemble.Hint{Path: "KEY"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs, _ := st.Recipes(d.ID)
+		tried, _ := st.Tried(d.ID, "")
+		if (len(rs) > 0) != tt.decomps || !tt.decomps && !slices.Contains(tried, "note@1") {
+			t.Errorf("%q: %d recipes, tried %v", tt.obj, len(rs), tried)
+		}
+	}
+	if notes, err := st.Note("test.key"); err != nil || !slices.Equal(notes, []string{"PKGxxxxyyyy", "secret"}) {
+		t.Errorf("notes %v, %v", notes, err)
+	}
+	if len(rejected) > 0 {
+		t.Errorf("rejected: %+v", rejected)
 	}
 }

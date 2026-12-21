@@ -224,7 +224,7 @@ func TestGC(t *testing.T) {
 			}
 		}
 		bMD5 := md5.Sum([]byte("bbbbbbbbbbbb"))
-		if err := errors.Join(st.SetRef("keep", kept.Target.ID),
+		if err := errors.Join(st.SetRef("keep", kept.Target.ID), st.SetRef("again", kept.Target.ID),
 			st.AddAliases(b.ID, b.Size, []reassemble.Alias{{Kind: reassemble.KindMD5, Digest: bMD5[:]}}),
 			st.AddPath("b.bin", b.ID), st.AddPath("b.bin", a.ID),
 			st.AddHead(headB, b.Size, b.ID), st.AddHead(headB, b.Size, a.ID),
@@ -317,6 +317,12 @@ func TestGC(t *testing.T) {
 				} {
 					if got, err := a.Parents(in); err != nil || !slices.Equal(got, want) {
 						t.Errorf("parents of %s: %v, %v; want %v", in, got, err, want)
+					}
+				}
+				// Refs by object: two names for kept, none for what nothing names.
+				for h, want := range map[reassemble.Hash][]string{s.kept: {"again", "keep"}, s.a: nil} {
+					if got, err := a.RefsOf(h); err != nil || !slices.Equal(got, want) {
+						t.Errorf("refs of %s: %v, %v; want %v", h, got, err, want)
 					}
 				}
 				var got bytes.Buffer

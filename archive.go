@@ -1072,6 +1072,9 @@ func (a *Archive) Lookup(d Digest) ([]Hash, error) { return a.store.Lookup(d) }
 // member appears in, the objects a delta base is a base of. Views are ViewsOf's.
 func (a *Archive) Parents(h Hash) ([]Hash, error) { return a.store.Parents(h) }
 
+// RefsOf returns the names of the refs to h, sorted: with Parents, which refs hold a member.
+func (a *Archive) RefsOf(h Hash) ([]string, error) { return a.store.RefsOf(h) }
+
 // run builds n to w and checks the result is n's hash and size.
 func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error) {
 	d, err := a.exec(ctx, n, w, digestID)

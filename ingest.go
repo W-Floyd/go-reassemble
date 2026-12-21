@@ -530,6 +530,9 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			}
 			continue
 		}
+		if rec == nil {
+			continue
+		}
 		// A provisional one is stored with the object's bytes (decomposed).
 		if fo, ok := obj.(*fileObject); !ok || fo.provisional != rec {
 			if _, err := a.putRecipe(rec); err != nil {
@@ -579,7 +582,7 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 		return nil, err
 	}
 	if p == nil {
-		return nil, errors.New("no proposal")
+		return nil, nil // observed: nothing to build
 	}
 	params, err := json.Marshal(p.Params)
 	if err != nil {

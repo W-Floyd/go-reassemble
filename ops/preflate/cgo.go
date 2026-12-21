@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"io"
 	"unsafe"
+
+	_ "github.com/W-Floyd/go-reassemble/mimalloc" // what the C, C++ and Rust here allocate
 )
 
 //go:generate ./build.sh

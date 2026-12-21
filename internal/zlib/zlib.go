@@ -153,6 +153,8 @@ import (
 	"fmt"
 	"slices"
 	"unsafe"
+
+	_ "github.com/W-Floyd/go-reassemble/mimalloc" // what the C, C++ and Rust here allocate
 )
 
 // Params are deflateInit2's: Level 0-9; WindowBits 8..15 for a zlib stream, -8..-15 for raw

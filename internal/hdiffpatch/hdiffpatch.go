@@ -26,6 +26,7 @@ import (
 
 	// The zstd symbols hdp.cpp's plugins call are compiled there.
 	_ "github.com/W-Floyd/go-reassemble/internal/libzstd"
+	_ "github.com/W-Floyd/go-reassemble/mimalloc" // what the C, C++ and Rust here allocate
 )
 
 // linkedOmp puts libomp's and libsais's hash in this package's object code: Go's build cache

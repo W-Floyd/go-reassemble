@@ -37,6 +37,8 @@ import (
 	"errors"
 	"math/bits"
 	"unsafe"
+
+	_ "github.com/W-Floyd/go-reassemble/mimalloc" // what the C, C++ and Rust here allocate
 )
 
 // MaxWindowLog is the largest window zstd allows on 64-bit hosts: 2 GiB.

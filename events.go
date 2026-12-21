@@ -32,6 +32,7 @@ type Progress struct {
 	Largest, LargestDone int64
 	LargestElapsed       time.Duration
 	PeakRSS              int64
+	RSS                  int64 // resident now, where the OS says (Linux): 0 where not
 	Native               Native
 	Elapsed              time.Duration
 	ETA                  time.Duration // 0: unknown
@@ -117,6 +118,9 @@ func (a *Archive) logEvent(e Event) {
 		}
 		if e.PeakRSS > 0 {
 			attrs = append(attrs, slog.Int64("peak_rss", e.PeakRSS))
+		}
+		if e.RSS > 0 {
+			attrs = append(attrs, slog.Int64("rss", e.RSS))
 		}
 		if e.Native != (Native{}) {
 			attrs = append(attrs, slog.Int64("native", e.Native.Live), slog.Int64("native_charged", e.Native.Charged))

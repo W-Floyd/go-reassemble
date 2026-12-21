@@ -370,6 +370,9 @@ func TestDescribe(t *testing.T) {
 			"ingest navi.tar.gz: 32% (12.9 of 40.8 GB), 118 objects, peak 9.6 GB, 6m10s in, ~13m20s left (as of 12:58:40)"},
 		{`{"msg":"progress","cmd":"packing","done":5e9,"total":2e10,"blobs_done":10,"blobs":40,"elapsed_s":60}`,
 			"packing: 25% (5.0 of 20.0 GB), 10 of 40 blobs, 1m0s in"},
+		// Resident now beside the peak: memory handed back shows.
+		{`{"msg":"progress","cmd":"packing","done":5e9,"total":2e10,"rss":2100000000,"peak_rss":9600000000}`,
+			"packing: 25% (5.0 of 20.0 GB), resident 2.1 GB, peak 9.6 GB"},
 	} {
 		var r map[string]any
 		if err := json.Unmarshal([]byte(tt.rec), &r); err != nil {

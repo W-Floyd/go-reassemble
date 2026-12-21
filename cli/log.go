@@ -157,6 +157,9 @@ func describe(r map[string]any) string {
 	if n, ok := num("objects"); ok {
 		fmt.Fprintf(&b, ", %.0f objects", n)
 	}
+	if n, ok := num("rss"); ok {
+		fmt.Fprintf(&b, ", resident %s GB", gb(n))
+	}
 	if n, ok := num("peak_rss"); ok {
 		fmt.Fprintf(&b, ", peak %s GB", gb(n))
 	}

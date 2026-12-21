@@ -12,6 +12,7 @@ type Status struct {
 	// AliasPinned of AliasPin bytes of scratch copies are kept for the alias workers.
 	AliasPinned, AliasPin int64
 	PeakRSS               int64
+	RSS                   int64
 	Native                Native
 }
 
@@ -31,7 +32,7 @@ func (a *Archive) Status() Status {
 		SlotsUsed: len(a.slots), Slots: cap(a.slots),
 		DeltaHeld: a.deltaHeld.Load(), DeltaBudget: a.deltaBudget,
 		AliasPinned: a.aliasPinned.Load(), AliasPin: a.aliasPin,
-		PeakRSS: peakRSS(), Native: nativeMemory(),
+		PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(),
 	}
 	for _, t := range a.Tasks() {
 		if t.Parent == 0 {

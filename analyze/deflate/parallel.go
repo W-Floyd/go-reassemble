@@ -32,14 +32,21 @@ var (
 	// ParallelLead is the least plain text a group's analysis parses first, to warm its
 	// predictor: at least preflate's warm-up window (about 33 KiB).
 	ParallelLead int64 = 4 << 20
-	// InflateAhead is the plain text the inflates of streams being analyzed may decode ahead
-	// of their readers, all together: each alone reads ahead twice ParallelWorkers chunks,
-	// and 40 at once held 11 GB.
-	InflateAhead int64 = 1 << 30
 )
 
-// InflateBudget is InflateAhead, shared by every inflate an analysis runs on many cores.
-var InflateBudget = sync.OnceValue(func() *rgz.Budget { return rgz.NewBudget(InflateAhead) })
+// DefaultInflateAhead is SetInflateAhead's default.
+const DefaultInflateAhead = 1 << 30
+
+// inflateBudget bounds the plain text go-rapidgzip decodes ahead of its readers, for every
+// Reader in the process: each alone reads ahead twice its workers' chunks, and 40 analyses
+// at once held 11 GB. rankflate's Readers take it as the default.
+var inflateBudget = rgz.NewBudget(DefaultInflateAhead)
+
+func init() { rgz.SetDefaultBudget(inflateBudget) }
+
+// SetInflateAhead sets the plain text all of the process's inflates may decode ahead of
+// their readers, together; past it each decodes in turn.
+func SetInflateAhead(n int64) { inflateBudget.SetLimit(n) }
 
 // window is the plain text a group's dictionary takes from before its lead.
 const window = 32 << 10
@@ -114,7 +121,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	size := obj.Size()
 	// Boundaries arrive during Read, on produce's goroutine, never past the plain text read.
 	var cps []checkpoint
-	r, err := rgz.NewRawReaderAt(obj, size, rgz.WithWorkers(ParallelWorkers), rgz.WithBudget(InflateBudget()), rgz.WithLiveCheckpointWindows(false),
+	r, err := rgz.NewRawReaderAt(obj, size, rgz.WithWorkers(ParallelWorkers), rgz.WithLiveCheckpointWindows(false),
 		rgz.WithLiveCheckpoints(func(c rgz.Checkpoint) {
 			cps = append(cps, checkpoint{uint64(c.CompressedBit), uint64(c.Uncompressed)})
 		}))

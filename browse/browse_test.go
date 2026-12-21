@@ -215,6 +215,20 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 		if len(res.Hits) != tt.hits {
 			t.Fatalf("search %q: %+v", tt.q, res)
 		}
+		// A hit a page gives the same hits in the same order.
+		for i := 0; ; i++ {
+			var page browse.Results
+			json.Unmarshal(get(fmt.Sprintf("/api/search?limit=1&offset=%d&q=%s", i, url.QueryEscape(tt.q)), "", 200), &page)
+			if i == len(res.Hits) {
+				if len(page.Hits) != 0 || page.More {
+					t.Fatalf("search %q past its %d hits: %+v", tt.q, i, page)
+				}
+				break
+			}
+			if len(page.Hits) != 1 || page.Hits[0].Path != res.Hits[i].Path || page.More != (i+1 < len(res.Hits)) {
+				t.Fatalf("search %q, hit %d alone: %+v; of all, %+v", tt.q, i, page, res.Hits[i])
+			}
+		}
 		if tt.hits == 0 {
 			continue
 		}

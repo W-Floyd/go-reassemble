@@ -114,8 +114,9 @@ type Results struct {
 }
 
 type searchInput struct {
-	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; re:PATTERN (RE2; (?i) to ignore case; \\s for a space) on its own name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
-	Limit int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
+	Q      string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; re:PATTERN (RE2; (?i) to ignore case; \\s for a space) on its own name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
+	Limit  int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
+	Offset int    `query:"offset" minimum:"0" maximum:"1000000" doc:"hits to skip: the search runs again, in the same order, for the next page"`
 }
 
 type searchOutput struct{ Body Results }
@@ -323,6 +324,7 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 	words := q.words
 	out := Results{Hits: []Hit{}}
 	seen := map[string]bool{}
+	skipped := 0
 	// add takes trail as a hit if its path holds every word and it passes the filters; false
 	// once out is full.
 	add := func(trail []Step) bool {
@@ -351,6 +353,10 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 			return false
 		}
 		seen[path] = true
+		if skipped < in.Offset {
+			skipped++
+			return true
+		}
 		out.Hits = append(out.Hits, Hit{path, id, size, trail})
 		return true
 	}
@@ -399,7 +405,7 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 	}
 	read := 0
 	more := func() bool {
-		if read++; read > maxCandidates {
+		if read++; read > maxCandidates*(1+in.Offset/in.Limit) {
 			out.More = true
 			return false
 		}

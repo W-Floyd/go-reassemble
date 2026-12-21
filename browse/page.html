@@ -44,6 +44,9 @@
           </template>
         </tbody>
       </table>
+      <!-- The next page as the end nears the view; observed again so one still in view loads another. -->
+      <p x-show="found.more" class="p-2 text-slate-500" x-text="moreLoading ? 'Loading more…' : 'More as you scroll'"
+         x-init="const o = new IntersectionObserver(async es => { if (es[0].isIntersecting && found.more && !moreLoading) { await moreHits(); $nextTick(() => { o.unobserve($el); o.observe($el); }); } }, {rootMargin: '800px'}); o.observe($el)"></p>
     </section>
   </template>
 
@@ -178,7 +181,7 @@
 <script>
 function browse() {
   return {
-    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, copied: false, plan: null, closed: {},
+    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', moreLoading: false, copied: false, plan: null, closed: {},
     init() {
       window.addEventListener('hashchange', () => this.route());
       this.$watch('filter', () => { this.shown = this.page; });
@@ -192,7 +195,7 @@ function browse() {
     async route() {
       const h = location.hash.slice(1);
       const q = h.startsWith('search=') ? decodeURIComponent(h.slice(7)) : null;
-      if (q !== null) this.query = q;
+      if (q !== null) this.query = this.searched = q;
       const prefix = h.startsWith('refs=') ? decodeURIComponent(h.slice(5)) : null;
       this.trail = h && q === null && prefix === null ? h.split('/').map(s => {
         const v = decodeURIComponent(s), i = v.indexOf(':');
@@ -209,6 +212,16 @@ function browse() {
       } catch (e) { error = e.message; }
       if (seq !== this.seq) return;
       this.obj = obj; this.refs = refs; this.prefix = prefix || ''; this.found = found; this.error = error; this.loading = false;
+    },
+    // moreHits appends the search's next page, unless the route moved on meanwhile.
+    async moreHits() {
+      const seq = this.seq, f = this.found;
+      this.moreLoading = true;
+      try {
+        const next = await this.get('/api/search?limit=500&offset=' + f.hits.length + '&q=' + encodeURIComponent(this.searched));
+        if (seq === this.seq) { f.hits.push(...next.hits); f.more = next.more; }
+      } catch (e) { if (seq === this.seq) this.error = e.message; }
+      this.moreLoading = false;
     },
     async get(url) {
       const r = await fetch(url);

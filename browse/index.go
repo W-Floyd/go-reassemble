@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,7 +114,7 @@ type Results struct {
 }
 
 type searchInput struct {
-	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
+	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; re:PATTERN (RE2; (?i) to ignore case; \\s for a space) on its own name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
 	Limit int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
 }
 
@@ -121,27 +123,34 @@ type searchOutput struct{ Body Results }
 // query is a search: words a hit's path must all hold, one in its own name, and filters on the
 // hit itself.
 type query struct {
-	words    []string // lower case
-	ext      string   // lower case, no dot; "" for any
-	in       string   // its ref's name starts with this
-	min, max int64    // its size; max < 0 for no bound
-	not      exclude  // what a hit must not be: each term the query negates
+	words    []string         // lower case
+	ext      string           // lower case, no dot; "" for any
+	in       string           // its ref's name starts with this
+	min, max int64            // its size; max < 0 for no bound
+	res      []*regexp.Regexp // its own name matches each
+	not      exclude          // what a hit must not be: each term the query negates
 }
 
 // exclude is a query's negated terms: a hit matching any is left out.
 type exclude struct {
 	words, exts, ins []string
 	sizes            [][2]int64 // ranges as min and max, max < 0 for no bound
+	res              []*regexp.Regexp
 }
 
 func (q query) filtered() bool {
 	n := q.not
-	return q.ext != "" || q.in != "" || q.min > 0 || q.max >= 0 || len(n.words)+len(n.exts)+len(n.ins)+len(n.sizes) > 0
+	return q.ext != "" || q.in != "" || q.min > 0 || q.max >= 0 || len(q.res) > 0 || len(n.words)+len(n.exts)+len(n.ins)+len(n.sizes)+len(n.res) > 0
 }
 
-// excludes reports whether a hit at path, its own name own and of size, matches a negated
-// term; path and own are lower case, ref is its ref's name as it is.
-func (n exclude) excludes(path, own, ref string, size int64) bool {
+// excludes reports whether a hit at path, its own name own (name as it is) and of size,
+// matches a negated term; path and own are lower case, ref is its ref's name as it is.
+func (n exclude) excludes(path, own, name, ref string, size int64) bool {
+	for _, re := range n.res {
+		if re.MatchString(name) {
+			return true
+		}
+	}
 	for _, w := range n.words {
 		if strings.Contains(path, w) {
 			return true
@@ -192,6 +201,16 @@ func parseQuery(s string) (query, error) {
 			} else {
 				q.ext = e
 			}
+		case ok && k == "re":
+			re, err := regexp.Compile(v)
+			if err != nil {
+				return q, huma.Error422UnprocessableEntity(fmt.Sprintf("re:%s: %v", v, err))
+			}
+			if neg {
+				q.not.res = append(q.not.res, re)
+			} else {
+				q.res = append(q.res, re)
+			}
 		case ok && k == "in":
 			if neg {
 				q.not.ins = append(q.not.ins, v)
@@ -205,6 +224,48 @@ func parseQuery(s string) (query, error) {
 		}
 	}
 	return q, nil
+}
+
+// required is the longest text every match of re holds, case aside: "" if none.
+func required(re *regexp.Regexp) string {
+	r, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		return ""
+	}
+	var lit func(r *syntax.Regexp) string
+	lit = func(r *syntax.Regexp) string {
+		switch r.Op {
+		case syntax.OpLiteral:
+			return string(r.Rune)
+		case syntax.OpCapture, syntax.OpPlus:
+			return lit(r.Sub[0])
+		case syntax.OpRepeat:
+			if r.Min > 0 {
+				return lit(r.Sub[0])
+			}
+		case syntax.OpConcat:
+			// Runs of literals side by side join; the longest run or child is the answer.
+			best, run := "", ""
+			for _, c := range r.Sub {
+				if c.Op == syntax.OpLiteral {
+					run += string(c.Rune)
+					continue
+				}
+				best, run = longer(best, run), ""
+				best = longer(best, lit(c))
+			}
+			return longer(best, run)
+		}
+		return ""
+	}
+	return strings.ToLower(lit(r.Simplify())) // the index ignores case
+}
+
+func longer(a, b string) string {
+	if len(b) > len(a) {
+		return b
+	}
+	return a
 }
 
 // sizeRange reads >N, >=N, <N, <=N, N..M or N, N a number with an optional K, M, G or T
@@ -274,10 +335,15 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		if seen[path] || !all(strings.ToLower(path), words) || q.ext != "" && !strings.HasSuffix(own, "."+q.ext) || !strings.HasPrefix(names[0], q.in) {
 			return true
 		}
+		for _, re := range q.res {
+			if !re.MatchString(names[len(names)-1]) {
+				return true
+			}
+		}
 		id := trail[len(trail)-1].ID
 		h, _ := reassemble.ParseHash(id)
 		size, _ := s.a.Size(h)
-		if size < q.min || q.max >= 0 && size > q.max || q.not.excludes(strings.ToLower(path), own, names[0], size) {
+		if size < q.min || q.max >= 0 && size > q.max || q.not.excludes(strings.ToLower(path), own, names[len(names)-1], names[0], size) {
 			return true
 		}
 		if len(out.Hits) == in.Limit {
@@ -317,10 +383,19 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 	case len(subs) > 0:
 	case q.ext != "":
 		subs, refsToo = []string{"." + q.ext}, false
+	case len(q.res) > 0:
+		// What the patterns require literally narrows the candidates; with nothing, a scan.
+		lit := ""
+		for _, re := range q.res {
+			if l := required(re); len(l) > len(lit) {
+				lit = l
+			}
+		}
+		subs = []string{lit}
 	case q.min > 0 || q.max >= 0:
 		subs, refsToo = []string{""}, false
 	default:
-		return nil, huma.Error422UnprocessableEntity("search for a word, ext: or size:")
+		return nil, huma.Error422UnprocessableEntity("search for a word, ext:, size: or re:")
 	}
 	read := 0
 	more := func() bool {

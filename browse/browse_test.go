@@ -199,6 +199,13 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 		{"file.txt -size:>1M", refs},
 		{"file.txt -in:v2", 1},
 		{"size:64k -ext:png -in:v2", 1},
+		// A regular expression on the hit's own name, case kept; required text finds it.
+		{`re:file\.txt$`, refs},
+		{`re:^dir/f.le`, refs},
+		{"re:FILE", 0},
+		{"re:(?i)FILE", refs},
+		{`file.txt -re:txt$`, 0},
+		{`re:^d(ir|xx)/`, refs},
 		// By digest: the member's id, whole or its start; a digest no object has.
 		{m, 1},
 		{m[:12], 1},
@@ -247,6 +254,7 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 	get("/api/search?q=size:abc", "", 422)
 	get("/api/search?q=in:release", "", 422)
 	get("/api/search?q=-ext:png", "", 422)
+	get("/api/search?q=re:%5B", "", 422)
 	get("/api/search?q=file.txt%20-size:abc", "", 422)
 	get("/api/objects/"+strings.Repeat("0", 64), "", 404)
 	get("/api/objects/nothex", "", 400)

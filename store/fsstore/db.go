@@ -951,6 +951,38 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 		h[:], kind, strings.Join(slices.Compact(tried), "\n"))
 }
 
+func (s *Store) RenameTried(from, to string) (int64, error) {
+	type row struct {
+		id    []byte
+		kind  string
+		tried []string
+	}
+	var rows []row
+	// instr narrows the scan; the split decides, a key being a whole line.
+	err := s.db.rows(`SELECT id, kind, tried FROM analyzed WHERE instr(tried, ?) > 0`, []any{from}, func(rs *sql.Rows) error {
+		var r row
+		var tried string
+		if err := rs.Scan(&r.id, &r.kind, &tried); err != nil {
+			return err
+		}
+		if r.tried = strings.Split(tried, "\n"); slices.Contains(r.tried, from) {
+			rows = append(rows, r)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range rows {
+		r.tried[slices.Index(r.tried, from)] = to
+		slices.Sort(r.tried)
+		if err := s.exec(`UPDATE analyzed SET tried = ? WHERE id = ? AND kind = ?`, strings.Join(slices.Compact(r.tried), "\n"), r.id, r.kind); err != nil {
+			return 0, err
+		}
+	}
+	return int64(len(rows)), nil
+}
+
 func (s *Store) Note(ns string) ([]string, error) {
 	var out []string
 	err := s.db.rows(`SELECT val FROM notes WHERE ns = ?`, []any{ns}, func(rows *sql.Rows) error {

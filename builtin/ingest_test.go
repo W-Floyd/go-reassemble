@@ -3076,3 +3076,81 @@ func TestKnownByBytes(t *testing.T) {
 		})
 	}
 }
+
+// TestFingerprintMigration: an archive's first rescan rewrites what aes and zipcrypto are
+// recorded as having tried under the fingerprints they had before SniffKey, at any version
+// of the analyzers they fold in, to their current ones, once; other keys stay.
+func TestFingerprintMigration(t *testing.T) {
+	// formerly is a fingerprint as the code before SniffKey made it: lines for the keyring,
+	// then the other byte analyzers' IDs, ext4's at version ext4.
+	formerly := func(reg *reassemble.Registry, self, lines string, ext4 int) string {
+		var ids []string
+		for _, an := range reg.ByteAnalyzers() {
+			switch id := an.ID(); {
+			case id.Name == self:
+			case id.Name == "ext4":
+				ids = append(ids, reassemble.OpID{Name: "ext4", Version: ext4}.String())
+			default:
+				ids = append(ids, id.String())
+			}
+		}
+		slices.Sort(ids)
+		h := sha256.New()
+		fmt.Fprint(h, lines)
+		fmt.Fprintln(h, strings.Join(ids, " "))
+		return hex.EncodeToString(h.Sum(nil)[:8])
+	}
+	for _, store := range []string{"mem", "fs"} {
+		t.Run(store, func(t *testing.T) {
+			var st reassemble.Store = memstore.New()
+			if store == "fs" {
+				fst, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { fst.Close() })
+				st = fst
+			}
+			reg := Registry()
+			a, z := aesana.New(reg, nil), zipcryptoana.New(reg, nil)
+			if err := reg.RegisterAnalyzer(a, 10); err != nil {
+				t.Fatal(err)
+			}
+			aesNow, zipNow := "aes@1#"+a.Fingerprint(), "zipcrypto@1#"+z.Fingerprint()
+			rows := []struct {
+				name, tried, want string
+			}{
+				{"zipcrypto, ext4@1", "zipcrypto@1#" + formerly(reg, "zipcrypto", "search <nil>\n", 1), zipNow},
+				{"zipcrypto, ext4@2", "zipcrypto@1#" + formerly(reg, "zipcrypto", "search <nil>\n", 2), zipNow},
+				{"aes, ext4@1", "aes@1#" + formerly(reg, "aes", "", 1), aesNow},
+				{"aes, another keyring", "aes@1#0123456789abcdef", "aes@1#0123456789abcdef"},
+				{"no fingerprint", "deflate@1", "deflate@1"},
+			}
+			for i, r := range rows {
+				if err := st.AddTried(reassemble.Hash{byte(i)}, "k", []string{r.tried}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			if _, err := newArchive(t, st, reg).Rescan(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for i, r := range rows {
+				if got, _ := st.Tried(reassemble.Hash{byte(i)}, "k"); !slices.Equal(got, []string{r.want}) {
+					t.Errorf("%s: tried %q, want %q", r.name, got, r.want)
+				}
+			}
+			// Once only: a later archive leaves a former key recorded since.
+			late := reassemble.Hash{byte(len(rows))}
+			if err := st.AddTried(late, "k", []string{rows[0].tried}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newArchive(t, st, reg).Rescan(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := st.Tried(late, "k"); !slices.Equal(got, []string{rows[0].tried}) {
+				t.Errorf("migrated again: tried %q", got)
+			}
+		})
+	}
+}

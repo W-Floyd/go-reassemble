@@ -65,8 +65,8 @@ type Analyzer struct {
 	// (reassemble.NoiseSniffer). A wrong date's output passes too, about 1 in 128 dates, so
 	// those a stored member's head leaves only Noise for are checked together, in one read.
 	Noise func(head []byte, size int64) bool
-	// KnownBy names what Known consults, for Fingerprint.
-	KnownBy func() []string
+	// KnownBy is what Known and Noise consult, for Fingerprint.
+	KnownBy func() []reassemble.Analyzer
 }
 
 // New is an Analyzer with passwords that asks reg's other analyzers what they recognize.
@@ -87,13 +87,7 @@ func New(reg *reassemble.Registry, passwords []string) Analyzer {
 		Known:     sniffs(false),
 		Noise:     sniffs(true),
 		// Noise's analyzers too: with Known's, they decide which members a date opens.
-		KnownBy: func() []string {
-			var ids []string
-			for _, a := range others() {
-				ids = append(ids, reassemble.SniffKey(a))
-			}
-			return ids
-		},
+		KnownBy: others,
 	}
 }
 
@@ -113,6 +107,29 @@ func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
 // a member that stayed opaque before, so a change re-tries it on rescan. Their versions are
 // left out: a fix to how one decomposes opens nothing new.
 func (a Analyzer) Fingerprint() string {
+	var known []string
+	if a.KnownBy != nil {
+		for _, an := range a.KnownBy() {
+			known = append(known, reassemble.SniffKey(an))
+		}
+	}
+	return a.fingerprint(known)
+}
+
+// FormerFingerprints are those of the passwords and search with KnownBy's IDs, versions and
+// all, as fingerprints were before reassemble.SniffKey.
+func (a Analyzer) FormerFingerprints() []string {
+	if a.KnownBy == nil {
+		return nil
+	}
+	var out []string
+	for _, ids := range reassemble.FormerIDLists(a.KnownBy()) {
+		out = append(out, a.fingerprint(ids))
+	}
+	return out
+}
+
+func (a Analyzer) fingerprint(known []string) string {
 	h := sha256.New()
 	for _, p := range a.Passwords {
 		fmt.Fprintf(h, "%q\n", p)
@@ -124,9 +141,8 @@ func (a Analyzer) Fingerprint() string {
 	}
 	fmt.Fprintf(h, "search %+v\n", a.Search)
 	if a.KnownBy != nil {
-		ids := a.KnownBy()
-		slices.Sort(ids)
-		fmt.Fprintln(h, strings.Join(ids, " "))
+		known = slices.Sorted(slices.Values(known))
+		fmt.Fprintln(h, strings.Join(known, " "))
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }

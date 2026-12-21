@@ -285,6 +285,7 @@ func (ans analyzers) open(tried []string, kind string) bool {
 // analyzers are those a.effort runs: an analyzer left out is not recorded as tried, so a
 // rescan at greater effort tries it.
 func (a *Archive) analyzers() analyzers {
+	a.migrated.Do(a.migrateFingerprints)
 	var out analyzers
 	for _, an := range a.reg.Analyzers() {
 		if a.effort == EffortStore || a.effort == EffortExpose && RoleOf(an) != Expose {
@@ -297,6 +298,48 @@ func (a *Archive) analyzers() analyzers {
 		out.keys = append(out.keys, analyzerKey(an))
 	}
 	return out
+}
+
+// fingerprintsMigrated marks, in the store's notes, a store whose tried records
+// migrateFingerprints has rewritten.
+const fingerprintsMigrated = "reassemble.migrated"
+
+// migrateFingerprints rewrites, once per store, what FingerprintMigrators are recorded as
+// having tried under a former fingerprint to their current one. A failure is logged and the
+// migration tried again by the next process: until then those objects are only re-tried.
+func (a *Archive) migrateFingerprints() {
+	const name = "sniff-keys"
+	done, err := a.root.Note(fingerprintsMigrated)
+	if err != nil || slices.Contains(done, name) {
+		return
+	}
+	for _, an := range a.reg.Analyzers() {
+		if r, ok := an.(Refresher); ok {
+			an = r.Refresh(a.root)
+		}
+		m, ok := an.(FingerprintMigrator)
+		if !ok {
+			continue
+		}
+		to := analyzerKey(an)
+		for _, f := range m.FormerFingerprints() {
+			from := an.ID().String() + "#" + f
+			if from == to {
+				continue
+			}
+			n, err := a.root.RenameTried(from, to)
+			if err != nil {
+				a.logf("migrating %s's fingerprints: %v", an.ID(), err)
+				return
+			}
+			if n > 0 {
+				a.logf("%d objects tried by %s now by %s", n, from, to)
+			}
+		}
+	}
+	if err := a.root.AddNote(fingerprintsMigrated, []string{name}); err != nil {
+		a.logf("migrating fingerprints: %v", err)
+	}
 }
 
 func (a *Archive) record(s *session, hint Hint, h Hash) error {

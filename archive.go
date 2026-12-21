@@ -53,6 +53,7 @@ type archive struct {
 	tool          string
 	now           func() time.Time
 	logf          func(format string, args ...any) // log's Info, formatted
+	migrated      sync.Once                        // migrateFingerprints
 	log           *slog.Logger
 	observer      func(Event)   // WithObserver
 	progressMin   int64         // WithProgressMin

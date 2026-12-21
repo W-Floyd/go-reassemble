@@ -689,6 +689,21 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 	return nil
 }
 
+func (s *Store) RenameTried(from, to string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for k, t := range s.tried {
+		if i := slices.Index(t, from); i >= 0 {
+			t[i] = to
+			slices.Sort(t)
+			s.tried[k] = slices.Compact(t)
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (s *Store) Note(ns string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

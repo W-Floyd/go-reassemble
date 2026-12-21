@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -323,8 +324,47 @@ func SniffKey(an Analyzer) string {
 	if s, ok := an.(SniffVersioner); ok {
 		v = s.SniffVersion()
 	}
-	return fmt.Sprintf("%s/%d", an.ID().Name, v)
+	return fmt.Sprintf("%s~sniff%d", an.ID().Name, v)
 }
+
+// FingerprintMigrator is a Fingerprinter whose fingerprint was once computed otherwise:
+// FormerFingerprints are those earlier code recorded for what its fingerprint now means.
+// An archive rewrites what they are recorded as having tried to the current one, once, so
+// the change of formula re-tries nothing.
+type FingerprintMigrator interface {
+	FormerFingerprints() []string
+}
+
+// FormerIDLists is ans's IDs, sorted, at every combination of their versions to date: what
+// a fingerprint that folded in IDs, before SniffKey, may have folded in for ans, all sniffing
+// as they do now. Past maxFormerLists combinations, only the current IDs.
+func FormerIDLists(ans []Analyzer) [][]string {
+	lists := [][]string{nil}
+	for _, an := range ans {
+		id := an.ID()
+		if len(lists)*id.Version > maxFormerLists {
+			id.Version = 1
+			lists = [][]string{nil}
+			for _, an := range ans {
+				lists[0] = append(lists[0], an.ID().String())
+			}
+			break
+		}
+		var next [][]string
+		for _, l := range lists {
+			for v := 1; v <= id.Version; v++ {
+				next = append(next, append(slices.Clone(l), OpID{Name: id.Name, Version: v}.String()))
+			}
+		}
+		lists = next
+	}
+	for _, l := range lists {
+		slices.Sort(l)
+	}
+	return lists
+}
+
+const maxFormerLists = 256
 
 // KindFingerprinter is an Analyzer whose results, for objects of some hint kinds, depend on
 // more than its version, such as a backend it calls: an object of such a kind it left opaque

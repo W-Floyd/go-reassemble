@@ -122,6 +122,9 @@ type Store interface {
 	Tried(h Hash, kind string) ([]string, error)
 	// AddTried records that the analyzers named by keys left h opaque under kind.
 	AddTried(h Hash, kind string, keys []string) error
+	// RenameTried replaces key from with to wherever it is recorded, returning in how many
+	// objects' records.
+	RenameTried(from, to string) (int64, error)
 
 	// Note returns the distinct values recorded under namespace ns, for analyzers to recall
 	// what earlier objects taught them, such as a password that opened one member.

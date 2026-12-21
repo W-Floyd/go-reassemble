@@ -161,8 +161,8 @@ type Analyzer struct {
 	Recalled []Secret
 	// Known reports whether bytes are a format some analyzer reads: evidence a key is right.
 	Known func(head []byte, size int64) bool
-	// KnownBy names what Known consults, for Fingerprint.
-	KnownBy func() []string
+	// KnownBy is what Known consults, for Fingerprint.
+	KnownBy func() []reassemble.Analyzer
 }
 
 // Refresh snapshots the keys and IVs remembered in the store, so adding one busts the cache
@@ -174,14 +174,8 @@ func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
 
 // New is an Analyzer with secrets that asks reg's other analyzers what they recognize.
 func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
-	return Analyzer{Secrets: secrets, KnownBy: func() []string {
-		var ids []string
-		for _, a := range reg.ByteAnalyzers() {
-			if a.ID() != ID {
-				ids = append(ids, reassemble.SniffKey(a))
-			}
-		}
-		return ids
+	return Analyzer{Secrets: secrets, KnownBy: func() []reassemble.Analyzer {
+		return slices.DeleteFunc(reg.ByteAnalyzers(), func(a reassemble.Analyzer) bool { return a.ID() == ID })
 	}, Known: func(head []byte, size int64) bool {
 		for _, a := range reg.ByteAnalyzers() {
 			if a.ID() != ID && a.Sniff(head, size, reassemble.Hint{}) {
@@ -201,14 +195,36 @@ func (Analyzer) SniffsNoise() {}
 // left opaque. Secrets' names and analyzers' versions are left out, so renaming a secret or
 // fixing a decomposition retries nothing.
 func (a Analyzer) Fingerprint() string {
+	var known []string
+	if a.KnownBy != nil {
+		for _, an := range a.KnownBy() {
+			known = append(known, reassemble.SniffKey(an))
+		}
+	}
+	return a.fingerprint(known)
+}
+
+// FormerFingerprints are those of the keyring with KnownBy's IDs, versions and all, as
+// fingerprints were before reassemble.SniffKey.
+func (a Analyzer) FormerFingerprints() []string {
+	if a.KnownBy == nil {
+		return nil
+	}
+	var out []string
+	for _, ids := range reassemble.FormerIDLists(a.KnownBy()) {
+		out = append(out, a.fingerprint(ids))
+	}
+	return out
+}
+
+func (a Analyzer) fingerprint(known []string) string {
 	h := sha256.New()
 	for _, s := range slices.Concat(a.Secrets, a.Recalled) {
 		fmt.Fprintf(h, "%x %x %s %t\n", s.Key, s.IV, s.Mode, s.IVPrefix)
 	}
 	if a.KnownBy != nil {
-		ids := a.KnownBy()
-		sort.Strings(ids)
-		fmt.Fprintln(h, strings.Join(ids, " "))
+		known = slices.Sorted(slices.Values(known))
+		fmt.Fprintln(h, strings.Join(known, " "))
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }

@@ -275,6 +275,9 @@ func (a *Archive) aliases(ctx context.Context, start time.Time, sizes, prov map[
 }
 
 // aliasPass reads sizes' objects, each for the kinds kindsOf gives, logging progress as verb.
+// countKey holds a task counting the objects an alias pass settles: Prove's.
+type countKey struct{}
+
 func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int64, known map[Hash]io.ReaderAt, kindsOf func(Hash) []DigestKind) (AliasReport, error) {
 	start := time.Now()
 	var rep AliasReport
@@ -338,7 +341,9 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 		pending = pending[:0]
 		return err
 	}
+	counted, _ := ctx.Value(countKey{}).(*Task)
 	for r := range results {
+		counted.Add(1)
 		rep.Proofs.add(r)
 		switch {
 		case r.err != nil:

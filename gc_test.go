@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -270,11 +271,29 @@ func TestGC(t *testing.T) {
 				if err := reg.RegisterOp(catOp{}); err != nil {
 					t.Fatal(err)
 				}
-				a := newArchive(t, s.st, reg, reassemble.WithLog(t.Logf))
+				var mu sync.Mutex
+				ended := map[string]reassemble.TaskStatus{}
+				a := newArchive(t, s.st, reg, reassemble.WithLog(t.Logf), reassemble.WithObserver(func(e reassemble.Event) {
+					if te, ok := e.(reassemble.TaskEnded); ok && te.Status.Kind == "gc" {
+						mu.Lock()
+						ended[te.Status.Name] = te.Status
+						mu.Unlock()
+					}
+				}))
 				ctx := context.Background()
 				rep, err := a.GC(ctx, tt.opts)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// Each stage a task, counted: none left at a bare phase name.
+				counted := func(name string, total bool) bool {
+					st, ok := ended[name]
+					return ok && st.Done > 0 && (!total || st.Done == st.Total)
+				}
+				_, walks := s.st.(reassemble.Walker)
+				if _, ok := ended["store"]; !ok || !counted("reading recipes", walks) || !counted("listing blobs", false) ||
+					tt.opts.PruneRecipes != counted("pruning", true) || !tt.opts.DryRun != counted("deleting", true) {
+					t.Errorf("gc's tasks: %+v", ended)
 				}
 				if rep.Swept != tt.swept || rep.SweptRecipes != 1 {
 					t.Errorf("swept %d objects, %d recipes; want %d, 1", rep.Swept, rep.SweptRecipes, tt.swept)

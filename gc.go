@@ -33,6 +33,9 @@ type GCOptions struct {
 // then unreached too.
 func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 	var rep GCReport
+	// Its stages are its subtasks, each counted.
+	ctx, t := a.countTask(ctx, "gc", "store", "stages", 0)
+	defer t.End()
 	dropped := map[Hash]bool{}
 	if opts.PruneRecipes {
 		if err := a.pruneRecipes(ctx, opts.DryRun, dropped, &rep); err != nil {
@@ -64,10 +67,13 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 	if err != nil {
 		return err
 	}
-	for _, h := range targets {
+	_, t := a.countTask(ctx, "gc", "pruning", "objects", int64(len(targets)))
+	defer t.End()
+	for i, h := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		t.Set(int64(i), 0)
 		rs, err := a.store.Recipes(h)
 		if err != nil {
 			return err
@@ -111,6 +117,7 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 			return err
 		}
 	}
+	t.Set(int64(len(targets)), 0)
 	return nil
 }
 
@@ -156,7 +163,21 @@ func (g *recipeGraph) add(r *Recipe, dropped map[Hash]bool) error {
 // anything.
 func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
 	g := newRecipeGraph(!dry)
-	if err := a.eachRecipe(ctx, func(r *Recipe) error { return g.add(r, dropped) }); err != nil {
+	var total int64
+	if w, ok := a.store.(Walker); ok {
+		n, err := w.RecipeCount(ctx)
+		if err != nil {
+			return err
+		}
+		total = int64(n)
+	}
+	_, t := a.countTask(ctx, "gc", "reading recipes", "recipes", total)
+	err := a.eachRecipe(ctx, func(r *Recipe) error {
+		t.Add(1)
+		return g.add(r, dropped)
+	})
+	t.End()
+	if err != nil {
 		return err
 	}
 	return a.sweepGraph(ctx, dry, g, rep)
@@ -225,7 +246,10 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 			return err
 		}
 		var deadBlobs []Hash
+		_, bt := a.countTask(ctx, "gc", "listing blobs", "blobs", 0)
+		defer bt.End()
 		if err := a.eachBlob(ctx, func(h Hash, size int64) error {
+			bt.Add(1)
 			if !live[h] {
 				deadBlobs = append(deadBlobs, h)
 				gone[h] = true
@@ -239,16 +263,20 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 		if dry || len(gone) == 0 {
 			return nil
 		}
+		_, dt := a.countTask(ctx, "gc", "deleting", "objects", int64(len(deadRecipes)+len(deadBlobs)))
+		defer dt.End()
 		for _, i := range deadRecipes {
 			if err := a.store.DeleteRecipe(g.targets[i], g.recipes[i]); err != nil {
 				return err
 			}
+			dt.Add(1)
 		}
 		for _, h := range deadBlobs {
 			a.logf("%s: unreferenced, deleted", h)
 			if err := a.store.DeleteBlob(h); err != nil {
 				return err
 			}
+			dt.Add(1)
 		}
 		hs := make([]Hash, 0, len(gone))
 		for h := range gone {

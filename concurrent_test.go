@@ -706,7 +706,12 @@ func TestSignCommitsAsItGoes(t *testing.T) {
 				}
 			}
 		}, &opened}
-		rep, err := newArchive(t, w, reg, reassemble.WithConcurrency(1)).Pack(ctx)
+		var reindexed []reassemble.TaskStatus
+		rep, err := newArchive(t, w, reg, reassemble.WithConcurrency(1), reassemble.WithObserver(func(e reassemble.Event) {
+			if te, ok := e.(reassemble.TaskEnded); ok && te.Status.Kind == "reindex" {
+				reindexed = append(reindexed, te.Status)
+			}
+		})).Pack(ctx)
 		cancel()
 		if (run == "stopped") != (err != nil) {
 			t.Fatalf("pack, %s: %+v, %v", run, rep, err)
@@ -717,6 +722,11 @@ func TestSignCommitsAsItGoes(t *testing.T) {
 		<-renewed
 		if n := renewedAt.Load(); n > 2 {
 			t.Errorf("%s: the renewal waited out %d of %d objects' anchors", run, n, calls.Load())
+		}
+		// The index is built from the signatures on a store's first pack, and when dropped: a
+		// task counting every object at a path.
+		if want := run != "finished"; (len(reindexed) == 1) != want || want && (reindexed[0].Done != int64(len(blobs)) || reindexed[0].Total != int64(len(blobs))) {
+			t.Errorf("%s: reindex tasks %+v", run, reindexed)
 		}
 		if run == "index dropped" && (rep.Signed != 0 || calls.Load() != int64(len(blobs)) || opened.Load() != 0) {
 			t.Errorf("rebuilt the index for %d objects, signing %d, opening %d blobs; want %d, none, none", calls.Load(), rep.Signed, opened.Load(), len(blobs))

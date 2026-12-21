@@ -81,7 +81,13 @@ func TestProvisional(t *testing.T) {
 				}
 				st := memstore.NewWith(id)
 				// Left provisional by the ingest, for what follows to prove.
-				arc := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithProofHold(tt.hold), reassemble.WithIngestProofs(false))
+				var proving []reassemble.TaskStatus // Prove's task, counting what it settles
+				arc := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithProofHold(tt.hold), reassemble.WithIngestProofs(false),
+					reassemble.WithObserver(func(e reassemble.Event) {
+						if te, ok := e.(reassemble.TaskEnded); ok && te.Status.Kind == "prove" {
+							proving = append(proving, te.Status)
+						}
+					}))
 				d, err := arc.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{})
 				if err != nil {
 					t.Fatal(err)
@@ -141,6 +147,9 @@ func TestProvisional(t *testing.T) {
 					}
 					if want := tt.held && !tt.stored && !tt.early; rep.Disproven != map[bool]int{true: 1}[want] {
 						t.Errorf("disproven %d, want %v", rep.Disproven, want)
+					}
+					if settled := int64(rep.Proven + rep.Disproven); len(proving) != 1 || proving[0].Unit != "objects" || proving[0].Done != settled || proving[0].Total != settled {
+						t.Errorf("prove's task: %+v; want %d objects of %d", proving, settled, settled)
 					}
 				}
 				recipes, blob = state()

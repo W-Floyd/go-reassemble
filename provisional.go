@@ -364,6 +364,8 @@ func (r *ProveReport) add(a aliasResult) {
 func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
 	defer a.writing()()
 	start := time.Now()
+	ctx, t := a.countTask(ctx, "prove", "provisional", "objects", 0)
+	defer t.End()
 	if err := a.loadProvisional(); err != nil {
 		return ProveReport{}, err
 	}
@@ -374,6 +376,8 @@ func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
 		sizes[h] = 0
 	}
 	a.provMu.Unlock()
+	t.Set(0, int64(len(sizes)))
+	ctx = context.WithValue(ctx, countKey{}, t)
 	for h := range sizes {
 		rec, err := a.provisionalOf(h)
 		if err != nil {
@@ -382,6 +386,7 @@ func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
 		if rec == nil {
 			gone = append(gone, h)
 			delete(sizes, h)
+			t.Add(1)
 			continue
 		}
 		sizes[h] = rec.Target.Size

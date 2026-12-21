@@ -129,7 +129,11 @@ func (a *Archive) owed(top uint64) int64 {
 }
 
 func (a *Archive) startTask(parent uint64, kind, name string, total int64) *Task {
-	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: "bytes", total: total, start: time.Now()}
+	return a.startUnitTask(parent, kind, name, "bytes", total)
+}
+
+func (a *Archive) startUnitTask(parent uint64, kind, name, unit string, total int64) *Task {
+	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: unit, total: total, start: time.Now()}
 	a.tasks.mu.Lock()
 	if a.tasks.m == nil {
 		a.tasks.m = map[uint64]*Task{}
@@ -144,7 +148,7 @@ func (a *Archive) startTask(parent uint64, kind, name string, total int64) *Task
 		p.children++
 		p.mu.Unlock()
 	}
-	if total >= a.progressMin {
+	if a.reported(unit, total) {
 		a.observe(TaskStarted{Status: t.status(time.Now())})
 	}
 	return t
@@ -158,6 +162,23 @@ func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) 
 	}
 	t := a.startTask(parent, kind, name, total)
 	return context.WithValue(ctx, taskKey{}, t), t
+}
+
+// countTask is withTask for work counted in unit (objects, recipes) rather than bytes: a
+// pass over the store, reported whatever its size.
+func (a *Archive) countTask(ctx context.Context, kind, name, unit string, total int64) (context.Context, *Task) {
+	var parent uint64
+	if p := TaskOf(ctx); p != nil && p.a == a {
+		parent = p.id
+	}
+	t := a.startUnitTask(parent, kind, name, unit, total)
+	return context.WithValue(ctx, taskKey{}, t), t
+}
+
+// reported is whether observers hear of a task starting and ending: a pass counted in other units,
+// or one of WithProgressMin bytes or more; a tree's thousands of small members would be noise.
+func (a *Archive) reported(unit string, total int64) bool {
+	return unit != "bytes" || total >= a.progressMin
 }
 
 // Set sets done of total (total 0 keeps the total).
@@ -224,7 +245,7 @@ func (t *Task) End() {
 		return
 	}
 	t.ended = true
-	total := t.total
+	unit, total := t.unit, t.total
 	t.mu.Unlock()
 	t.a.tasks.mu.Lock()
 	delete(t.a.tasks.m, t.id)
@@ -235,7 +256,7 @@ func (t *Task) End() {
 		p.finished++
 		p.mu.Unlock()
 	}
-	if total >= t.a.progressMin {
+	if t.a.reported(unit, total) {
 		t.a.observe(TaskEnded{Status: t.status(time.Now())})
 	}
 }

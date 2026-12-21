@@ -129,9 +129,8 @@ func (s Stats) Saved() float64 {
 // 6 s for a million objects on an fsstore with its index cached. A store without the counter
 // is asked a query an object.
 func (a *Archive) Stats(ctx context.Context) (Stats, error) {
-	ctx, t := a.withTask(ctx, "stats", "store", 0)
+	ctx, t := a.countTask(ctx, "stats", "store", "recipes", 0)
 	defer t.End()
-	t.SetUnit("recipes")
 	st := Stats{Recipes: map[string]OpStats{}, Stored: -1}
 	refs, err := a.store.Refs()
 	if err != nil {

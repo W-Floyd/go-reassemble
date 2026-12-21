@@ -338,6 +338,8 @@ func (pk *packer) reindex(ctx context.Context, objs []Hash) error {
 		return err
 	}
 	start, n := time.Now(), 0
+	ctx, t := a.countTask(ctx, "reindex", "anchors", "objects", int64(len(objs)))
+	defer t.End()
 	err := a.batch(func(a *Archive) error {
 		cp, _ := a.store.(Checkpointer)
 		for i, h := range objs {
@@ -352,6 +354,7 @@ func (pk *packer) reindex(ctx context.Context, objs []Hash) error {
 				}
 				n++
 			}
+			t.Set(int64(i+1), 0)
 			if cp != nil && i%signCommit == signCommit-1 {
 				if err := cp.Checkpoint(); err != nil {
 					return err

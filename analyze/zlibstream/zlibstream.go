@@ -5,6 +5,7 @@
 package zlibstream
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -49,6 +50,41 @@ func (Analyzer) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
 
 // sniffInflate bounds what Sniff inflates.
 const sniffInflate = 1 << 20
+
+// Confirm inflates every stream of r, back to back to its end, each to its Adler-32.
+func (Analyzer) Confirm(r io.ReaderAt, size int64) bool {
+	br := &counter{r: bufio.NewReader(io.NewSectionReader(r, 0, size))}
+	for br.n < size {
+		zr, err := zlib.NewReader(br) // a flate.Reader: zlib reads no further than the stream
+		if err != nil {
+			return false
+		}
+		if _, err := io.Copy(io.Discard, zr); err != nil {
+			return false
+		}
+	}
+	return br.n == size
+}
+
+// counter counts the bytes read through it.
+type counter struct {
+	r *bufio.Reader
+	n int64
+}
+
+func (c *counter) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n += int64(k)
+	return k, err
+}
+
+func (c *counter) ReadByte() (byte, error) {
+	b, err := c.r.ReadByte()
+	if err == nil {
+		c.n++
+	}
+	return b, err
+}
 
 func header(b []byte) (int, string, error) {
 	if len(b) < 2 {

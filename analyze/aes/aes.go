@@ -163,7 +163,13 @@ type Analyzer struct {
 	Known func(head []byte, size int64) bool
 	// KnownBy is what Known consults, for Fingerprint.
 	KnownBy func() []reassemble.Analyzer
+	// Confirm reports whether a plaintext whose head only Known proves (it is not structured)
+	// is the format that sniffed it, through to its end: nil trusts the sniff.
+	Confirm func(plain io.ReaderAt, size int64, head []byte) bool
 }
+
+// errUnconfirmed is a key Known took that Confirm then turned down.
+var errUnconfirmed = errors.New("aes: the plaintext's format did not hold to its end")
 
 // Refresh snapshots the keys and IVs remembered in the store, so adding one busts the cache
 // for objects left opaque before it was known.
@@ -179,6 +185,17 @@ func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
 	}, Known: func(head []byte, size int64) bool {
 		for _, a := range reg.ByteAnalyzers() {
 			if a.ID() != ID && a.Sniff(head, size, reassemble.Hint{}) {
+				return true
+			}
+		}
+		return false
+	}, Confirm: func(plain io.ReaderAt, size int64, head []byte) bool {
+		// One that sniffs it and cannot confirm is trusted, as before there was confirming.
+		for _, a := range reg.ByteAnalyzers() {
+			if a.ID() == ID || !a.Sniff(head, size, reassemble.Hint{}) {
+				continue
+			}
+			if c, ok := a.(reassemble.Confirmer); !ok || c.Confirm(plain, size) {
 				return true
 			}
 		}
@@ -316,9 +333,13 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		return nil, err
 	}
 	keys := map[string]*keyTrial{}
+	turnedDown := map[string]bool{} // keys whose plaintext Confirm refused
 	for i, s := range a.Secrets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if turnedDown[string(s.Key)] {
+			continue
 		}
 		t, ok := keys[string(s.Key)]
 		if !ok {
@@ -330,7 +351,12 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		}
 		d := &decrypter{ra: obj, blk: t.blk, s: s, ctSize: size}
 		d.s = a.best(i, t.blk, d)
-		return a.propose(obj, d, emit)
+		p, err := a.propose(obj, d, emit)
+		if errors.Is(err, errUnconfirmed) {
+			turnedDown[string(s.Key)] = true
+			continue
+		}
+		return p, err
 	}
 	return nil, errors.New("no secret opens it")
 }
@@ -443,6 +469,14 @@ func (a Analyzer) propose(obj reassemble.Object, d *decrypter, emit reassemble.E
 	plain, err := aescbc.Decrypt(params, obj, obj.Size())
 	if err != nil {
 		return nil, err
+	}
+	// A key only a sniff of the head proved: a wrong key's noise starts with a format's few
+	// bytes of magic often enough over thousands of keys, so the format must hold to its end.
+	head := make([]byte, min(plain.Size(), headSize))
+	if k, err := plain.ReadAt(head, 0); err != nil && err != io.EOF {
+		return nil, err
+	} else if head = head[:k]; !structured(head) && a.Confirm != nil && !a.Confirm(plain, plain.Size(), head) {
+		return nil, errUnconfirmed
 	}
 	hint := reassemble.Hint{}
 	if p := obj.Hint().Path; p != "" {

@@ -2126,31 +2126,44 @@ func TestDecrypt(t *testing.T) {
 	key, iv := rnd(40, 16), rnd(41, 16)
 	decoyKey, decoyIV := rnd(42, 32), rnd(43, 16)
 	hexf := func(b []byte) string { return hex.EncodeToString(b) + "\n" }
+	// Noise in a zlib stream at level 0: no structure, only a format, which a wrong key's
+	// noise also starts with often enough; and the same with its checksum broken, which only
+	// a full inflate finds.
+	noise := rnd(44, 64<<10)
+	level0 := makeZlib(noise, zlib.NoCompression)
+	broken := bytes.Clone(level0)
+	broken[len(broken)-1] ^= 1
+	pair := map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv)}
 	tests := []struct {
 		name    string
 		params  aescbc.Params
 		secrets map[string]string // file name -> content
 		rescan  bool              // ingest with only a wrong key, then rescan with the secrets
 		opened  bool
+		plain   []byte // what is encrypted: the image if nil
+		holds   []file // what must be decomposed out of it: the image's files if nil
 	}{
 		{"cbc, named pair", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true},
+			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true, nil, nil},
 		// The right IV is named least like the key, so it is tried last: the zeros an image
 		// begins with must pick it.
 		{"cbc, iv by first block", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true},
+			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true, nil, nil},
 		{"cbc, unpadded", aescbc.Params{Mode: "cbc", Padding: "none"},
-			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true},
-		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true, nil, nil},
+		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil},
 		// A wrong key turns ECB's repeated blocks into repeated noise, low in entropy as a
 		// whole: it must not pass for plaintext. "a_key" is loaded, so tried, first.
 		{"ecb, wrong key first", aescbc.Params{Mode: "ecb", Padding: "pkcs7"},
-			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true},
-		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true},
+			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true, nil, nil},
+		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil},
 		{"wrong keys only", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false},
+			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false, nil, nil},
 		{"opened by rescan", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true, nil, nil},
+		{"a zlib stream of noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, level0, []file{{"noise", noise}}},
+		// Its head sniffs as zlib, as a wrong key's might: confirming it to its end refuses it.
+		{"a zlib header over noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, false, broken, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2159,7 +2172,11 @@ func TestDecrypt(t *testing.T) {
 			if p.Mode == "cbc" {
 				p.IV = hex.EncodeToString(iv)
 			}
-			enc := encryptAES(key, p, image)
+			plain, holds := image, files
+			if tt.plain != nil {
+				plain, holds = tt.plain, tt.holds
+			}
+			enc := encryptAES(key, p, plain)
 			pkg := makeTar([]file{{"update.info", []byte("build 1\n")}, {"enc_system/enc_system.ext4", enc}})
 			dir := t.TempDir()
 			for name, content := range tt.secrets {
@@ -2250,7 +2267,7 @@ func TestDecrypt(t *testing.T) {
 				if rs, _ := st.Recipes(encHash); len(rs) != 1 || json.Unmarshal(rs[0].Params, &got) != nil || got != want {
 					t.Errorf("after redo: %d recipes, params %+v; want one, %+v", len(rs), got, want)
 				}
-				for _, f := range files {
+				for _, f := range holds {
 					if len(f.data) == 0 {
 						continue
 					}

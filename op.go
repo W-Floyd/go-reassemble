@@ -216,6 +216,12 @@ type Analyzer interface {
 	Analyze(ctx context.Context, obj Object, emit Emitter) (*Proposal, error)
 }
 
+// Confirmer is an Analyzer that can check, emitting nothing, that bytes it sniffs as its
+// format are that format through to their end: what a sniff of their head only guesses.
+type Confirmer interface {
+	Confirm(r io.ReaderAt, size int64) bool
+}
+
 // Streamer is an Analyzer that can also take its object as a stream, read once, and report
 // how it is laid out. Spans cover the object in order, without gaps or overlaps.
 //

@@ -64,3 +64,29 @@ func TestSniff(t *testing.T) {
 		t.Errorf("%d of 20000 random heads after a valid header taken", taken)
 	}
 }
+
+// TestConfirm inflates every stream to the end of the file, each to its checksum.
+func TestConfirm(t *testing.T) {
+	text := bytes.Repeat([]byte("a zlib stream of some text, "), 4000)
+	one := compress(text, zlib.BestCompression)
+	two := append(compress(text[:5000], 1), compress(text[5000:], 9)...)
+	badSum := bytes.Clone(one)
+	badSum[len(badSum)-1] ^= 1
+	tests := []struct {
+		name string
+		b    []byte
+		want bool
+	}{
+		{"one stream", one, true},
+		{"two back to back", two, true},
+		{"its checksum wrong", badSum, false},
+		{"bytes after it", append(bytes.Clone(one), 0, 0), false},
+		{"cut short", one[:len(one)/2], false},
+		{"a level 0 stream", compress(text, zlib.NoCompression), true},
+	}
+	for _, tt := range tests {
+		if got := (Analyzer{}).Confirm(bytes.NewReader(tt.b), int64(len(tt.b))); got != tt.want {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}

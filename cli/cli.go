@@ -171,6 +171,7 @@ type command struct {
 		search, allowUnbuildable, readOnly                                  *bool
 	}
 	storeDir       string
+	keylessAES     bool                // register the AES analyzer with no secrets: rescan --redo-drop
 	jobs           int                 // -j; 0 is the archive's default
 	tuned          []reassemble.Option // --tune
 	effort         reassemble.Effort   // --effort
@@ -264,6 +265,13 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 			if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if c.keylessAES && *g.secrets == "" {
+		// A recheck reads each recipe's own key: the analyzer needs no secrets.
+		reg = reg.Clone()
+		if err := reg.RegisterAnalyzer(aes.New(reg, nil), aesPriority); err != nil {
+			return nil, err
 		}
 	}
 	if len(passwords) > 0 || *g.search {
@@ -843,7 +851,7 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE]] [--dry-run]] [--aliases] [-v]",
+		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE]] [--redo-opaque] [--redo-drop] [--dry-run]] [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
@@ -852,8 +860,12 @@ replacing its recipes with what it proposes now: what a newer form of its recipe
 as an index for range reads, reaches what was stored before. --redo-op OP narrows it to the
 recipes using OP, of objects of --redo-min-size and up, and moves them to whatever else the
 analyzer proposes now, keeping those it proposes nothing else for: --redo deflate --redo-op
-preflate@1 --redo-min-size 64M moves streams rankflate takes now off preflate. --dry-run
-counts what a redo would offer.`,
+preflate@1 --redo-min-size 64M moves streams rankflate takes now off preflate.
+--redo-opaque narrows it to recipes whose members are all blobs no analyzer read: what a
+false proposal leaves. --redo-drop rechecks those recipes instead of redoing them, from
+their own params and inputs (no secrets needed): an object with one its analyzer would not
+propose now is kept as a blob, built and checked, and that recipe removed. --dry-run counts
+what a redo would offer; with --redo-drop it rechecks and lists what would be undone.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
@@ -861,14 +873,16 @@ counts what a redo would offer.`,
 	redoOp := cmd.Flags().String("redo-op", "", "with --redo, only the recipes using this op (name@version), moved to another")
 	redoMin := cmd.Flags().String("redo-min-size", "0", "with --redo-op, only objects this size and up")
 	dryRun := cmd.Flags().Bool("dry-run", false, "with --redo, count what would be offered")
-	cmd.RunE = c.run(func(args []string) error {
+	redoOpaque := cmd.Flags().Bool("redo-opaque", false, "with --redo, only recipes whose members no analyzer read")
+	redoDrop := cmd.Flags().Bool("redo-drop", false, "with --redo, recheck recipes and undo those their analyzer refuses now")
+	run := c.run(func(args []string) error {
 		var o reassemble.RedoOptions
 		minSize, err := sizeOrZero(*redoMin)
 		switch {
 		case err != nil:
 			return usageError{"--redo-min-size: " + err.Error()}
-		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0):
-			return usageError{"--redo-op, --redo-min-size and --dry-run go with --redo"}
+		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0 || *redoOpaque || *redoDrop):
+			return usageError{"--redo-op, --redo-min-size, --redo-opaque, --redo-drop and --dry-run go with --redo"}
 		case *redoOp == "" && minSize > 0:
 			return usageError{"--redo-min-size goes with --redo-op"}
 		case *redoOp != "":
@@ -877,9 +891,14 @@ counts what a redo would offer.`,
 			}
 			o = reassemble.RedoOp(*redoOp, minSize)
 		}
-		o.DryRun = *dryRun
+		o.DryRun, o.Opaque, o.Drop = *dryRun, *redoOpaque, *redoDrop
 		return c.rescanBlobs(args, *redo, o, *aliases, *verbose)
 	})
+	// Before setup, which builds the registry.
+	cmd.RunE = func(cc *cobra.Command, args []string) error {
+		c.keylessAES = *redoDrop
+		return run(cc, args)
+	}
 	return cmd
 }
 
@@ -898,6 +917,20 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 	start := time.Now()
 	if redo != "" {
 		rep, err := a.RedoWith(c.ctx, redo, o)
+		if o.Drop {
+			if err != nil {
+				return err
+			}
+			verb := "undone"
+			if o.DryRun {
+				verb = "would be undone"
+			}
+			for _, h := range rep.Undone {
+				fmt.Fprintln(c.stdout, h)
+			}
+			fmt.Fprintf(c.stdout, "%d recipes of %d objects rechecked, %d objects %s (kept as blobs), %s\n", rep.Tried, rep.Selected, rep.Dropped, verb, time.Since(start).Round(time.Millisecond))
+			return nil
+		}
 		if o.DryRun {
 			fmt.Fprintf(c.stdout, "%d objects, %d bytes, would be redone\n", rep.Selected, rep.SelectedBytes)
 			return err

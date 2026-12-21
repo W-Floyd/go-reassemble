@@ -222,6 +222,13 @@ type Confirmer interface {
 	Confirm(r io.ReaderAt, size int64) bool
 }
 
+// Rechecker is an Analyzer that can say of a recipe it proposed whether it would propose it
+// now, from the recipe and its inputs alone: no secrets, nothing rebuilt. input opens one
+// of the recipe's inputs.
+type Rechecker interface {
+	Recheck(ctx context.Context, r *Recipe, input func(i int) (io.ReaderAt, int64, error)) (bool, error)
+}
+
 // Streamer is an Analyzer that can also take its object as a stream, read once, and report
 // how it is laid out. Spans cover the object in order, without gaps or overlaps.
 //

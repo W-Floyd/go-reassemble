@@ -23,6 +23,10 @@ type RescanReport struct {
 	// Selected objects of SelectedBytes in all are those RedoWith offers (or would).
 	Selected      int
 	SelectedBytes int64
+	// Dropped are objects RedoWith, with Drop, kept as blobs, recipes their analyzer now
+	// refuses removed (or would be, in a dry run): Undone lists them.
+	Dropped int
+	Undone  []Hash
 }
 
 // Rescan offers stored objects to the analyzers again. It opens every blob, largest first,
@@ -654,6 +658,14 @@ type RedoOptions struct {
 	Avoid []string
 	// DryRun offers nothing: Selected and SelectedBytes count what would be.
 	DryRun bool
+	// Opaque narrows the recipes to those whose members are all blobs no analyzer
+	// decomposed: what a false proposal leaves, its members unreadable.
+	Opaque bool
+	// Drop rechecks the selected recipes instead of redoing them (the analyzer must be a
+	// Rechecker): an object with one its analyzer would not propose now is kept as a blob,
+	// built from what the store has and checked against its identity hash, and that recipe
+	// removed. Nothing is analyzed again, so no secrets are needed; a dry run rechecks.
+	Drop bool
 }
 
 // RedoOp is the RedoOptions that move recipes by op, of objects of minSize bytes and up, to
@@ -698,10 +710,11 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 	}
 	matches := func(an string) bool { return strings.HasPrefix(an, name+"@") }
 	selected := func(r *Recipe) bool {
-		return r.Meta != nil && matches(r.Meta.Analyzer) && (o.Select == nil || o.Select(r))
+		return r.Meta != nil && matches(r.Meta.Analyzer) && (o.Select == nil || o.Select(r)) && (!o.Opaque || a.membersOpaque(r))
 	}
 	hints := map[Hash]Hint{}
 	tgt := map[Hash]Target{}
+	recs := map[Hash][]*Recipe{}
 	if err := a.store.AllRecipes(func(r *Recipe) error {
 		if r.Meta == nil {
 			return nil
@@ -713,6 +726,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		}
 		if selected(r) {
 			tgt[r.Target.ID] = r.Target
+			recs[r.Target.ID] = append(recs[r.Target.ID], r)
 		}
 		return nil
 	}); err != nil {
@@ -727,10 +741,17 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		rep.Selected++
 		rep.SelectedBytes += t.Size
 	}
+	slices.SortFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
+	if o.Drop {
+		rc, ok := sub.list[0].(Rechecker)
+		if !ok {
+			return rep, fmt.Errorf("reassemble: analyzer %q cannot recheck its recipes", name)
+		}
+		return rep, a.undoRefused(ctx, rc, recs, todo, tgt, o.DryRun, &rep)
+	}
 	if o.DryRun {
 		return rep, nil
 	}
-	slices.SortFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
 	var mu sync.Mutex
 	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		octx, t := a.withTask(ctx, "object", taskName(h, hints[h]), sizes[h])
@@ -784,6 +805,148 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		return nil
 	})
 	return rep, err
+}
+
+// undoRefused is RedoWith with Drop: each selected recipe is rechecked by its analyzer, and
+// an object with one it refuses is kept as a blob, those recipes gone. A dry run only
+// rechecks.
+func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][]*Recipe, todo []Hash, tgt map[Hash]Target, dry bool, rep *RescanReport) error {
+	for _, h := range todo {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var refused []*Recipe
+		for _, r := range recs[h] {
+			var opened []*rangeReaderAt
+			ok, err := rc.Recheck(ctx, r, func(i int) (io.ReaderAt, int64, error) {
+				in := r.Inputs[i]
+				if in.Ref == nil {
+					return bytes.NewReader(in.Data), int64(len(in.Data)), nil
+				}
+				ra := &rangeReaderAt{a: a, ctx: ctx, h: in.Ref.ID, size: in.Ref.Size}
+				opened = append(opened, ra)
+				return ra, in.Ref.Size, nil
+			})
+			for _, ra := range opened {
+				ra.Close()
+			}
+			if err != nil {
+				return fmt.Errorf("reassemble: rechecking %s: %w", h, err)
+			}
+			rep.Tried++
+			if !ok {
+				refused = append(refused, r)
+			}
+		}
+		if len(refused) == 0 {
+			continue
+		}
+		rep.Dropped++
+		rep.Undone = append(rep.Undone, h)
+		if dry {
+			continue
+		}
+		if err := a.keepAsBlob(ctx, h, tgt[h]); err != nil {
+			return err
+		}
+		for _, r := range refused {
+			id, err := r.ID()
+			if err != nil {
+				return err
+			}
+			if err := a.store.DeleteRecipe(h, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rangeReaderAt reads an object at random through OpenRange, reading on from where the last
+// read ended without opening it again.
+type rangeReaderAt struct {
+	a    *Archive
+	ctx  context.Context
+	h    Hash
+	size int64
+	r    io.ReadCloser
+	at   int64
+}
+
+func (r *rangeReaderAt) Close() {
+	if r.r != nil {
+		r.r.Close()
+		r.r = nil
+	}
+}
+
+func (r *rangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= r.size {
+		return 0, io.EOF
+	}
+	if r.r == nil || off != r.at {
+		if r.r != nil {
+			r.r.Close()
+		}
+		var err error
+		if r.r, err = r.a.OpenRange(r.ctx, r.h, off, r.size-off); err != nil {
+			r.r = nil
+			return 0, err
+		}
+		r.at = off
+	}
+	want := min(int64(len(p)), r.size-off)
+	n, err := io.ReadFull(r.r, p[:want])
+	r.at += int64(n)
+	if err == nil && want < int64(len(p)) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// membersOpaque reports whether every member r lists is a blob no analyzer decomposed.
+func (a *Archive) membersOpaque(r *Recipe) bool {
+	if r.Meta == nil || len(r.Meta.Entries) == 0 {
+		return false
+	}
+	for _, e := range r.Meta.Entries {
+		in := r.Inputs[e.Input]
+		if in.Ref == nil {
+			continue
+		}
+		if _, err := a.store.BlobSize(in.Ref.ID); err != nil {
+			return false
+		}
+		if rs, err := a.store.Recipes(in.Ref.ID); err != nil || len(rs) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// keepAsBlob stores h as a blob, built from what the store has, unless it is one already.
+func (a *Archive) keepAsBlob(ctx context.Context, h Hash, t Target) error {
+	if _, err := a.store.BlobSize(h); err == nil {
+		return nil
+	}
+	if _, err := a.pin(h); err != nil {
+		return err
+	}
+	f, err := a.store.CreateBlobTemp()
+	if err != nil {
+		return err
+	}
+	dg := a.newDigester(t.Size)
+	if err := a.Build(ctx, h, io.MultiWriter(f, dg)); err != nil {
+		f.Discard()
+		return err
+	}
+	d := dg.Sum()
+	if d.ID != h || d.Size != t.Size {
+		f.Discard()
+		return fmt.Errorf("reassemble: %s built as %s, %d bytes", h, d.ID, d.Size)
+	}
+	return a.store.AdoptBlob(f, d)
 }
 
 // recipesWhere is h's recipes that keep picks, by id.

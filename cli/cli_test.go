@@ -204,6 +204,11 @@ func TestCLI(t *testing.T) {
 		// Proposed again the same, nothing is replaced.
 		{args: []string{"--store", store, "rescan", "--redo", "tar"}, want: "objects redone, 0 recipes replaced"},
 		{args: []string{"--store", store, "rescan", "--redo", "nosuch"}, wantErr: `no analyzer "nosuch"`},
+		// A recheck needs no secrets: the AES analyzer is there without them; nothing it made
+		// here, nothing undone. tar cannot recheck its recipes.
+		{args: []string{"--store", store, "rescan", "--redo", "aes", "--redo-drop", "--dry-run"}, want: "0 objects would be undone"},
+		{args: []string{"--store", store, "rescan", "--redo", "tar", "--redo-drop"}, wantErr: "cannot recheck"},
+		{args: []string{"--store", store, "rescan", "--redo-drop"}, wantErr: "go with --redo"},
 		{args: []string{"--store", store, "compact"}, want: "blobs tried"},
 		{args: []string{"--store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"--store", store, "tree", filepath.Join(dir, "tree")},

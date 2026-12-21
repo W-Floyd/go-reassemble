@@ -2133,6 +2133,8 @@ func TestDecrypt(t *testing.T) {
 	level0 := makeZlib(noise, zlib.NoCompression)
 	broken := bytes.Clone(level0)
 	broken[len(broken)-1] ^= 1
+	// As a wrong key leaves it: a stream that starts right, then noise no analyzer reads.
+	garbled := append(bytes.Clone(level0[:20000]), rnd(45, 30000)...)
 	pair := map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv)}
 	tests := []struct {
 		name    string
@@ -2142,28 +2144,32 @@ func TestDecrypt(t *testing.T) {
 		opened  bool
 		plain   []byte // what is encrypted: the image if nil
 		holds   []file // what must be decomposed out of it: the image's files if nil
+		// trusting: ingested by an AES analyzer that took a sniff of the head on trust, as
+		// before confirming: rechecking the recipe then undoes it.
+		trusting bool
 	}{
 		{"cbc, named pair", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true, nil, nil},
+			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true, nil, nil, false},
 		// The right IV is named least like the key, so it is tried last: the zeros an image
 		// begins with must pick it.
 		{"cbc, iv by first block", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true, nil, nil},
+			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true, nil, nil, false},
 		{"cbc, unpadded", aescbc.Params{Mode: "cbc", Padding: "none"},
-			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true, nil, nil},
-		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true, nil, nil, false},
+		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false},
 		// A wrong key turns ECB's repeated blocks into repeated noise, low in entropy as a
 		// whole: it must not pass for plaintext. "a_key" is loaded, so tried, first.
 		{"ecb, wrong key first", aescbc.Params{Mode: "ecb", Padding: "pkcs7"},
-			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true, nil, nil},
-		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil},
+			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true, nil, nil, false},
+		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false},
 		{"wrong keys only", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false, nil, nil},
+			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false, nil, nil, false},
 		{"opened by rescan", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true, nil, nil},
-		{"a zlib stream of noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, level0, []file{{"noise", noise}}},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true, nil, nil, false},
+		{"a zlib stream of noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, level0, []file{{"noise", noise}}, false},
 		// Its head sniffs as zlib, as a wrong key's might: confirming it to its end refuses it.
-		{"a zlib header over noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, false, broken, nil},
+		{"a zlib header over noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, false, broken, nil, false},
+		{"a zlib header over noise, taken on trust", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, garbled, nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2202,6 +2208,14 @@ func TestDecrypt(t *testing.T) {
 			}
 			ctx := context.Background()
 			ingestReg := withKeys
+			if tt.trusting {
+				ingestReg = reg.Clone()
+				trusting := aesana.New(ingestReg, secrets)
+				trusting.Confirm = nil
+				if err := ingestReg.RegisterAnalyzer(trusting, 10); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tt.rescan {
 				ingestReg = reg.Clone()
 				wrong := []aesana.Secret{{Name: "old", Key: decoyKey, IV: decoyIV, Mode: "cbc"}}
@@ -2274,6 +2288,32 @@ func TestDecrypt(t *testing.T) {
 					if ok, _ := a.Exists(ref(f.data).Ref.ID); !ok {
 						t.Errorf("%s not decomposed out of the image", f.name)
 					}
+				}
+			}
+			// Rechecked from its own key and plaintext, a recipe stands unless the analyzer
+			// would refuse it now: then the image is kept as a blob, the recipe undone.
+			if opened {
+				undo := 0
+				if tt.trusting {
+					undo = 1
+				}
+				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true}); err != nil || rep.Dropped != undo {
+					t.Errorf("recheck, dry: %+v, %v; want %d undone", rep, err, undo)
+				}
+				if rs, _ := st.Recipes(encHash); len(rs) != 1 {
+					t.Errorf("a dry run changed the recipes: %d", len(rs))
+				}
+				// Only the false one's plaintext is a blob nothing read.
+				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true, Opaque: true}); err != nil || rep.Selected != undo || rep.Dropped != undo {
+					t.Errorf("recheck of the opaque: %+v, %v; want %d", rep, err, undo)
+				}
+				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true}); err != nil || rep.Dropped != undo || undo == 1 && (len(rep.Undone) != 1 || rep.Undone[0] != encHash) {
+					t.Errorf("recheck: %+v, %v; want %d undone", rep, err, undo)
+				}
+				rs, _ := st.Recipes(encHash)
+				_, blobErr := st.BlobSize(encHash)
+				if tt.trusting && (len(rs) != 0 || blobErr != nil) || !tt.trusting && len(rs) != 1 {
+					t.Errorf("after recheck: %d recipes, blob %v", len(rs), blobErr)
 				}
 			}
 			var got bytes.Buffer

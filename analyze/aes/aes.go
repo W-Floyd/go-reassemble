@@ -522,6 +522,26 @@ func (a Analyzer) propose(obj reassemble.Object, d *decrypter, emit reassemble.E
 	}, nil
 }
 
+// Recheck holds rec, an aes-cbc@1 it proposed, to what it would take now: plaintext that is
+// structured, or that an analyzer sniffing it confirms to its end. The key is the recipe's,
+// so no secrets are needed.
+func (a Analyzer) Recheck(_ context.Context, rec *reassemble.Recipe, input func(int) (io.ReaderAt, int64, error)) (bool, error) {
+	if rec.Op != aescbc.ID.String() || len(rec.Inputs) == 0 {
+		return true, nil
+	}
+	plain, size, err := input(0)
+	if err != nil {
+		return false, err
+	}
+	head := make([]byte, min(size, headSize))
+	k, err := plain.ReadAt(head, 0)
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	head = head[:k]
+	return structured(head) || a.Confirm == nil || a.Confirm(plain, size, head), nil
+}
+
 // decrypter reads the plaintext of a ciphertext by range, padding included: in CBC a block
 // decrypts from itself and the block before it alone.
 type decrypter struct {

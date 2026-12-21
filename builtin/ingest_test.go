@@ -1331,6 +1331,39 @@ func rescanOne(t *testing.T, packed bool, chosen int) {
 	if rep, err := newArchive(t, st, old).Rescan(ctx); err != nil || rep.Tried != 0 {
 		t.Fatalf("rescan with the analyzers it was ingested with: %+v, %v", rep, err)
 	}
+	if packed {
+		// An analyzer new to the store that wants none of it builds nothing whole: every
+		// object is tried by it, a delta's head built for one that sniffs bytes, nothing at
+		// all for one that sniffs the hint alone, so the only blobs it opens are those
+		// stored whole.
+		for _, hintOnly := range []bool{true, false} {
+			reg := old.Clone()
+			var sniffed atomic.Int64
+			stub := sniffStub{fmt.Sprintf("stub-%v", hintOnly), hintOnly, &sniffed}
+			var an reassemble.Analyzer = stub
+			if hintOnly {
+				an = hintOnlyStub{stub}
+			}
+			if err := reg.RegisterAnalyzer(an, 0); err != nil {
+				t.Fatal(err)
+			}
+			ts := &tempCounter{Store: st}
+			rep, err := newArchive(t, ts, reg).Rescan(ctx)
+			tried, whole := 0, int64(0)
+			for _, d := range ds {
+				if _, err := st.BlobSize(d.ID); err == nil {
+					whole++
+				}
+				if ks, _ := st.Tried(d.ID, ""); slices.Contains(ks, stub.name+"@1") {
+					tried++
+				}
+			}
+			if err != nil || tried != len(ds) || ts.temps.Load() != 0 || (ts.opened.Load() == whole) != hintOnly || sniffed.Load() == 0 {
+				t.Fatalf("rescan with %s: %+v, %v; %d of %d tried by it, %d scratch files, %d blobs opened of %d whole, sniffed %d times",
+					stub.name, rep, err, tried, len(ds), ts.temps.Load(), ts.opened.Load(), whole, sniffed.Load())
+			}
+		}
+	}
 	a := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithIngestAliases(true))
 	var first reassemble.RescanReport
 	if chosen > 0 {
@@ -2887,6 +2920,22 @@ func (sniffStub) Analyze(context.Context, reassemble.Object, reassemble.Emitter)
 }
 
 type hintOnlyStub struct{ sniffStub }
+
+// tempCounter counts the scratch files made and blobs opened through it.
+type tempCounter struct {
+	reassemble.Store
+	temps, opened atomic.Int64
+}
+
+func (c *tempCounter) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
+	c.opened.Add(1)
+	return c.Store.OpenBlob(h)
+}
+
+func (c *tempCounter) CreateTemp() (reassemble.TempFile, error) {
+	c.temps.Add(1)
+	return c.Store.CreateTemp()
+}
 
 func (hintOnlyStub) SniffsHintOnly() {}
 

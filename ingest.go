@@ -485,9 +485,18 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			return false, err
 		}
 	}
-	head := make([]byte, min(size, headSize))
-	if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
-		return false, err
+	// Read only for an analyzer that sniffs bytes: a rescan builds what it reads.
+	var head []byte
+	sniffsBytes := false
+	for i, an := range s.list {
+		_, hintOnly := an.(HintOnly)
+		sniffsBytes = sniffsBytes || !hintOnly && !slices.Contains(tried, s.key(i, hint.Kind))
+	}
+	if sniffsBytes {
+		head = make([]byte, min(size, headSize))
+		if _, err := obj.ReadAt(head, 0); err != nil && err != io.EOF {
+			return false, err
+		}
 	}
 	em := &emitter{a: a, depth: depth + 1, s: s, anc: anc}
 	defer em.release()

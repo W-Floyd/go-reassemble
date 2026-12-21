@@ -520,30 +520,92 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
 // recipe they propose beside the ones it already has.
 func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *idlePool) (bool, error) {
-	f, err := a.store.CreateTemp()
-	if err != nil {
-		return false, err
-	}
-	defer f.Discard()
-	if err := a.Build(ctx, h, f); err != nil {
-		return false, err
-	}
-	obj := &tempObject{prog.readerAt(h, f), target.Digests(), hint}
+	obj := &builtObject{a: a, ctx: ctx, h: h, d: target.Digests(), hint: hint, prog: prog}
+	defer obj.discard()
 	s := a.newSession(sub)
 	s.idle = pool
 	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 }
 
-type tempObject struct {
-	f    io.ReaderAt
+// builtObject is h, built only as far as it is read: its head by a range build, for
+// sniffing, and the whole of it at the first read past that, for an analyzer that sniffed it.
+// An object no analyzer wants is never built whole.
+type builtObject struct {
+	a    *Archive
+	ctx  context.Context
+	h    Hash
 	d    Digests
 	hint Hint
+	prog *progress
+
+	mu   sync.Mutex
+	head []byte // nil until read
+	f    TempFile
+	r    io.ReaderAt
+	err  error
 }
 
-func (o *tempObject) ReadAt(p []byte, off int64) (int, error) { return o.f.ReadAt(p, off) }
-func (o *tempObject) Size() int64                             { return o.d.Size }
-func (o *tempObject) Digests() Digests                        { return o.d }
-func (o *tempObject) Hint() Hint                              { return o.hint }
+func (o *builtObject) ReadAt(p []byte, off int64) (int, error) {
+	o.mu.Lock()
+	if o.head == nil && o.err == nil && o.f == nil && off+int64(len(p)) <= min(o.d.Size, headSize) {
+		o.head, o.err = o.buildHead()
+	}
+	if o.f == nil && o.err == nil && (o.head == nil || off+int64(len(p)) > int64(len(o.head))) {
+		o.err = o.build()
+	}
+	head, r, err := o.head, o.r, o.err
+	o.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		if off >= int64(len(head)) {
+			return 0, io.EOF
+		}
+		n := copy(p, head[off:])
+		if n < len(p) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	return r.ReadAt(p, off)
+}
+
+func (o *builtObject) buildHead() ([]byte, error) {
+	rc, err := o.a.OpenRange(o.ctx, o.h, 0, min(o.d.Size, headSize))
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err == nil && b == nil {
+		b = []byte{}
+	}
+	return b, err
+}
+
+func (o *builtObject) build() error {
+	f, err := o.a.store.CreateTemp()
+	if err != nil {
+		return err
+	}
+	if err := o.a.Build(o.ctx, o.h, f); err != nil {
+		f.Discard()
+		return err
+	}
+	o.f, o.r = f, o.prog.readerAt(o.h, f)
+	return nil
+}
+
+func (o *builtObject) discard() {
+	if o.f != nil {
+		o.f.Discard()
+	}
+}
+
+func (o *builtObject) Size() int64      { return o.d.Size }
+func (o *builtObject) Digests() Digests { return o.d }
+func (o *builtObject) Hint() Hint       { return o.hint }
 
 // rescanBlob decomposes blob h in session s.
 func (a *Archive) rescanBlob(ctx context.Context, h Hash, hint Hint, s *session, prog *progress) (bool, error) {

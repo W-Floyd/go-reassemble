@@ -115,6 +115,35 @@ func (a *Archive) reserveHold(n int64) bool {
 
 func (a *Archive) releaseHold(n int64) { a.provHeld.Add(-n) }
 
+// provisionalSizes is every provisional recipe's object, with its size, taken out of sizes.
+func (a *Archive) provisionalSizes(sizes map[Hash]int64) (map[Hash]int64, error) {
+	if err := a.loadProvisional(); err != nil {
+		return nil, err
+	}
+	a.provMu.Lock()
+	hs := make([]Hash, 0, len(a.prov))
+	for h := range a.prov {
+		hs = append(hs, h)
+	}
+	a.provMu.Unlock()
+	out := map[Hash]int64{}
+	for _, h := range hs {
+		n, ok := sizes[h]
+		if ok {
+			delete(sizes, h)
+		} else {
+			var err error
+			if n, err = a.Size(h); errors.Is(err, ErrNotFound) {
+				continue // gone since the note
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		out[h] = n
+	}
+	return out, nil
+}
+
 // provisionalIn removes from sizes the objects with provisional recipes, and returns them.
 func (a *Archive) provisionalIn(sizes map[Hash]int64) (map[Hash]int64, error) {
 	if err := a.loadProvisional(); err != nil {

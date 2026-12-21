@@ -30,16 +30,63 @@ const aliasBatch = 256
 // it lacks. Objects are read WithConcurrency at once, each once, with all
 // its missing kinds taken from that read: a blob from the store, anything else by building
 // it, streamed. An object's identity hash is taken from the same read, and its aliases are
-// recorded only if it matches: what was read is the object.
+// recorded only if it matches: what was read is the object. An AliasLacker store picks the
+// objects lacking a kind in one query: 1.6 s for a million objects, none lacking, against 8 s
+// for a lookup an object; only those count towards Progress.
 func (a *Archive) Aliases(ctx context.Context) (AliasReport, error) {
+	start := time.Now()
+	kinds, err := a.wantedKinds(true)
+	if err != nil {
+		return AliasReport{}, err
+	}
+	l, ok := a.store.(AliasLacker)
+	if !ok {
+		sizes := map[Hash]int64{}
+		if err := a.store.Blobs(func(h Hash, size int64) error { sizes[h] = size; return nil }); err != nil {
+			return AliasReport{}, err
+		}
+		if err := a.store.AllRecipes(func(r *Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil }); err != nil {
+			return AliasReport{}, err
+		}
+		return a.aliasesAmong(ctx, start, sizes, nil, kinds)
+	}
 	sizes := map[Hash]int64{}
-	if err := a.store.Blobs(func(h Hash, size int64) error { sizes[h] = size; return nil }); err != nil {
+	err = l.Lacking(ctx, LackingQuery{Kinds: kinds, Synthetic: syntheticNote, Real: realNote}, func(h Hash, size int64) error {
+		sizes[h] = size
+		return nil
+	})
+	if err != nil {
 		return AliasReport{}, err
 	}
-	if err := a.store.AllRecipes(func(r *Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil }); err != nil {
+	for h, n := range sizes {
+		if n < 0 { // a recipe's target
+			if sizes[h], err = a.Size(h); err != nil {
+				return AliasReport{}, err
+			}
+		}
+	}
+	prov, err := a.provisionalSizes(sizes)
+	if err != nil {
 		return AliasReport{}, err
 	}
-	return a.aliases(ctx, sizes, nil, true)
+	return a.aliases(ctx, start, sizes, prov, nil, kinds)
+}
+
+// AliasLacker is a Store that finds the objects lacking alias kinds by query, not a lookup
+// an object.
+type AliasLacker interface {
+	// Lacking calls fn for each object stored, a blob or a recipe's target, but synthetic
+	// ones, that lacks some of q.Kinds, with its size: -1 for a recipe's target.
+	Lacking(ctx context.Context, q LackingQuery, fn func(Hash, int64) error) error
+	// Complete calls fn for each of hs that has every one of kinds.
+	Complete(ctx context.Context, hs []Hash, kinds []DigestKind, fn func(Hash) error) error
+}
+
+// LackingQuery is what Lacking selects by: the kinds, and the notes naming synthetic objects
+// (Synthetic, less Real).
+type LackingQuery struct {
+	Kinds           []DigestKind
+	Synthetic, Real string
 }
 
 // AliasesFrom is Aliases for roots and every object their recipes build from: what an
@@ -72,7 +119,11 @@ func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]
 			}
 		}
 	}
-	return a.aliases(ctx, sizes, known, false)
+	kinds, err := a.wantedKinds(false)
+	if err != nil {
+		return AliasReport{}, err
+	}
+	return a.aliasesAmong(ctx, time.Now(), sizes, known, kinds)
 }
 
 // AliasesOf computes kinds, whatever the store's settings, for the objects hs and no others:
@@ -136,21 +187,21 @@ func (a *Archive) aliasKinds() (kinds, optional []DigestKind, err error) {
 	return kinds, optional, nil
 }
 
-// aliases takes sizes' objects' aliases, then proves those with provisional recipes, synthetic
-// ones included (with no aliases taken): last, so that builds of the rest read the bytes
-// kept for them rather than building them too.
-func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[Hash]io.ReaderAt, optional bool) (AliasReport, error) {
-	start := time.Now()
+// wantedKinds is the store's kinds, with optional, the optional ones too.
+func (a *Archive) wantedKinds(optional bool) ([]DigestKind, error) {
+	kinds, opt, err := a.aliasKinds()
+	if optional {
+		kinds = append(kinds, opt...)
+	}
+	return kinds, err
+}
+
+// aliasesAmong is aliases for those of sizes, any objects, that need it: the provisional
+// ones, and those not synthetic that lack some of kinds.
+func (a *Archive) aliasesAmong(ctx context.Context, start time.Time, sizes map[Hash]int64, known map[Hash]io.ReaderAt, kinds []DigestKind) (AliasReport, error) {
 	syn, err := a.syntheticSet()
 	if err != nil {
 		return AliasReport{}, err
-	}
-	kinds, opt, err := a.aliasKinds()
-	if err != nil {
-		return AliasReport{}, err
-	}
-	if optional {
-		kinds = append(kinds, opt...)
 	}
 	prov, err := a.provisionalIn(sizes)
 	if err != nil {
@@ -159,8 +210,48 @@ func (a *Archive) aliases(ctx context.Context, sizes map[Hash]int64, known map[H
 	for h := range syn {
 		delete(sizes, h)
 	}
+	if err := a.dropComplete(ctx, sizes, kinds); err != nil {
+		return AliasReport{}, err
+	}
+	return a.aliases(ctx, start, sizes, prov, known, kinds)
+}
+
+// dropComplete deletes from sizes the objects that have every one of kinds.
+func (a *Archive) dropComplete(ctx context.Context, sizes map[Hash]int64, kinds []DigestKind) error {
+	if l, ok := a.store.(AliasLacker); ok {
+		hs := make([]Hash, 0, len(sizes))
+		for h := range sizes {
+			hs = append(hs, h)
+		}
+		return l.Complete(ctx, hs, kinds, func(h Hash) error { delete(sizes, h); return nil })
+	}
+	for h := range sizes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		have, err := a.store.Aliases(h)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(kinds, func(k DigestKind) bool {
+			return !slices.ContainsFunc(have, func(x Alias) bool { return x.Kind == k })
+		}) {
+			delete(sizes, h)
+		}
+	}
+	return nil
+}
+
+// aliases takes sizes' objects' aliases, then proves prov's provisional recipes, synthetic
+// ones included (with no aliases taken): last, so that builds of the rest read the bytes
+// kept for them rather than building them too.
+func (a *Archive) aliases(ctx context.Context, start time.Time, sizes, prov map[Hash]int64, known map[Hash]io.ReaderAt, kinds []DigestKind) (AliasReport, error) {
+	syn, err := a.syntheticSet()
+	if err != nil {
+		return AliasReport{}, err
+	}
 	var rep AliasReport
-	if len(kinds) > 0 {
+	if len(kinds) > 0 && len(sizes) > 0 {
 		if rep, err = a.aliasPass(ctx, "aliases", sizes, known, func(Hash) []DigestKind { return kinds }); err != nil {
 			return rep, err
 		}

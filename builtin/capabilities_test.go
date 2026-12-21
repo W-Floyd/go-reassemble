@@ -202,9 +202,10 @@ these optional interfaces when its store has them.
 - **Stored size**: says what each blob takes on disk.
 - **Walks**: streams its recipes and blobs, stopping when asked.
 - **Counts**: counts Stats' per-object figures in a few queries.
+- **Lacks**: finds the objects lacking alias kinds in a query, for the alias step.
 
 `)
-	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size", "Walks", "Counts")
+	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size", "Walks", "Counts", "Lacks")
 	names := make([]string, 0, len(stores))
 	for n := range stores {
 		names = append(names, n)
@@ -219,7 +220,8 @@ these optional interfaces when its store has them.
 		_, sized := st.(reassemble.StoredSizer)
 		_, walks := st.(reassemble.Walker)
 		_, counts := st.(reassemble.StatsCounter)
-		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(plan), mark(sized), mark(walks), mark(counts))
+		_, lacks := st.(reassemble.AliasLacker)
+		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(plan), mark(sized), mark(walks), mark(counts), mark(lacks))
 	}
 	return b.Bytes(), undeclared
 }

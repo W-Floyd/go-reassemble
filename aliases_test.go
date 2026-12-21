@@ -52,6 +52,14 @@ func TestAliases(t *testing.T) {
 		for sname, open := range stores {
 			t.Run(sname+"/"+string(id), func(t *testing.T) {
 				st := open(t)
+				var touched *blobCounter // a run with nothing to do touches no blob
+				if l, ok := st.(reassemble.AliasLacker); ok {
+					lc := &lackingCounter{blobCounter{Store: st}, l}
+					st, touched = lc, &lc.blobCounter
+				} else {
+					touched = &blobCounter{Store: st}
+					st = touched
+				}
 				if st.Identity() != id {
 					t.Fatalf("identity %s", st.Identity())
 				}
@@ -68,7 +76,12 @@ func TestAliases(t *testing.T) {
 				if err := reg.RegisterOp(catOp{}); err != nil {
 					t.Fatal(err)
 				}
-				a := newArchive(t, st, reg)
+				var progress atomic.Int64
+				a := newArchive(t, st, reg, reassemble.WithProgressMin(0), reassemble.WithObserver(func(e reassemble.Event) {
+					if _, ok := e.(reassemble.Progress); ok {
+						progress.Add(1)
+					}
+				}))
 				ctx := context.Background()
 				// sha256 is no alias in a SHA-256 store: it is the identity.
 				perObject := 2
@@ -97,9 +110,19 @@ func TestAliases(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					progress.Store(0)
+					touched.listed.Store(0)
+					touched.opened.Store(0)
 					rep, err := a.Aliases(ctx)
 					if err != nil {
 						t.Fatal(err)
+					}
+					if n := progress.Load(); (n > 0) != (r.objects > 0) {
+						t.Errorf("run %d: %d progress events for %d objects", i, n, r.objects)
+					}
+					_, lacks := st.(reassemble.AliasLacker)
+					if r.objects == 0 && (rep.Bytes != 0 || touched.opened.Load() != 0 || lacks && touched.listed.Load() != 0) {
+						t.Errorf("run %d: nothing to do, but %d bytes, %d blobs opened, %d listed", i, rep.Bytes, touched.opened.Load(), touched.listed.Load())
 					}
 					if added := r.objects * r.each; rep.Objects != r.objects || rep.Added != added || rep.Failed != 0 {
 						t.Errorf("run %d: %+v, want %d objects, %d added", i, rep, r.objects, added)
@@ -155,6 +178,36 @@ func TestAliases(t *testing.T) {
 			})
 		}
 	}
+}
+
+// blobCounter counts blob listings and opens.
+type blobCounter struct {
+	reassemble.Store
+	listed, opened atomic.Int64
+}
+
+func (c *blobCounter) Blobs(fn func(reassemble.Hash, int64) error) error {
+	c.listed.Add(1)
+	return c.Store.Blobs(fn)
+}
+
+func (c *blobCounter) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
+	c.opened.Add(1)
+	return c.Store.OpenBlob(h)
+}
+
+// lackingCounter is a blobCounter of a store that finds objects lacking aliases by query.
+type lackingCounter struct {
+	blobCounter
+	l reassemble.AliasLacker
+}
+
+func (c *lackingCounter) Lacking(ctx context.Context, q reassemble.LackingQuery, fn func(reassemble.Hash, int64) error) error {
+	return c.l.Lacking(ctx, q, fn)
+}
+
+func (c *lackingCounter) Complete(ctx context.Context, hs []reassemble.Hash, kinds []reassemble.DigestKind, fn func(reassemble.Hash) error) error {
+	return c.l.Complete(ctx, hs, kinds, fn)
 }
 
 // TestAliasesFrom takes the aliases of an object and what it is built from, reading known

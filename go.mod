@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261221191828-079617372a8f
 	github.com/W-Floyd/go-rankflate v0.0.0-20261219182414-030d916b08f7
-	github.com/W-Floyd/go-rapidgzip v0.0.0-20261221194303-631481210937
+	github.com/W-Floyd/go-rapidgzip v0.0.0-20261221205852-e4cabea731ab
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/danielgtaylor/huma/v2 v2.41.0
 	github.com/glaslos/ssdeep v1.2.0

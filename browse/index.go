@@ -114,9 +114,10 @@ type Results struct {
 }
 
 type searchInput struct {
-	Q      string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; re:PATTERN (RE2; (?i) to ignore case; \\s for a space) on its own name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
-	Limit  int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
-	Offset int    `query:"offset" minimum:"0" maximum:"1000000" doc:"hits to skip: the search runs again, in the same order, for the next page"`
+	Q        string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; re:PATTERN (RE2; (?i) to ignore case; \\s for a space) on its own name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
+	Limit    int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
+	Offset   int    `query:"offset" minimum:"0" maximum:"1000000" doc:"hits to skip: the search runs again, in the same order, for the next page"`
+	Distinct bool   `query:"distinct" default:"true" doc:"one hit an object, at the first path found that passes; false: a hit a path"`
 }
 
 type searchOutput struct{ Body Results }
@@ -323,10 +324,10 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 	}
 	words := q.words
 	out := Results{Hits: []Hit{}}
-	seen := map[string]bool{}
-	skipped := 0
-	// add takes trail as a hit if its path holds every word and it passes the filters; false
-	// once out is full.
+	seen := map[string]bool{} // hits taken or skipped: by object if distinct, else by path
+	skipped, full := 0, false
+	// add takes trail as a hit if its path holds every word and it passes the filters, and
+	// reports whether it did; full is set once out holds the limit.
 	add := func(trail []Step) bool {
 		names := make([]string, len(trail))
 		for i, t := range trail {
@@ -334,31 +335,40 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		}
 		path := strings.Join(names, "/")
 		own := strings.ToLower(names[len(names)-1])
-		if seen[path] || !all(strings.ToLower(path), words) || q.ext != "" && !strings.HasSuffix(own, "."+q.ext) || !strings.HasPrefix(names[0], q.in) {
+		id := trail[len(trail)-1].ID
+		key := path
+		if in.Distinct {
+			key = id
+		}
+		if full || seen[key] || !all(strings.ToLower(path), words) || q.ext != "" && !strings.HasSuffix(own, "."+q.ext) || !strings.HasPrefix(names[0], q.in) {
 			return true
 		}
 		for _, re := range q.res {
 			if !re.MatchString(names[len(names)-1]) {
-				return true
+				return false
 			}
 		}
-		id := trail[len(trail)-1].ID
 		h, _ := reassemble.ParseHash(id)
 		size, _ := s.a.Size(h)
 		if size < q.min || q.max >= 0 && size > q.max || q.not.excludes(strings.ToLower(path), own, names[len(names)-1], names[0], size) {
-			return true
-		}
-		if len(out.Hits) == in.Limit {
-			out.More = true
 			return false
 		}
-		seen[path] = true
+		if len(out.Hits) == in.Limit {
+			out.More, full = true, true
+			return false
+		}
+		seen[key] = true
 		if skipped < in.Offset {
 			skipped++
 			return true
 		}
 		out.Hits = append(out.Hits, Hit{path, id, size, trail})
 		return true
+	}
+	// take is add for a walk: it stops at the limit, or at the object's first hit if distinct.
+	take := func(trail []Step) bool {
+		took := add(trail)
+		return !full && !(took && in.Distinct)
 	}
 	if len(words) == 1 && !q.filtered() {
 		if d, hs, ok, err := s.lookup(w.mi, words[0]); err != nil {
@@ -368,11 +378,11 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 			words = nil // where the objects are, whatever their paths
 			for _, h := range hs {
 				found := false
-				more := w.up(h, nil, 0, map[reassemble.Hash]bool{}, func(t []Step) bool { found = true; return add(t) })
-				if !more {
-					break
+				w.up(h, nil, 0, map[reassemble.Hash]bool{}, func(t []Step) bool { found = true; return take(t) })
+				if !found {
+					add([]Step{{h.String(), ""}})
 				}
-				if !found && !add([]Step{{h.String(), ""}}) {
+				if full {
 					break
 				}
 			}
@@ -415,7 +425,10 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		going := true
 		if refsToo {
 			if err := w.mi.RefsMatching(sub, func(name string, h reassemble.Hash) bool {
-				going = more() && add([]Step{{h.String(), name}})
+				if going = more(); going {
+					add([]Step{{h.String(), name}})
+					going = !full
+				}
 				return going
 			}); err != nil {
 				return nil, err
@@ -428,8 +441,14 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 			if going = more(); !going {
 				return false
 			}
+			// An object taken already, distinct, is not walked again.
 			for _, y := range w.holdersOf(m.Container) {
-				if going = w.up(y, []Step{{m.Member.String(), m.Path}}, 0, map[reassemble.Hash]bool{}, add); !going {
+				if in.Distinct && seen[m.Member.String()] {
+					break
+				}
+				w.up(y, []Step{{m.Member.String(), m.Path}}, 0, map[reassemble.Hash]bool{}, take)
+				if full {
+					going = false
 					return false
 				}
 			}

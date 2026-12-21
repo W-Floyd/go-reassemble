@@ -11,7 +11,7 @@
 <div x-data="browse()" x-init="init()" class="max-w-6xl mx-auto p-6 space-y-4">
   <header class="flex items-baseline justify-between">
     <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
-    <form @submit.prevent="location.hash = 'search=' + encodeURIComponent(query.trim())" class="flex-1 mx-6">
+    <form @submit.prevent="location.hash = searchHash(query.trim())" class="flex-1 mx-6">
       <input x-model="query" type="search" placeholder="Search paths in every ref (size:>10M ext:png in:PREFIX re:REGEX narrow it; -term excludes), or a hash (md5:…, crc32:…@SIZE, an id or its first 8+ digits)" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
     </form>
     <a href="/docs" class="text-blue-700 hover:underline">API docs</a>
@@ -33,6 +33,7 @@
       <div class="p-3 border-b border-slate-200 text-slate-600">
         <span x-text="found.hits.length.toLocaleString() + (found.more ? '+' : '') + ' found'"></span>
         <span x-show="found.digest" class="font-mono" x-text="'by digest ' + found.digest"></span>
+        <label class="float-right"><input type="checkbox" x-model="every" @change="location.hash = searchHash(searched)"> every path</label>
       </div>
       <table class="w-full">
         <tbody>
@@ -181,7 +182,7 @@
 <script>
 function browse() {
   return {
-    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', moreLoading: false, copied: false, plan: null, closed: {},
+    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', every: false, moreLoading: false, copied: false, plan: null, closed: {},
     init() {
       window.addEventListener('hashchange', () => this.route());
       this.$watch('filter', () => { this.shown = this.page; });
@@ -194,7 +195,12 @@ function browse() {
     current() { return this.trail[this.trail.length - 1]; },
     async route() {
       const h = location.hash.slice(1);
-      const q = h.startsWith('search=') ? decodeURIComponent(h.slice(7)) : null;
+      // search=QUERY, then &every for a hit a path.
+      let q = null;
+      if (h.startsWith('search=')) {
+        this.every = h.endsWith('&every');
+        q = decodeURIComponent(h.slice(7, this.every ? -6 : undefined));
+      }
       if (q !== null) this.query = this.searched = q;
       const prefix = h.startsWith('refs=') ? decodeURIComponent(h.slice(5)) : null;
       this.trail = h && q === null && prefix === null ? h.split('/').map(s => {
@@ -206,19 +212,20 @@ function browse() {
       const seq = ++this.seq;
       let obj = null, refs = this.refs, found = null, error = '';
       try {
-        if (q !== null) found = await this.get('/api/search?limit=500&q=' + encodeURIComponent(q));
+        if (q !== null) found = await this.get('/api/search?limit=500&distinct=' + !this.every + '&q=' + encodeURIComponent(q));
         else if (this.trail.length) obj = await this.get('/api/objects/' + this.current().id);
         else refs = await this.get('/api/refs?prefix=' + encodeURIComponent(prefix || ''));
       } catch (e) { error = e.message; }
       if (seq !== this.seq) return;
       this.obj = obj; this.refs = refs; this.prefix = prefix || ''; this.found = found; this.error = error; this.loading = false;
     },
+    searchHash(q) { return 'search=' + encodeURIComponent(q) + (this.every ? '&every' : ''); },
     // moreHits appends the search's next page, unless the route moved on meanwhile.
     async moreHits() {
       const seq = this.seq, f = this.found;
       this.moreLoading = true;
       try {
-        const next = await this.get('/api/search?limit=500&offset=' + f.hits.length + '&q=' + encodeURIComponent(this.searched));
+        const next = await this.get('/api/search?limit=500&distinct=' + !this.every + '&offset=' + f.hits.length + '&q=' + encodeURIComponent(this.searched));
         if (seq === this.seq) { f.hits.push(...next.hits); f.more = next.more; }
       } catch (e) { if (seq === this.seq) this.error = e.message; }
       this.moreLoading = false;

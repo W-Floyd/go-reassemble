@@ -170,8 +170,15 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 		}
 	}
 	// Search: every word, case ignored, anywhere in the path from the ref, one in the hit's
-	// own name.
+	// own name; a hit an object, so another ref to the archive adds paths but no hits.
+	if err := st.SetRef("zcopy", d.ID); err != nil {
+		t.Fatal(err)
+	}
 	var res browse.Results
+	json.Unmarshal(get("/api/search?distinct=false&q=file.txt", "", 200), &res)
+	if len(res.Hits) != refs+1 || !slices.ContainsFunc(res.Hits, func(h browse.Hit) bool { return strings.HasPrefix(h.Path, "zcopy/") }) {
+		t.Fatalf("every path of file.txt: %+v", res.Hits)
+	}
 	for _, tt := range []struct {
 		q    string
 		hits int
@@ -260,7 +267,7 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 		json.Unmarshal(get("/api/objects/"+m+"/plan", "", 200), &plan)
 		if len(plan.Inputs) != 2 || plan.Inputs[0].Role != "base" || plan.Inputs[1].Role != "patch" ||
 			len(plan.Inputs[0].Paths) != 1 || !strings.HasPrefix(plan.Inputs[0].Paths[0], "v2/") || plan.Inputs[1].PathCount != 0 ||
-			len(plan.Paths) != 1 || !strings.HasPrefix(plan.Paths[0], "release/") {
+			len(plan.Paths) != 2 || !strings.HasPrefix(plan.Paths[0], "release/") || !strings.HasPrefix(plan.Paths[1], "zcopy/") {
 			t.Errorf("delta's plan: %+v", plan)
 		}
 	}
@@ -329,6 +336,52 @@ func TestRefDirs(t *testing.T) {
 					t.Fatalf("dirs %q refs %q, want %q %q", rd.Dirs, refs, tt.dirs, tt.refs)
 				}
 			})
+		}
+	}
+}
+
+// TestDistinct finds one object under two names in a tar: one hit by default, a hit a path
+// with distinct=false.
+func TestDistinct(t *testing.T) {
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	for _, n := range []string{"a/one.txt", "b/two.txt"} {
+		tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: 5})
+		tw.Write([]byte("same\n"))
+	}
+	tw.Close()
+	for _, kind := range []string{"mem", "fs"} {
+		st := newStore(t, kind)
+		a := reassemble.New(st, builtin.Registry())
+		defer a.Close()
+		d, err := a.Ingest(context.Background(), bytes.NewReader(tb.Bytes()), reassemble.Hint{Path: "r.tar"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef("r", d.ID); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(browse.Handler(a))
+		defer srv.Close()
+		for _, tt := range []struct {
+			q    string
+			hits int
+		}{
+			{"q=txt", 1},
+			{"q=txt&distinct=true", 1},
+			{"q=txt&distinct=false", 2},
+			{"q=one%20two", 0},
+		} {
+			res, err := http.Get(srv.URL + "/api/search?" + tt.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r browse.Results
+			json.NewDecoder(res.Body).Decode(&r)
+			res.Body.Close()
+			if len(r.Hits) != tt.hits {
+				t.Errorf("%s %s: %+v", kind, tt.q, r.Hits)
+			}
 		}
 	}
 }

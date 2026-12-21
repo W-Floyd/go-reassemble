@@ -175,13 +175,13 @@ type Membership struct {
 // MemberIndex is a Store that indexes containers' members and refs' names for search,
 // rather than having them walked from the refs.
 type MemberIndex interface {
-	// MembersMatching calls fn with each membership whose path holds s, case ignored, until
-	// fn returns false.
+	// MembersMatching calls fn with each membership whose path holds s, case ignored, in no
+	// order, until fn returns false.
 	MembersMatching(s string, fn func(Membership) bool) error
 	// MembershipsOf returns where h is a member.
 	MembershipsOf(h Hash) ([]Membership, error)
-	// RefsMatching calls fn with each ref whose name holds s, case ignored, until fn returns
-	// false.
+	// RefsMatching calls fn with each ref whose name holds s, case ignored, in no order, until
+	// fn returns false.
 	RefsMatching(s string, fn func(name string, h Hash) bool) error
 	// IDsWithPrefix returns up to limit members and refs' objects whose identity hash starts
 	// with the hex digits prefix, sorted.

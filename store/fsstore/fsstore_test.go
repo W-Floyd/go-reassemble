@@ -686,6 +686,9 @@ func TestMembers(t *testing.T) {
 		return out
 	}
 	put := func(r *reassemble.Recipe) func() error { return func() error { _, err := s.PutRecipe(r); return err } }
+	if err := s.SetRef("Release/One", ct); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name string
 		do   func() error
@@ -703,7 +706,8 @@ func TestMembers(t *testing.T) {
 		}, listed(first)},
 		// As made before the index: filled from the recipes on opening.
 		{"from before the index", func() error {
-			for _, q := range []string{`DROP TRIGGER members_insert`, `DROP TRIGGER members_delete`, `DROP TABLE member_paths`, `DROP TABLE members`} {
+			for _, q := range []string{`DROP TRIGGER members_insert`, `DROP TRIGGER members_delete`, `DROP TABLE member_paths`, `DROP TABLE members`,
+				`DROP TRIGGER refs_name_insert`, `DROP TRIGGER refs_name_delete`, `DROP TRIGGER ref_names_insert`, `DROP TRIGGER ref_names_delete`, `DROP TABLE ref_name_trigrams`, `DROP TABLE ref_names`} {
 				if _, err := s.db.Exec(q); err != nil {
 					return err
 				}
@@ -729,9 +733,12 @@ func TestMembers(t *testing.T) {
 		}
 	}
 
-	// Queries, on what the last step left: rA's or rB's members.
-	if err := s.SetRef("Release/One", ct); err != nil {
-		t.Fatal(err)
+	// Queries, on what the last step left: rA's or rB's members, and refs: one from before the
+	// migration, one set after it twice.
+	for _, n := range []string{"Release/Two", "Release/Two"} {
+		if err := s.SetRef(n, ct); err != nil {
+			t.Fatal(err)
+		}
 	}
 	member, path := c, "gamma"
 	if first == rA {
@@ -753,7 +760,7 @@ func TestMembers(t *testing.T) {
 		t.Errorf("memberships of %s: %+v, %v", path, ms, err)
 	case matches(strings.ToUpper(path[1:5])) != 1 || matches(path[:2]) != 1 || matches("zzz") != 0:
 		t.Errorf("matching %q: case ignored, trigram and short", path)
-	case refs("release/o") != 1 || refs("nope") != 0:
+	case refs("release/o") != 1 || refs("ELEASE") != 2 || refs("/t") != 1 || refs("nope") != 0:
 		t.Error("refs matching")
 	case ierr != nil || !slices.Equal(ids, []reassemble.Hash{member}) || rerr != nil || !slices.Equal(refIDs, []reassemble.Hash{ct}):
 		t.Errorf("ids with a member's prefix %v (%v), a ref's %v (%v)", ids, ierr, refIDs, rerr)

@@ -144,6 +144,49 @@ INSERT INTO member_paths (member_paths) VALUES ('rebuild')`); err != nil {
 	return err
 }
 
+// refNamesTable and refNamesIndexes index refs' names by trigram for search, as member_paths
+// does members' paths: names are copied to ref_names, whose seq is stable for the index.
+const refNamesTable = `
+CREATE TABLE IF NOT EXISTS ref_names (seq INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+`
+
+const refNamesIndexes = `
+CREATE VIRTUAL TABLE IF NOT EXISTS ref_name_trigrams USING fts5(name, content='ref_names', content_rowid='seq', tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS ref_names_insert AFTER INSERT ON ref_names BEGIN
+  INSERT INTO ref_name_trigrams (rowid, name) VALUES (NEW.seq, NEW.name);
+END;
+CREATE TRIGGER IF NOT EXISTS ref_names_delete AFTER DELETE ON ref_names BEGIN
+  INSERT INTO ref_name_trigrams (ref_name_trigrams, rowid, name) VALUES ('delete', OLD.seq, OLD.name);
+END;
+CREATE TRIGGER IF NOT EXISTS refs_name_insert AFTER INSERT ON refs BEGIN
+  INSERT OR IGNORE INTO ref_names (name) VALUES (NEW.name);
+END;
+CREATE TRIGGER IF NOT EXISTS refs_name_delete AFTER DELETE ON refs BEGIN
+  DELETE FROM ref_names WHERE name = OLD.name;
+END;
+`
+
+// migrateRefNames gives a store made before ref_names it, filled from refs, as
+// migrateMembers does members.
+func migrateRefNames(tx *sql.Tx) error {
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'ref_names'`).Scan(&n); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(refNamesTable); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`INSERT INTO ref_names (name) SELECT name FROM refs ORDER BY name;
+CREATE VIRTUAL TABLE ref_name_trigrams USING fts5(name, content='ref_names', content_rowid='seq', tokenize='trigram');
+INSERT INTO ref_name_trigrams (ref_name_trigrams) VALUES ('rebuild')`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(refNamesIndexes)
+	return err
+}
+
 // fillMembers inserts each container's members from its recipes, a page of targets at a time:
 // a page is read before its rows are written.
 func fillMembers(tx *sql.Tx) error {
@@ -446,7 +489,7 @@ func (d *db) check() error {
 	if version != Format {
 		return fmt.Errorf("format %d, not %d: open it writable once to migrate it", version, Format)
 	}
-	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes, -1) {
+	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+refNamesTable+refNamesIndexes, -1) {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = ?`, m[1]).Scan(&n); err != nil {
 			return err
@@ -551,6 +594,9 @@ func (d *db) init(create *Settings) error {
 		if err := migrateMembers(tx); err != nil {
 			return err
 		}
+		if err := migrateRefNames(tx); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?), ('aliases-optional', ?)`, string(create.Hash), joinKinds(create.Aliases), joinKinds(create.OptionalAliases)); err != nil {
 			return err
 		}
@@ -574,6 +620,9 @@ func (d *db) init(create *Settings) error {
 		return err
 	}
 	if err := migrateMembers(tx); err != nil {
+		return err
+	}
+	if err := migrateRefNames(tx); err != nil {
 		return err
 	}
 	return tx.Commit()

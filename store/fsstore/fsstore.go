@@ -964,7 +964,12 @@ func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error
 }
 
 func (s *Store) RefsMatching(sub string, fn func(string, reassemble.Hash) bool) error {
-	err := s.db.rows(`SELECT name, id FROM refs WHERE instr(lower(name), ?) > 0 ORDER BY name`, []any{strings.ToLower(sub)}, func(rows *sql.Rows) error {
+	// As MembersMatching: the trigram index for three or more characters, else a scan.
+	q, arg := `SELECT r.name, r.id FROM ref_name_trigrams t JOIN ref_names n ON n.seq = t.rowid JOIN refs r ON r.name = n.name WHERE ref_name_trigrams MATCH ?`, any(`"`+strings.ReplaceAll(sub, `"`, `""`)+`"`)
+	if utf8.RuneCountInString(sub) < 3 {
+		q, arg = `SELECT name, id FROM refs WHERE instr(lower(name), ?) > 0`, strings.ToLower(sub)
+	}
+	err := s.db.rows(q, []any{arg}, func(rows *sql.Rows) error {
 		var name string
 		var b []byte
 		if err := rows.Scan(&name, &b); err != nil {

@@ -112,7 +112,7 @@ type Results struct {
 }
 
 type searchInput struct {
-	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
+	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name; a leading - excludes what a word or term matches. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
 	Limit int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
 }
 
@@ -125,24 +125,81 @@ type query struct {
 	ext      string   // lower case, no dot; "" for any
 	in       string   // its ref's name starts with this
 	min, max int64    // its size; max < 0 for no bound
+	not      exclude  // what a hit must not be: each term the query negates
 }
 
-func (q query) filtered() bool { return q.ext != "" || q.in != "" || q.min > 0 || q.max >= 0 }
+// exclude is a query's negated terms: a hit matching any is left out.
+type exclude struct {
+	words, exts, ins []string
+	sizes            [][2]int64 // ranges as min and max, max < 0 for no bound
+}
 
+func (q query) filtered() bool {
+	n := q.not
+	return q.ext != "" || q.in != "" || q.min > 0 || q.max >= 0 || len(n.words)+len(n.exts)+len(n.ins)+len(n.sizes) > 0
+}
+
+// excludes reports whether a hit at path, its own name own and of size, matches a negated
+// term; path and own are lower case, ref is its ref's name as it is.
+func (n exclude) excludes(path, own, ref string, size int64) bool {
+	for _, w := range n.words {
+		if strings.Contains(path, w) {
+			return true
+		}
+	}
+	for _, e := range n.exts {
+		if strings.HasSuffix(own, "."+e) {
+			return true
+		}
+	}
+	for _, p := range n.ins {
+		if strings.HasPrefix(ref, p) {
+			return true
+		}
+	}
+	for _, r := range n.sizes {
+		if size >= r[0] && (r[1] < 0 || size <= r[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseQuery reads words and size:, ext: and in: terms, each negated by a leading "-".
 func parseQuery(s string) (query, error) {
 	q := query{max: -1}
 	for _, f := range strings.Fields(s) {
+		neg := len(f) > 1 && f[0] == '-'
+		if neg {
+			f = f[1:]
+		}
 		k, v, ok := strings.Cut(f, ":")
 		switch k = strings.ToLower(k); {
 		case ok && k == "size":
-			var err error
-			if q.min, q.max, err = sizeRange(v); err != nil {
+			lo, hi, err := sizeRange(v)
+			if err != nil {
 				return q, huma.Error422UnprocessableEntity(fmt.Sprintf("size:%s: %v", v, err))
 			}
+			if neg {
+				q.not.sizes = append(q.not.sizes, [2]int64{lo, hi})
+			} else {
+				q.min, q.max = lo, hi
+			}
 		case ok && k == "ext":
-			q.ext = strings.ToLower(strings.TrimPrefix(v, "."))
+			e := strings.ToLower(strings.TrimPrefix(v, "."))
+			if neg {
+				q.not.exts = append(q.not.exts, e)
+			} else {
+				q.ext = e
+			}
 		case ok && k == "in":
-			q.in = v
+			if neg {
+				q.not.ins = append(q.not.ins, v)
+			} else {
+				q.in = v
+			}
+		case neg:
+			q.not.words = append(q.not.words, strings.ToLower(f))
 		default:
 			q.words = append(q.words, strings.ToLower(f))
 		}
@@ -220,7 +277,7 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		id := trail[len(trail)-1].ID
 		h, _ := reassemble.ParseHash(id)
 		size, _ := s.a.Size(h)
-		if size < q.min || q.max >= 0 && size > q.max {
+		if size < q.min || q.max >= 0 && size > q.max || q.not.excludes(strings.ToLower(path), own, names[0], size) {
 			return true
 		}
 		if len(out.Hits) == in.Limit {

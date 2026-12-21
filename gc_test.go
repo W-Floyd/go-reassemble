@@ -229,8 +229,7 @@ func TestGC(t *testing.T) {
 			st.AddPath("b.bin", b.ID), st.AddPath("b.bin", a.ID),
 			st.AddHead(headB, b.Size, b.ID), st.AddHead(headB, b.Size, a.ID),
 			st.AddSignature(b.ID, []byte("b"), []uint64{1, 2}), st.AddSignature(a.ID, []byte("a"), []uint64{2}),
-			st.AddAnchors(b.ID, []uint64{9}, false), st.AddAnchors(b.ID, []uint64{2, 1}, true), st.AddAnchors(b.ID, []uint64{3, 1}, false),
-			st.AddAnchors(a.ID, []uint64{2}, true),
+			st.AddAnchors(b.ID, []uint64{9}, 1), st.AddAnchors(b.ID, []uint64{1, 2, 3}, 1), st.AddAnchors(a.ID, []uint64{2}, 4),
 			st.AddTried(b.ID, "", []string{"x@1"})); err != nil {
 			t.Fatal(err)
 		}
@@ -302,7 +301,7 @@ func TestGC(t *testing.T) {
 					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone ||
 					(sig == nil) != bGone || slices.Contains(similar, s.b) == bGone || !slices.Contains(similar, s.a) ||
 					!bGone && similar[0] != s.b || // most band keys shared first
-					slices.Contains(holders, s.b) == bGone || !slices.Contains(holders, s.a) || !bGone && holders[0] != s.b ||
+					slices.Contains(holders, s.b) == bGone || !slices.Contains(holders, s.a) || holders[0] != s.a || // its one key stands for 4, b's three for one each
 					slices.Contains(capped, s.a) == !bGone || len(replaced) > 0 {
 					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, similar %v, anchor holders %v (capped %v)", hs, paths, heads, tried, sig, similar, holders, capped)
 				}

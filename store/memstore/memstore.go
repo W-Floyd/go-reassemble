@@ -34,6 +34,7 @@ type Store struct {
 	bands   map[uint64][]reassemble.Hash
 	anchors map[uint64]map[reassemble.Hash]struct{}
 	keysOf  map[reassemble.Hash][]uint64
+	scales  map[reassemble.Hash]int
 	heads   map[headKey][]reassemble.Hash
 	tried   map[triedKey][]string
 	notes   map[string][]string
@@ -91,6 +92,7 @@ func NewWith(id reassemble.HashAlgo) *Store {
 		bands:   map[uint64][]reassemble.Hash{},
 		anchors: map[uint64]map[reassemble.Hash]struct{}{},
 		keysOf:  map[reassemble.Hash][]uint64{},
+		scales:  map[reassemble.Hash]int{},
 		heads:   map[headKey][]reassemble.Hash{},
 		tried:   map[triedKey][]string{},
 		notes:   map[string][]string{},
@@ -495,13 +497,12 @@ func (s *Store) Signature(h reassemble.Hash) ([]byte, error) {
 	return bytes.Clone(s.sigs[h]), nil
 }
 
-func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, replace bool) error {
+func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, scale int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if replace {
-		s.dropAnchors(h)
-	}
-	s.keysOf[h] = append(s.keysOf[h], keys...)
+	s.dropAnchors(h)
+	s.keysOf[h] = slices.Clone(keys)
+	s.scales[h] = scale
 	for _, k := range keys {
 		if s.anchors[k] == nil {
 			s.anchors[k] = map[reassemble.Hash]struct{}{}
@@ -519,6 +520,7 @@ func (s *Store) dropAnchors(h reassemble.Hash) {
 		}
 	}
 	delete(s.keysOf, h)
+	delete(s.scales, h)
 }
 
 func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Hash, error) {
@@ -532,7 +534,7 @@ func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Ha
 		}
 		seen[k] = true
 		for h := range s.anchors[k] {
-			count[h]++
+			count[h] += s.scales[h]
 		}
 	}
 	out := slices.Collect(maps.Keys(count))

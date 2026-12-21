@@ -11,16 +11,26 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 )
+
+// sampleMax is the most anchor keys an object is indexed by (anchors.Sample): SAMPLE_MAX.
+var sampleMax = func() int {
+	if n, err := strconv.Atoi(os.Getenv("SAMPLE_MAX")); err == nil {
+		return n
+	}
+	return math.MaxInt
+}()
 
 const (
 	minSize = 64 << 10 // pack's screenMin: smaller objects are not signed
@@ -65,6 +75,7 @@ func main() {
 	t0 := time.Now()
 	bands := map[uint64][]int{}
 	keyHolders := map[uint64][]int{}
+	scale := map[int]int{} // each object's sampling scale (anchors.Sample)
 	for i := range objs {
 		o := &objs[i]
 		o.sig = minhash.Sum(o.data)
@@ -72,7 +83,9 @@ func main() {
 			bands[b] = append(bands[b], i)
 		}
 		_, o.keys = anchors.Points(o.data)
-		for _, k := range uniq(o.keys) {
+		kept, sc := anchors.Sample(o.keys, sampleMax)
+		scale[i] = sc
+		for _, k := range kept {
 			keyHolders[k] = append(keyHolders[k], i)
 		}
 	}
@@ -170,7 +183,7 @@ func main() {
 		for _, k := range uniq(keys) {
 			if hs := keyHolders[k]; len(hs) <= common {
 				for _, i := range hs {
-					votes[i]++
+					votes[i] += scale[i]
 				}
 			}
 		}

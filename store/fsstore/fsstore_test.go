@@ -600,8 +600,9 @@ func TestTotalsLegacy(t *testing.T) {
 			big = d.ID
 		}
 	}
-	// Back to the old layout: no column, no totals.
-	for _, q := range []string{`DROP TRIGGER totals_insert`, `DROP TRIGGER totals_delete`, `DROP TRIGGER totals_update`, `DROP TABLE totals`, `ALTER TABLE blobs DROP COLUMN stored`} {
+	// Back to the old layout: no column, no totals, every anchor key indexed.
+	for _, q := range []string{`DROP TRIGGER totals_insert`, `DROP TRIGGER totals_delete`, `DROP TRIGGER totals_update`, `DROP TABLE totals`, `ALTER TABLE blobs DROP COLUMN stored`,
+		`CREATE TABLE anchors (key INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (key, id)) WITHOUT ROWID`, `CREATE INDEX anchors_id ON anchors (id)`, `INSERT INTO anchors VALUES (1, x'00')`} {
 		if _, err := s.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
@@ -613,6 +614,10 @@ func TestTotalsLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	var old int
+	if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name IN ('anchors', 'anchors_id')`).Scan(&old); err != nil || old != 0 {
+		t.Errorf("the full anchor index is left: %d, %v", old, err)
+	}
 	got, err := s.Totals()
 	if err != nil || got.Blobs != 3 || got.Unknown != 3 || !got.Incomplete() || got.Stored != 0 {
 		t.Fatalf("legacy totals %+v, %v", got, err)

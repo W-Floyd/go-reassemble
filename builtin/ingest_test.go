@@ -1756,8 +1756,8 @@ func TestDeltas(t *testing.T) {
 		// Each part is tried against its counterpart only, not the other parts.
 		{name: "numbered parts, by pack", v1: part, v2: partEdited, how: "pack", delta: 1, paths: 4, numbered: true, encoded: 4, diffs: 4},
 		// Map tiles: one path key, a release's tiles alike in nothing: no diff runs. Two share
-		// one anchor key by chance: found by anchors, the anchor cut turns them away.
-		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true, anchored: 2},
+		// one anchor key by chance, which the index's samples leave out: no candidate.
+		{name: "tiles, unrelated, compressible, by pack", v1: largeText, v2: largeTextOther, how: "pack", paths: 2, tiles: true},
 		// Each tile's releases alike, the tiles not: unordered but for their pairs, run 4 at
 		// once, each tile a delta of its own counterpart.
 		{name: "tiles, edited, by pack, 4 at once, on disk", v1: large, v2: largeEdited, how: "pack", delta: 1, paths: 4, tiles: true, jobs: 4, onDisk: true, encoded: 4},

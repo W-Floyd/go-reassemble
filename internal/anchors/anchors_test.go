@@ -117,3 +117,30 @@ func TestEncode(t *testing.T) {
 		t.Errorf("anchors take %.4f of the bytes, want under 0.002", per)
 	}
 }
+
+// TestSample: a sample is at most about max keys, those an object of more keys keeps are
+// among those one of fewer keeps, and kept keys times scale estimate the keys shared.
+func TestSample(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	all := make([]uint64, 1<<16)
+	for i := range all {
+		all[i] = r.Uint64()
+	}
+	var prev []uint64
+	prevN := 0
+	for _, n := range []int{100, 1 << 10, 1 << 12, 1 << 16} {
+		kept, scale := Sample(all[:n], 256)
+		if len(kept) > 2*256 || n <= 256 && (scale != 1 || len(kept) != n) {
+			t.Errorf("%d keys: %d kept at scale %d", n, len(kept), scale)
+		}
+		if est := len(kept) * scale; est < n/2 || est > 2*n {
+			t.Errorf("%d keys: %d kept at scale %d", n, len(kept), scale)
+		}
+		for _, k := range kept {
+			if slices.Contains(all[:prevN], k) && !slices.Contains(prev, k) {
+				t.Fatalf("%d keys: %x kept, dropped from a smaller object's sample", n, k)
+			}
+		}
+		prev, prevN = kept, n
+	}
+}

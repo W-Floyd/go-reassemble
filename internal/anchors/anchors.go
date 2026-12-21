@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"slices"
 )
 
 const (
@@ -235,4 +236,22 @@ func SetOf(keys []uint64) Set {
 		s[k] = struct{}{}
 	}
 	return s
+}
+
+// Sample thins keys, deduplicated, to about max, each kept standing for scale of them:
+// those whose hash's top log2(scale) bits are clear. A key one object keeps at some scale,
+// every object holding it keeps at that scale or less, so an object's kept keys found in
+// another's, times its scale, estimate the keys they share.
+func Sample(keys []uint64, max int) (kept []uint64, scale int) {
+	kept = slices.Clone(keys)
+	slices.Sort(kept)
+	kept = slices.Compact(kept)
+	r := 0
+	for len(kept)>>r > max && r < 63 {
+		r++
+	}
+	if r == 0 {
+		return kept, 1
+	}
+	return slices.DeleteFunc(kept, func(k uint64) bool { return (k*0x9e3779b97f4a7c15)>>(64-r) != 0 }), 1 << r
 }

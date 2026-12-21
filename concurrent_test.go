@@ -616,27 +616,34 @@ func (e *concEnv) builds(t *testing.T, h reassemble.Hash, want []byte) {
 	}
 }
 
-// anchorWatch calls added after each AddAnchors, through its batches' views too.
+// anchorWatch calls added after each AddAnchors, through its batches' views too, and counts
+// blobs opened.
 type anchorWatch struct {
 	*fsstore.Store
-	added func()
+	added  func()
+	opened *atomic.Int64
 }
 
 func (w anchorWatch) BatchScope(fn func(reassemble.Store) error) error {
-	return w.Store.BatchScope(func(s reassemble.Store) error { return fn(anchorWatch{s.(*fsstore.Store), w.added}) })
+	return w.Store.BatchScope(func(s reassemble.Store) error { return fn(anchorWatch{s.(*fsstore.Store), w.added, w.opened}) })
 }
 
-func (w anchorWatch) AddAnchors(h reassemble.Hash, keys []uint64, replace bool) error {
-	err := w.Store.AddAnchors(h, keys, replace)
+func (w anchorWatch) AddAnchors(h reassemble.Hash, keys []uint64, scale int) error {
+	err := w.Store.AddAnchors(h, keys, scale)
 	w.added()
 	return err
 }
 
-// TestSignCommitsAsItGoes: pack's signing commits every few anchor keys, so a pin renewal
-// waiting on the write lock gets in while it runs, and a pass stopped part-way leaves what
-// the next one finishes.
+func (w anchorWatch) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
+	w.opened.Add(1)
+	return w.Store.OpenBlob(h)
+}
+
+// TestSignCommitsAsItGoes: pack's signing commits as it goes, so a pin renewal waiting on the
+// write lock gets in while it runs, and a pass stopped part-way leaves what the next one
+// finishes. An anchor index built otherwise is rebuilt from the signatures, reading no blob.
 func TestSignCommitsAsItGoes(t *testing.T) {
-	defer reassemble.SetAnchorChunk(16)()
+	defer reassemble.SetSignCommit(1)()
 	st, err := fsstore.Init(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -649,15 +656,40 @@ func TestSignCommitsAsItGoes(t *testing.T) {
 	reg.SetDiffer(noDiffer{})
 	var blobs [][]byte
 	for i := range 4 {
-		b := noise(uint64(100+i), 1<<20) // ~128 keys: 8 chunks
+		b := noise(uint64(100+i), 4<<20) // ~512 keys, sampled
 		blobs = append(blobs, b)
 		if _, err := newArchive(t, st, reg).Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{Path: fmt.Sprintf("b%d", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, stop := range []bool{true, false} {
+	indexed := func(t *testing.T) {
+		t.Helper()
+		for _, b := range blobs {
+			h := st.Identity().Digests(b).ID
+			sig, err := st.Signature(h)
+			if err != nil || len(sig) == 0 {
+				t.Fatalf("%s unsigned: %v", h, err)
+			}
+			_, keys := anchors.Points(b)
+			if hs, err := st.AnchorHolders(keys, 8, 8); err != nil || !slices.Equal(hs, []reassemble.Hash{h}) {
+				t.Fatalf("%s: its keys are held by %v, %v", h, hs, err)
+			}
+		}
+	}
+	for _, run := range []string{"stopped", "finished", "index dropped"} {
+		if run == "index dropped" {
+			// As a store from before sampling opens: the index empty, its note absent.
+			for _, b := range blobs {
+				if err := st.AddAnchors(st.Identity().Digests(b).ID, nil, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.DeleteNote("anchor-index", "sample 256"); err != nil {
+				t.Fatal(err)
+			}
+		}
 		ctx, cancel := context.WithCancel(context.Background())
-		var calls, renewedAt atomic.Int64
+		var calls, renewedAt, opened atomic.Int64
 		renewed := make(chan struct{})
 		w := anchorWatch{st, func() {
 			switch calls.Add(1) {
@@ -668,36 +700,29 @@ func TestSignCommitsAsItGoes(t *testing.T) {
 					close(renewed)
 				}()
 				time.Sleep(20 * time.Millisecond) // queued behind this write
-			case 12:
-				if stop {
+			case 2:
+				if run == "stopped" {
 					cancel()
 				}
 			}
-		}}
+		}, &opened}
 		rep, err := newArchive(t, w, reg, reassemble.WithConcurrency(1)).Pack(ctx)
 		cancel()
-		if stop != (err != nil) {
-			t.Fatalf("pack, stopped %v: %+v, %v", stop, rep, err)
+		if (run == "stopped") != (err != nil) {
+			t.Fatalf("pack, %s: %+v, %v", run, rep, err)
+		}
+		if calls.Load() == 0 {
+			t.Fatalf("%s: no anchors written", run)
 		}
 		<-renewed
-		// The first blob's keys come in 8 chunks: the renewal waits one, not the blob.
 		if n := renewedAt.Load(); n > 2 {
-			t.Errorf("stopped %v: the renewal waited out %d of %d anchor writes", stop, n, calls.Load())
+			t.Errorf("%s: the renewal waited out %d of %d objects' anchors", run, n, calls.Load())
+		}
+		if run == "index dropped" && (rep.Signed != 0 || calls.Load() != int64(len(blobs)) || opened.Load() != 0) {
+			t.Errorf("rebuilt the index for %d objects, signing %d, opening %d blobs; want %d, none, none", calls.Load(), rep.Signed, opened.Load(), len(blobs))
 		}
 	}
-	for _, b := range blobs {
-		h := st.Identity().Digests(b).ID
-		sig, err := st.Signature(h)
-		if err != nil || len(sig) == 0 {
-			t.Fatalf("%s unsigned: %v", h, err)
-		}
-		_, keys := anchors.Points(b)
-		for _, k := range keys {
-			if hs, err := st.AnchorHolders([]uint64{k}, 8, 8); err != nil || !slices.Contains(hs, h) {
-				t.Fatalf("%s: key %x not held: %v, %v", h, k, hs, err)
-			}
-		}
-	}
+	indexed(t)
 }
 
 // noDiffer makes no delta worth storing.

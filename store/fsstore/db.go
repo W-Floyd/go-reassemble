@@ -39,8 +39,9 @@ CREATE TABLE IF NOT EXISTS paths (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, id
 CREATE INDEX IF NOT EXISTS paths_key ON paths (key, seq);
 CREATE TABLE IF NOT EXISTS signatures (id BLOB PRIMARY KEY, sig BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bands (band INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (band, id)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS anchors (key INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (key, id)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS anchors_id ON anchors (id);
+DROP TABLE IF EXISTS anchors; -- every key of every object: anchor_keys holds a sample, rebuilt from signatures
+CREATE TABLE IF NOT EXISTS anchor_keys (key INTEGER NOT NULL, id BLOB NOT NULL, scale INTEGER NOT NULL, PRIMARY KEY (key, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS anchor_keys_id ON anchor_keys (id);
 CREATE TABLE IF NOT EXISTS heads (head BLOB NOT NULL, size INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (head, size, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, id BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS refs_id ON refs (id);
@@ -785,28 +786,20 @@ func (s *Store) Similar(bands []uint64, limit int) ([]reassemble.Hash, error) {
 		`) GROUP BY id ORDER BY COUNT(*) DESC, id LIMIT ?`, args...)
 }
 
-// AddAnchors inserts the keys in one statement, sorted, so they visit the index's pages in
-// order.
-func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, replace bool) error {
-	if replace {
-		if err := s.exec(`DELETE FROM anchors WHERE id = ?`, h[:]); err != nil {
-			return err
-		}
-	}
-	if len(keys) == 0 {
-		return nil
+func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, scale int) error {
+	if err := s.exec(`DELETE FROM anchor_keys WHERE id = ?`, h[:]); err != nil || len(keys) == 0 {
+		return err
 	}
 	ks := make([]int64, len(keys))
 	for i, k := range keys {
 		ks[i] = int64(k)
 	}
-	slices.Sort(ks)
-	j, err := json.Marshal(slices.Compact(ks))
+	j, err := json.Marshal(ks)
 	if err != nil {
 		return err
 	}
 	// WHERE true: an upsert's SELECT would otherwise parse ON as a join's.
-	return s.exec(`INSERT INTO anchors SELECT value, ? FROM json_each(?) WHERE true ON CONFLICT DO NOTHING`, h[:], string(j))
+	return s.exec(`INSERT INTO anchor_keys SELECT value, ?, ? FROM json_each(?) WHERE true ON CONFLICT DO NOTHING`, h[:], scale, string(j))
 }
 
 // AnchorHolders takes the keys as one JSON array: a large object's run past SQLite's limit
@@ -824,8 +817,8 @@ func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Ha
 		return nil, err
 	}
 	return s.hashes(`WITH q(key) AS (SELECT DISTINCT value FROM json_each(?)),
-		k AS (SELECT a.key FROM anchors a JOIN q ON a.key = q.key GROUP BY a.key HAVING COUNT(*) <= ?)
-		SELECT a.id FROM anchors a JOIN k ON a.key = k.key GROUP BY a.id ORDER BY COUNT(*) DESC, a.id LIMIT ?`,
+		k AS (SELECT a.key FROM anchor_keys a JOIN q ON a.key = q.key GROUP BY a.key HAVING COUNT(*) <= ?)
+		SELECT a.id FROM anchor_keys a JOIN k ON a.key = k.key GROUP BY a.id ORDER BY SUM(a.scale) DESC, a.id LIMIT ?`,
 		string(j), common, limit)
 }
 

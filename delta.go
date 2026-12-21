@@ -298,31 +298,79 @@ func (a *Archive) storedAnchors(h Hash) (anchors.Set, error) {
 	return anchors.SetOf(keys), nil
 }
 
-// anchorChunk is the most anchor keys written between commits: each lands on a page of its
-// own in a large store's index, so a batch of large objects' millions held the write lock
-// for hours, its log growing to GBs, while pins, renewed every pinTTL/4, lapsed.
-var anchorChunk = 1 << 16
+// anchorSample is the most anchor keys an object is indexed by (anchors.Sample): the index
+// took a page write per 8 KiB of every large object signed, 20 GB for 1.5 TiB. On
+// spike/baserecall a cap of 64 found every base the whole index did, 16 all but one.
+const anchorSample = 256
 
-// putSignature records h's anchors, in chunks of anchorChunk keys with step called after
-// each, then its signature: an object whose anchors are cut short has none, and is signed
-// again.
-func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint64, step func(n int) error) error {
+// signCommit is how many objects pack signs between commits, at most anchorSample index rows
+// each: a store's other writers, pin renewals among them, get in between.
+var signCommit = 256
+
+// putSignature records h's signature and indexes a sample of its anchors.
+func (a *Archive) putSignature(h Hash, s *minhash.Sigs, offs []int, keys []uint64) error {
 	b, err := s.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	for i := 0; i == 0 || i < len(keys); i += anchorChunk {
-		c := keys[i:min(i+anchorChunk, len(keys))]
-		if err := a.store.AddAnchors(h, c, i == 0); err != nil {
+	if err := a.indexAnchors(h, keys); err != nil {
+		return err
+	}
+	return a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys())
+}
+
+func (a *Archive) indexAnchors(h Hash, keys []uint64) error {
+	kept, scale := anchors.Sample(keys, anchorSample)
+	return a.store.AddAnchors(h, kept, scale)
+}
+
+// anchorIndexNote holds the sampling the anchor index was built with: a store indexed
+// otherwise, or before sampling, is indexed again from its signatures' keys.
+const anchorIndexNote = "anchor-index"
+
+func anchorIndexValue() string { return fmt.Sprintf("sample %d", anchorSample) }
+
+// reindex indexes again, from their stored keys, the anchors of every signed object of objs,
+// unless the index was built as putSignature builds it now: no blob is read.
+func (pk *packer) reindex(ctx context.Context, objs []Hash) error {
+	a := pk.a
+	if vals, err := a.store.Note(anchorIndexNote); err != nil || slices.Contains(vals, anchorIndexValue()) {
+		return err
+	}
+	start, n := time.Now(), 0
+	err := a.batch(func(a *Archive) error {
+		cp, _ := a.store.(Checkpointer)
+		for i, h := range objs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, keys, err := a.anchorPoints(h); err != nil {
+				return err
+			} else if keys != nil {
+				if err := a.indexAnchors(h, keys); err != nil {
+					return err
+				}
+				n++
+			}
+			if cp != nil && i%signCommit == signCommit-1 {
+				if err := cp.Checkpoint(); err != nil {
+					return err
+				}
+			}
+		}
+		vals, err := a.store.Note(anchorIndexNote)
+		if err != nil {
 			return err
 		}
-		if step != nil {
-			if err := step(len(c)); err != nil {
+		for _, v := range vals {
+			if err := a.store.DeleteNote(anchorIndexNote, v); err != nil {
 				return err
 			}
 		}
-	}
-	return a.store.AddSignature(h, append(b, anchors.Encode(offs, keys)...), s.BandKeys())
+		return a.store.AddNote(anchorIndexNote, []string{anchorIndexValue()})
+	})
+	a.logf("pack: anchor index rebuilt from %d signatures in %v", n, time.Since(start).Round(time.Millisecond))
+	return err
 }
 
 // fits is whether a base of b bytes is worth trying for a target of t, by size alone.
@@ -573,7 +621,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 			// Signed for later searches by content, as pack signs what it stores.
 			s := minhash.Sum(target)
 			r.signed++
-			if err := a.putSignature(d.ID, &s, tOffs, tKeys, nil); err != nil {
+			if err := a.putSignature(d.ID, &s, tOffs, tKeys); err != nil {
 				return searchResult{}, err
 			}
 		}
@@ -1025,6 +1073,9 @@ func (pk *packer) run(ctx context.Context) error {
 		}
 		blobs = append(blobs, h)
 	}
+	if err := pk.reindex(ctx, objs); err != nil {
+		return err
+	}
 	if err := pk.sign(ctx, blobs, sizes); err != nil {
 		return err
 	}
@@ -1190,21 +1241,12 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	g.Go(func() error {
 		return a.batch(func(a *Archive) error {
 			cp, _ := a.store.(Checkpointer)
-			held := 0 // keys written since the last commit
+			held := 0 // objects signed since the last commit
 			commit := func() error {
 				if held = 0; cp == nil {
 					return nil
 				}
 				return cp.Checkpoint()
-			}
-			step := func(n int) error {
-				if err := gctx.Err(); err != nil {
-					return err
-				}
-				if held += n; held >= anchorChunk {
-					return commit()
-				}
-				return nil
 			}
 			for {
 				var s signed
@@ -1221,8 +1263,16 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 				if !ok {
 					return gctx.Err()
 				}
-				if err := a.putSignature(s.h, &s.sig, s.offs, s.keys, step); err != nil {
+				if err := a.putSignature(s.h, &s.sig, s.offs, s.keys); err != nil {
 					return err
+				}
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				if held++; held >= signCommit {
+					if err := commit(); err != nil {
+						return err
+					}
 				}
 				pk.rep.Signed++
 			}

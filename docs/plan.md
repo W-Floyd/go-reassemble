@@ -891,10 +891,12 @@ MB). Over 0.5 of anchors held, 709 of 718 pairs made a delta. Both are `--tune` 
 (anchor-cut, anchor-min); `go run ./scripts/anchorstats` measures them again from a pack log
 run at anchor-cut=0, which logs every pair's share beside its outcome.
 
-Anchors also find bases. Pack's signing records each object's anchor keys in the store
-(`AnchorHolders`: objects ranked by the target's keys they hold, a key more than 8 objects
-hold not counted), and content search asks it beside the minhash bands, up to 3 candidates
-each. For a target pack has signed (64 KiB and more), content search is the only source of
+Anchors also find bases. Pack's signing indexes a sample of each object's anchor keys in
+the store, at most 256 (`anchors.Sample`), each standing for as many as it was sampled from
+(`AnchorHolders`: objects ranked by the target's keys they hold, so weighted, a key more than
+8 objects hold not counted). Indexing every key took a page write per 8 KiB signed; on
+spike/baserecall a cap of 64 found every base the whole index did, 16 all but one of 108.
+A store indexed otherwise is indexed again from its signatures' keys, reading no blob. Content search asks it beside the minhash bands, up to 3 candidates each. For a target pack has signed (64 KiB and more), content search is the only source of
 bases; the target's path is only for smaller ones, which have neither signature nor anchors.
 Minhash's features are 32- and 64-byte windows, which an edit every 30 bytes leaves
 none of; anchors are made of 16-byte spans, about half of which survive (spike/baserecall:

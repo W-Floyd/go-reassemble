@@ -32,3 +32,8 @@ target. Most targets here are under 1 MiB, ~7 anchors each at 64 KiB: few votes,
 
 Open: the same on trial objects, with pack's recall logging (paths' deltas also found by
 content); the index as a store table, its size, and the stop list's bound at store scale.
+
+Sampled (`SAMPLE_MAX=n`: each object indexed by at most about n keys, `anchors.Sample`, a
+key held counting as many as it was sampled from): at 64, 4,075 keys indexed of 11,822, every
+row the same; at 16, 2,213, one "half new" base out of the top 4; at 4, recall falls on most
+rows. Pack indexes at most 256.

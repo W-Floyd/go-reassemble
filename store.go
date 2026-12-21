@@ -170,14 +170,27 @@ type Membership struct {
 	Container Hash
 	Path      string
 	Member    Hash
+	Size      int64 // the member's
+}
+
+// MemberQuery selects memberships: those whose path holds Sub, case ignored ("" for any), of
+// members MinSize to MaxSize bytes (MaxSize negative for no bound).
+type MemberQuery struct {
+	Sub              string
+	MinSize, MaxSize int64
+}
+
+// Holds reports whether m is one q selects.
+func (q MemberQuery) Holds(m Membership) bool {
+	return strings.Contains(strings.ToLower(m.Path), strings.ToLower(q.Sub)) && m.Size >= q.MinSize && (q.MaxSize < 0 || m.Size <= q.MaxSize)
 }
 
 // MemberIndex is a Store that indexes containers' members and refs' names for search,
 // rather than having them walked from the refs.
 type MemberIndex interface {
-	// MembersMatching calls fn with each membership whose path holds s, case ignored, in no
-	// order, until fn returns false.
-	MembersMatching(s string, fn func(Membership) bool) error
+	// MembersMatching calls fn with each membership q selects until fn returns false: largest
+	// first when q.Sub is empty, else in no order.
+	MembersMatching(q MemberQuery, fn func(Membership) bool) error
 	// MembershipsOf returns where h is a member.
 	MembershipsOf(h Hash) ([]Membership, error)
 	// RefsMatching calls fn with each ref whose name holds s, case ignored, in no order, until
@@ -211,7 +224,8 @@ func FirstMembers(rs []*Recipe) []Membership {
 		var out []Membership
 		for _, e := range r.Meta.Entries {
 			if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
-				out = append(out, Membership{r.Target.ID, e.Path, r.Inputs[e.Input].Ref.ID})
+				in := r.Inputs[e.Input].Ref
+				out = append(out, Membership{r.Target.ID, e.Path, in.ID, in.Size})
 			}
 		}
 		if len(out) > 0 {

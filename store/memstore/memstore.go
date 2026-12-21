@@ -3,6 +3,7 @@ package memstore
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -795,13 +796,15 @@ func (s *Store) firstMembers() []reassemble.Membership {
 	return out
 }
 
-func (s *Store) MembersMatching(sub string, fn func(reassemble.Membership) bool) error {
+func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
 	s.mu.Lock()
 	ms := s.firstMembers()
 	s.mu.Unlock()
-	sub = strings.ToLower(sub)
+	if q.Sub == "" {
+		slices.SortStableFunc(ms, func(a, b reassemble.Membership) int { return cmp.Compare(b.Size, a.Size) })
+	}
 	for _, m := range ms {
-		if strings.Contains(strings.ToLower(m.Path), sub) && !fn(m) {
+		if q.Holds(m) && !fn(m) {
 			break
 		}
 	}

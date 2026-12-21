@@ -12,7 +12,7 @@
   <header class="flex items-baseline justify-between">
     <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
     <form @submit.prevent="location.hash = 'search=' + encodeURIComponent(query.trim())" class="flex-1 mx-6">
-      <input x-model="query" type="search" placeholder="Search paths in every ref, or a hash (md5:…, crc32:…@SIZE, an id or its first 8+ digits)" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
+      <input x-model="query" type="search" placeholder="Search paths in every ref (size:>10M ext:png in:PREFIX narrow it), or a hash (md5:…, crc32:…@SIZE, an id or its first 8+ digits)" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
     </form>
     <a href="/docs" class="text-blue-700 hover:underline">API docs</a>
   </header>

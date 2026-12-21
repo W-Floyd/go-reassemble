@@ -105,12 +105,13 @@ func migrateTotals(tx *sql.Tx) error {
 // costs its members once. seq keeps rowids stable for member_paths, a trigram index of the
 // paths, which triggers keep in step.
 const membersTable = `
-CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL);
 `
 
 const membersIndexes = `
 CREATE INDEX IF NOT EXISTS members_container ON members (container);
 CREATE INDEX IF NOT EXISTS members_member ON members (member);
+CREATE INDEX IF NOT EXISTS members_size ON members (size);
 CREATE VIRTUAL TABLE IF NOT EXISTS member_paths USING fts5(path, content='members', content_rowid='seq', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS members_insert AFTER INSERT ON members BEGIN
   INSERT INTO member_paths (rowid, path) VALUES (NEW.seq, NEW.path);
@@ -124,9 +125,18 @@ END;
 // init's transaction: the table exists only filled. The indexes come after the rows, which
 // builds them in one pass: 8 minutes for a store of 2.98M members, once.
 func migrateMembers(tx *sql.Tx) error {
-	var n int
+	var n, sized int
 	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'members'`).Scan(&n); err != nil {
 		return err
+	}
+	if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('members') WHERE name = 'size'`).Scan(&sized); err != nil {
+		return err
+	}
+	if n > 0 && sized == 0 { // made before sizes: made again
+		if _, err := tx.Exec(`DROP TRIGGER members_insert; DROP TRIGGER members_delete; DROP TABLE member_paths; DROP TABLE members`); err != nil {
+			return err
+		}
+		n = 0
 	}
 	if _, err := tx.Exec(membersTable); err != nil {
 		return err
@@ -190,7 +200,7 @@ INSERT INTO ref_name_trigrams (ref_name_trigrams) VALUES ('rebuild')`); err != n
 // fillMembers inserts each container's members from its recipes, a page of targets at a time:
 // a page is read before its rows are written.
 func fillMembers(tx *sql.Tx) error {
-	ins, err := tx.Prepare(`INSERT INTO members (container, path, member) VALUES (?, ?, ?)`)
+	ins, err := tx.Prepare(`INSERT INTO members (container, path, member, size) VALUES (?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -227,7 +237,7 @@ func fillMembers(tx *sql.Tx) error {
 				j++
 			}
 			for _, m := range reassemble.FirstMembers(page[i:j]) {
-				if _, err := ins.Exec(m.Container[:], m.Path, m.Member[:]); err != nil {
+				if _, err := ins.Exec(m.Container[:], m.Path, m.Member[:], m.Size); err != nil {
 					return err
 				}
 			}

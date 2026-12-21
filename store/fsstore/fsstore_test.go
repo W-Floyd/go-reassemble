@@ -665,7 +665,7 @@ func TestMembers(t *testing.T) {
 		r := &reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: ct, Size: 10}, Op: "splice@1", Params: []byte(params), Meta: &reassemble.Meta{}}
 		for _, p := range slices.Sorted(maps.Keys(entries)) {
 			r.Meta.Entries = append(r.Meta.Entries, reassemble.Entry{Input: len(r.Inputs), Path: p})
-			r.Inputs = append(r.Inputs, reassemble.RefTo(entries[p], 5))
+			r.Inputs = append(r.Inputs, reassemble.RefTo(entries[p], int64(len(p)))) // sizes apart
 		}
 		return r
 	}
@@ -724,7 +724,7 @@ func TestMembers(t *testing.T) {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
 		var got []string
-		if err := s.MembersMatching("", func(m reassemble.Membership) bool { got = append(got, m.Path); return true }); err != nil {
+		if err := s.MembersMatching(reassemble.MemberQuery{MaxSize: -1}, func(m reassemble.Membership) bool { got = append(got, m.Path); return true }); err != nil {
 			t.Fatal(err)
 		}
 		slices.Sort(got)
@@ -745,9 +745,22 @@ func TestMembers(t *testing.T) {
 		member, path = a, "Dir/Alpha.txt"
 	}
 	matches := func(sub string) (n int) {
-		s.MembersMatching(sub, func(reassemble.Membership) bool { n++; return true })
+		s.MembersMatching(reassemble.MemberQuery{Sub: sub, MaxSize: -1}, func(reassemble.Membership) bool { n++; return true })
 		return n
 	}
+	// Sizes are path lengths: in a range, and largest first with no substring.
+	sized := func(sub string, min, max int64) (paths []string) {
+		s.MembersMatching(reassemble.MemberQuery{Sub: sub, MinSize: min, MaxSize: max}, func(m reassemble.Membership) bool {
+			if m.Size != int64(len(m.Path)) {
+				t.Errorf("%s: size %d", m.Path, m.Size)
+			}
+			paths = append(paths, m.Path)
+			return true
+		})
+		return paths
+	}
+	all := listed(first)
+	slices.SortFunc(all, func(a, b string) int { return len(b) - len(a) })
 	refs := func(sub string) (n int) {
 		s.RefsMatching(sub, func(string, reassemble.Hash) bool { n++; return true })
 		return n
@@ -760,6 +773,8 @@ func TestMembers(t *testing.T) {
 		t.Errorf("memberships of %s: %+v, %v", path, ms, err)
 	case matches(strings.ToUpper(path[1:5])) != 1 || matches(path[:2]) != 1 || matches("zzz") != 0:
 		t.Errorf("matching %q: case ignored, trigram and short", path)
+	case !slices.Equal(sized("", 0, -1), all) || len(sized("", int64(len(path)), int64(len(path)))) != 1 || len(sized(path[1:5], int64(len(path))+1, -1)) != 0 || len(sized(path[:2], 0, int64(len(path)))) != 1:
+		t.Errorf("by size: %q", sized("", 0, -1))
 	case refs("release/o") != 1 || refs("ELEASE") != 2 || refs("/t") != 1 || refs("nope") != 0:
 		t.Error("refs matching")
 	case ierr != nil || !slices.Equal(ids, []reassemble.Hash{member}) || rerr != nil || !slices.Equal(refIDs, []reassemble.Hash{ct}):

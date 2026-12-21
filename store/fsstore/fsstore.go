@@ -866,7 +866,7 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 		return err
 	}
 	for _, m := range reassemble.FirstMembers(rs) {
-		if _, err := s.db.write(of, `INSERT INTO members (container, path, member) VALUES (?, ?, ?)`, target[:], m.Path, m.Member[:]); err != nil {
+		if _, err := s.db.write(of, `INSERT INTO members (container, path, member, size) VALUES (?, ?, ?, ?)`, target[:], m.Path, m.Member[:], m.Size); err != nil {
 			return err
 		}
 	}
@@ -916,17 +916,26 @@ func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 // errStop ends a scan its callback has had enough of.
 var errStop = errors.New("fsstore: stop")
 
-func (s *Store) MembersMatching(sub string, fn func(reassemble.Membership) bool) error {
+func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
 	// The trigram index answers a phrase of three or more characters, case ignored; a shorter
-	// one is a scan.
-	q, arg := `SELECT m.container, m.path, m.member FROM member_paths p JOIN members m ON m.seq = p.rowid WHERE member_paths MATCH ?`, any(`"`+strings.ReplaceAll(sub, `"`, `""`)+`"`)
-	if utf8.RuneCountInString(sub) < 3 {
-		q, arg = `SELECT container, path, member FROM members WHERE instr(lower(path), ?) > 0`, strings.ToLower(sub)
+	// one is a scan; none, the size index, largest first.
+	sized := ` AND m.size >= ? AND (? < 0 OR m.size <= ?)`
+	var q string
+	var args []any
+	switch {
+	case mq.Sub == "":
+		q = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE 1` + sized + ` ORDER BY m.size DESC`
+	case utf8.RuneCountInString(mq.Sub) < 3:
+		q, args = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE instr(lower(m.path), ?) > 0`+sized, []any{strings.ToLower(mq.Sub)}
+	default:
+		q, args = `SELECT m.container, m.path, m.member, m.size FROM member_paths p JOIN members m ON m.seq = p.rowid WHERE member_paths MATCH ?`+sized, []any{`"` + strings.ReplaceAll(mq.Sub, `"`, `""`) + `"`}
 	}
-	err := s.db.rows(q, []any{arg}, func(rows *sql.Rows) error {
+	args = append(args, mq.MinSize, mq.MaxSize, mq.MaxSize)
+	err := s.db.rows(q, args, func(rows *sql.Rows) error {
 		var c, m []byte
 		var path string
-		if err := rows.Scan(&c, &path, &m); err != nil {
+		var size int64
+		if err := rows.Scan(&c, &path, &m, &size); err != nil {
 			return err
 		}
 		ch, err := hashOf(c)
@@ -937,7 +946,7 @@ func (s *Store) MembersMatching(sub string, fn func(reassemble.Membership) bool)
 		if err != nil {
 			return err
 		}
-		if !fn(reassemble.Membership{Container: ch, Path: path, Member: mh}) {
+		if !fn(reassemble.Membership{Container: ch, Path: path, Member: mh, Size: size}) {
 			return errStop
 		}
 		return nil
@@ -950,14 +959,15 @@ func (s *Store) MembersMatching(sub string, fn func(reassemble.Membership) bool)
 
 func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
 	var out []reassemble.Membership
-	err := s.db.rows(`SELECT container, path FROM members WHERE member = ? ORDER BY container, path`, []any{h[:]}, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT container, path, size FROM members WHERE member = ? ORDER BY container, path`, []any{h[:]}, func(rows *sql.Rows) error {
 		var c []byte
 		var path string
-		if err := rows.Scan(&c, &path); err != nil {
+		var size int64
+		if err := rows.Scan(&c, &path, &size); err != nil {
 			return err
 		}
 		ch, err := hashOf(c)
-		out = append(out, reassemble.Membership{Container: ch, Path: path, Member: h})
+		out = append(out, reassemble.Membership{Container: ch, Path: path, Member: h, Size: size})
 		return err
 	})
 	return out, err

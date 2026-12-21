@@ -2,7 +2,10 @@ package browse
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -109,28 +112,115 @@ type Results struct {
 }
 
 type searchInput struct {
-	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes"`
+	Q     string `query:"q" required:"true" minLength:"1" doc:"words a path must all hold, case ignored, one of them in its own name (a ref's, or a member's path in its container); size:>10M, size:<=4k, size:1M..2G or size:123 (K, M, G, T: powers of 1024) on its size; ext:png on its name's extension; in:PREFIX on its ref's name. Or a digest, as lookup takes it, or 8 or more hex digits starting identity hashes."`
 	Limit int    `query:"limit" default:"200" minimum:"1" maximum:"5000"`
 }
 
 type searchOutput struct{ Body Results }
+
+// query is a search: words a hit's path must all hold, one in its own name, and filters on the
+// hit itself.
+type query struct {
+	words    []string // lower case
+	ext      string   // lower case, no dot; "" for any
+	in       string   // its ref's name starts with this
+	min, max int64    // its size; max < 0 for no bound
+}
+
+func (q query) filtered() bool { return q.ext != "" || q.in != "" || q.min > 0 || q.max >= 0 }
+
+func parseQuery(s string) (query, error) {
+	q := query{max: -1}
+	for _, f := range strings.Fields(s) {
+		k, v, ok := strings.Cut(f, ":")
+		switch k = strings.ToLower(k); {
+		case ok && k == "size":
+			var err error
+			if q.min, q.max, err = sizeRange(v); err != nil {
+				return q, huma.Error422UnprocessableEntity(fmt.Sprintf("size:%s: %v", v, err))
+			}
+		case ok && k == "ext":
+			q.ext = strings.ToLower(strings.TrimPrefix(v, "."))
+		case ok && k == "in":
+			q.in = v
+		default:
+			q.words = append(q.words, strings.ToLower(f))
+		}
+	}
+	return q, nil
+}
+
+// sizeRange reads >N, >=N, <N, <=N, N..M or N, N a number with an optional K, M, G or T
+// (powers of 1024), B or iB after it ignored.
+func sizeRange(v string) (lo, hi int64, err error) {
+	if a, b, ok := strings.Cut(v, ".."); ok {
+		if lo, err = bytesOf(a); err == nil {
+			hi, err = bytesOf(b)
+		}
+		return lo, hi, err
+	}
+	for _, op := range []string{">=", "<=", ">", "<"} {
+		if rest, ok := strings.CutPrefix(v, op); ok {
+			n, err := bytesOf(rest)
+			switch op {
+			case ">=":
+				return n, -1, err
+			case ">":
+				return n + 1, -1, err
+			case "<=":
+				return 0, n, err
+			default:
+				return 0, max(n-1, 0), err
+			}
+		}
+	}
+	n, err := bytesOf(v)
+	return n, n, err
+}
+
+func bytesOf(s string) (int64, error) {
+	s = strings.TrimSuffix(strings.TrimSuffix(strings.ToUpper(s), "B"), "I")
+	mult := float64(1)
+	if n := len(s); n > 0 {
+		if i := strings.IndexByte("KMGT", s[n-1]); i >= 0 {
+			mult, s = math.Pow(1024, float64(i+1)), s[:n-1]
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("not a size")
+	}
+	return int64(f * mult), nil
+}
 
 func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, error) {
 	w, err := newWalker(s.a.Store())
 	if err != nil {
 		return nil, err
 	}
-	words := strings.Fields(strings.ToLower(in.Q))
+	q, err := parseQuery(in.Q)
+	if err != nil {
+		return nil, err
+	}
+	words := q.words
 	out := Results{Hits: []Hit{}}
 	seen := map[string]bool{}
-	// add takes trail as a hit if its path holds every word; false once out is full.
+	// add takes trail as a hit if its path holds every word and it passes the filters; false
+	// once out is full.
 	add := func(trail []Step) bool {
 		names := make([]string, len(trail))
 		for i, t := range trail {
 			names[i] = t.Name
 		}
 		path := strings.Join(names, "/")
-		if seen[path] || !all(strings.ToLower(path), words) {
+		own := strings.ToLower(names[len(names)-1])
+		if seen[path] || !all(strings.ToLower(path), words) || q.ext != "" && !strings.HasSuffix(own, "."+q.ext) || !strings.HasPrefix(names[0], q.in) {
+			return true
+		}
+		id := trail[len(trail)-1].ID
+		h, _ := reassemble.ParseHash(id)
+		size, _ := s.a.Size(h)
+		if size < q.min || q.max >= 0 && size > q.max {
 			return true
 		}
 		if len(out.Hits) == in.Limit {
@@ -138,13 +228,10 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 			return false
 		}
 		seen[path] = true
-		id := trail[len(trail)-1].ID
-		h, _ := reassemble.ParseHash(id)
-		size, _ := s.a.Size(h)
 		out.Hits = append(out.Hits, Hit{path, id, size, trail})
 		return true
 	}
-	if len(words) == 1 {
+	if len(words) == 1 && !q.filtered() {
 		if d, hs, ok, err := s.lookup(w.mi, words[0]); err != nil {
 			return nil, err
 		} else if ok {
@@ -164,9 +251,20 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		}
 	}
 	// A hit holds one of the words in its own name: each word's matches, longest word first,
-	// are climbed to their refs and kept if their whole path holds every word.
-	byLen := slices.Clone(words)
-	slices.SortStableFunc(byLen, func(a, b string) int { return len(b) - len(a) })
+	// are climbed to their refs and kept if they pass. With no words, members of the extension
+	// or, failing that, of the size, largest first.
+	subs := slices.Clone(words)
+	slices.SortStableFunc(subs, func(a, b string) int { return len(b) - len(a) })
+	refsToo := true
+	switch {
+	case len(subs) > 0:
+	case q.ext != "":
+		subs, refsToo = []string{"." + q.ext}, false
+	case q.min > 0 || q.max >= 0:
+		subs, refsToo = []string{""}, false
+	default:
+		return nil, huma.Error422UnprocessableEntity("search for a word, ext: or size:")
+	}
 	read := 0
 	more := func() bool {
 		if read++; read > maxCandidates {
@@ -175,18 +273,20 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		}
 		return true
 	}
-	for _, word := range byLen {
+	for _, sub := range subs {
 		going := true
-		if err := w.mi.RefsMatching(word, func(name string, h reassemble.Hash) bool {
-			going = more() && add([]Step{{h.String(), name}})
-			return going
-		}); err != nil {
-			return nil, err
+		if refsToo {
+			if err := w.mi.RefsMatching(sub, func(name string, h reassemble.Hash) bool {
+				going = more() && add([]Step{{h.String(), name}})
+				return going
+			}); err != nil {
+				return nil, err
+			}
+			if !going {
+				break
+			}
 		}
-		if !going {
-			break
-		}
-		if err := w.mi.MembersMatching(word, func(m reassemble.Membership) bool {
+		if err := w.mi.MembersMatching(reassemble.MemberQuery{Sub: sub, MinSize: q.min, MaxSize: q.max}, func(m reassemble.Membership) bool {
 			if going = more(); !going {
 				return false
 			}

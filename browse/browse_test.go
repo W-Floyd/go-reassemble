@@ -179,6 +179,17 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 		{"FILE.txt", refs},
 		{"release dir", 1},
 		{"file.txt nothing", 0},
+		// Filters on the hit: its size (64 KiB), extension and ref.
+		{"file.txt size:65536", refs},
+		{"file.txt size:60K..1M", refs},
+		{"file.txt size:>=64KiB", refs},
+		{"file.txt size:<=64k", refs},
+		{"file.txt size:>64k", 0},
+		{"file.txt size:<1k", 0},
+		{"ext:TXT", refs},
+		{"dir ext:png", 0},
+		{"in:release file", 1},
+		{"in:nope file", 0},
 		// By digest: the member's id, whole or its start; a digest no object has.
 		{m, 1},
 		{m[:12], 1},
@@ -224,6 +235,8 @@ func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {
 		}
 	}
 	get("/api/search", "", 422)
+	get("/api/search?q=size:abc", "", 422)
+	get("/api/search?q=in:release", "", 422)
 	get("/api/objects/"+strings.Repeat("0", 64), "", 404)
 	get("/api/objects/nothex", "", 400)
 	if !bytes.Contains(get("/", "", 200), []byte("alpinejs")) {

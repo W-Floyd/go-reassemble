@@ -649,11 +649,36 @@ type RedoOptions struct {
 	// Select picks which of the analyzer's recipes are redone (nil: all): an object is offered
 	// for those alone, and only they are replaced.
 	Select func(*Recipe) bool
-	// Analyzer, if set, is offered the objects in place of the registered analyzer: a mode of
-	// it, of its ID, that proposes only what is worth replacing them with.
-	Analyzer Analyzer
+	// Avoid are ops the analyzer is asked not to propose for an object offered (Avoided): a
+	// recipe it proposes with one anyway is dropped, and the object keeps the one it had.
+	Avoid []string
 	// DryRun offers nothing: Selected and SelectedBytes count what would be.
 	DryRun bool
+}
+
+// RedoOp is the RedoOptions that move recipes by op, of objects of minSize bytes and up, to
+// whatever else their analyzer proposes now: an object it proposes nothing else for keeps
+// its recipe.
+func RedoOp(op string, minSize int64) RedoOptions {
+	return RedoOptions{
+		Select: func(r *Recipe) bool { return r.Op == op && r.Target.Size >= minSize },
+		Avoid:  []string{op},
+	}
+}
+
+type avoidKey struct{}
+
+type avoiding struct {
+	h   Hash
+	ops []string
+}
+
+// Avoided reports whether the analysis ctx carries is asked not to propose op for obj
+// (RedoOptions.Avoid): an analyzer with another way to decompose it tries only that, and
+// fails rather than spend time on a recipe that would be dropped.
+func Avoided(ctx context.Context, obj Object, op OpID) bool {
+	v, ok := ctx.Value(avoidKey{}).(avoiding)
+	return ok && obj.Digests().ID == v.h && slices.Contains(v.ops, op.String())
 }
 
 // RedoWith is Redo narrowed by o. Selected and SelectedBytes count the objects it offers.
@@ -661,18 +686,11 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 	defer a.writing()()
 	name, _, _ := strings.Cut(analyzer, "@")
 	var sub analyzers
-	if o.Analyzer != nil {
-		if o.Analyzer.ID().Name != name {
-			return RescanReport{}, fmt.Errorf("reassemble: redoing %s with %s", name, o.Analyzer.ID())
-		}
-		sub.list, sub.keys = []Analyzer{o.Analyzer}, []string{analyzerKey(o.Analyzer)}
-	} else {
-		ans := a.analyzers()
-		for i, an := range ans.list {
-			if an.ID().Name == name {
-				sub.list = append(sub.list, an)
-				sub.keys = append(sub.keys, ans.keys[i])
-			}
+	ans := a.analyzers()
+	for i, an := range ans.list {
+		if an.ID().Name == name {
+			sub.list = append(sub.list, an)
+			sub.keys = append(sub.keys, ans.keys[i])
 		}
 	}
 	if len(sub.list) == 0 {
@@ -722,6 +740,9 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		if err != nil {
 			return err
 		}
+		if len(o.Avoid) > 0 {
+			octx = context.WithValue(octx, avoidKey{}, avoiding{h, o.Avoid})
+		}
 		ok, err := a.reanalyze(octx, h, tgt[h], hints[h], sub, prog, pool)
 		if err != nil {
 			return err
@@ -734,8 +755,16 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 				return err
 			}
 			fresh := false
-			for id := range now {
-				fresh = fresh || before[id] == nil
+			for id, r := range now {
+				switch {
+				case before[id] != nil:
+				case slices.Contains(o.Avoid, r.Op): // proposed anyway: the old stays
+					if err := a.store.DeleteRecipe(h, id); err != nil {
+						return err
+					}
+				default:
+					fresh = true
+				}
 			}
 			for id, r := range before {
 				if fresh && selected(r) { // a new one beside it: the old goes

@@ -32,10 +32,7 @@ const maxCorrections = 0.25
 // stream that needs none, which would hold every stream under ~150 bytes past the share.
 const minCorrections = 64
 
-type Analyzer struct {
-	// RankflateOnly proposes rankflate's recipe or none: no zlib, no preflate. RedoPreflate's.
-	RankflateOnly bool
-}
+type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
@@ -56,10 +53,9 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 	return hint.Kind == Kind && size > 0
 }
 
-func (an Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	if an.RankflateOnly {
-		return byRankflate(ctx, obj, emit)
-	}
+func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	// Asked to propose anything but preflate (a redo moving its recipes), it tries the rest.
+	noPreflate := reassemble.Avoided(ctx, obj, preflate.ID)
 	if obj.Size() <= ZlibUpTo {
 		if p, err := byZlib(obj, emit); p != nil || err != nil {
 			return p, err
@@ -67,11 +63,14 @@ func (an Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reas
 	}
 	if RankflateFrom > 0 && obj.Size() >= RankflateFrom {
 		p, err := byRankflate(ctx, obj, emit)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || noPreflate {
 			return p, err
 		}
 		reassemble.LogOf(ctx).Warn("deflate: rankflate failed, analyzing with preflate", "object", obj.Hint().Path, "size", obj.Size(), "err", err)
 		rankflateFallbacks.Add(1)
+	}
+	if noPreflate {
+		return nil, errors.New("deflate: neither zlib nor rankflate takes it, and preflate is avoided")
 	}
 	// Held, the stream's bytes stay until the alias step's rebuild proves the recipe, so
 	// frames are not rebuilt as they are analyzed.

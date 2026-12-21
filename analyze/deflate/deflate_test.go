@@ -336,9 +336,11 @@ func TestRankflatePriors(t *testing.T) {
 	}
 }
 
-// RedoPreflate moves to rankflate the streams left on preflate that rankflate now takes
-// first, and nothing else; a stream it still cannot take keeps its preflate recipe.
-func TestRedoPreflate(t *testing.T) {
+// A redo by op moves deflate streams off preflate to what deflate proposes now, rankflate
+// for those it takes first, and keeps the preflate recipe of one it cannot: deflate, asked
+// to avoid preflate, fails rather than analyze it again with preflate, and an analyzer that
+// proposes the avoided op anyway leaves the old recipe in place.
+func TestRedoOp(t *testing.T) {
 	var text bytes.Buffer
 	r := rand.New(rand.NewPCG(7, 8))
 	for i := range 20000 {
@@ -350,21 +352,23 @@ func TestRedoPreflate(t *testing.T) {
 	w.Close()
 	for _, tt := range []struct {
 		name     string
-		from     int64 // RankflateFrom for the redo: 1, or above the stream
-		fail     bool  // the redo's analyzer proposes nothing
+		from     int64 // RankflateFrom for the redo (0: off)
+		minSize  int64
+		ignore   bool // deflate proposes preflate's recipe though asked not to
 		selected int
 		op       string // the stream's recipe after
 	}{
-		{"taken by rankflate", 1, false, 1, "rankflate@1"},
-		{"under rankflate-from", 1 << 40, false, 0, "preflate@1"},
-		{"rankflate fails again", 1, true, 1, "preflate@1"},
+		{"taken by rankflate", 1, 1, false, 1, "rankflate@1"},
+		{"under the minimum size", 1, 1 << 40, false, 0, "preflate@1"},
+		{"rankflate off: kept", 0, 1, false, 1, "preflate@1"},
+		{"avoided op proposed anyway: kept", 0, 1, true, 1, "preflate@1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetParallel(0, 0, 0)()
-			restore := deflate.SetRankflate(0, 0)
-			defer restore()
+			defer deflate.SetRankflate(0, 0)()
 			st := memstore.New()
-			a := newArchive(t, st, builtin.Registry(), reassemble.WithProofHold(0))
+			reg := builtin.Registry()
+			a := newArchive(t, st, reg, reassemble.WithProofHold(0))
 			ctx := context.Background()
 			d, err := a.Ingest(ctx, bytes.NewReader(gz.Bytes()), reassemble.Hint{Path: "x.gz"})
 			if err != nil {
@@ -383,15 +387,19 @@ func TestRedoPreflate(t *testing.T) {
 				t.Fatalf("ingested as %q, want preflate@1", ops)
 			}
 			deflate.SetRankflate(tt.from, 64<<10)
-			o := deflate.RedoPreflate()
+			if tt.ignore {
+				if err := reg.ReplaceAnalyzer(heedless{}); err != nil {
+					t.Fatal(err)
+				}
+				// Other frames: a recipe unlike the one stored, which would replace it.
+				defer deflate.SetPreflateFrame(256<<10, 768<<10)()
+			}
+			o := reassemble.RedoOp("preflate@1", tt.minSize)
 			o.DryRun = true
 			rep, err := a.RedoWith(ctx, "deflate", o)
 			_, size := stream()
 			if err != nil || rep.Selected != tt.selected || rep.SelectedBytes != int64(tt.selected)*size || rep.Tried != 0 {
 				t.Fatalf("dry run: %+v, %v; want %d selected of %d bytes each, none tried", rep, err, tt.selected, size)
-			}
-			if tt.fail {
-				o.Analyzer = failing{}
 			}
 			o.DryRun = false
 			rep, err = a.RedoWith(ctx, "deflate", o)
@@ -410,11 +418,9 @@ func TestRedoPreflate(t *testing.T) {
 	}
 }
 
-// failing is deflate@1 proposing nothing.
-type failing struct{}
+// heedless is deflate analyzing as if no op were avoided.
+type heedless struct{ deflate.Analyzer }
 
-func (failing) ID() reassemble.OpID                       { return deflate.ID }
-func (failing) Sniff([]byte, int64, reassemble.Hint) bool { return true }
-func (failing) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
-	return nil, fmt.Errorf("no")
+func (h heedless) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return h.Analyzer.Analyze(context.Background(), obj, emit)
 }

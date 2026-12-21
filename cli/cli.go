@@ -34,7 +34,6 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/aes"
-	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -844,30 +843,39 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--redo ANALYZER | --redo-preflate] [--dry-run] [--aliases] [-v]",
+		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE]] [--dry-run]] [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
 --redo ANALYZER instead offers everything that analyzer (aes, or aes@1) decomposed to it again,
 replacing its recipes with what it proposes now: what a newer form of its recipe adds, such
-as an index for range reads, reaches what was stored before. --redo-preflate offers the
-deflate streams of --tune rankflate-from and up left on preflate to rankflate alone, replacing
-each recipe rankflate now makes and keeping the rest. --dry-run counts what a redo would offer.`,
+as an index for range reads, reaches what was stored before. --redo-op OP narrows it to the
+recipes using OP, of objects of --redo-min-size and up, and moves them to whatever else the
+analyzer proposes now, keeping those it proposes nothing else for: --redo deflate --redo-op
+preflate@1 --redo-min-size 64M moves streams rankflate takes now off preflate. --dry-run
+counts what a redo would offer.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	redo := cmd.Flags().String("redo", "", "re-propose what this analyzer decomposed, replacing its recipes")
-	redoPreflate := cmd.Flags().Bool("redo-preflate", false, "move deflate streams of rankflate-from and up from preflate to rankflate where it now decomposes them")
-	dryRun := cmd.Flags().Bool("dry-run", false, "with --redo or --redo-preflate, count what would be offered")
+	redoOp := cmd.Flags().String("redo-op", "", "with --redo, only the recipes using this op (name@version), moved to another")
+	redoMin := cmd.Flags().String("redo-min-size", "0", "with --redo-op, only objects this size and up")
+	dryRun := cmd.Flags().Bool("dry-run", false, "with --redo, count what would be offered")
 	cmd.RunE = c.run(func(args []string) error {
 		var o reassemble.RedoOptions
+		minSize, err := sizeOrZero(*redoMin)
 		switch {
-		case *redoPreflate && *redo != "":
-			return usageError{"--redo and --redo-preflate together"}
-		case *redoPreflate:
-			*redo, o = "deflate", deflate.RedoPreflate()
-		case *dryRun && *redo == "":
-			return usageError{"--dry-run without --redo or --redo-preflate"}
+		case err != nil:
+			return usageError{"--redo-min-size: " + err.Error()}
+		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0):
+			return usageError{"--redo-op, --redo-min-size and --dry-run go with --redo"}
+		case *redoOp == "" && minSize > 0:
+			return usageError{"--redo-min-size goes with --redo-op"}
+		case *redoOp != "":
+			if _, err := reassemble.ParseOpID(*redoOp); err != nil {
+				return usageError{"--redo-op: " + err.Error()}
+			}
+			o = reassemble.RedoOp(*redoOp, minSize)
 		}
 		o.DryRun = *dryRun
 		return c.rescanBlobs(args, *redo, o, *aliases, *verbose)

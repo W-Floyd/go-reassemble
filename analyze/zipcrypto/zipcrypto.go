@@ -65,7 +65,7 @@ type Analyzer struct {
 // New is an Analyzer with passwords that asks reg's other analyzers what they recognize.
 func New(reg *reassemble.Registry, passwords []string) Analyzer {
 	others := func() []reassemble.Analyzer {
-		return slices.DeleteFunc(reg.Analyzers(), func(a reassemble.Analyzer) bool { return a.ID().Name == ID.Name })
+		return slices.DeleteFunc(reg.ByteAnalyzers(), func(a reassemble.Analyzer) bool { return a.ID().Name == ID.Name })
 	}
 	return Analyzer{
 		Passwords: passwords,

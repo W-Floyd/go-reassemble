@@ -176,14 +176,14 @@ func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
 func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
 	return Analyzer{Secrets: secrets, KnownBy: func() []string {
 		var ids []string
-		for _, a := range reg.Analyzers() {
+		for _, a := range reg.ByteAnalyzers() {
 			if a.ID() != ID {
 				ids = append(ids, a.ID().String())
 			}
 		}
 		return ids
 	}, Known: func(head []byte, size int64) bool {
-		for _, a := range reg.Analyzers() {
+		for _, a := range reg.ByteAnalyzers() {
 			if a.ID() != ID && a.Sniff(head, size, reassemble.Hint{}) {
 				return true
 			}

@@ -2869,3 +2869,61 @@ func TestRescanBackend(t *testing.T) {
 		t.Errorf("rebuild: %v", err)
 	}
 }
+
+// sniffStub sniffs nothing; hintOnly marks it as looking at the hint alone.
+type sniffStub struct {
+	name     string
+	hintOnly bool
+	sniffed  *atomic.Int64
+}
+
+func (s sniffStub) ID() reassemble.OpID { return reassemble.OpID{Name: s.name, Version: 1} }
+func (s sniffStub) Sniff([]byte, int64, reassemble.Hint) bool {
+	s.sniffed.Add(1)
+	return false
+}
+func (sniffStub) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, nil
+}
+
+type hintOnlyStub struct{ sniffStub }
+
+func (hintOnlyStub) SniffsHintOnly() {}
+
+// TestKnownByBytes: aes and zipcrypto prove a key by what other analyzers recognize in the
+// bytes, and fold those analyzers into their fingerprints. One that sniffs the hint alone is
+// neither asked nor folded in: registering it re-tries nothing.
+func TestKnownByBytes(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		hintOnly bool
+	}{
+		{"by bytes", false},
+		{"by hint only", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := Registry()
+			a, z := aesana.New(reg, nil), zipcryptoana.New(reg, nil)
+			before := []string{a.Fingerprint(), z.Fingerprint()}
+			var sniffed atomic.Int64
+			var an reassemble.Analyzer = sniffStub{"stub", tt.hintOnly, &sniffed}
+			if tt.hintOnly {
+				an = hintOnlyStub{an.(sniffStub)}
+			}
+			if err := reg.RegisterAnalyzer(an, 1); err != nil {
+				t.Fatal(err)
+			}
+			after := []string{a.Fingerprint(), z.Fingerprint()}
+			for i, name := range []string{"aes", "zipcrypto"} {
+				if (before[i] != after[i]) == tt.hintOnly {
+					t.Errorf("%s's fingerprint %s, then %s", name, before[i], after[i])
+				}
+			}
+			a.Known(make([]byte, 512), 512)
+			z.Known(make([]byte, 512), 512)
+			if (sniffed.Load() == 0) != tt.hintOnly {
+				t.Errorf("sniffed %d times", sniffed.Load())
+			}
+		})
+	}
+}

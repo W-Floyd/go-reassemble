@@ -95,6 +95,19 @@ func (r *Registry) ReplaceAnalyzer(a Analyzer) error {
 	return fmt.Errorf("reassemble: analyzer %s is not registered", a.ID())
 }
 
+// HintOnly is an Analyzer whose Sniff looks at the hint alone, never the bytes: it tells
+// nothing of what bytes are, so ByteAnalyzers leaves it out.
+type HintOnly interface{ SniffsHintOnly() }
+
+// ByteAnalyzers is Analyzers less those HintOnly: what may recognize a format from its bytes,
+// which aes and zipcrypto ask to prove a key, and fold into their fingerprints.
+func (r *Registry) ByteAnalyzers() []Analyzer {
+	return slices.DeleteFunc(r.Analyzers(), func(a Analyzer) bool {
+		_, ok := a.(HintOnly)
+		return ok
+	})
+}
+
 // Analyzers returns the analyzers in the order ingest tries them.
 func (r *Registry) Analyzers() []Analyzer {
 	out := make([]Analyzer, len(r.analyzers))

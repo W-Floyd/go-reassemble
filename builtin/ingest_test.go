@@ -321,6 +321,35 @@ func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
 	return b
 }
 
+// makePartclone is fs as a partclone image, format 0001, of bs-byte blocks: each non-zero
+// block stored, and every fifth, with partclone's checksum run a byte at a time.
+func makePartclone(fs []byte, bs int) []byte {
+	total := len(fs) / bs
+	h := make([]byte, 64+4096)
+	copy(h, "partclone-image")
+	copy(h[15:], "EXTFS")
+	copy(h[30:], "0001")
+	binary.LittleEndian.PutUint32(h[36:], uint32(bs))
+	binary.LittleEndian.PutUint64(h[40:], uint64(len(fs)))
+	binary.LittleEndian.PutUint64(h[48:], uint64(total))
+	var body []byte
+	bitmap := make([]byte, total)
+	crc := uint32(0xffffffff)
+	for b := range total {
+		blk := fs[b*bs : (b+1)*bs]
+		if b%5 != 0 && !slices.ContainsFunc(blk, func(c byte) bool { return c != 0 }) {
+			continue
+		}
+		bitmap[b] = 1
+		for range bs {
+			crc = crc>>8 ^ crc32.IEEETable[byte(crc)^blk[0]]
+		}
+		body = binary.LittleEndian.AppendUint32(append(body, blk...), crc)
+	}
+	binary.LittleEndian.PutUint64(h[56:], uint64(len(body)/(bs+4)))
+	return slices.Concat(h, bitmap, []byte("BiTmAgIc"), body)
+}
+
 // ingestCase is an object to ingest, and what ingest must make of it.
 type ingestCase struct {
 	name    string
@@ -462,6 +491,9 @@ func TestIngestRebuild(t *testing.T) {
 			// As Android images are built: each group's inode table in its own group.
 			ingestCase{name: "ext4 without flex_bg", data: makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3, passes: 1},
+			ingestCase{name: "partclone image of ext4", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096"), 4096), wantOp: "partclone@1", members: 3},
+			// Over 1024 blocks stored: a checkpoint.
+			ingestCase{name: "partclone image of ext4, 1 KiB blocks", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), 1024), wantOp: "partclone@1", members: 3},
 		)
 	} else {
 		t.Log("no mke2fs: ext4 rows skipped")

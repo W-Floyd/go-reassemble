@@ -1,0 +1,25 @@
+{
+  "inputs": [
+    {
+      "id": "07c48bf6a9a0ae09b489f91f44ff455af9a730e33eea091cd6f293e15aab8f6e",
+      "size": 1984
+    },
+    {
+      "id": "1a390bb1413b3803c74606eecdbd30546d03c367c0b310ecd60b4d67597bb193",
+      "size": 4199
+    },
+    {
+      "data": "vk+p6HJQwQVBWKQjFP+flPeJrOY="
+    }
+  ],
+  "op": "partclone@1",
+  "params": {
+    "block_size": 64,
+    "checkpoint": 4
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "0af1de5dee1676ddbea682ca322a1624ec10ab07a5904d8c3720b62026d1e12e",
+    "size": 5627
+  }
+}

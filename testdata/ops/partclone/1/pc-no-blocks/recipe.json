@@ -1,0 +1,21 @@
+{
+  "inputs": [
+    {
+      "id": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "size": 0
+    },
+    {
+      "id": "a2f69a1287d047008baa00cdd17fa0c1108592c77d23955b1d4ce52846128385",
+      "size": 4168
+    }
+  ],
+  "op": "partclone@1",
+  "params": {
+    "block_size": 4096
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "a2f69a1287d047008baa00cdd17fa0c1108592c77d23955b1d4ce52846128385",
+    "size": 4168
+  }
+}

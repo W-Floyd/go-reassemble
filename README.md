@@ -24,6 +24,7 @@ putting the container back together lets that content be shared. The design is i
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
 | boot images (`ANDROID!`, v0–v4), ARM zImage | `splice@1`: the sections, and the zImage's stub around its gzip stream | working |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
+| partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |
 | other block-aligned filesystem images | `blockmap@1` and an `hdiffpatch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | files of zlib streams back to back | `splice@1` of each stream's 2-byte header and Adler-32 around its deflate stream, decomposed as gzip's | working |

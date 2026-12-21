@@ -36,6 +36,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
@@ -401,6 +402,47 @@ func fixtures(t *testing.T) []fixture {
 		ctrCase("ctr-256-offset", key32, aesctr.Params{Offset: 37}, nil, fixText),
 		ctrCase("ctr-framed", key16, aesctr.Params{Head: 72, Tail: 264}, ctrFrame, fixText),
 		ctrCase("ctr-framed-empty", key16, aesctr.Params{Head: 72, Tail: 264}, ctrFrame, empty),
+	)
+	// partclone: want written from partclone's layout, its CRC run a byte at a time.
+	pcCase := func(name string, bs, total, k int, fsys []byte) fixture {
+		fsys = bytes.Clone(fsys[:bs*total])
+		h := make([]byte, 64+4096)
+		copy(h, "partclone-image")
+		copy(h[15:], "EXTFS")
+		copy(h[30:], "0001")
+		binary.LittleEndian.PutUint32(h[36:], uint32(bs))
+		var body, cps []byte
+		bitmap := make([]byte, total)
+		crc := uint32(0xffffffff)
+		for b := range total {
+			if b%3 == 1 {
+				clear(fsys[b*bs : (b+1)*bs])
+				continue
+			}
+			bitmap[b] = 1
+			for range bs {
+				crc = crc>>8 ^ crc32.IEEETable[byte(crc)^fsys[b*bs]]
+			}
+			body = binary.LittleEndian.AppendUint32(append(body, fsys[b*bs:(b+1)*bs]...), crc)
+			if n := len(body) / (bs + 4); k > 0 && n%k == 0 {
+				cps = binary.LittleEndian.AppendUint32(cps, crc)
+			}
+		}
+		if n := len(body) / (bs + 4); k > 0 && n%k == 0 && n > 0 {
+			cps = cps[:len(cps)-4] // a checkpoint after the last block starts no range
+		}
+		head := slices.Concat(h, bitmap, []byte("BiTmAgIc"))
+		ins := []reassemble.InputSpec{ref(fsys), ref(head)}
+		if len(cps) > 0 {
+			ins = append(ins, reassemble.InputSpec{Data: cps})
+		}
+		p := partclone.Params{BlockSize: int64(bs), Checkpoint: int64(k)}
+		return fixture{name, recipe(partclone.ID, p, ins...), [][]byte{fsys, head}, slices.Concat(head, body), false}
+	}
+	fs = append(fs,
+		pcCase("pc-whole", 512, 12, 0, rnd(34, 512*12)),
+		pcCase("pc-checkpoints", 64, 31, 4, rnd(35, 64*31)),
+		pcCase("pc-no-blocks", 4096, 0, 0, nil),
 	)
 	// zipcrypto: want from encryptZip, as an independent check.
 	zhdr := []byte("0123456789a\xc3")

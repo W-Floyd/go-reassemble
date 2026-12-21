@@ -76,7 +76,7 @@ func header(b []byte) (int, string, error) {
 func streamLen(obj reassemble.Object, off int64) (int64, error) {
 	scans.Add(1)
 	n := obj.Size() - off
-	r, err := rgz.NewRawReaderAt(io.NewSectionReader(obj, off, n), n)
+	r, err := rgz.NewRawReaderAt(io.NewSectionReader(obj, off, n), n, rgz.WithBudget(deflate.InflateBudget()))
 	if err != nil {
 		return 0, err
 	}

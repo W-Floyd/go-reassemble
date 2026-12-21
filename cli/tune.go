@@ -104,6 +104,12 @@ var tunables = []tunable{
 			deflate.ParallelWorkers = n
 			return nil, nil
 		}},
+	{"inflate-ahead", "plain text the inflates of deflate streams being analyzed may decode ahead of their analyses, all together; past it each decodes in turn", "1G",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			deflate.InflateAhead = n
+			return nil, err
+		}},
 	{"preflate-group", "plain text a group spans, about: it ends at the first block boundary past this; streams smaller than this are analyzed in order", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := parseSize(v)

@@ -89,6 +89,14 @@ scoped by recipe ID. Left:
 
 ## Do later
 
+- Upstream the HDiffPatch fork's search speedup (dd68b3a), after the over-read fix lands
+  (sisong/HDiffPatch#460). Branches on the fork, based on that fix: `lower-bounds-batched`
+  (e28790b, with the batched path's over-read fix) and `range3-table` (cee8ef5). hdiffz -m on
+  an M-series, go1.23.12 -> go1.27.4 darwin-arm64 toolchains tarred (228 -> 233 MB): master
+  23.8 s / 8.0 s (1 / 8 threads), batched 26.5 / 8.0, + table 22.4 / 7.3 (+90 MB RSS); patch
+  sizes equal. The gain needs a base whose SA misses cache: measure a public pair of 1 GB+
+  (two kernel source tarballs) before opening PRs.
+
 - Files of back-to-back zlib streams, stored whole today: a `zlibseq@1` op (inputs [plain,
   residue, index of uvarint gap/plain/compressed lengths]; params the one zlib setting;
   ranges compress just the streams they reach) and an analyzer that scans for streams the

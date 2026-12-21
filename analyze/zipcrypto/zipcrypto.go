@@ -29,8 +29,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -55,9 +57,14 @@ type Analyzer struct {
 	// Recalled is the passwords found on earlier objects, as of the run's start: a snapshot
 	// for Fingerprint, set by Refresh. Analyze reads the live set through the emitter.
 	Recalled []string
-	// Known reports whether bytes are a format some analyzer reads: for a stored member, a
-	// date must give one before the whole member is decrypted to check its CRC.
+	// Known reports whether bytes are a format some analyzer reads by its structure: for a
+	// stored member, a date must give one before the whole member is decrypted to check its
+	// CRC.
 	Known func(head []byte, size int64) bool
+	// Noise reports whether some analyzer would take bytes for ciphertext
+	// (reassemble.NoiseSniffer). A wrong date's output passes too, about 1 in 128 dates, so
+	// those a stored member's head leaves only Noise for are checked together, in one read.
+	Noise func(head []byte, size int64) bool
 	// KnownBy names what Known consults, for Fingerprint.
 	KnownBy func() []string
 }
@@ -67,11 +74,19 @@ func New(reg *reassemble.Registry, passwords []string) Analyzer {
 	others := func() []reassemble.Analyzer {
 		return slices.DeleteFunc(reg.ByteAnalyzers(), func(a reassemble.Analyzer) bool { return a.ID().Name == ID.Name })
 	}
+	sniffs := func(noise bool) func(head []byte, size int64) bool {
+		return func(head []byte, size int64) bool {
+			return slices.ContainsFunc(others(), func(a reassemble.Analyzer) bool {
+				_, n := a.(reassemble.NoiseSniffer)
+				return n == noise && a.Sniff(head, size, reassemble.Hint{})
+			})
+		}
+	}
 	return Analyzer{
 		Passwords: passwords,
-		Known: func(head []byte, size int64) bool {
-			return slices.ContainsFunc(others(), func(a reassemble.Analyzer) bool { return a.Sniff(head, size, reassemble.Hint{}) })
-		},
+		Known:     sniffs(false),
+		Noise:     sniffs(true),
+		// Noise's analyzers too: with Known's, they decide which members a date opens.
 		KnownBy: func() []string {
 			var ids []string
 			for _, a := range others() {
@@ -175,6 +190,8 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		candidates = append(candidates, numericSequences(a.Search.NumericMaxLen)...)
 		candidates = append(candidates, nameCandidates(hint.Path)...)
 	}
+	var noisy []string // stored members' candidates whose heads look like ciphertext
+	var noisyKeys []zipcrypto.Keys
 	for i, pw := range candidates {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -187,8 +204,17 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		if !slices.Contains(checks, hdr[zipcrypto.HeaderLen-1]) {
 			continue
 		}
-		if e.Method == 0 && i >= gated && !a.knownHead(data(k), e.Size) {
-			continue
+		if e.Method == 0 && i >= gated {
+			head := make([]byte, min(e.Size, headSize))
+			n, _ := io.ReadFull(data(k), head)
+			switch head, size := head[:n], int64(e.Size); {
+			case a.Known != nil && a.Known(head, size):
+			case a.Noise != nil && a.Noise(head, size):
+				noisy, noisyKeys = append(noisy, pw), append(noisyKeys, k)
+				continue
+			default:
+				continue
+			}
 		}
 		ok, err := opens(data(k), e)
 		if err != nil {
@@ -196,6 +222,15 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		}
 		if ok {
 			return accept(pw)
+		}
+	}
+	if len(noisy) > 0 {
+		i, err := opensAny(ctx, io.NewSectionReader(obj, zipcrypto.HeaderLen, obj.Size()-zipcrypto.HeaderLen), e, noisyKeys)
+		if err != nil {
+			return nil, err
+		}
+		if i >= 0 {
+			return accept(noisy[i])
 		}
 	}
 
@@ -241,10 +276,52 @@ func tryBytes(enc []byte, e zipana.Encrypted, checks []byte, pw string) bool {
 
 const headSize = 64 << 10
 
-func (a Analyzer) knownHead(r io.Reader, size uint64) bool {
-	head := make([]byte, min(size, headSize))
-	n, _ := io.ReadFull(r, head)
-	return a.Known != nil && a.Known(head[:n], int64(size))
+// opensAny returns which of keys, each past the header, decrypts the stored member r to e's
+// size and CRC-32, or -1: one read of r, each chunk decrypted with every key, on every core.
+func opensAny(ctx context.Context, r io.Reader, e zipana.Encrypted, keys []zipcrypto.Keys) (int, error) {
+	keys = slices.Clone(keys)
+	crcs := make([]uint32, len(keys))
+	// Each worker takes a run of keys and decrypts every chunk with them into its own buffers.
+	workers := min(runtime.GOMAXPROCS(0), len(keys))
+	per := (len(keys) + workers - 1) / workers
+	const chunkSize = 64 << 10
+	scratch := make([][]byte, len(keys))
+	for j := range scratch {
+		scratch[j] = make([]byte, chunkSize)
+	}
+	buf := make([]byte, chunkSize)
+	var n uint64
+	for {
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
+		m, err := io.ReadFull(r, buf)
+		if m > 0 {
+			chunk := buf[:m]
+			var wg sync.WaitGroup
+			for lo := 0; lo < len(keys); lo += per {
+				hi := min(lo+per, len(keys))
+				wg.Go(func() {
+					zipcrypto.DecryptEach(keys[lo:hi], chunk, scratch[lo:hi])
+					for j := lo; j < hi; j++ {
+						crcs[j] = crc32.Update(crcs[j], crc32.IEEETable, scratch[j][:m])
+					}
+				})
+			}
+			wg.Wait()
+			n += uint64(m)
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return -1, err
+		}
+	}
+	if n != e.Size {
+		return -1, nil
+	}
+	return slices.Index(crcs, e.CRC32), nil
 }
 
 // opens reports whether r decompresses to e's size and CRC-32. A stream from the wrong

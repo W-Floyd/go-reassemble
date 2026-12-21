@@ -99,6 +99,11 @@ func (r *Registry) ReplaceAnalyzer(a Analyzer) error {
 // nothing of what bytes are, so ByteAnalyzers leaves it out.
 type HintOnly interface{ SniffsHintOnly() }
 
+// NoiseSniffer is an Analyzer whose Sniff accepts bytes that look like noise, as ciphertext
+// does: its yes is no evidence a key that made them was right, since a wrong key's output is
+// noise too.
+type NoiseSniffer interface{ SniffsNoise() }
+
 // ByteAnalyzers is Analyzers less those HintOnly: what may recognize a format from its bytes,
 // which aes and zipcrypto ask to prove a key, and fold into their fingerprints.
 func (r *Registry) ByteAnalyzers() []Analyzer {

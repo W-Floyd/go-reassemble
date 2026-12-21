@@ -194,6 +194,8 @@ func New(reg *reassemble.Registry, secrets []Secret) Analyzer {
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+func (Analyzer) SniffsNoise() {}
+
 // Fingerprint changes with the keyring (loaded and recalled), and with the analyzers whose
 // formats prove a key: any can open a blob that was left opaque. Names are left out, so
 // renaming a secret retries nothing.

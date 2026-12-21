@@ -144,3 +144,31 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	}
 	return bw.Flush()
 }
+
+// DecryptEach decrypts src with each of keys in turn into dst, one slice of len(src) each:
+// keys eight at a time in one loop, as each key is a chain of dependent steps a byte, which
+// one alone leaves the core waiting on.
+func DecryptEach(keys []Keys, src []byte, dst [][]byte) {
+	i := 0
+	for ; i+8 <= len(keys); i += 8 {
+		k := (*[8]Keys)(keys[i : i+8])
+		d := dst[i : i+8]
+		for j, x := range src {
+			p0, p1, p2, p3 := x^k[0].stream(), x^k[1].stream(), x^k[2].stream(), x^k[3].stream()
+			p4, p5, p6, p7 := x^k[4].stream(), x^k[5].stream(), x^k[6].stream(), x^k[7].stream()
+			d[0][j], d[1][j], d[2][j], d[3][j], d[4][j], d[5][j], d[6][j], d[7][j] = p0, p1, p2, p3, p4, p5, p6, p7
+			k[0].update(p0)
+			k[1].update(p1)
+			k[2].update(p2)
+			k[3].update(p3)
+			k[4].update(p4)
+			k[5].update(p5)
+			k[6].update(p6)
+			k[7].update(p7)
+		}
+	}
+	for ; i < len(keys); i++ {
+		copy(dst[i], src)
+		keys[i].Decrypt(dst[i][:len(src)])
+	}
+}

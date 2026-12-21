@@ -1492,12 +1492,13 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 					return gctx.Err()
 				}
 				prog.begin(blobs[i])
-				est.begin(i)
 				bctx, bt := pk.a.withTask(gctx, "pack", blobs[i].String(), sizes[blobs[i]])
-				bt.Expect(est.expected(i)) // a diff's progress cannot be seen
+				est.begin(i, bt) // a whole diff's progress cannot be seen
 				err := pk.blob(bctx, blobs[i])
 				bt.End()
-				est.end(i)
+				if exp, took := est.end(i); class[i].diffs() && sizes[blobs[i]] >= reportDiff {
+					pk.a.logf("pack: %s, %d bytes (%d diffed): took %s, expected %s", blobs[i], sizes[blobs[i]], diffBytes[i], took.Round(time.Second), exp.Round(time.Second))
+				}
 				prog.end(blobs[i])
 				if err != nil {
 					return err

@@ -1823,7 +1823,16 @@ func TestDeltas(t *testing.T) {
 				}
 				t.Logf(format, args...)
 			}
-			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithConcurrency(max(tt.jobs, 1))}
+			// Pack's tasks as they end: a chunked pair's counts its chunks.
+			var packTasks []reassemble.TaskStatus
+			obs := func(e reassemble.Event) {
+				if te, ok := e.(reassemble.TaskEnded); ok && te.Status.Kind == "pack" {
+					mu.Lock()
+					packTasks = append(packTasks, te.Status)
+					mu.Unlock()
+				}
+			}
+			opts := []reassemble.Option{reassemble.WithLog(logf), reassemble.WithConcurrency(max(tt.jobs, 1)), reassemble.WithObserver(obs), reassemble.WithProgressMin(0)}
 			if tt.probe {
 				opts = append(opts, reassemble.WithDeltaProbe(1<<20))
 			}
@@ -1915,6 +1924,18 @@ func TestDeltas(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				mu.Lock()
+				counted := false
+				for _, ts := range packTasks {
+					if ts.Done > ts.Total {
+						t.Errorf("pack's task of %s counted %d of %d bytes", ts.Name, ts.Done, ts.Total)
+					}
+					counted = counted || ts.Done == ts.Total && ts.Total > 0
+				}
+				if want := tt.chunks && !tt.rechunk; counted != want {
+					t.Errorf("a pair's task counted all its chunks: %v, want %v", counted, want)
+				}
+				mu.Unlock()
 				// What pack made up, patches and a chunked delta's windows and chunks, is
 				// synthetic: no aliases, which find files.
 				made := map[reassemble.Hash]bool{}

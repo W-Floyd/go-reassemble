@@ -3,6 +3,7 @@ package reassemble
 import (
 	"bytes"
 	"log/slog"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -18,20 +19,32 @@ type packClass uint8
 const (
 	classSkip   packClass = iota // tried against the same bases, or none to try
 	classScreen                  // bases all too dissimilar by signature
-	classDiff                    // encoded: cost by bytes diffed
+	classDiff                    // encoded whole: cost by bytes of target and base
+	classChunk                   // encoded in chunks (chunkable): cost by bytes of target
 )
 
-// Rates assumed until blobs of a class finish, from the EU trial (40 cores): a skip 2 ms,
-// a screen 50 ms, a diff 30 MB/s of target and base. The assumption counts as priorWeight
-// skips or screens, or priorDiffBytes of diffs (a few map databases' pairs), against what is
-// measured.
+func (c packClass) diffs() bool { return c == classDiff || c == classChunk }
+
+// Costs assumed until blobs of a class finish, from the EU trial (40 cores): a skip 2 ms, a
+// screen 50 ms, a whole diff of 30 MB of target and base 1 s. The assumption counts as
+// priorWeight skips or screens against what is measured. A diff's time grows faster than its
+// bytes (suffix sort, match search): a whole diff's is fitted as a power of its bytes,
+// priorDiffPower until finished diffs say otherwise. A chunked diff's chunks are alike, so its
+// time is about linear in its target, anchored at a live pack's (2026-12-21) largest: 427.5 MB
+// in 686 s.
 const (
-	priorSkip      = 2 * time.Millisecond
-	priorScreen    = 50 * time.Millisecond
-	priorDiff      = 30e6 // bytes a second
-	priorWeight    = 8
-	priorDiffBytes = 1e9
+	priorSkip       = 2 * time.Millisecond
+	priorScreen     = 50 * time.Millisecond
+	priorDiff       = 30e6 // bytes a second, for a diff of this many bytes
+	priorDiffPower  = 1.3
+	priorChunkBytes = 427.5e6
+	priorChunkTime  = 686 * time.Second
+	priorWeight     = 8
 )
+
+// reportDiff is the size from which pack logs a diff's time against what it expected, to
+// check the model against live runs.
+const reportDiff = 64 << 20
 
 type packEstimator struct {
 	mu      sync.Mutex
@@ -44,9 +57,42 @@ type packEstimator struct {
 	done    []bool
 	busy    time.Duration // finished blobs' time
 
-	// measured: time, and blobs or bytes, of each class finished
-	took  [3]time.Duration
-	units [3]float64
+	// measured: time, and blobs, of skips and screens finished; diffs' times by their bytes
+	took  [2]time.Duration
+	units [2]float64
+	fit   [2]powerFit // classDiff's, classChunk's
+	tasks []*Task     // running blobs', to revise what they expect
+	first []time.Duration
+}
+
+// powerFit fits a diff's time to its bytes as t = a·n^k, least squares in log-log space over
+// finished diffs, drawn toward a prior: an anchor observation, and k0 with a penalty.
+type powerFit struct {
+	k0                 float64
+	s0, s1, s2, t0, t1 float64 // weighted sums of 1, x, x², y, xy; x = ln n, y = ln seconds
+}
+
+// fitLambda is the prior k's weight: as priorWeight diffs an e-fold of bytes from the rest.
+const fitLambda = priorWeight
+
+func newPowerFit(k0, n float64, t time.Duration) powerFit {
+	f := powerFit{k0: k0}
+	f.add(n, t, 2)
+	return f
+}
+
+func (f *powerFit) add(n float64, t time.Duration, w float64) {
+	x, y := math.Log(max(n, 1)), math.Log(max(t.Seconds(), 1e-3))
+	f.s0, f.s1, f.s2, f.t0, f.t1 = f.s0+w, f.s1+w*x, f.s2+w*x*x, f.t0+w*y, f.t1+w*x*y
+}
+
+// at is the fitted time for n bytes; k stays within [1, 2].
+func (f *powerFit) at(n float64) time.Duration {
+	det := f.s0*(f.s2+fitLambda) - f.s1*f.s1
+	k := (f.s0*(f.t1+fitLambda*f.k0) - f.s1*f.t0) / det
+	k = min(max(k, 1), 2)
+	b := (f.t0 - k*f.s1) / f.s0
+	return time.Duration(math.Exp(b+k*math.Log(max(n, 1))) * float64(time.Second))
 }
 
 // predict classes blob h as pack.blob would treat it, from what pack holds in memory, the
@@ -87,9 +133,17 @@ func (pk *packer) predict(h Hash, size int64) (packClass, int64, []Hash) {
 		}
 		return classDiff, n, cands
 	}
+	// One base: in chunks as chunkable would, but for whether its base reads in ranges.
+	one := func(base Hash) (packClass, int64) {
+		if _, ok := a.reg.Op(spliceOp); ok && a.chunkMin > 0 && size >= 2*deltaChunk && size >= a.chunkMin {
+			return classChunk, size
+		}
+		return classDiff, size + sizeOf(base)
+	}
 	tsig, err := a.signature(h)
 	if err != nil || tsig == nil {
-		return classDiff, size + sizeOf(cands[0]), cands[:1]
+		c, n := one(cands[0])
+		return c, n, cands[:1]
 	}
 	isPeer := map[Hash]bool{}
 	for _, c := range peers {
@@ -114,7 +168,8 @@ func (pk *packer) predict(h Hash, size int64) (packClass, int64, []Hash) {
 	if bestSim < 0 {
 		return classScreen, 0, nil
 	}
-	return classDiff, size + sizeOf(best), kept
+	c, n := one(best)
+	return c, n, kept
 }
 
 // settle reclasses as skips the diffs whose every base is an older blob predicted to diff
@@ -127,13 +182,13 @@ func settle(blobs []Hash, class []packClass, bytes []int64, bases [][]Hash) {
 		idx[h] = i
 	}
 	for j := range blobs {
-		if class[j] != classDiff || len(bases[j]) == 0 {
+		if !class[j].diffs() || len(bases[j]) == 0 {
 			continue
 		}
 		all := true
 		for _, c := range bases[j] {
 			i, ok := idx[c]
-			if !ok || i >= j || class[i] != classDiff || !slices.Contains(bases[i], blobs[j]) {
+			if !ok || i >= j || !class[i].diffs() || !slices.Contains(bases[i], blobs[j]) {
 				all = false
 				break
 			}
@@ -146,38 +201,42 @@ func settle(blobs []Hash, class []packClass, bytes []int64, bases [][]Hash) {
 
 func newPackEstimator(workers int, class []packClass, bytes []int64, next [][]int) *packEstimator {
 	return &packEstimator{start: time.Now(), workers: max(workers, 1), class: class, bytes: bytes, next: next,
-		started: make([]time.Time, len(class)), done: make([]bool, len(class))}
+		started: make([]time.Time, len(class)), done: make([]bool, len(class)),
+		tasks: make([]*Task, len(class)), first: make([]time.Duration, len(class)),
+		fit: [2]powerFit{newPowerFit(priorDiffPower, priorDiff, time.Second), newPowerFit(1, priorChunkBytes, priorChunkTime)}}
 }
 
-func (e *packEstimator) begin(i int) {
+// begin starts blob i, its task t expecting what it costs; estimate revises that.
+func (e *packEstimator) begin(i int, t *Task) {
 	e.mu.Lock()
-	e.started[i] = time.Now()
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	e.started[i], e.tasks[i], e.first[i] = time.Now(), t, e.cost(i)
+	t.Expect(e.first[i])
 }
 
-func (e *packEstimator) end(i int) {
+// end finishes blob i, returning what it was first expected to take, and took.
+func (e *packEstimator) end(i int) (expected, took time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	d := time.Since(e.started[i])
-	e.done[i], e.started[i] = true, time.Time{}
+	e.done[i], e.started[i], e.tasks[i] = true, time.Time{}, nil
 	e.busy += d
-	c := e.class[i]
-	e.took[c] += d
-	if c == classDiff {
-		e.units[c] += float64(e.bytes[i])
+	if c := e.class[i]; c.diffs() {
+		e.fit[c-classDiff].add(float64(e.bytes[i]), d, 1)
 	} else {
+		e.took[c] += d
 		e.units[c]++
 	}
+	return e.first[i], d
 }
 
-// cost is how long blob i is expected to take, from what each class has taken so far,
-// weighed against the priors.
+// cost is how long blob i is expected to take, from what its class has taken so far, weighed
+// against the priors.
 func (e *packEstimator) cost(i int) time.Duration {
 	c := e.class[i]
 	switch c {
-	case classDiff:
-		perByte := (e.took[c].Seconds() + priorDiffBytes/priorDiff) / (e.units[c] + priorDiffBytes)
-		return time.Duration(perByte * float64(e.bytes[i]) * float64(time.Second))
+	case classDiff, classChunk:
+		return e.fit[c-classDiff].at(float64(e.bytes[i]))
 	case classScreen:
 		return (e.took[c] + priorWeight*priorScreen) / time.Duration(e.units[c]+priorWeight)
 	}
@@ -210,10 +269,12 @@ func (e *packEstimator) estimate() (time.Duration, []slog.Attr) {
 				// guess at a task's time left knowing only how long it has taken.
 				c = in
 			}
+			// Its task, shown against what it expects, expects what is now thought.
+			e.tasks[i].Expect(in + c)
 		}
 		left[i] = c
 		total += c
-		if e.class[i] == classDiff {
+		if e.class[i].diffs() {
 			pendingDiff += e.bytes[i]
 		}
 	}
@@ -281,11 +342,4 @@ func (r *readyQueue) Pop() any {
 	x := r.q[len(r.q)-1]
 	r.q = r.q[:len(r.q)-1]
 	return x
-}
-
-// expected is blob i's expected time, for its task.
-func (e *packEstimator) expected(i int) time.Duration {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.cost(i)
 }

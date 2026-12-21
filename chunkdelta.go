@@ -207,6 +207,10 @@ func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []
 				return fmt.Errorf("chunk %d: %w", i, err)
 			}
 			out[i] = chunkDelta{wins[i], p, params}
+			// The pair's progress, which its task, of the target's bytes, shows over an estimate.
+			if t := TaskOf(ctx); t != nil && t.kind == "pack" {
+				t.Add(int64(end - off))
+			}
 			return nil
 		})
 	}

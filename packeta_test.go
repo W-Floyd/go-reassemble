@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"container/heap"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -10,38 +11,56 @@ import (
 )
 
 // Pack's estimate: what is left over the workers, unless a chain of blobs that must run in
-// turn takes longer; rates measured replace the priors.
+// turn takes longer; times measured replace the priors. A running blob's task expects what
+// the estimate now thinks.
 func TestPackEstimate(t *testing.T) {
-	mb30 := int64(priorDiff) // a second's diff at the prior rate
+	mb30 := int64(priorDiff) // a second's diff by the prior
+	secs := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 	for _, tt := range []struct {
 		name    string
 		class   []packClass
 		bytes   []int64
 		next    [][]int
 		workers int
-		learned time.Duration // if set: diffs measured at this a second's prior bytes
-		running time.Duration // if set: blob 0 started this long ago
+		learned func(n float64) time.Duration // if set: diffs measured so, from mb30 to 8 mb30
+		running time.Duration                 // if set: blob 0 started this long ago
 		want    time.Duration
 	}{
-		{"three diffs in a chain", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{{1}, {2}, nil}, 8, 0, 0, 3 * time.Second},
-		{"three diffs side by side", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 8, 0, 0, time.Second},
-		{"one worker", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 1, 0, 0, 3 * time.Second},
-		{"skips cost little", []packClass{classSkip, classSkip, classDiff}, []int64{0, 0, mb30}, [][]int{nil, nil, nil}, 1, 0, 0, time.Second + 2*priorSkip},
-		{"diffs measured slower", []packClass{classDiff}, []int64{mb30}, [][]int{nil}, 1, 2 * time.Second, 0, 2 * time.Second},
+		{"three diffs in a chain", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{{1}, {2}, nil}, 8, nil, 0, 3 * time.Second},
+		{"three diffs side by side", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 8, nil, 0, time.Second},
+		{"one worker", []packClass{classDiff, classDiff, classDiff}, []int64{mb30, mb30, mb30}, [][]int{nil, nil, nil}, 1, nil, 0, 3 * time.Second},
+		{"skips cost little", []packClass{classSkip, classSkip, classDiff}, []int64{0, 0, mb30}, [][]int{nil, nil, nil}, 1, nil, 0, time.Second + 2*priorSkip},
+		{"diffs measured slower", []packClass{classDiff}, []int64{mb30}, [][]int{nil}, 1,
+			func(n float64) time.Duration { return secs(2 * n / float64(mb30)) }, 0, 2 * time.Second},
+		// Larger diffs take more than their bytes: by the prior's power until measured.
+		{"a large whole diff", []packClass{classDiff}, []int64{30 * mb30}, [][]int{nil}, 1, nil, 0, secs(math.Pow(30, priorDiffPower))},
+		{"diffs measured to grow faster", []packClass{classDiff}, []int64{30 * mb30}, [][]int{nil}, 1,
+			func(n float64) time.Duration { return secs(math.Pow(n/float64(mb30), 1.8)) }, 0, secs(math.Pow(30, 1.8))},
+		// Chunks are alike: linear in the target.
+		{"a chunked diff", []packClass{classChunk}, []int64{2 * priorChunkBytes}, [][]int{nil}, 1, nil, 0, 2 * priorChunkTime},
 		// Predicted a skip, running 10 s (a diff it was not foreseen to be): as long again.
-		{"an overrun", []packClass{classSkip}, []int64{0}, [][]int{nil}, 1, 0, 10 * time.Second, 10 * time.Second},
+		{"an overrun", []packClass{classSkip}, []int64{0}, [][]int{nil}, 1, nil, 10 * time.Second, 10 * time.Second},
 	} {
 		e := newPackEstimator(tt.workers, tt.class, tt.bytes, tt.next)
-		if tt.learned > 0 { // as if a great many such diffs finished
-			e.took[classDiff], e.units[classDiff] = 1000*tt.learned, 1000*float64(mb30)
+		if tt.learned != nil { // as if a great many such diffs finished
+			for i := range 1000 {
+				n := float64(mb30) * math.Pow(8, float64(i%8)/7)
+				e.fit[0].add(n, tt.learned(n), 1)
+			}
 		}
+		task := &Task{}
 		if tt.running > 0 {
-			e.started[0] = time.Now().Add(-tt.running)
+			e.started[0], e.tasks[0] = time.Now().Add(-tt.running), task
 			e.start = e.started[0]
 		}
 		got, _ := e.estimate()
 		if d := got - tt.want; d < -tt.want/50 || d > tt.want/50 {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+		if tt.running > 0 {
+			if d := task.expected - (tt.running + got); d < -time.Second || d > time.Second {
+				t.Errorf("%s: its task expects %v, want %v", tt.name, task.expected, tt.running+got)
+			}
 		}
 	}
 }

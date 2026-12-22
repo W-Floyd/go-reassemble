@@ -656,6 +656,59 @@ func TestFirstOpenStallsNoOne(t *testing.T) {
 	}
 }
 
+// TestPinLapsesAtOnce lets go of a pin already written while another process holds the write
+// lock: this process's GC no longer counts it, though the store still has it pinned.
+func TestPinLapsesAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	st, err := fsstore.Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	other, err := fsstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	h := reassemble.Hash{1}
+	pinned := func(st *fsstore.Store) bool {
+		hs, err := st.Pinned(time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(hs, h)
+	}
+	st.PinSoon("r", []reassemble.Hash{h}, time.Now().Add(time.Hour))
+	for deadline := time.Now().Add(5 * time.Second); !pinned(other); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the pin was never written")
+		}
+	}
+	if err := other.Batch(func() error {
+		if err := other.AddNote("test", []string{"held"}); err != nil {
+			return err
+		}
+		st.PinSoon("r", []reassemble.Hash{h}, time.Now())
+		if pinned(st) {
+			t.Error("pinned once let go of")
+		}
+		time.Sleep(50 * time.Millisecond) // the lapse's write begins, and waits for the lock
+		for range 2 {
+			if pinned(st) {
+				t.Error("pinned while the lapse waits to be written")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); pinned(other); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the lapse was never written")
+		}
+	}
+}
+
 // TestCloseStopsRenewer has a read start the archive's pin renewer: Close stops it, and the
 // archive starts no other, so nothing touches the store once it is closed.
 func TestCloseStopsRenewer(t *testing.T) {

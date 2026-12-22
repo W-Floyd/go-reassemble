@@ -1,6 +1,8 @@
 package fsstore
 
 import (
+	"database/sql"
+	"maps"
 	"sync"
 	"time"
 
@@ -27,13 +29,33 @@ func (s *Store) RenewPins(owner string, until time.Time) error {
 	return s.exec(`UPDATE pins SET until = ? WHERE owner = ?`, until.UnixNano(), owner)
 }
 
-// Pinned counts PinSoon's pins, written or not.
+// Pinned counts PinSoon's pins, written or not, by what was last asked of each: a row still
+// to be overwritten may be of a pin since let go.
 func (s *Store) Pinned(now time.Time) ([]reassemble.Hash, error) {
-	hs, err := s.hashes(`SELECT DISTINCT id FROM pins WHERE until > ?`, now.UnixNano())
-	if err != nil {
+	rows := map[pinKey]bool{}
+	// The rows first: a pin taken meanwhile is then in memory.
+	if err := s.db.rows(`SELECT owner, id FROM pins WHERE until > ?`, []any{now.UnixNano()}, func(r *sql.Rows) error {
+		var owner string
+		var b []byte
+		if err := r.Scan(&owner, &b); err != nil {
+			return err
+		}
+		h, err := hashOf(b)
+		rows[pinKey{owner, h}] = true
+		return err
+	}); err != nil {
 		return nil, err
 	}
-	return append(hs, s.db.soon.pinned(now)...), nil
+	s.db.soon.update(rows, now)
+	seen := map[reassemble.Hash]bool{}
+	var hs []reassemble.Hash
+	for k := range rows {
+		if !seen[k.h] {
+			seen[k.h] = true
+			hs = append(hs, k.h)
+		}
+	}
+	return hs, nil
 }
 
 func (s *Store) DropPins(now time.Time) error {
@@ -50,8 +72,8 @@ type pinKey struct {
 type soonPins struct {
 	mu        sync.Mutex // never held across a store call
 	held      map[pinKey]time.Time
-	unwritten map[pinKey]time.Time
-	kick      chan struct{} // flushPins has work
+	unwritten map[pinKey]time.Time // until its write is done, not begun
+	kick      chan struct{}        // flushPins has work
 }
 
 // PinSoon is Pin without waiting for the write lock; it does nothing on a read-only store.
@@ -78,18 +100,20 @@ func (s *Store) PinSoon(owner string, hs []reassemble.Hash, until time.Time) {
 	}
 }
 
-func (p *soonPins) pinned(now time.Time) []reassemble.Hash {
+// update makes rows, the store's pins beyond now, what they are once PinSoon's are written.
+func (p *soonPins) update(rows map[pinKey]bool, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var hs []reassemble.Hash
 	for k, until := range p.held {
 		if until.After(now) {
-			hs = append(hs, k.h)
-		} else if _, ok := p.unwritten[k]; !ok {
+			rows[k] = true
+			continue
+		}
+		delete(rows, k)
+		if _, ok := p.unwritten[k]; !ok {
 			delete(p.held, k)
 		}
 	}
-	return hs
 }
 
 // flushPins writes PinSoon's pins as they come, and what is left when the store stops.
@@ -104,22 +128,19 @@ func (d *db) flushPins() {
 		case <-p.kick:
 		}
 		p.mu.Lock()
-		todo := p.unwritten
-		p.unwritten = nil
+		todo := maps.Clone(p.unwritten)
 		p.mu.Unlock()
 		var failed bool
 		for k, until := range todo {
 			if err := d.exec(`INSERT INTO pins VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET until = excluded.until`, k.owner, k.h[:], until.UnixNano()); err != nil {
 				failed = true
-				p.mu.Lock()
-				if _, newer := p.unwritten[k]; !newer {
-					if p.unwritten == nil {
-						p.unwritten = map[pinKey]time.Time{}
-					}
-					p.unwritten[k] = until
-				}
-				p.mu.Unlock()
+				continue
 			}
+			p.mu.Lock()
+			if p.unwritten[k].Equal(until) { // not pinned anew since
+				delete(p.unwritten, k)
+			}
+			p.mu.Unlock()
 		}
 		if stopping {
 			return

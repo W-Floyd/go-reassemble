@@ -499,6 +499,11 @@ func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src 
 
 // adoptSource stores src, d's bytes, as a blob, and records it.
 func (a *Archive) adoptSource(src *source, d Digests, hint Hint, depth int, s *session) (Digests, *source, error) {
+	return a.storeSource(src, d, hint, depth, s, true)
+}
+
+// storeSource is adoptSource, observed as stored only if observe.
+func (a *Archive) storeSource(src *source, d Digests, hint Hint, depth int, s *session, observe bool) (Digests, *source, error) {
 	err := a.adopt(src, d)
 	if err == nil {
 		err = a.recordHead(src, d)
@@ -506,7 +511,9 @@ func (a *Archive) adoptSource(src *source, d Digests, hint Hint, depth int, s *s
 	if err != nil {
 		return d, nil, err
 	}
-	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	if observe {
+		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	}
 	if hint.Synthetic {
 		if err := a.markSynthetic(d.ID); err != nil {
 			return d, nil, err
@@ -591,13 +598,15 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			continue
 		}
 		// A provisional one is stored with the object's bytes (decomposed).
-		if fo, ok := obj.(*fileObject); !ok || fo.provisional != rec {
+		fo, isFile := obj.(*fileObject)
+		prov := isFile && fo.provisional == rec
+		if !prov {
 			if _, err := a.putRecipe(rec); err != nil {
 				return false, err
 			}
 		}
 		d := obj.Digests()
-		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op})
+		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op, Provisional: prov})
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
 		if v, ok := an.(Viewer); ok {
 			return true, a.views(ctx, an, v, obj, em, rec)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -82,15 +83,33 @@ func TestProvisional(t *testing.T) {
 				st := memstore.NewWith(id)
 				// Left provisional by the ingest, for what follows to prove.
 				var proving []reassemble.TaskStatus // Prove's task, counting what it settles
+				var stored []reassemble.Stored
+				var settled []reassemble.Event
 				arc := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithProofHold(tt.hold), reassemble.WithIngestProofs(false),
 					reassemble.WithObserver(func(e reassemble.Event) {
 						if te, ok := e.(reassemble.TaskEnded); ok && te.Status.Kind == "prove" {
 							proving = append(proving, te.Status)
 						}
+						switch se := e.(type) {
+						case reassemble.Stored:
+							stored = append(stored, se)
+						case reassemble.Proven, reassemble.Disproven:
+							settled = append(settled, se)
+						}
 					}))
 				d, err := arc.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{})
 				if err != nil {
 					t.Fatal(err)
+				}
+				// Observed once, as what it was stored as.
+				var mine []reassemble.Stored
+				for _, se := range stored {
+					if se.ID == d.ID {
+						mine = append(mine, se)
+					}
+				}
+				if len(mine) != 1 || mine[0].Provisional != tt.held || tt.held && mine[0].Recipe == "" {
+					t.Errorf("observed stored %+v; want once, provisional %v", mine, tt.held)
 				}
 				read := func(when string) {
 					var got bytes.Buffer
@@ -157,6 +176,25 @@ func TestProvisional(t *testing.T) {
 					t.Errorf("after the proof: %d recipes, blob %v; want a recipe %v, the bytes %v", recipes, blob, tt.stored, !tt.stored)
 				}
 				read("after the proof")
+				var want []reassemble.Event
+				switch {
+				case tt.held && tt.stored:
+					want = []reassemble.Event{reassemble.Proven{ID: d.ID, Recipe: splice.ID.String(), Released: d.Size}}
+				case tt.held:
+					want = []reassemble.Event{reassemble.Disproven{ID: d.ID, Recipe: splice.ID.String()}}
+				}
+				for i := range settled {
+					if dp, ok := settled[i].(reassemble.Disproven); ok {
+						if dp.Err == nil {
+							t.Error("disproven, no reason given")
+						}
+						dp.Err = nil // which varies by what disproved it
+						settled[i] = dp
+					}
+				}
+				if !slices.Equal(settled, want) {
+					t.Errorf("settled %+v, want %+v", settled, want)
+				}
 				for _, ns := range []string{"provisional", "proven-groups " + d.ID.String()} {
 					if notes, _ := st.Note(ns); len(notes) != 0 {
 						t.Errorf("%s notes left: %v", ns, notes)
@@ -395,10 +433,25 @@ func TestProvisionalTwins(t *testing.T) {
 			}
 		}
 		st := memstore.New()
-		arc := reassemble.New(st, reg, reassemble.WithProofHold(1<<30), reassemble.WithIngestProofs(true), reassemble.WithConcurrency(16))
+		var mu sync.Mutex
+		prov, plain := map[reassemble.Hash]bool{}, map[reassemble.Hash]bool{}
+		arc := reassemble.New(st, reg, reassemble.WithProofHold(1<<30), reassemble.WithIngestProofs(true), reassemble.WithConcurrency(16),
+			reassemble.WithObserver(func(e reassemble.Event) {
+				if se, ok := e.(reassemble.Stored); ok {
+					mu.Lock()
+					prov[se.ID] = prov[se.ID] || se.Provisional
+					plain[se.ID] = plain[se.ID] || se.Recipe == "" && !se.Existing
+					mu.Unlock()
+				}
+			}))
 		d, err := arc.Ingest(ctx, bytes.NewReader(parent), reassemble.Hint{})
 		if err != nil {
 			t.Fatal(err)
+		}
+		for h := range prov {
+			if prov[h] && plain[h] {
+				t.Errorf("round %d: %s observed stored provisional, and as a plain blob", round, h)
+			}
 		}
 		if _, err := arc.Prove(ctx); err != nil {
 			t.Fatal(err)

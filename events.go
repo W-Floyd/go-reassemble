@@ -48,7 +48,28 @@ type Stored struct {
 	Path     string
 	Recipe   string
 	Existing bool
+	// Provisional: its bytes are kept beside Recipe until a full read proves it.
+	Provisional bool
 }
+
+// Proven is a provisional recipe (Stored.Provisional) proven: Released are the bytes kept
+// for it, freed (0 under WithKeepBlobs).
+type Proven struct {
+	ID       Hash
+	Recipe   string
+	Released int64
+}
+
+// Disproven is a provisional recipe found not to build its object, and dropped: the bytes
+// kept for it stay as its blob.
+type Disproven struct {
+	ID     Hash
+	Recipe string
+	Err    error
+}
+
+func (Proven) event()    {}
+func (Disproven) event() {}
 
 // Rejected is an analyzer's proposal for an object turned away, and why.
 type Rejected struct {

@@ -185,14 +185,14 @@ func (a *Archive) holdSource(src *source, d Digests, rec *Recipe, hint Hint, dep
 		// other's note without the bytes it is checked against. The first's settle
 		// releases one hold.
 		a.releaseHold(d.Size)
-		return a.adoptSource(src, d, hint, depth, s)
+		return a.storeSource(src, d, hint, depth, s, false) // observed with its twin's recipe
 	}
 	err = a.storeHeld(src, d, rec, id)
 	unlock()
 	if err != nil {
 		return d, nil, err
 	}
-	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	// Observed already, with its recipe, as provisional (decompose).
 	if hint.Synthetic {
 		if err := a.markSynthetic(d.ID); err != nil {
 			return d, nil, err
@@ -224,6 +224,16 @@ func (a *Archive) storeHeld(src *source, d Digests, rec *Recipe, id Hash) error 
 // settle ends rec's provisional state: proven, its object's kept bytes go (unless
 // WithKeepBlobs); disproven, the recipe goes and the bytes stay.
 func (a *Archive) settle(rec *Recipe, proven bool, why error) error {
+	var ev Event
+	if err := a.settleLocked(rec, proven, why, &ev); err != nil {
+		return err
+	}
+	a.observe(ev)
+	return nil
+}
+
+// settleLocked is settle under the object's lock, ev what it did.
+func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) error {
 	id, err := rec.ID()
 	if err != nil {
 		return err
@@ -236,12 +246,16 @@ func (a *Archive) settle(rec *Recipe, proven bool, why error) error {
 		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
 			return err
 		}
+		p := Proven{ID: h, Recipe: rec.Op}
 		if !a.keepBlobs && size > 0 {
 			if err := a.store.DeleteBlob(h); err != nil {
 				return err
 			}
+			p.Released = size
 		}
+		*ev = p
 	} else {
+		*ev = Disproven{ID: h, Recipe: rec.Op, Err: why}
 		a.logf("%s: provisional %s disproven, kept as it is: %v", h, rec.Op, why)
 		if err := a.store.DeleteRecipe(h, id); err != nil {
 			return err

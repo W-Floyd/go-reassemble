@@ -178,7 +178,9 @@ func (s *Store) Close() error {
 		return errors.Join(s.db.Close(), os.RemoveAll(s.tmp))
 	}
 	s.db.stopBackground()
-	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	// It waits for every other process's readers, as long as the busy timeout allows; held
+	// back, it leaves the log to the next.
+	_, err := s.db.Exec(`PRAGMA busy_timeout=1000; PRAGMA wal_checkpoint(TRUNCATE)`)
 	if cerr := s.db.Close(); err == nil {
 		err = cerr
 	}
@@ -331,7 +333,7 @@ func (s *Store) StoredSizes(fn func(h reassemble.Hash, stored int64) error) erro
 		inline int64 // -1: stat its file
 	}
 	var all []blob
-	err := s.db.rows(`SELECT id, zstd, CASE WHEN stored IS NOT NULL THEN stored WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs`, nil, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT id, zstd, coalesce(`+storedCol+`, -1) FROM blobs`, nil, func(rows *sql.Rows) error {
 		var b []byte
 		var bl blob
 		err := rows.Scan(&b, &bl.zstd, &bl.inline)
@@ -376,7 +378,7 @@ func (s *Store) Totals() (reassemble.Totals, error) {
 // blob whose file is gone is left, and the first such error returned at the end.
 func (s *Store) BackfillTotals() error {
 	var firstErr error
-	skip := map[reassemble.Hash]bool{}
+	var after int64 // rowid
 	for {
 		type row struct {
 			h      reassemble.Hash
@@ -384,16 +386,14 @@ func (s *Store) BackfillTotals() error {
 			stored int64 // -1: stat the file
 		}
 		var rows []row
-		err := s.db.rows(`SELECT id, zstd, CASE WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs WHERE stored IS NULL LIMIT ?`, []any{4096 + len(skip)}, func(r *sql.Rows) error {
+		err := s.db.rows(`SELECT rowid, id, zstd, CASE WHEN data IS NULL THEN -1 ELSE length(data) END FROM blobs WHERE rowid > ? AND stored IS NULL ORDER BY rowid LIMIT 4096`, []any{after}, func(r *sql.Rows) error {
 			var b []byte
 			var x row
-			err := r.Scan(&b, &x.zstd, &x.stored)
+			err := r.Scan(&after, &b, &x.zstd, &x.stored)
 			if err == nil {
 				x.h, err = hashOf(b)
 			}
-			if err == nil && !skip[x.h] {
-				rows = append(rows, x)
-			}
+			rows = append(rows, x)
 			return err
 		})
 		if err != nil || len(rows) == 0 {
@@ -412,8 +412,6 @@ func (s *Store) BackfillTotals() error {
 			}
 			fi, err := os.Stat(p)
 			if err != nil {
-				skip[rows[i].h] = true
-				rows[i].stored = -2
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -637,16 +635,19 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(src, dst); err != nil {
-		return err
-	}
-	// The row commits only once the file is durable (Batch syncs before committing).
-	if !s.db.deferSync(dst) {
-		if err := syncPaths([]string{dst}); err != nil {
+	// Under the write lock, which removeRowless takes the file for garbage under until it has
+	// its row.
+	_, err = s.db.writeAfter([]reassemble.Hash{d.ID}, func(b *batch) error {
+		if err := os.Rename(src, dst); err != nil {
 			return err
 		}
-	}
-	_, err = s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, fi.Size())
+		// The row commits only once the file is durable (a batch syncs before committing).
+		if b != nil {
+			b.deferSync(dst)
+			return nil
+		}
+		return syncPaths([]string{dst})
+	}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, fi.Size())
 	return err
 }
 
@@ -774,24 +775,30 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 	for i, h := range hs {
 		args[i] = h[:]
 	}
-	err := s.db.rowsOf(hs, `SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
-		var b []byte
-		var n int64
-		if err := rows.Scan(&b, &n); err != nil {
+	// At one snapshot: an object turned from a recipe into a blob between two has neither.
+	err := s.db.snapshot(hs, func(on querier) error {
+		if err := scanRows(on, `SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
+			var b []byte
+			var n int64
+			if err := rows.Scan(&b, &n); err != nil {
+				return err
+			}
+			h, err := hashOf(b)
+			sizes[h] = n
+			return err
+		}); err != nil {
 			return err
 		}
-		h, err := hashOf(b)
-		sizes[h] = n
+		rs, err := scanRecipes(on, `SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args)
+		for _, r := range rs {
+			recipes[r.Target.ID] = append(recipes[r.Target.ID], r)
+		}
 		return err
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	rs, err := s.recipesOf(hs, `SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args...)
-	for _, r := range rs {
-		recipes[r.Target.ID] = append(recipes[r.Target.ID], r)
-	}
-	return sizes, recipes, err
+	return sizes, recipes, nil
 }
 
 func (s *Store) recipes(q string, args ...any) ([]*reassemble.Recipe, error) {
@@ -801,11 +808,16 @@ func (s *Store) recipes(q string, args ...any) ([]*reassemble.Recipe, error) {
 // recipesOf is recipes for a read of only hs's rows (nil: any rows, read as rows reads).
 func (s *Store) recipesOf(hs []reassemble.Hash, q string, args ...any) ([]*reassemble.Recipe, error) {
 	var out []*reassemble.Recipe
-	scan := s.db.rows
-	if hs != nil {
-		scan = func(q string, args []any, fn func(*sql.Rows) error) error { return s.db.rowsOf(hs, q, args, fn) }
-	}
-	err := scan(q, args, func(rows *sql.Rows) error {
+	err := s.db.read(hs, func(on querier) (err error) {
+		out, err = scanRecipes(on, q, args)
+		return err
+	})
+	return out, err
+}
+
+func scanRecipes(on querier, q string, args []any) ([]*reassemble.Recipe, error) {
+	var out []*reassemble.Recipe
+	err := scanRows(on, q, args, func(rows *sql.Rows) error {
 		var target, id, z []byte
 		if err := rows.Scan(&target, &id, &z); err != nil {
 			return err
@@ -949,10 +961,14 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
-// object: most are not indexed by the identity hash alone.
+// object: most are not indexed by the identity hash alone. The table is one connection's, so
+// it takes a batch.
 func (s *Store) Forget(hs []reassemble.Hash) error {
 	if len(hs) == 0 {
 		return nil
+	}
+	if s.db.cur() == nil {
+		return s.BatchScope(func(v reassemble.Store) error { return v.Forget(hs) })
 	}
 	if err := s.exec(`CREATE TEMP TABLE IF NOT EXISTS gone (id BLOB PRIMARY KEY) WITHOUT ROWID`); err != nil {
 		return err
@@ -994,23 +1010,29 @@ var errStop = errors.New("fsstore: stop")
 func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
 	// The trigram index answers a phrase of three or more characters, case ignored; a shorter
 	// one is a scan; none, the size index, largest first.
-	sized := ` AND m.size >= ? AND (? < 0 OR m.size <= ?)`
+	sized, sizes := ` AND m.size >= ?`, []any{mq.MinSize}
+	if mq.MaxSize >= 0 {
+		sized, sizes = sized+` AND m.size <= ?`, append(sizes, mq.MaxSize)
+	}
 	var q string
 	var args []any
+	match := func(string) bool { return true }
 	switch {
 	case mq.Sub == "":
 		q = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE 1` + sized + ` ORDER BY m.size DESC`
+	case utf8.RuneCountInString(mq.Sub) < 3 && !ascii(mq.Sub):
+		q, match = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE 1`+sized, containsFold(mq.Sub)
 	case utf8.RuneCountInString(mq.Sub) < 3:
 		q, args = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE instr(lower(m.path), ?) > 0`+sized, []any{strings.ToLower(mq.Sub)}
 	default:
 		q, args = `SELECT m.container, m.path, m.member, m.size FROM member_paths p JOIN members m ON m.seq = p.rowid WHERE member_paths MATCH ?`+sized, []any{`"` + strings.ReplaceAll(mq.Sub, `"`, `""`) + `"`}
 	}
-	args = append(args, mq.MinSize, mq.MaxSize, mq.MaxSize)
+	args = append(args, sizes...)
 	err := s.db.rows(q, args, func(rows *sql.Rows) error {
 		var c, m []byte
 		var path string
 		var size int64
-		if err := rows.Scan(&c, &path, &m, &size); err != nil {
+		if err := rows.Scan(&c, &path, &m, &size); err != nil || !match(path) {
 			return err
 		}
 		ch, err := hashOf(c)
@@ -1032,6 +1054,17 @@ func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Me
 	return err
 }
 
+func ascii(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r >= utf8.RuneSelf })
+}
+
+// containsFold matches as the trigram index does, case ignored in any script: SQLite's
+// lower() knows only ASCII's.
+func containsFold(sub string) func(string) bool {
+	sub = strings.ToLower(sub)
+	return func(s string) bool { return strings.Contains(strings.ToLower(s), sub) }
+}
+
 func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
 	var out []reassemble.Membership
 	err := s.db.rows(`SELECT container, path, size FROM members WHERE member = ? ORDER BY container, path`, []any{h[:]}, func(rows *sql.Rows) error {
@@ -1050,14 +1083,18 @@ func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error
 
 func (s *Store) RefsMatching(sub string, fn func(string, reassemble.Hash) bool) error {
 	// As MembersMatching: the trigram index for three or more characters, else a scan.
-	q, arg := `SELECT r.name, r.id FROM ref_name_trigrams t JOIN ref_names n ON n.seq = t.rowid JOIN refs r ON r.name = n.name WHERE ref_name_trigrams MATCH ?`, any(`"`+strings.ReplaceAll(sub, `"`, `""`)+`"`)
-	if utf8.RuneCountInString(sub) < 3 {
-		q, arg = `SELECT name, id FROM refs WHERE instr(lower(name), ?) > 0`, strings.ToLower(sub)
+	match := func(string) bool { return true }
+	q, args := `SELECT r.name, r.id FROM ref_name_trigrams t JOIN ref_names n ON n.seq = t.rowid JOIN refs r ON r.name = n.name WHERE ref_name_trigrams MATCH ?`, []any{`"` + strings.ReplaceAll(sub, `"`, `""`) + `"`}
+	switch {
+	case utf8.RuneCountInString(sub) < 3 && !ascii(sub):
+		q, args, match = `SELECT name, id FROM refs`, nil, containsFold(sub)
+	case utf8.RuneCountInString(sub) < 3:
+		q, args = `SELECT name, id FROM refs WHERE instr(lower(name), ?) > 0`, []any{strings.ToLower(sub)}
 	}
-	err := s.db.rows(q, []any{arg}, func(rows *sql.Rows) error {
+	err := s.db.rows(q, args, func(rows *sql.Rows) error {
 		var name string
 		var b []byte
-		if err := rows.Scan(&name, &b); err != nil {
+		if err := rows.Scan(&name, &b); err != nil || !match(name) {
 			return err
 		}
 		h, err := hashOf(b)
@@ -1106,15 +1143,16 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 		if err != nil {
 			return nil, err
 		}
-		if size, err := s.BlobSize(h); err == nil {
-			if d.Size >= 0 && size != d.Size {
-				return nil, nil
-			}
-			return []reassemble.Hash{h}, nil
-		}
-		rs, err := s.Recipes(h)
-		if err != nil || len(rs) == 0 || d.Size >= 0 && rs[0].Target.Size != d.Size {
+		sizes, recipes, err := s.LookupForPlan([]reassemble.Hash{h})
+		if err != nil {
 			return nil, err
+		}
+		size, ok := sizes[h]
+		if rs := recipes[h]; !ok && len(rs) > 0 {
+			size, ok = rs[0].Target.Size, true
+		}
+		if !ok || d.Size >= 0 && size != d.Size {
+			return nil, nil
 		}
 		return []reassemble.Hash{h}, nil
 	}
@@ -1132,7 +1170,8 @@ func (s *Store) SetRef(name string, h reassemble.Hash) error {
 	if err := reassemble.ValidRefName(name); err != nil {
 		return fmt.Errorf("fsstore: %w", err)
 	}
-	return s.exec(`INSERT OR REPLACE INTO refs VALUES (?, ?)`, name, h[:])
+	// Not OR REPLACE, which the triggers' own writes would take on.
+	return s.exec(`INSERT INTO refs VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET id = excluded.id`, name, h[:])
 }
 
 func (s *Store) Ref(name string) (reassemble.Hash, error) {

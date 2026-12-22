@@ -15,14 +15,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/sqliteuri"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
-	_ "modernc.org/sqlite"
 )
 
 // Manifest is the tree's state, at the top of the tree.
@@ -31,7 +36,7 @@ const Manifest = ".reassemble-tree.db"
 const manifestSchema = `
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, root BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, ref TEXT NOT NULL, id BLOB NOT NULL, own INTEGER NOT NULL, name TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS files_ref ON files (ref);
+DROP INDEX IF EXISTS files_ref; -- never read
 `
 
 // decoders are ops whose first input is the object's content decoded, which is what
@@ -99,7 +104,7 @@ type syncer struct {
 // directory that exists without a manifest is refused. Clashes, two members wanting one
 // name, are logged to log and counted.
 func Sync(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir string, mode Mode, log io.Writer) (Report, error) {
-	db, err := openManifest(dir)
+	db, err := openManifest(ctx, dir)
 	if err != nil {
 		return Report{}, err
 	}
@@ -176,7 +181,9 @@ func Sync(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir str
 	return s.rep, nil
 }
 
-func openManifest(dir string) (*sql.DB, error) {
+// openManifest opens dir's manifest for this sync alone, until it is closed, waiting for
+// another's: two at once would each place files the other does not know of.
+func openManifest(ctx context.Context, dir string) (*sql.DB, error) {
 	m := filepath.Join(dir, Manifest)
 	if _, err := os.Stat(m); errors.Is(err, os.ErrNotExist) {
 		if ents, err := os.ReadDir(dir); err == nil && len(ents) > 0 {
@@ -186,16 +193,25 @@ func openManifest(dir string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
-	db, err := sql.Open("sqlite", "file:"+m+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
-	if err != nil {
-		return nil, err
+	for {
+		db, err := sql.Open("sqlite", sqliteuri.File(m)+"?_pragma=locking_mode(EXCLUSIVE)&_txlock=immediate")
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(1)
+		if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`+manifestSchema); err == nil {
+			return db, nil
+		}
+		db.Close() // a failed try keeps the lock it got, which would hold off the other's
+		if e := (*sqlite.Error)(nil); !errors.As(err, &e) || e.Code()&0xff != sqlite3.SQLITE_BUSY {
+			return nil, fmt.Errorf("tree: %s: %w", m, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100*time.Millisecond + rand.N(100*time.Millisecond)):
+		}
 	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(manifestSchema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("tree: %s: %w", m, err)
-	}
-	return db, nil
 }
 
 func query(db *sql.DB, q string, fn func(*sql.Rows) error) error {

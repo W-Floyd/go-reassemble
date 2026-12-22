@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -18,6 +19,7 @@ import (
 	_ "modernc.org/sqlite" // pure Go: cgo stays confined to preflate
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/sqliteuri"
 )
 
 // store.db holds everything but large blobs: a file per small object cost a filesystem
@@ -109,8 +111,15 @@ func migrateTotals(tx *sql.Tx) error {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY CHECK (id = 1), blobs INTEGER NOT NULL, bytes INTEGER NOT NULL, stored INTEGER NOT NULL, unknown INTEGER NOT NULL)`); err != nil {
 		return err
 	}
-	// Seeded from the rows before the triggers exist; present already, left as it is.
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO totals SELECT 1, count(*), coalesce(sum(size), 0), coalesce(sum(stored), 0), coalesce(sum(stored IS NULL), 0) FROM blobs`); err != nil {
+	// Seeded from the rows before the triggers exist, and only then: it reads all of blobs.
+	if err := tx.QueryRow(`SELECT count(*) FROM totals`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		_, err := tx.Exec(totalsSchema)
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO totals SELECT 1, count(*), coalesce(sum(size), 0), coalesce(sum(stored), 0), coalesce(sum(stored IS NULL), 0) FROM blobs`); err != nil {
 		return err
 	}
 	_, err := tx.Exec(totalsSchema)
@@ -210,7 +219,15 @@ INSERT INTO ref_name_trigrams (ref_name_trigrams) VALUES ('rebuild')`); err != n
 			return err
 		}
 	}
-	_, err := tx.Exec(refNamesIndexes)
+	if _, err := tx.Exec(refNamesIndexes); err != nil {
+		return err
+	}
+	// SetRef once left the index a stale entry each time it moved a ref.
+	var names, indexed int
+	if err := tx.QueryRow(`SELECT (SELECT count(*) FROM ref_names), (SELECT count(*) FROM ref_name_trigrams_docsize)`).Scan(&names, &indexed); err != nil || names == indexed {
+		return err
+	}
+	_, err := tx.Exec(`INSERT INTO ref_name_trigrams (ref_name_trigrams) VALUES ('rebuild')`)
 	return err
 }
 
@@ -394,22 +411,15 @@ func (d *db) cur() *batch {
 	return nil
 }
 
-// deferSync and deferRemove check for a batch under pendingMu, which the batch's end holds
-// as it ends: what they add is either in its lists or done at once.
-func (d *db) deferSync(p string) bool {
-	b := d.cur()
-	if b == nil {
-		return false
-	}
+// deferSync has b sync p before it next commits. stmtMu is held.
+func (b *batch) deferSync(p string) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
-	if b.done.Load() {
-		return false
-	}
 	b.toSync = append(b.toSync, p)
-	return true
 }
 
+// deferRemove checks for a batch under pendingMu, which the batch's end holds as it ends:
+// what it adds is either in its list or done at once.
 func (d *db) deferRemove(h reassemble.Hash) bool {
 	b := d.cur()
 	if b == nil {
@@ -448,7 +458,7 @@ func (b *batch) end() ([]string, map[reassemble.Hash]bool) {
 }
 
 func openDB(dir string, create *Settings, ro bool) (*db, error) {
-	file, pragmas, rdPragmas := "file:"+filepath.Join(dir, "store.db"), dsnPragmas, readPragmas
+	file, pragmas, rdPragmas := sqliteuri.File(filepath.Join(dir, "store.db")), dsnPragmas, readPragmas
 	if ro {
 		pragmas, rdPragmas = roPragmas, roPragmas
 	}
@@ -634,6 +644,21 @@ func (d *db) read(hs []reassemble.Hash, f func(querier) error) error {
 	return f(d.rd)
 }
 
+// snapshot is read with all of f's queries at one snapshot of the store.
+func (d *db) snapshot(hs []reassemble.Hash, f func(querier) error) error {
+	return d.read(hs, func(on querier) error {
+		if on != querier(d.rd) {
+			return f(on) // a batch's transaction
+		}
+		tx, err := d.rd.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		return f(tx)
+	})
+}
+
 // wrote reports whether the batch has written the rows of one of hs, or of any if hs is nil.
 func (b *batch) wrote(hs []reassemble.Hash) bool {
 	if hs == nil {
@@ -659,11 +684,6 @@ func (b *batch) clean() {
 // rowOf is row for a read of only hs's blob and recipe rows.
 func (d *db) rowOf(hs []reassemble.Hash, q string, args []any, dest ...any) error {
 	return d.read(hs, func(on querier) error { return on.QueryRowContext(ctx, q, args...).Scan(dest...) })
-}
-
-// rowsOf is rows for a read of only hs's blob and recipe rows.
-func (d *db) rowsOf(hs []reassemble.Hash, q string, args []any, fn func(*sql.Rows) error) error {
-	return d.read(hs, func(on querier) error { return scanRows(on, q, args, fn) })
 }
 
 // init checks the file is a store, creating one with settings create if it is empty and
@@ -750,6 +770,12 @@ func (d *db) execCount(q string, args ...any) (int64, error) {
 // are the objects whose blob or recipe rows q writes: marked in the same hold of stmtMu, which
 // a commit waits for, so a read that follows finds the rows in the transaction that has them.
 func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, error) {
+	return d.writeAfter(of, nil, q, args...)
+}
+
+// writeAfter is write with prep, if any, run first under the write lock, in the transaction
+// q runs in: b's, or if b is nil one that commits with q.
+func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q string, args ...any) (sql.Result, error) {
 	if d.ro {
 		return nil, ErrReadOnly
 	}
@@ -758,7 +784,7 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 		if b == nil {
 			d.wlock.Lock()
 			defer d.wlock.Unlock()
-			res, err := d.DB.ExecContext(ctx, q, args...)
+			res, err := d.execAlone(prep, q, args...)
 			d.writes.Add(1)
 			if len(of) > 0 {
 				d.dataWrites.Add(1)
@@ -778,6 +804,12 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 			b.stmtMu.RUnlock()
 			continue
 		}
+		if prep != nil {
+			if err := prep(b); err != nil {
+				b.stmtMu.RUnlock()
+				return nil, err
+			}
+		}
 		res, err := tx.ExecContext(ctx, q, args...)
 		if err == nil && len(of) > 0 {
 			b.dirtyMu.Lock()
@@ -796,6 +828,26 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 		b.stmtMu.RUnlock()
 		return res, err
 	}
+}
+
+// execAlone runs prep and q in no batch. wlock is held.
+func (d *db) execAlone(prep func(*batch) error, q string, args ...any) (sql.Result, error) {
+	if prep == nil {
+		return d.DB.ExecContext(ctx, q, args...)
+	}
+	tx, err := d.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := prep(nil); err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return res, tx.Commit()
 }
 
 // errEnded is begin's answer for a batch that has ended: the write goes where one does with
@@ -976,14 +1028,40 @@ func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 	// stay, rowless: they only waste space.
 	var busy, logged, done int
 	s.db.ckMu.Lock()
-	defer s.db.ckMu.Unlock()
-	if err := s.db.rowMain(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done); err != nil {
+	err := s.db.rowMain(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done)
+	s.db.ckMu.Unlock()
+	if err != nil {
 		return err
 	}
 	if busy != 0 || done < logged {
 		return nil
 	}
-	for h := range hs {
+	for c := range slices.Chunk(slices.Collect(maps.Keys(hs)), 256) { // other writers get in between
+		if err := s.removeRowless(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeRowless removes the files of those of hs with no row: one may have been stored again
+// since it was deleted. It holds the write lock, as place does from its rename to its row.
+func (s *Store) removeRowless(hs []reassemble.Hash) error {
+	s.db.wlock.Lock()
+	defer s.db.wlock.Unlock()
+	tx, err := s.db.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, h := range hs {
+		var n int
+		if err := tx.QueryRow(`SELECT count(*) FROM blobs WHERE id = ?`, h[:]).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
 		if err := s.removeFiles(h); err != nil {
 			return err
 		}
@@ -1192,15 +1270,20 @@ func (s *Store) Heads(head reassemble.Hash, size int64) ([]reassemble.Hash, erro
 
 // tried is a newline-separated, sorted set: one row per opaque object, not per analyzer.
 func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {
-	var tried string
-	err := s.db.row(`SELECT tried FROM analyzed WHERE id = ? AND kind = ?`, []any{h[:], kind}, &tried)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	tried, err := s.triedRow(h, kind)
+	if err != nil || !tried.Valid {
 		return nil, err
 	}
-	return strings.Split(tried, "\n"), nil
+	return strings.Split(tried.String, "\n"), nil
+}
+
+// triedRow is NULL if there is no row.
+func (s *Store) triedRow(h reassemble.Hash, kind string) (tried sql.NullString, err error) {
+	err = s.db.row(`SELECT tried FROM analyzed WHERE id = ? AND kind = ?`, []any{h[:], kind}, &tried)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return tried, err
 }
 
 // AllTried reads every row of tried keys, in one query.
@@ -1220,46 +1303,64 @@ func (s *Store) AllTried(fn func(h reassemble.Hash, kind string, tried []string)
 }
 
 func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
-	tried, err := s.Tried(h, kind)
-	if err != nil {
-		return err
+	for {
+		old, err := s.triedRow(h, kind)
+		if err != nil {
+			return err
+		}
+		tried := slices.Clone(keys)
+		if old.Valid {
+			tried = append(tried, strings.Split(old.String, "\n")...)
+		}
+		slices.Sort(tried)
+		// Unless another writer changed it since the read: then again.
+		n, err := s.execCount(`INSERT INTO analyzed VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET tried = excluded.tried WHERE tried = ?`,
+			h[:], kind, strings.Join(slices.Compact(tried), "\n"), old)
+		if err != nil || n > 0 {
+			return err
+		}
 	}
-	tried = append(tried, keys...)
-	slices.Sort(tried)
-	return s.exec(`INSERT INTO analyzed VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET tried = excluded.tried`,
-		h[:], kind, strings.Join(slices.Compact(tried), "\n"))
 }
 
 func (s *Store) RenameTried(from, to string) (int64, error) {
 	type row struct {
 		id    []byte
 		kind  string
+		old   string
 		tried []string
 	}
-	var rows []row
-	// instr narrows the scan; the split decides, a key being a whole line.
-	err := s.db.rows(`SELECT id, kind, tried FROM analyzed WHERE instr(tried, ?) > 0`, []any{from}, func(rs *sql.Rows) error {
-		var r row
-		var tried string
-		if err := rs.Scan(&r.id, &r.kind, &tried); err != nil {
-			return err
+	var renamed int64
+	for {
+		var rows []row
+		// instr narrows the scan; the split decides, a key being a whole line.
+		err := s.db.rows(`SELECT id, kind, tried FROM analyzed WHERE instr(tried, ?) > 0`, []any{from}, func(rs *sql.Rows) error {
+			var r row
+			if err := rs.Scan(&r.id, &r.kind, &r.old); err != nil {
+				return err
+			}
+			if r.tried = strings.Split(r.old, "\n"); slices.Contains(r.tried, from) {
+				rows = append(rows, r)
+			}
+			return nil
+		})
+		if err != nil {
+			return renamed, err
 		}
-		if r.tried = strings.Split(tried, "\n"); slices.Contains(r.tried, from) {
-			rows = append(rows, r)
+		missed := false // a row another writer changed since the read
+		for _, r := range rows {
+			r.tried[slices.Index(r.tried, from)] = to
+			slices.Sort(r.tried)
+			n, err := s.execCount(`UPDATE analyzed SET tried = ? WHERE id = ? AND kind = ? AND tried = ?`, strings.Join(slices.Compact(r.tried), "\n"), r.id, r.kind, r.old)
+			if err != nil {
+				return renamed, err
+			}
+			renamed += n
+			missed = missed || n == 0
 		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
+		if !missed {
+			return renamed, nil
+		}
 	}
-	for _, r := range rows {
-		r.tried[slices.Index(r.tried, from)] = to
-		slices.Sort(r.tried)
-		if err := s.exec(`UPDATE analyzed SET tried = ? WHERE id = ? AND kind = ?`, strings.Join(slices.Compact(r.tried), "\n"), r.id, r.kind); err != nil {
-			return 0, err
-		}
-	}
-	return int64(len(rows)), nil
 }
 
 func (s *Store) Note(ns string) ([]string, error) {

@@ -3,9 +3,11 @@ package tree_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -45,12 +47,24 @@ func TestSync(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out := filepath.Join(dir, "tree")
+	out := filepath.Join(dir, "tree#1")
 	var log bytes.Buffer
-	rep, err := tree.Sync(context.Background(), st, a, out, tree.Full, &log)
-	if err != nil {
-		t.Fatal(err)
+	var rep tree.Report
+	// Several at once take turns, and the last leaves the tree as one alone would.
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			w, r := io.Discard, new(tree.Report)
+			if i == 0 {
+				w, r = &log, &rep
+			}
+			var err error
+			if *r, err = tree.Sync(context.Background(), st, a, out, tree.Full, w); err != nil {
+				t.Error(err)
+			}
+		})
 	}
+	wg.Wait()
 	clashes := 0
 	for _, tt := range tests {
 		clashes += tt.clash

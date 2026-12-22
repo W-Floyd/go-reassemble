@@ -13,8 +13,9 @@ import (
 // in memory: a note lookup per object took 3 times as long.
 const synCTE = `syn(id) AS MATERIALIZED (SELECT unhex(val) FROM notes WHERE ns = ?1 EXCEPT SELECT unhex(val) FROM notes WHERE ns = ?2)`
 
-// storedCol is a blob row's bytes on disk, NULL for a file whose size is not recorded.
-const storedCol = `CASE WHEN stored IS NOT NULL THEN stored WHEN data IS NOT NULL THEN length(data) END`
+// storedCol is a blob row's bytes on disk, NULL for a file whose size is not recorded. Only
+// a file's reads stored: past data in the row, it costs reading all of a small blob's.
+const storedCol = `CASE WHEN data IS NOT NULL THEN length(data) ELSE stored END`
 
 // CountStats counts in one pass of each table, not a query an object: on a store of millions
 // of objects, the queries' round trips were most of Stats' time.
@@ -32,7 +33,7 @@ SELECT count(*), coalesce(sum(syn), 0), coalesce(sum(NOT syn AND NOT EXISTS (SEL
 		return c, err
 	}
 	var unknown int
-	err = row(`SELECT count(*), coalesce(sum(size), 0), coalesce(sum(`+storedCol+`), 0), coalesce(sum(stored IS NULL AND data IS NULL), 0) FROM blobs`, nil,
+	err = row(`SELECT count(*), coalesce(sum(size), 0), coalesce(sum(`+storedCol+`), 0), coalesce(sum(CASE WHEN data IS NULL THEN stored IS NULL END), 0) FROM blobs`, nil,
 		&c.Blobs, &c.BlobBytes, &c.Stored, &unknown)
 	if err != nil {
 		return c, err
@@ -42,7 +43,7 @@ SELECT count(*), coalesce(sum(syn), 0), coalesce(sum(NOT syn AND NOT EXISTS (SEL
 		return c, err
 	}
 	if unknown > 0 { // a store from before stored sizes were kept: stat their files
-		err := s.storedOf(ctx, `WITH `+synCTE+` SELECT id, zstd, NULL, id IN syn FROM blobs WHERE stored IS NULL AND data IS NULL`, syn, func(_ reassemble.Hash, n int64, isSyn bool) error {
+		err := s.storedOf(ctx, `WITH `+synCTE+` SELECT id, zstd, NULL, id IN syn FROM blobs WHERE data IS NULL AND stored IS NULL`, syn, func(_ reassemble.Hash, n int64, isSyn bool) error {
 			c.Stored += n
 			if isSyn {
 				c.SyntheticStored += n

@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,15 +319,18 @@ func TestBatch(t *testing.T) {
 		name     string
 		del      bool // stored before the batch, which deletes it
 		adopt    bool // adopted in the batch
+		other    bool // adopted beside the batch, by another handle, once a checkpoint commits the delete
 		fail     bool
 		wantBlob bool
 	}{
-		{"deleted, committed", true, false, false, false},
-		{"deleted, rolled back", true, false, true, true},
-		{"deleted then adopted again", true, true, false, true},
-		{"deleted then adopted again, rolled back", true, true, true, true},
-		{"adopted, committed", false, true, false, true},
-		{"adopted, rolled back", false, true, true, false},
+		{"deleted, committed", true, false, false, false, false},
+		{"deleted, rolled back", true, false, false, true, true},
+		{"deleted then adopted again", true, true, false, false, true},
+		{"deleted then adopted again, rolled back", true, true, false, true, true},
+		{"deleted then adopted by another", true, false, true, false, true},
+		{"deleted then adopted by another, rolled back", true, false, true, true, true},
+		{"adopted, committed", false, true, false, false, true},
+		{"adopted, rolled back", false, true, false, true, false},
 	}
 	for _, data := range [][]byte{stream(9, LargeBlob+1), bytes.Repeat([]byte("archive "), LargeBlob)} {
 		for _, tt := range tests {
@@ -338,7 +343,7 @@ func TestBatch(t *testing.T) {
 				dg := reassemble.NewDigester(reassemble.DefaultHash)
 				dg.Write(data)
 				d := dg.Sum()
-				adopt := func() {
+				adopt := func(s *Store) {
 					tf, _ := s.CreateTemp()
 					tf.Write(data)
 					if err := s.AdoptBlob(tf, d); err != nil {
@@ -346,7 +351,7 @@ func TestBatch(t *testing.T) {
 					}
 				}
 				if tt.del {
-					adopt()
+					adopt(s)
 				}
 				err = s.Batch(func() error {
 					if tt.del {
@@ -356,8 +361,21 @@ func TestBatch(t *testing.T) {
 						checkSizes(t, s, map[reassemble.Hash]int64{}, d.ID)
 					}
 					if tt.adopt {
-						adopt()
+						adopt(s)
 						checkSizes(t, s, map[reassemble.Hash]int64{d.ID: d.Size}, d.ID)
+					}
+					if tt.other {
+						if err := s.Checkpoint(); err != nil {
+							return err
+						}
+						o, err := Open(dir)
+						if err != nil {
+							return err
+						}
+						adopt(o)
+						if err := o.Close(); err != nil {
+							return err
+						}
 					}
 					if tt.fail {
 						return errFail
@@ -873,7 +891,7 @@ func TestTotalsLegacy(t *testing.T) {
 // TestMembers keeps the member index at each container's first recipe with entries, by ID,
 // through recipes added and deleted, objects forgotten, and a store from before the index.
 func TestMembers(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "a#b%41c") // what a URI would cut or decode
 	s, err := Init(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -938,10 +956,24 @@ func TestMembers(t *testing.T) {
 			s, err = Open(dir)
 			return err
 		}, listed(first)},
+		// As SetRef once left it, moving a ref.
+		{"a stale ref name indexed", func() error {
+			if _, err := s.db.Exec(`INSERT INTO ref_name_trigrams (rowid, name) VALUES (1000, 'Release/One')`); err != nil {
+				return err
+			}
+			if err := s.Close(); err != nil {
+				return err
+			}
+			s, err = Open(dir)
+			return err
+		}, listed(first)},
 	}
 	for _, tt := range tests {
 		if err := tt.do(); err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if _, err := s.db.Exec(`INSERT INTO ref_name_trigrams (ref_name_trigrams, rank) VALUES ('integrity-check', 1)`); err != nil {
+			t.Errorf("%s: ref names' index: %v", tt.name, err)
 		}
 		var got []string
 		if err := s.MembersMatching(reassemble.MemberQuery{MaxSize: -1}, func(m reassemble.Membership) bool { got = append(got, m.Path); return true }); err != nil {
@@ -955,10 +987,13 @@ func TestMembers(t *testing.T) {
 
 	// Queries, on what the last step left: rA's or rB's members, and refs: one from before the
 	// migration, one set after it twice.
-	for _, n := range []string{"Release/Two", "Release/Two"} {
+	for _, n := range []string{"Release/Two", "Release/Two", "Été"} {
 		if err := s.SetRef(n, ct); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO ref_name_trigrams (ref_name_trigrams, rank) VALUES ('integrity-check', 1)`); err != nil {
+		t.Errorf("ref names' index, a ref set twice: %v", err)
 	}
 	member, path := c, "gamma"
 	if first == rA {
@@ -995,7 +1030,7 @@ func TestMembers(t *testing.T) {
 		t.Errorf("matching %q: case ignored, trigram and short", path)
 	case !slices.Equal(sized("", 0, -1), all) || len(sized("", int64(len(path)), int64(len(path)))) != 1 || len(sized(path[1:5], int64(len(path))+1, -1)) != 0 || len(sized(path[:2], 0, int64(len(path)))) != 1:
 		t.Errorf("by size: %q", sized("", 0, -1))
-	case refs("release/o") != 1 || refs("ELEASE") != 2 || refs("/t") != 1 || refs("nope") != 0:
+	case refs("release/o") != 1 || refs("ELEASE") != 2 || refs("/t") != 1 || refs("nope") != 0 || refs("ét") != 1 || refs("ÉTÉ") != 1 || refs("è") != 0:
 		t.Error("refs matching")
 	case ierr != nil || !slices.Equal(ids, []reassemble.Hash{member}) || rerr != nil || !slices.Equal(refIDs, []reassemble.Hash{ct}):
 		t.Errorf("ids with a member's prefix %v (%v), a ref's %v (%v)", ids, ierr, refIDs, rerr)
@@ -1144,5 +1179,122 @@ func TestRecipeSummaries(t *testing.T) {
 	})
 	if !errors.Is(err, errStop) || n != 300 {
 		t.Errorf("stopped at %d with %v", n, err)
+	}
+}
+
+// TestBesideAnother runs two handles on one store at once, as two processes are: a lookup
+// never misses an object that is a blob or a recipe's target at every commit, and neither
+// handle's tried keys are lost to the other's.
+func TestBesideAnother(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	o, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	data := []byte("x")
+	d := s.Identity().Digests(data)
+	r := &reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: d.ID, Size: d.Size}, Op: "splice@1", Params: []byte(`{}`), Inputs: []reassemble.InputSpec{reassemble.RefTo(reassemble.Hash{1}, 1)}}
+	id, err := r.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopt := func() error {
+		tf, _ := o.CreateTemp()
+		tf.Write(data)
+		return o.AdoptBlob(tf, d)
+	}
+	if err := adopt(); err != nil {
+		t.Fatal(err)
+	}
+	const n = 300
+	var want []string
+	for i := range n {
+		want = append(want, fmt.Sprintf("o%03d", i), fmt.Sprintf("s%03d", i))
+	}
+	slices.Sort(want)
+	var wg sync.WaitGroup
+	var done atomic.Bool
+	wg.Go(func() {
+		defer done.Store(true)
+		for i := range n {
+			if err := errors.Join(
+				o.Batch(func() error { _, err := o.PutRecipe(r); return errors.Join(err, o.DeleteBlob(d.ID)) }),
+				o.Batch(func() error { return errors.Join(adopt(), o.DeleteRecipe(d.ID, id)) }),
+				o.AddTried(d.ID, "k", []string{fmt.Sprintf("o%03d", i)})); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for i := range n {
+			if err := s.AddTried(d.ID, "k", []string{fmt.Sprintf("s%03d", i)}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	lookups, missed := 0, 0
+	for ; !done.Load(); lookups++ {
+		sizes, recipes, err := s.LookupForPlan([]reassemble.Hash{d.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sizes)+len(recipes) == 0 {
+			missed++
+		}
+	}
+	wg.Wait()
+	if missed > 0 {
+		t.Errorf("%d of %d lookups found neither blob nor recipe", missed, lookups)
+	}
+	if got, err := s.Tried(d.ID, "k"); err != nil || !slices.Equal(got, want) {
+		t.Errorf("%d tried keys (%v), want %d", len(got), err, len(want))
+	}
+}
+
+// TestCloseBesideReader checks that another process's open read does not hold up Close.
+func TestCloseBesideReader(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	tx, err := o.db.rd.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM refs`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	h := reassemble.Hash{1}
+	if err := s.SetRef("a", h); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Close waits for the reader")
+	}
+	if got, err := o.Ref("a"); err != nil || got != h {
+		t.Errorf("ref after Close: %v, %v", got, err)
 	}
 }

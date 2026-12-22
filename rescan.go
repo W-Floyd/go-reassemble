@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -614,9 +615,26 @@ type builtObject struct {
 	release func()
 	r       io.ReaderAt
 	rerr    error
+	rmu     sync.RWMutex // reads of r against discard
+	gone    bool
+	failed  atomic.Int64 // reads that failed short of the end
 }
 
+// readFailures counts an object's reads that failed short of its end: what an analyzer says
+// after one is not a verdict on the object.
+type readFailures interface{ readFailures() int64 }
+
+func (o *builtObject) readFailures() int64 { return o.failed.Load() }
+
 func (o *builtObject) ReadAt(p []byte, off int64) (int, error) {
+	n, err := o.readAt(p, off)
+	if err != nil && err != io.EOF {
+		o.failed.Add(1)
+	}
+	return n, err
+}
+
+func (o *builtObject) readAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
 	if o.head == nil && o.err == nil && off+int64(len(p)) <= min(o.d.Size, headSize) {
 		o.head, o.err = o.buildHead()
@@ -630,6 +648,11 @@ func (o *builtObject) ReadAt(p []byte, off int64) (int, error) {
 		o.once.Do(func() { o.rerr = o.build() })
 		if o.rerr != nil {
 			return 0, o.rerr
+		}
+		o.rmu.RLock()
+		defer o.rmu.RUnlock()
+		if o.gone {
+			return 0, fmt.Errorf("reassemble: %s read after its analysis: %w", o.h, context.Canceled)
 		}
 		return o.r.ReadAt(p, off)
 	}
@@ -681,7 +704,11 @@ func (o *builtObject) build() error {
 	return nil
 }
 
+// discard waits for the reads under way, and lets go of what they read.
 func (o *builtObject) discard() {
+	o.rmu.Lock()
+	o.gone = true
+	o.rmu.Unlock()
 	if o.in != nil {
 		o.in.close()
 	}

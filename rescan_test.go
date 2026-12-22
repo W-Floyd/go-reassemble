@@ -514,3 +514,82 @@ func (p probeAna) Analyze(_ context.Context, obj reassemble.Object, _ reassemble
 	}
 	return nil, nil
 }
+
+// TestRescanReadFailureNotTried checks an analyzer revising an object has tried it only if
+// its reads of the object succeeded: an error it returns after one failed, whatever it says,
+// is no verdict.
+func TestRescanReadFailureNotTried(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		fail      bool
+		wantTried bool
+	}{
+		{"its read failed", true, false},
+		{"its read succeeded", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const size = 1 << 20
+			content := fill(7, size)
+			ctx := context.Background()
+			st := memstore.New()
+			dg := reassemble.NewDigester(reassemble.DefaultHash)
+			dg.Write(content)
+			op := &failOp{content: content}
+			r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()), Op: op.ID().String(),
+				Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{}, Meta: &reassemble.Meta{Analyzer: "opaque@1"}}
+			if _, err := st.PutRecipe(r); err != nil {
+				t.Fatal(err)
+			}
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(op); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.RegisterAnalyzer(opaqueAna{}, 10); err != nil {
+				t.Fatal(err)
+			}
+			a := newArchive(t, st, reg, reassemble.WithBuildCache(0))
+			if _, err := a.Verify(ctx, r.Target.ID, false); err != nil { // its range table
+				t.Fatal(err)
+			}
+			op.fail.Store(tt.fail)
+			if _, err := a.Rescan(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tried, _ := st.Tried(r.Target.ID, "")
+			if got := slices.Contains(tried, "opaque@2"); got != tt.wantTried {
+				t.Errorf("tried %v, want opaque@2 there: %v", tried, tt.wantTried)
+			}
+		})
+	}
+}
+
+// failOp builds content, failing past its first half when fail is set.
+type failOp struct {
+	content []byte
+	fail    atomic.Bool
+}
+
+func (*failOp) ID() reassemble.OpID                         { return reassemble.OpID{Name: "failing", Version: 1} }
+func (*failOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1e9} }
+func (*failOp) Check(json.RawMessage, []int64, int64) error { return nil }
+func (o *failOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _ int64, w io.Writer) error {
+	half := len(o.content) / 2
+	if _, err := w.Write(o.content[:half]); err != nil {
+		return err
+	}
+	if o.fail.Load() {
+		return errors.New("input 177 [0, +194): file already closed") // its cause lost
+	}
+	_, err := w.Write(o.content[half:])
+	return err
+}
+
+// opaqueAna@2 reads its object's last byte, and declines it in words that keep no cause.
+type opaqueAna struct{}
+
+func (opaqueAna) ID() reassemble.OpID                       { return reassemble.OpID{Name: "opaque", Version: 2} }
+func (opaqueAna) Sniff([]byte, int64, reassemble.Hint) bool { return true }
+func (opaqueAna) Analyze(_ context.Context, obj reassemble.Object, _ reassemble.Emitter) (*reassemble.Proposal, error) {
+	_, err := obj.ReadAt(make([]byte, 1), obj.Size()-1)
+	return nil, fmt.Errorf("no superblock: %v", err)
+}

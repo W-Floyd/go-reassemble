@@ -157,7 +157,7 @@ func checkOpenRange(t *testing.T, a *reassemble.Archive, h reassemble.Hash, cont
 	}
 }
 
-func putRecipe(t *testing.T, st *memstore.Store, op reassemble.OpID, content []byte, params json.RawMessage, inputs ...reassemble.InputSpec) reassemble.Hash {
+func putRecipe(t *testing.T, st reassemble.Store, op reassemble.OpID, content []byte, params json.RawMessage, inputs ...reassemble.InputSpec) reassemble.Hash {
 	t.Helper()
 	dg := reassemble.NewDigester(reassemble.DefaultHash)
 	dg.Write(content)

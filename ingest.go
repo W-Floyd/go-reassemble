@@ -581,8 +581,17 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			continue
 		}
 		actx, at := a.withTask(ctx, "analyze", an.ID().String(), size)
+		rf, _ := obj.(readFailures)
+		var failed int64
+		if rf != nil {
+			failed = rf.readFailures()
+		}
 		rec, err := a.propose(actx, an, obj, em)
 		at.End()
+		// Its reads of the object failing, it said nothing of the object, however it put it.
+		if err != nil && rf != nil && rf.readFailures() > failed {
+			err = &unreadError{err}
+		}
 		if err == nil || !notVerdict(err) {
 			keys = append(keys, key)
 		}
@@ -627,9 +636,16 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 // or find what it was building from.
 func notVerdict(err error) bool {
 	var pe *fs.PathError
+	var ue *unreadError
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, os.ErrClosed) || errors.Is(err, ErrNotFound) || errors.As(err, &pe)
+		errors.Is(err, os.ErrClosed) || errors.Is(err, ErrNotFound) || errors.As(err, &pe) || errors.As(err, &ue)
 }
+
+// unreadError is an analyzer's error after a read of its object failed.
+type unreadError struct{ err error }
+
+func (e *unreadError) Error() string { return e.err.Error() }
+func (e *unreadError) Unwrap() error { return e.err }
 
 // propose runs an analyzer and verifies its proposal by building it.
 func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emitter) (*Recipe, error) {

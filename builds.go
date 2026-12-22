@@ -96,7 +96,7 @@ func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) 
 				b.kept -= s.g.size
 				s.el = nil
 			}
-			return s.g, func() error { return a.detach(s) }, nil
+			return s.g, a.reader(s), nil
 		}
 	}
 	if !start {
@@ -112,7 +112,24 @@ func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) 
 	// Not ended by the reader that started it: by the last to let go.
 	s := &sharedBuild{h: n.hash, g: a.startGrowing(context.WithoutCancel(ctx), n, f, ranged), cost: n.cost, reads: 1, refs: 1}
 	b.m[n.hash] = s
-	return s.g, func() error { return a.detach(s) }, nil
+	return s.g, a.reader(s), nil
+}
+
+// reader pins s's file for a reader, under b.mu, and returns what lets it go: once,
+// however often it is called, so that no reader lets go of another's hold.
+func (a *Archive) reader(s *sharedBuild) func() error {
+	s.g.pin()
+	var once sync.Once
+	var err error
+	return func() error {
+		once.Do(func() {
+			err = a.detach(s)
+			if uerr := s.g.unpin(); err == nil {
+				err = uerr
+			}
+		})
+		return err
+	}
 }
 
 func failed(g *growing) bool {

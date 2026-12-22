@@ -24,10 +24,13 @@ type growing struct {
 	gated   bool
 	horizon int64
 	stopped bool
-	done    bool
-	err     error
-	stop    context.CancelFunc
-	ended   chan struct{}
+	// readers pin the file: a close leaves it, discarding, until the last lets go
+	readers    int
+	discarding bool
+	done       bool
+	err        error
+	stop       context.CancelFunc
+	ended      chan struct{}
 }
 
 // startGrowing builds n into f in a goroutine.
@@ -117,7 +120,32 @@ func (g *growing) close() error {
 	g.mu.Unlock()
 	g.stop()
 	<-g.ended
+	g.mu.Lock()
+	g.discarding = true
+	pinned := g.readers > 0
+	g.mu.Unlock()
+	if pinned {
+		return nil
+	}
 	return g.f.Discard()
+}
+
+// pin keeps the file until unpin, whatever closes it meanwhile.
+func (g *growing) pin() {
+	g.mu.Lock()
+	g.readers++
+	g.mu.Unlock()
+}
+
+func (g *growing) unpin() error {
+	g.mu.Lock()
+	g.readers--
+	last := g.readers == 0 && g.discarding
+	g.mu.Unlock()
+	if last {
+		return g.f.Discard()
+	}
+	return nil
 }
 
 var _ io.ReaderAt = (*growing)(nil)

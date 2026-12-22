@@ -246,7 +246,9 @@ func encrypt(ctx context.Context, params json.RawMessage, inputs []reassemble.In
 			}
 		}
 	}
-	buf := make([]byte, 1<<20, 1<<20+aes.BlockSize)
+	b, free := reassemble.Buffer(1<<20 + aes.BlockSize)
+	defer free()
+	buf := b[:1<<20]
 	for at := from; at < end && left > 0; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -366,7 +368,8 @@ func (d *Plain) ReadAt(b []byte, off int64) (int, error) {
 	if d.p.Mode == "ecb" || start == 0 {
 		lead = 0
 	}
-	buf := make([]byte, end-start+lead)
+	buf, free := reassemble.Buffer(int(end - start + lead))
+	defer free()
 	if k, err := d.ct.ReadAt(buf, d.base+start-lead); k < len(buf) {
 		if err == nil || err == io.EOF {
 			err = io.ErrUnexpectedEOF

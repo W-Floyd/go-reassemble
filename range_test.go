@@ -276,6 +276,42 @@ func TestOpenRangeStopsTheBuild(t *testing.T) {
 	}
 }
 
+// TestOpenRangeNeighbours checks ranges read one after another of an object whose op is not
+// Ranged share one build of it, rather than each building it from the start.
+func TestOpenRangeNeighbours(t *testing.T) {
+	st := memstore.New()
+	reg := reassemble.NewRegistry()
+	var written int64
+	if err := reg.RegisterOp(slowOp{&written}); err != nil {
+		t.Fatal(err)
+	}
+	const size, blocks = 16 << 20, 8
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	h := putRecipe(t, st, slowOp{}.ID(), content, json.RawMessage("{}"))
+	a := newArchive(t, st, reg)
+	if _, err := a.Verify(context.Background(), h, false); err != nil { // records its range table
+		t.Fatal(err)
+	}
+	written = 0
+	for i := int64(1); i <= blocks; i++ {
+		r, err := a.OpenRange(context.Background(), h, i<<20, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r)
+		r.Close()
+		if err != nil || !bytes.Equal(got, content[i<<20:(i+1)<<20]) {
+			t.Fatalf("block %d: not the object's bytes (%v)", i, err)
+		}
+	}
+	if written > (blocks+3)<<20 {
+		t.Errorf("%d ranges of 1 MiB in order built %d MiB", blocks, written>>20)
+	}
+}
+
 // slowOp writes its output in 1 MiB chunks, recording how much, and stops when ctx is
 // canceled: what a build the range is done with is stopped by.
 type slowOp struct{ written *int64 }

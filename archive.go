@@ -236,6 +236,7 @@ type node struct {
 	held    *io.SectionReader // bytes an ingest in progress already has
 	heldSrc *source           // held's, to pin while it is read; nil for bytes in memory
 	recipe  *Recipe
+	rid     *recipeID // recipe's, computed once, shared by copies of the node
 	op      Op
 	inputs  []*node // nil where the recipe's input is inline
 	cost    float64 // estimated seconds
@@ -647,7 +648,7 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	if err := op.Check(r.Params, sizes, r.Target.Size); err != nil {
 		return nil, fmt.Errorf("%s: %w", id, err)
 	}
-	n := &node{hash: r.Target.ID, size: r.Target.Size, recipe: r, op: op, inputs: make([]*node, len(r.Inputs)),
+	n := &node{hash: r.Target.ID, size: r.Target.Size, recipe: r, rid: &recipeID{}, op: op, inputs: make([]*node, len(r.Inputs)),
 		cost: op.Estimate().Seconds(r.Target.Size)}
 	for i, in := range r.Inputs {
 		if in.Ref == nil {
@@ -955,9 +956,22 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		}
 		return nil
 	}
-	// The op is not Ranged: build it whole, discarding the bytes before off and stopping the
-	// build once the range has been written, so a range near the end does not wait for the
-	// object before it.
+	// The op is not Ranged. A range past the start, or of an object already building, is
+	// read from a build of the object shared with every other read of it, and kept: a browse
+	// reading an object's blocks otherwise built it from the start for each.
+	if !innerChecks(ctx) && !node.provisional {
+		g, release, err := a.attachGated(ctx, node, off > 0, true)
+		if err != nil {
+			return err
+		}
+		if g != nil {
+			defer release()
+			_, err := io.Copy(w, io.NewSectionReader(g, off, n))
+			return err
+		}
+	}
+	// Else built whole, discarding the bytes before off and stopping the build once the range
+	// has been written, so a range near the end does not wait for the object before it.
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rw := &rangeWriter{w: w, off: off, end: off + n, stop: cancel}

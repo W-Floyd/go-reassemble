@@ -18,6 +18,12 @@ type growing struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
 	written int64
+	// gated: Write waits once it is reach past the furthest byte asked for (horizon): for a
+	// build started by a range read, or one no one reads, which goes on only for the next
+	// read of it
+	gated   bool
+	horizon int64
+	stopped bool
 	done    bool
 	err     error
 	stop    context.CancelFunc
@@ -25,9 +31,9 @@ type growing struct {
 }
 
 // startGrowing builds n into f in a goroutine.
-func (a *Archive) startGrowing(ctx context.Context, n *node, f TempFile) *growing {
+func (a *Archive) startGrowing(ctx context.Context, n *node, f TempFile, gated bool) *growing {
 	ctx, stop := context.WithCancel(ctx)
-	g := &growing{f: f, size: n.size, stop: stop, ended: make(chan struct{})}
+	g := &growing{f: f, size: n.size, stop: stop, ended: make(chan struct{}), gated: gated}
 	g.cond = sync.NewCond(&g.mu)
 	go func() {
 		defer close(g.ended)
@@ -42,8 +48,16 @@ func (a *Archive) startGrowing(ctx context.Context, n *node, f TempFile) *growin
 
 type growingWriter growing
 
+// reach is how far past the furthest byte asked for a gated build goes.
+const reach = 1 << 20
+
 func (w *growingWriter) Write(p []byte) (int, error) {
 	g := (*growing)(w)
+	g.mu.Lock()
+	for g.gated && !g.stopped && g.written >= g.horizon+reach {
+		g.cond.Wait()
+	}
+	g.mu.Unlock()
 	g.rw.Lock()
 	k, err := g.f.Write(p)
 	g.rw.Unlock()
@@ -60,6 +74,10 @@ func (g *growing) ReadAt(p []byte, off int64) (int, error) {
 	}
 	want := min(off+int64(len(p)), g.size)
 	g.mu.Lock()
+	if want > g.horizon {
+		g.horizon = want
+		g.cond.Broadcast()
+	}
 	for g.written < want && !g.done {
 		g.cond.Wait()
 	}
@@ -76,6 +94,14 @@ func (g *growing) ReadAt(p []byte, off int64) (int, error) {
 	return g.f.ReadAt(p, off)
 }
 
+// gate has Write wait at reach past the furthest byte asked for, or not.
+func (g *growing) gate(on bool) {
+	g.mu.Lock()
+	g.gated = on
+	g.cond.Broadcast()
+	g.mu.Unlock()
+}
+
 // has is how much has been written.
 func (g *growing) has() int64 {
 	g.mu.Lock()
@@ -85,6 +111,10 @@ func (g *growing) has() int64 {
 
 // close stops the build if it is still going, waits for it, and frees the file.
 func (g *growing) close() error {
+	g.mu.Lock()
+	g.stopped = true
+	g.cond.Broadcast()
+	g.mu.Unlock()
 	g.stop()
 	<-g.ended
 	return g.f.Discard()

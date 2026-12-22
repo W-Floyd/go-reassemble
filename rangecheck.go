@@ -29,6 +29,7 @@ type checkedRange struct {
 	leaves [][32]byte // nil for an object of one group, checked against its identity hash
 	r      io.ReadCloser
 	buf    []byte
+	free   func() // buf's
 	win    []byte // checked bytes not yet read
 	group  int64
 	skip   int64 // bytes of the next group before the range
@@ -152,7 +153,7 @@ func (c *checkedRange) next() error {
 	start := c.group * chunktree.GroupSize
 	size := min(chunktree.GroupSize, c.node.size-start)
 	if c.buf == nil {
-		c.buf = make([]byte, chunktree.GroupSize)
+		c.buf, c.free = Buffer(chunktree.GroupSize)
 	}
 	b := c.buf[:size]
 	_, err := io.ReadFull(c.r, b)
@@ -219,6 +220,10 @@ func (c *checkedRange) check(b []byte) bool {
 }
 
 func (c *checkedRange) Close() error {
+	if c.free != nil {
+		c.free()
+		c.buf, c.free, c.win = nil, nil, nil
+	}
 	if c.kept != nil {
 		c.kept.Close()
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -126,9 +127,18 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 				}
 			}
 
-			// Preloaded, an object plans with no lookups until the store changes.
+			// Preloaded, an object plans with no lookups until the store's blobs or recipes
+			// change: pins and notes, by this process or another, are not such a change.
 			if err := cached.Preload(ctx, x.Target.ID, y.Target.ID); err != nil {
 				t.Fatal(err)
+			}
+			for _, s := range []reassemble.Store{st, other} {
+				if err := s.Pin("reader", []reassemble.Hash{x.Target.ID}, time.Now().Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.AddNote("ns", []string{"note"}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			n := lc.n.Load()
 			for _, h := range []reassemble.Hash{x.Target.ID, y.Target.ID} {

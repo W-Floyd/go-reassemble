@@ -79,6 +79,19 @@ CREATE TRIGGER IF NOT EXISTS totals_update AFTER UPDATE OF stored ON blobs BEGIN
 END;
 `
 
+// planGenSchema counts, by triggers, the changes to what plans are made from, blobs' and
+// recipes' rows, by any process: data_version counts every commit, and a read's pin, a
+// note or a journal entry emptied the archive's plan cache each time.
+const planGenSchema = `
+CREATE TABLE IF NOT EXISTS plan_gen (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL);
+INSERT OR IGNORE INTO plan_gen VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS plan_gen_blob_insert AFTER INSERT ON blobs BEGIN UPDATE plan_gen SET n = n + 1; END;
+CREATE TRIGGER IF NOT EXISTS plan_gen_blob_delete AFTER DELETE ON blobs BEGIN UPDATE plan_gen SET n = n + 1; END;
+CREATE TRIGGER IF NOT EXISTS plan_gen_recipe_insert AFTER INSERT ON recipes BEGIN UPDATE plan_gen SET n = n + 1; END;
+CREATE TRIGGER IF NOT EXISTS plan_gen_recipe_delete AFTER DELETE ON recipes BEGIN UPDATE plan_gen SET n = n + 1; END;
+CREATE TRIGGER IF NOT EXISTS plan_gen_recipe_update AFTER UPDATE ON recipes BEGIN UPDATE plan_gen SET n = n + 1; END;
+`
+
 // migrateTotals gives a store made before stored sizes the column and the totals, once; all
 // in one transaction, so two processes opening it together do it once.
 func migrateTotals(tx *sql.Tx) error {
@@ -281,6 +294,9 @@ type base struct {
 	// writes counts this process's writes and batch ends: a batch's reads see its uncommitted
 	// writes, and a rollback takes them back, neither of which data_version sees.
 	writes atomic.Uint64
+	// dataWrites counts those of blobs' and recipes' rows, and batch ends.
+	dataWrites atomic.Uint64
+	noPlanGen  bool
 	// wlock queues this process's writers for SQLite's single write lock, first come first
 	// served: a batch holds it from its first write to its next commit (Checkpoint) or its
 	// end, so with several open they take turns at each commit, rather than the one that
@@ -441,7 +457,11 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 	// A connection for each open batch's transaction, and for a lone write.
 	d := &db{base: &base{DB: conn, ro: ro}}
 	if ro {
-		err = d.check()
+		if err = d.check(); err == nil {
+			var n int
+			err = d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'plan_gen'`).Scan(&n)
+			d.noPlanGen = n == 0
+		}
 	} else {
 		err = d.init(create)
 	}
@@ -510,10 +530,14 @@ func (d *db) generation() (reassemble.Generation, error) {
 	d.verMu.Lock()
 	defer d.verMu.Unlock()
 	var v uint64
-	if err := d.ver.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&v); err != nil {
+	q := `SELECT n FROM plan_gen`
+	if d.noPlanGen { // a read-only store from before plan_gen
+		q = `PRAGMA data_version`
+	}
+	if err := d.ver.QueryRowContext(ctx, q).Scan(&v); err != nil {
 		return reassemble.Generation{}, err
 	}
-	g := reassemble.Generation{v, d.writes.Load()}
+	g := reassemble.Generation{v, d.dataWrites.Load()}
 	// A batch's reads see its uncommitted writes, which no other batch's do: what it plans
 	// from them is its own, not the generation any other reads at.
 	if b := d.cur(); b != nil && b.tx.Load() != nil {
@@ -655,6 +679,9 @@ func (d *db) init(create *Settings) error {
 		if err := migrateTotals(tx); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(planGenSchema); err != nil {
+			return err
+		}
 		if err := migrateMembers(tx); err != nil {
 			return err
 		}
@@ -681,6 +708,9 @@ func (d *db) init(create *Settings) error {
 		return err
 	}
 	if err := migrateTotals(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(planGenSchema); err != nil {
 		return err
 	}
 	if err := migrateMembers(tx); err != nil {
@@ -720,6 +750,9 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 			defer d.wlock.Unlock()
 			res, err := d.DB.ExecContext(ctx, q, args...)
 			d.writes.Add(1)
+			if len(of) > 0 {
+				d.dataWrites.Add(1)
+			}
 			return res, err
 		}
 		if b.tx.Load() == nil {
@@ -747,6 +780,9 @@ func (d *db) write(of []reassemble.Hash, q string, args ...any) (sql.Result, err
 			b.dirtyMu.Unlock()
 		}
 		d.writes.Add(1)
+		if len(of) > 0 {
+			d.dataWrites.Add(1)
+		}
 		b.stmtMu.RUnlock()
 		return res, err
 	}
@@ -872,6 +908,7 @@ func (s *Store) finish(b *batch, err error) error {
 	}
 	b.clean()
 	d.writes.Add(1)
+	d.dataWrites.Add(1)
 	// Reads wait on stmtMu until the commit is done, so the ambient batch goes only now.
 	d.ambient.CompareAndSwap(b, nil)
 	b.stmtMu.Unlock()

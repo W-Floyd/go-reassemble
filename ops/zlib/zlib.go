@@ -84,7 +84,8 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 		n += int64(len(b))
 		return werr == nil
 	}
-	buf := make([]byte, 1<<20)
+	buf, free := reassemble.Buffer(1 << 20)
+	defer free()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"time"
 )
 
 // DefaultBuildCache bounds the disk an archive keeps of objects built for random reads
@@ -50,6 +51,10 @@ type builds struct {
 	clock float64
 }
 
+// linger is how long a build no one reads goes on, for the next read: a browse reads an
+// object a block at a time, each an open and a close.
+const linger = 5 * time.Second
+
 type sharedBuild struct {
 	h     Hash
 	g     *growing
@@ -61,17 +66,31 @@ type sharedBuild struct {
 }
 
 // attach is a reader of n's build: the one running or kept, or with start a new one. It
-// returns nil if there is none and start is false.
+// returns nil if there is none and start is false. A build a range read starts (ranged)
+// goes only as far as its readers ask; one that reads at random goes on to the end.
 func (a *Archive) attach(ctx context.Context, n *node, start bool) (*growing, func() error, error) {
+	return a.attachGated(ctx, n, start, false)
+}
+
+func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) (*growing, func() error, error) {
 	b := &a.builds
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if s := b.m[n.hash]; s != nil {
-		if failed(s.g) { // its readers discard it
+		if failed(s.g) { // its readers discard it, or else this
 			delete(b.m, n.hash)
+			if s.el != nil {
+				b.idle.Remove(s.el)
+				s.el = nil
+				b.kept -= s.g.size
+				go s.g.close()
+			}
 		} else {
 			s.refs++
 			s.reads++
+			if s.el != nil && !ranged {
+				s.g.gate(false) // lingering, gated
+			}
 			if s.el != nil {
 				b.idle.Remove(s.el)
 				b.kept -= s.g.size
@@ -91,7 +110,7 @@ func (a *Archive) attach(ctx context.Context, n *node, start bool) (*growing, fu
 		b.m = map[Hash]*sharedBuild{}
 	}
 	// Not ended by the reader that started it: by the last to let go.
-	s := &sharedBuild{h: n.hash, g: a.startGrowing(context.WithoutCancel(ctx), n, f), cost: n.cost, reads: 1, refs: 1}
+	s := &sharedBuild{h: n.hash, g: a.startGrowing(context.WithoutCancel(ctx), n, f, ranged), cost: n.cost, reads: 1, refs: 1}
 	b.m[n.hash] = s
 	return s.g, func() error { return a.detach(s) }, nil
 }
@@ -112,8 +131,20 @@ func (a *Archive) detach(s *sharedBuild) error {
 		return nil
 	}
 	s.g.mu.Lock()
-	ok := s.g.done && s.g.err == nil
+	done, ok := s.g.done, s.g.done && s.g.err == nil
 	s.g.mu.Unlock()
+	if !done && b.m[s.h] == s && s.g.size <= b.max {
+		// Kept a while, counted as if built, going only as far as asked, then stopped unless
+		// read again.
+		s.g.gate(true)
+		s.value = b.clock + float64(s.reads)*s.cost/float64(max(s.g.size, 1))
+		s.el = b.idle.PushBack(s)
+		b.kept += s.g.size
+		evict := b.trim(b.max)
+		b.mu.Unlock()
+		time.AfterFunc(linger, func() { a.expire(s) })
+		return discardAll(evict)
+	}
 	if ok && b.m[s.h] == s && s.g.size <= b.max {
 		s.value = b.clock + float64(s.reads)*s.cost/float64(max(s.g.size, 1))
 		s.el = b.idle.PushBack(s)
@@ -127,6 +158,29 @@ func (a *Archive) detach(s *sharedBuild) error {
 	}
 	b.mu.Unlock()
 	return s.g.close()
+}
+
+// expire stops s if no one has read it since it lingered and it is still building.
+func (a *Archive) expire(s *sharedBuild) {
+	b := &a.builds
+	b.mu.Lock()
+	if s.el == nil || b.m[s.h] != s || s.refs > 0 {
+		b.mu.Unlock()
+		return
+	}
+	s.g.mu.Lock()
+	ok := s.g.done && s.g.err == nil
+	s.g.mu.Unlock()
+	if ok {
+		b.mu.Unlock()
+		return
+	}
+	b.idle.Remove(s.el)
+	s.el = nil
+	b.kept -= s.g.size
+	delete(b.m, s.h)
+	b.mu.Unlock()
+	s.g.close()
 }
 
 // trim takes the least valued off idle until it holds at most max bytes.

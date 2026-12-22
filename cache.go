@@ -104,11 +104,27 @@ func (a *Archive) rangeEnvOf(n *node) Env {
 	if a.cache.max <= 0 {
 		return a
 	}
-	id, err := n.recipe.ID()
+	id, err := n.recipeID()
 	if err != nil {
 		return a
 	}
 	return rangeEnv{a, scoped{&a.cache, "recipe/" + id.String() + "/"}}
+}
+
+// recipeID is a node's recipe's ID: encoding a recipe of thousands of inputs to hash it
+// was an eighth of a range read's time.
+type recipeID struct {
+	once sync.Once
+	id   Hash
+	err  error
+}
+
+func (n *node) recipeID() (Hash, error) {
+	if n.rid == nil {
+		return n.recipe.ID()
+	}
+	n.rid.once.Do(func() { n.rid.id, n.rid.err = n.recipe.ID() })
+	return n.rid.id, n.rid.err
 }
 
 // CacheOf is env's Cache, if it has one.

@@ -15,6 +15,7 @@ package fsstore
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 
@@ -815,7 +817,69 @@ func (s *Store) recipesOf(hs []reassemble.Hash, q string, args ...any) ([]*reass
 	return out, err
 }
 
+// decodedRecipes keeps decoded recipes by ID and row: the ID leaves out Meta, which the row
+// holds, and stores may differ in it. A range read of a
+// recipe of thousands of inputs decoded it again for every block read, a plan cache emptied
+// by any write of blobs or recipes, by any process, between them.
+var decodedRecipes = &recipeCache{max: 64 << 20, m: map[reassemble.Hash]*list.Element{}}
+
+type recipeCache struct {
+	mu    sync.Mutex
+	max   int64
+	bytes int64
+	m     map[reassemble.Hash]*list.Element // of *cachedRecipe
+	lru   list.List                         // front: most recent
+}
+
+type cachedRecipe struct {
+	id    reassemble.Hash
+	z     []byte // the row's body
+	r     *reassemble.Recipe
+	bytes int64
+}
+
+func (c *recipeCache) get(id reassemble.Hash, z []byte) *reassemble.Recipe {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[id]
+	if !ok || !bytes.Equal(e.Value.(*cachedRecipe).z, z) {
+		return nil
+	}
+	c.lru.MoveToFront(e)
+	return e.Value.(*cachedRecipe).r
+}
+
+func (c *recipeCache) put(id reassemble.Hash, z []byte, r *reassemble.Recipe, n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n += int64(len(z)); n > c.max {
+		return
+	}
+	if e, ok := c.m[id]; ok { // another row of it: the latest read stays
+		x := c.lru.Remove(e).(*cachedRecipe)
+		c.bytes -= x.bytes
+	}
+	c.m[id] = c.lru.PushFront(&cachedRecipe{id, bytes.Clone(z), r, n})
+	for c.bytes += n; c.bytes > c.max; {
+		e := c.lru.Back()
+		x := c.lru.Remove(e).(*cachedRecipe)
+		delete(c.m, x.id)
+		c.bytes -= x.bytes
+	}
+}
+
+// decodeRecipe decodes a recipe row. What it returns may be shared: callers do not change it.
 func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
+	var key reassemble.Hash
+	if len(id) == len(key) {
+		copy(key[:], id)
+		if r := decodedRecipes.get(key, z); r != nil {
+			if !bytes.Equal(r.Target.ID[:], target) {
+				return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.ID, target)
+			}
+			return r, nil
+		}
+	}
 	b, err := zdec.DecodeAll(z, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
@@ -829,6 +893,9 @@ func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
 	}
 	if !bytes.Equal(r.Target.ID[:], target) {
 		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.ID, target)
+	}
+	if len(id) == len(key) {
+		decodedRecipes.put(key, z, r, int64(len(b))*2) // about what decoding holds
 	}
 	return r, nil
 }

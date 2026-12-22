@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1044,5 +1045,54 @@ func TestReadsBesideBegin(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRecipesDecodedOnce checks a recipe read again, through another handle on the store, is
+// the one decoded before, not decoded again.
+func TestRecipesDecodedOnce(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	other, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
+	dg.Write([]byte("xy"))
+	r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()), Op: "cat@1",
+		Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{{Data: []byte("x")}, {Data: []byte("y")}}}
+	if _, err := s.PutRecipe(r); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Recipes(r.Target.ID)
+	if err != nil || len(first) != 1 {
+		t.Fatal(first, err)
+	}
+	again, err := other.Recipes(r.Target.ID)
+	if err != nil || len(again) != 1 {
+		t.Fatal(again, err)
+	}
+	if first[0] != again[0] {
+		t.Error("the recipe was decoded again")
+	}
+	// The same recipe in another store, with Meta of its own (which its ID leaves out).
+	third, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer third.Close()
+	m := *r
+	m.Meta = &reassemble.Meta{Analyzer: "other@1"}
+	if _, err := third.PutRecipe(&m); err != nil {
+		t.Fatal(err)
+	}
+	got, err := third.Recipes(r.Target.ID)
+	if err != nil || len(got) != 1 || got[0].Meta == nil || got[0].Meta.Analyzer != "other@1" {
+		t.Errorf("another store's row reads as %v (%v)", got, err)
 	}
 }

@@ -31,7 +31,8 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 			}
 		}
 	}()
-	buf := make([]byte, 256<<10)
+	buf, free := Buffer(256 << 10)
+	defer free()
 	sizes := make([]int64, len(firsts)+1) // of firsts before each
 	for i, f := range firsts {
 		sizes[i+1] = sizes[i] + inputs[f.input].Size()
@@ -108,7 +109,8 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			}
 		}
 	}()
-	buf := make([]byte, 256<<10)
+	buf, free := Buffer(256 << 10)
+	defer free()
 	// An input read in more than one piece is opened once with ReaderAt, not once per
 	// piece: each OpenRange of an input built on demand is a fresh build of it.
 	reads := make(map[int]int)

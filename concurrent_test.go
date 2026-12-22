@@ -213,9 +213,17 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 			if _, err := io.ReadFull(rc, head); err != nil {
 				t.Fatal(err)
 			}
-			// The ref moves on while the old object is still being read.
+			// The ref moves on while the old object is still being read. Another process's
+			// GC honours the read's pin once it is written, a moment after the open.
 			if err := st.SetRef("r", dx.ID); err != nil {
 				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if pinned, err := other.Pinned(time.Now()); err == nil && slices.Contains(pinned, r.Target.ID) {
+					break
+				} else if time.Now().After(deadline) {
+					t.Fatalf("the read's pin never reached the other handle: %v", err)
+				}
 			}
 			collect(t, other)
 			rest, err := io.ReadAll(rc)

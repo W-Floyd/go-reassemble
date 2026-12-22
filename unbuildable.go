@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -103,7 +104,7 @@ func (a *Archive) CheckOps() error {
 		return nil
 	}
 	// A note outlives its recipes (gc): count what is left.
-	if err := a.store.AllRecipes(func(r *Recipe) error {
+	if err := a.eachSummary(context.Background(), func(int64) {}, func(r *RecipeSummary) error {
 		if _, ok := missing[r.Op]; ok {
 			missing[r.Op]++
 		}

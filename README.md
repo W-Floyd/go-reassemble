@@ -48,6 +48,12 @@ several cores) is in [docs/capabilities.md](docs/capabilities.md), generated fro
 > github.com/W-Floyd/go-reassemble/cmd/reassemble@latest` fails (`undefined: libSum`), and
 > so does `CGO_ENABLED=0`. Build from a clone as below.
 
+As a library, `analyze/deflate`, `analyze/gzip` and `analyze/zlibstream` do build with
+`CGO_ENABLED=0`, `builtin` not: register them, `ops/splice` and `ops/rankflate` yourself.
+Deflate streams under `deflate.RankflateFrom` (64 MiB) then stay opaque; lower it to take
+them, at 50-340 ms each. A store written with cgo may hold recipes such a build lacks the op
+for: call `Archive.CheckOps` on opening one.
+
 Commits are gofmt-checked by `.githooks/pre-commit`; enable it once per clone with
 `git config core.hooksPath .githooks`.
 

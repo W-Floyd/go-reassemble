@@ -9,7 +9,6 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	gz "github.com/W-Floyd/go-reassemble/analyze/gzip"
-	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -47,11 +46,13 @@ func TestGuessedStream(t *testing.T) {
 		{"two members", nil, append(member(text(1)), member(text(2))...), [][]byte{text(1), text(2)}, false, 1},
 		{"padded with zeros", nil, append(member(text(1)), make([]byte, 512)...), [][]byte{text(1)}, false, 0},
 		{"padded with a zero", nil, append(member(text(1)), 0), [][]byte{text(1)}, false, 0},
+		{"bytes after it", nil, append(member(text(1)), "not a member"...), [][]byte{text(1)}, false, 0},
+		{"an empty member", nil, member(nil), [][]byte{nil}, true, 0},
 		{"stream stored already", named(text(1), "a"), named(text(1), "b"), [][]byte{text(1)}, true, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := memstore.New()
-			a := newArchive(t, st, builtin.Registry(), reassemble.WithLog(t.Logf))
+			a := newArchive(t, st, registry(), reassemble.WithLog(t.Logf))
 			ctx := context.Background()
 			if tt.pre != nil {
 				if _, err := a.Ingest(ctx, bytes.NewReader(tt.pre), reassemble.Hint{Path: "pre.gz"}); err != nil {
@@ -69,6 +70,9 @@ func TestGuessedStream(t *testing.T) {
 				if ok, err := a.Exists(dg.Sum().ID); err != nil || !ok {
 					t.Errorf("member %d's plain text not stored: %v", i, err)
 				}
+			}
+			if rs, err := st.Recipes(d.ID); err != nil || len(rs) != 1 || rs[0].Meta.Analyzer != "gzip@1" {
+				t.Errorf("recipes %+v, %v, want gzip@1's", rs, err)
 			}
 			var got bytes.Buffer
 			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), tt.data) {

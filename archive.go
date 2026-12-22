@@ -64,9 +64,10 @@ type archive struct {
 	ingestAliases bool
 	ingestProofs  bool
 
-	pins   pins   // what GC must keep for this archive's work in progress (pins.go)
-	cache  lru    // kept between range reads (WithRangeCache)
-	builds builds // built for random reads (WithBuildCache)
+	pins    pins   // what GC must keep for this archive's work in progress (pins.go)
+	cache   lru    // kept between range reads (WithRangeCache)
+	builds  builds // built for random reads (WithBuildCache)
+	settled rescanSettled
 
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the

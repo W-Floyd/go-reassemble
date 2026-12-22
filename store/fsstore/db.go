@@ -1193,6 +1193,22 @@ func (s *Store) Tried(h reassemble.Hash, kind string) ([]string, error) {
 	return strings.Split(tried, "\n"), nil
 }
 
+// AllTried reads every row of tried keys, in one query.
+func (s *Store) AllTried(fn func(h reassemble.Hash, kind string, tried []string) error) error {
+	return s.db.rows(`SELECT id, kind, tried FROM analyzed`, nil, func(rows *sql.Rows) error {
+		var id []byte
+		var kind, tried string
+		if err := rows.Scan(&id, &kind, &tried); err != nil {
+			return err
+		}
+		h, err := hashOf(id)
+		if err != nil {
+			return err
+		}
+		return fn(h, kind, strings.Split(tried, "\n"))
+	})
+}
+
 func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 	tried, err := s.Tried(h, kind)
 	if err != nil {

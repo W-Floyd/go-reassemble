@@ -15,6 +15,7 @@ import (
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -307,5 +308,110 @@ func TestRescanCreditsInFlight(t *testing.T) {
 	close(ana.release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// planCounter counts the recipe walks Rescan plans with, passing on what it plans from.
+type planCounter struct {
+	reassemble.Store
+	walks int
+}
+
+func (c *planCounter) AllRecipes(fn func(*reassemble.Recipe) error) error {
+	c.walks++
+	return c.Store.AllRecipes(fn)
+}
+
+func (c *planCounter) RecipeSummaries(total func(int64), fn func(*reassemble.RecipeSummary) error) error {
+	c.walks++
+	return c.Store.(reassemble.RecipeSummarizer).RecipeSummaries(total, fn)
+}
+
+func (c *planCounter) Generation() (reassemble.Generation, error) {
+	return c.Store.(reassemble.Generationer).Generation()
+}
+
+func (c *planCounter) AllTried(fn func(reassemble.Hash, string, []string) error) error {
+	if ta, ok := c.Store.(reassemble.TriedAller); ok {
+		return ta.AllTried(fn)
+	}
+	return errors.New("not a TriedAller")
+}
+
+// TestRescanSettled checks a rescan that found nothing to do is not planned again until the
+// store's blobs or recipes, or the analyzers, change, and that each pass, planned or not,
+// leaves the store as a planned one would.
+func TestRescanSettled(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"memstore", "fsstore"} {
+		t.Run(kind, func(t *testing.T) {
+			var st reassemble.Store = memstore.New()
+			if kind == "fsstore" {
+				fst, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { fst.Close() })
+				st = fst
+			}
+			pc := &planCounter{Store: st}
+			var plain reassemble.Store = pc
+			if kind == "memstore" { // no summaries: planned from AllRecipes
+				plain = struct {
+					reassemble.Store
+					reassemble.Generationer
+				}{pc, pc}
+			}
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(catOp{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.RegisterAnalyzer(pkgAna{version: 1, parts: 1}, 10); err != nil {
+				t.Fatal(err)
+			}
+			a := newArchive(t, plain, reg)
+			if _, err := a.Ingest(ctx, bytes.NewReader([]byte("PKGxxxxyyyy")), reassemble.Hint{Path: "pkg.bin"}); err != nil {
+				t.Fatal(err)
+			}
+			steps := []struct {
+				name    string
+				change  func(t *testing.T)
+				planned bool
+				revised int
+			}{
+				{"first", func(*testing.T) {}, true, 0},
+				{"nothing changed", func(*testing.T) {}, false, 0},
+				{"a pin and a note", func(t *testing.T) {
+					if err := st.Pin("x", []reassemble.Hash{sha256of([]byte("xxxx"))}, time.Now().Add(time.Hour)); err != nil {
+						t.Fatal(err)
+					}
+					if err := st.AddNote("ns", []string{"v"}); err != nil {
+						t.Fatal(err)
+					}
+				}, false, 0},
+				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, true, 0},
+				{"after a pass that tried it", func(*testing.T) {}, true, 0},
+				{"settled again", func(*testing.T) {}, false, 0},
+				{"a newer analyzer", func(t *testing.T) {
+					if err := reg.RegisterAnalyzer(pkgAna{version: 2, parts: 2}, 11); err != nil {
+						t.Fatal(err)
+					}
+				}, true, 1},
+			}
+			for _, s := range steps {
+				s.change(t)
+				before := pc.walks
+				rep, err := a.Rescan(ctx)
+				if err != nil {
+					t.Fatalf("%s: %v", s.name, err)
+				}
+				if planned := pc.walks > before; planned != s.planned {
+					t.Errorf("%s: planned %v, want %v", s.name, planned, s.planned)
+				}
+				if rep.Revised != s.revised {
+					t.Errorf("%s: revised %d, want %d", s.name, rep.Revised, s.revised)
+				}
+			}
+		})
 	}
 }

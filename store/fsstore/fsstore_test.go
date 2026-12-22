@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -1094,5 +1095,54 @@ func TestRecipesDecodedOnce(t *testing.T) {
 	got, err := third.Recipes(r.Target.ID)
 	if err != nil || len(got) != 1 || got[0].Meta == nil || got[0].Meta.Analyzer != "other@1" {
 		t.Errorf("another store's row reads as %v (%v)", got, err)
+	}
+}
+
+// TestRecipeSummaries checks the summaries are what decoding each recipe whole gives, in
+// AllRecipes' order, over chunks decoded apart, and that an error from fn ends the walk.
+func TestRecipeSummaries(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := range 700 {
+		content := fmt.Appendf(nil, "object %d", i)
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
+		dg.Write(content)
+		ref := reassemble.NewDigester(reassemble.DefaultHash)
+		ref.Write(content[1:])
+		r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()), Op: "cat@1",
+			Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{{Data: content[:1]}, reassemble.RefTo(ref.Sum().ID, int64(len(content)-1))}}
+		if i%3 == 0 {
+			r.Meta = &reassemble.Meta{Analyzer: "pkg@1", Entries: []reassemble.Entry{{Input: 1, Path: fmt.Sprint("p", i), Kind: "k"}}}
+		}
+		if _, err := s.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Before AllRecipes, which leaves them decoded whole.
+	var got []*reassemble.RecipeSummary
+	var total int64
+	if err := s.RecipeSummaries(func(n int64) { total = n }, func(r *reassemble.RecipeSummary) error { got = append(got, r); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var want []*reassemble.RecipeSummary
+	if err := s.AllRecipes(func(r *reassemble.Recipe) error { want = append(want, r.Summary()); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if total != int64(len(want)) || !reflect.DeepEqual(got, want) {
+		t.Errorf("summaries (%d of total %d) differ from the recipes' (%d)", len(got), total, len(want))
+	}
+	errStop := errors.New("stop")
+	n := 0
+	err = s.RecipeSummaries(func(int64) {}, func(*reassemble.RecipeSummary) error {
+		if n++; n == 300 {
+			return errStop
+		}
+		return nil
+	})
+	if !errors.Is(err, errStop) || n != 300 {
+		t.Errorf("stopped at %d with %v", n, err)
 	}
 }

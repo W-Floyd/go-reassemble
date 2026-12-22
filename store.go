@@ -239,6 +239,30 @@ func FirstMembers(rs []*Recipe) []Membership {
 // answers to BlobSize, Recipes and LookupForPlan.
 type Generation [2]uint64
 
+// RecipeSummarizer is a Store that walks what Rescan plans from, every recipe's target, Meta
+// and references, faster than AllRecipes decodes each whole: 267,593 recipes took 80 s.
+type RecipeSummarizer interface {
+	// RecipeSummaries calls total with how many recipes there are, then fn for each, from one
+	// goroutine, in AllRecipes' order. fn does not write to the store.
+	RecipeSummaries(total func(int64), fn func(*RecipeSummary) error) error
+}
+
+// RecipeSummary is what Rescan reads of a recipe.
+type RecipeSummary struct {
+	Target Target
+	Meta   *Meta
+	Refs   []*Ref // each input's, nil where it is inline
+}
+
+// Summary is r's RecipeSummary.
+func (r *Recipe) Summary() *RecipeSummary {
+	s := &RecipeSummary{Target: r.Target, Meta: r.Meta, Refs: make([]*Ref, len(r.Inputs))}
+	for i, in := range r.Inputs {
+		s.Refs[i] = in.Ref
+	}
+	return s
+}
+
 // Generationer is a Store that says when its blobs or recipes may have changed, by anyone:
 // an archive then keeps its lookups for planning from one plan to the next.
 type Generationer interface {

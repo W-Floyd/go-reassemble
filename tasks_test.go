@@ -64,25 +64,65 @@ func TestWorkDone(t *testing.T) {
 		{"decrypted at once, child a quarter through", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "aes@1", 100)
 			an.Set(100, 0)
-			_, child := StartTask(actx, "object", "plain", 100)
-			child.Set(25, 0)
-			return []*Task{child, an}
+			cctx, child := StartTask(actx, "object", "plain", 100)
+			child.Set(100, 0)
+			_, can := StartTask(cctx, "analyze", "ext4@2", 100)
+			can.Set(25, 0)
+			return []*Task{can, child, an}
 		}, 0.25},
 		{"container read halfway, one of two members done", func(ctx context.Context) []*Task {
 			Report(ctx, 50, 0)
-			_, m1 := StartTask(ctx, "object", "a", 30)
+			_, m1 := StartTask(ctx, "object", "a", 25)
 			m1.End()
-			_, m2 := StartTask(ctx, "object", "b", 30)
+			_, m2 := StartTask(ctx, "object", "b", 25)
 			return []*Task{m2}
 		}, 0.25},
 		{"container read halfway, a streamed member done, one sized unread", func(ctx context.Context) []*Task {
 			Report(ctx, 50, 0)
 			_, m1 := StartTask(ctx, "object", "a", 0)
-			m1.Add(30)
+			m1.Add(25)
 			m1.End()
-			_, m2 := StartTask(ctx, "object", "b", 30)
+			_, m2 := StartTask(ctx, "object", "b", 25)
 			return []*Task{m2}
 		}, 0.25},
+		// The live shape: a zip's analyzer reads its directory, not its object in order, so
+		// the object's frontier stays at its head while members are worked on.
+		{"zip read by its directory, one of two members halfway", func(ctx context.Context) []*Task {
+			Report(ctx, 1, 0)
+			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
+			mctx, m1 := StartTask(actx, "object", "a", 50)
+			Report(mctx, 50, 0)
+			dctx, d := StartTask(mctx, "analyze", "deflate@1", 50)
+			ReportBehind(dctx, 25, 50)
+			_, m2 := StartTask(actx, "object", "b", 50)
+			return []*Task{d, m1, m2, an}
+		}, 0.25},
+		// Credit only rises: one counted done before its work began would stay so.
+		{"a member read through, its analysis yet to start", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
+			mctx, m := StartTask(actx, "object", "a", 100)
+			Report(mctx, 100, 0)
+			return []*Task{m, an}
+		}, 0},
+		{"decrypted, its zip's one member halfway through its analysis", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "ccnc@1", 100)
+			pctx, plain := StartTask(actx, "object", "plain", 100)
+			Report(pctx, 1, 0)
+			zctx, zip := StartTask(pctx, "analyze", "zip@1", 100)
+			mctx, m := StartTask(zctx, "object", "a", 100)
+			Report(mctx, 100, 0)
+			dctx, d := StartTask(mctx, "analyze", "deflate@1", 100)
+			ReportBehind(dctx, 50, 100)
+			return []*Task{d, m, zip, plain, an}
+		}, 0.5},
+		{"decoded to more than it was, halfway through that", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "gzip@1", 100)
+			pctx, plain := StartTask(actx, "object", "plain", 300)
+			Report(pctx, 300, 0)
+			tctx, tar := StartTask(pctx, "analyze", "tar@1", 300)
+			ReportBehind(tctx, 150, 300)
+			return []*Task{tar, plain, an}
+		}, 0.5},
 		{"members found unread count nothing", func(ctx context.Context) []*Task {
 			_, m := StartTask(ctx, "object", "a", 30)
 			_, n := StartTask(ctx, "pages", "b", 0)

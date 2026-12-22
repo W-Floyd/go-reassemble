@@ -32,8 +32,8 @@ type Task struct {
 	behind   bool // done counts work its reads ran ahead of (ReportBehind)
 	children int  // subtasks started: what is known so far of its shape
 	finished int  // of them, ended
-	// finishedBytes is the Total of its ended subtasks counted in bytes: work done under it
-	// that no subtask in flight shows any more.
+	// finishedBytes is the Total of its ended object subtasks: work done under it that no
+	// subtask in flight shows any more.
 	finishedBytes int64
 }
 
@@ -270,7 +270,7 @@ func (t *Task) End() {
 	if p != nil {
 		p.mu.Lock()
 		p.finished++
-		if unit == "bytes" {
+		if unit == "bytes" && t.kind == "object" { // an analysis ended is an attempt, its object not done
 			p.finishedBytes += total
 		}
 		p.mu.Unlock()
@@ -315,22 +315,25 @@ func (a *Archive) Tasks() []TaskStatus {
 	return out
 }
 
-// workDone estimates how far the work under each of tops has got, 0 to 1. A task's own Done
-// of Total says how far it has read; what it emitted is worked on in subtasks, whose bytes
-// weigh their share, those ended included. A container's subtasks are found as it is read,
-// so they stand for the part read: a decrypting or inflating analyzer reads its object in
-// seconds and its children take the time.
+// workDone estimates how far the work under each of tops has got, 0 to 1. An object's work
+// is its subtasks', weighed by their bytes, those ended included, against its own size (or
+// theirs, if more: a decoder's output): members not found yet count nothing. Its own Done is
+// how far it has been read, a measure for a top object alone and only until work under it
+// starts: an analyzer may read it at once (decrypting) or hardly at all (a zip by its
+// directory), and a member read through before its analysis starts has done none. An analyzer that reports
+// how far it has read scales what its subtasks found by that: a container read halfway is at
+// most halfway.
 func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 	type node struct {
 		done, total, finished int64
-		bytes                 bool
+		bytes, object         bool
 		kids                  []uint64
 	}
 	a.tasks.mu.Lock()
 	nodes := make(map[uint64]*node, len(a.tasks.m))
 	for id, t := range a.tasks.m {
 		t.mu.Lock()
-		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes"}
+		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes", object: t.kind == "object"}
 		t.mu.Unlock()
 	}
 	for id, t := range a.tasks.m {
@@ -355,13 +358,15 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 				}
 			}
 		}
-		if known == 0 {
+		switch {
+		case known == 0 && n.object && depth > 0: // read through, its analysis yet to start
+			return 0
+		case known == 0:
 			return max(own, 0)
-		}
-		if own > 0 {
+		case own > 0 && !n.object:
 			return own * got / known
 		}
-		return got / known
+		return got / max(known, float64(n.total))
 	}
 	out := make(map[*Task]float64, len(tops))
 	for _, t := range tops {

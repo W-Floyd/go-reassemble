@@ -35,12 +35,12 @@ var spliceID = OpID{Name: "splice", Version: 1}
 func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (_ Digests, kept *source, err error) {
 	var src *source
 	sec, inplace := inPlace(r)
+	var t *Task
 	if depth > 0 { // the top object's task is its ingest's
 		var size int64
 		if inplace {
 			size = sec.Size()
 		}
-		var t *Task
 		ctx, t = a.withTask(ctx, "object", hint.Path, size)
 		defer t.End()
 		// Its progress is how far it has been read: in place, contiguously from the start
@@ -116,6 +116,7 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 		}
 	}
 	owned = false
+	t.Set(src.size, src.size) // read through: a spooled one's size is known now, so its work weighs it
 	return a.ingestSource(ctx, src, d, hint, depth, s, anc)
 }
 

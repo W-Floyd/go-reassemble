@@ -243,6 +243,7 @@ type segInput struct {
 	in     Input
 	last   int  // index of the last segment reading it
 	stream bool // read through Open; otherwise ReaderAt
+	want   span // all that is read of it
 	// saved is what of the stream is read again once passed: sorted, disjoint, and each
 	// later read lies within one span.
 	saved []span
@@ -269,9 +270,10 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 		}
 		s := st[sg.Input]
 		if s == nil {
-			s = &segInput{in: inputs[sg.Input]}
+			s = &segInput{in: inputs[sg.Input], want: span{sg.Off, sg.Off}}
 			st[sg.Input] = s
 		}
+		s.want = span{min(s.want.start, sg.Off), max(s.want.end, sg.Off+sg.Len)}
 		s.last = k
 	}
 	open := 0
@@ -329,14 +331,35 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 	return st, firsts
 }
 
+// part is whether to build only the range wanted of the stream: each of a tar's members cut
+// from what a gzip of it inflates to would otherwise inflate all before it. Most of an input
+// is read whole, which ops build on more cores than a range.
+func (s *segInput) part() bool {
+	ni, ok := s.in.(*nodeInput)
+	if !ok || innerChecks(ni.ctx) || 2*(s.want.end-s.want.start) > ni.n.size {
+		return false
+	}
+	_, ok = ni.n.op.(Ranged)
+	return ok
+}
+
 // open starts reading the stream, ahead of its first read if ahead.
 func (s *segInput) open(ctx context.Context, env Env, ahead bool) error {
-	r, err := s.in.Open()
+	n := s.in.Size()
+	var r io.ReadCloser
+	var err error
+	if s.part() {
+		n = s.want.end - s.want.start
+		r, err = s.in.OpenRange(s.want.start, n)
+		s.pos = s.want.start
+	} else {
+		r, err = s.in.Open()
+	}
 	if err != nil {
 		return err
 	}
 	if ahead {
-		r = newAheadReader(ctx, r, s.in.Size())
+		r = newAheadReader(ctx, r, n)
 	}
 	s.r = r
 	if len(s.saved) > 0 {

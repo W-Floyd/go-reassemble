@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/rand"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -236,6 +237,54 @@ func (otherPatternOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMes
 
 func (otherPatternOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
 	return writePatternWith(otherPatternByte, w, off, n)
+}
+
+// wholeCountOp is patternOp, counting builds of all of its output.
+type wholeCountOp struct {
+	patternOp
+	whole *atomic.Int64
+}
+
+func (o wholeCountOp) Build(ctx context.Context, env reassemble.Env, p json.RawMessage, in []reassemble.Input, size int64, w io.Writer) error {
+	o.whole.Add(1)
+	return o.patternOp.Build(ctx, env, p, in, size, w)
+}
+
+// TestSpliceBuildsParts checks a splice of a small part of an input built on demand builds
+// that part of it, and one of most of it, the input whole.
+func TestSpliceBuildsParts(t *testing.T) {
+	const size = 1 << 20
+	var pattern bytes.Buffer
+	writePattern(&pattern, 0, size)
+	for _, tt := range []struct {
+		segs  string
+		cuts  [][2]int
+		whole int64
+	}{
+		{"[[0,900000,1000]]", [][2]int{{900000, 1000}}, 0},
+		{"[[0,900000,1000],[0,899000,1500],[0,900500,100]]", [][2]int{{900000, 1000}, {899000, 1500}, {900500, 100}}, 0},
+		{"[[0,1000000,10],[0,3,10]]", [][2]int{{1000000, 10}, {3, 10}}, 1},
+		{"[[0,1,1048575]]", [][2]int{{1, 1048575}}, 1},
+	} {
+		st := memstore.New()
+		reg := reassemble.NewRegistry()
+		var whole atomic.Int64
+		reg.RegisterOp(wholeCountOp{whole: &whole})
+		reg.RegisterOp(splice.Op{})
+		in := putRecipe(t, st, patternOp{}.ID(), pattern.Bytes(), json.RawMessage("{}"))
+		var want []byte
+		for _, c := range tt.cuts {
+			want = append(want, pattern.Bytes()[c[0]:c[0]+c[1]]...)
+		}
+		h := putRecipe(t, st, splice.Op{}.ID(), want, json.RawMessage(`{"segments":`+tt.segs+`}`), reassemble.RefTo(in, size))
+		var got bytes.Buffer
+		if err := newArchive(t, st, reg).Build(context.Background(), h, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("%s: %v, or wrong bytes", tt.segs, err)
+		}
+		if n := whole.Load(); n != tt.whole {
+			t.Errorf("%s: input built whole %d times, want %d", tt.segs, n, tt.whole)
+		}
+	}
 }
 
 // TestOpenRangeStopsTheBuild checks the fallback for an op that is not Ranged stops the

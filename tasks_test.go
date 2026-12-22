@@ -115,6 +115,17 @@ func TestWorkDone(t *testing.T) {
 			ReportBehind(dctx, 50, 100)
 			return []*Task{d, m, zip, plain, an}
 		}, 0.5},
+		// rankflate: its plain text is stored as it decodes, analyzed only once whole.
+		{"a stream analyzed halfway, its plain text stored as decoded", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
+			mctx, m := StartTask(actx, "object", "a", 100)
+			Report(mctx, 100, 0)
+			dctx, d := StartTask(mctx, "analyze", "deflate@1", 100)
+			ReportBehind(dctx, 50, 100)
+			pctx, plain := StartTask(dctx, "object", "plain", 400)
+			Report(pctx, 200, 0)
+			return []*Task{plain, d, m, an}
+		}, 0.1},
 		{"decoded to more than it was, halfway through that", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "gzip@1", 100)
 			pctx, plain := StartTask(actx, "object", "plain", 300)

@@ -322,18 +322,19 @@ func (a *Archive) Tasks() []TaskStatus {
 // starts: an analyzer may read it at once (decrypting) or hardly at all (a zip by its
 // directory), and a member read through before its analysis starts has done none. An analyzer that reports
 // how far it has read scales what its subtasks found by that: a container read halfway is at
-// most halfway.
+// most halfway. One that reports work behind its reads (ReportBehind: rankflate) counts that
+// work, by its bytes, beside its children's, which may wait for it to end.
 func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 	type node struct {
 		done, total, finished int64
-		bytes, object         bool
+		bytes, object, behind bool
 		kids                  []uint64
 	}
 	a.tasks.mu.Lock()
 	nodes := make(map[uint64]*node, len(a.tasks.m))
 	for id, t := range a.tasks.m {
 		t.mu.Lock()
-		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes", object: t.kind == "object"}
+		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes", object: t.kind == "object", behind: t.behind}
 		t.mu.Unlock()
 	}
 	for id, t := range a.tasks.m {
@@ -359,6 +360,8 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 			}
 		}
 		switch {
+		case n.behind && own > 0: // its own work, then its children's
+			return (own*float64(n.total) + got) / (float64(n.total) + known)
 		case known == 0 && n.object && depth > 0: // read through, its analysis yet to start
 			return 0
 		case known == 0:

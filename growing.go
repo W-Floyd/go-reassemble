@@ -76,6 +76,13 @@ func (g *growing) ReadAt(p []byte, off int64) (int, error) {
 	return g.f.ReadAt(p, off)
 }
 
+// has is how much has been written.
+func (g *growing) has() int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.written
+}
+
 // close stops the build if it is still going, waits for it, and frees the file.
 func (g *growing) close() error {
 	g.stop()

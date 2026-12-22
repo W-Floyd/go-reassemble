@@ -305,7 +305,8 @@ func (a *Archive) renew(stop <-chan struct{}, done chan<- struct{}) {
 // already: the pins it took expire on their own, read pins within pinTTL and write pins
 // WithPinLinger after their work ended, so a ref can still be set to what it ingested. Call
 // ReleasePins first to release them at once. Close once the archive's work has ended; an
-// archive used after it renews no pins.
+// archive used after it renews no pins. It discards the builds kept for random reads
+// (WithBuildCache).
 func (a *Archive) Close() error {
 	p := &a.pins
 	p.rmu.Lock()
@@ -317,7 +318,7 @@ func (a *Archive) Close() error {
 		close(stop)
 		<-done
 	}
-	return nil
+	return a.dropKept()
 }
 
 // work is the pins of one batch of write work: what it stores or reads, and so depends on,

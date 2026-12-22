@@ -64,8 +64,9 @@ type archive struct {
 	ingestAliases bool
 	ingestProofs  bool
 
-	pins  pins // what GC must keep for this archive's work in progress (pins.go)
-	cache lru  // kept between range reads (WithRangeCache)
+	pins   pins   // what GC must keep for this archive's work in progress (pins.go)
+	cache  lru    // kept between range reads (WithRangeCache)
+	builds builds // built for random reads (WithBuildCache)
 
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
@@ -198,6 +199,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithAnchorMin(DefaultAnchorMin)(a)
 	WithProofHold(DefaultProofHold)(a)
 	WithRangeCache(DefaultRangeCache)(a)
+	WithBuildCache(DefaultBuildCache)(a)
 	WithIngestProofs(true)(a)
 	for _, o := range opts {
 		o(a)
@@ -1376,11 +1378,39 @@ func (in *nodeInput) Open() (io.ReadCloser, error) {
 	if in.Stored() {
 		return in.a.openStored(in.n)
 	}
+	if r := in.shared(0, in.n.size, false); r != nil {
+		return r, nil
+	}
 	return in.a.pipe(in.ctx, in.n), nil
 }
 
 func (in *nodeInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if off >= 0 && n >= 0 && !in.Stored() && !in.n.provisional {
+		// A Ranged op builds a range without what comes before it: a build in progress is
+		// no help unless it has reached the range.
+		_, ranged := in.n.op.(Ranged)
+		if r := in.shared(off, min(n, max(in.n.size-off, 0)), ranged); r != nil {
+			return r, nil
+		}
+	}
 	return in.a.openRange(in.ctx, in.n, off, n)
+}
+
+// shared reads [off, off+n) of a build of the input already running or kept, if there is
+// one, and with reached only if it has written that far.
+func (in *nodeInput) shared(off, n int64, reached bool) io.ReadCloser {
+	if innerChecks(in.ctx) { // which checks each build, and a shared one is not
+		return nil
+	}
+	g, release, _ := in.a.attach(in.ctx, in.n, false)
+	if g == nil {
+		return nil
+	}
+	if reached && g.has() < off+n {
+		release()
+		return nil
+	}
+	return &sharedReader{io.NewSectionReader(g, off, n), release}
 }
 
 // pipe builds n in a goroutine, for reading as it is written.
@@ -1431,14 +1461,17 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 		in.ra, in.closers = ra, append(in.closers, release)
 		return ra, nil
 	}
+	if !innerChecks(in.ctx) { // which checks the input whole before it is read
+		g, release, err := in.a.attach(in.ctx, in.n, true)
+		if err != nil {
+			return nil, err
+		}
+		in.ra, in.closers = g, append(in.closers, release)
+		return g, nil
+	}
 	f, err := in.a.store.CreateTemp()
 	if err != nil {
 		return nil, err
-	}
-	if !innerChecks(in.ctx) { // which checks the input whole before it is read
-		g := in.a.startGrowing(in.ctx, in.n, f)
-		in.ra, in.closers = g, append(in.closers, g.close)
-		return g, nil
 	}
 	in.closers = append(in.closers, f.Discard)
 	if err := in.a.runInner(in.ctx, in.n, f); err != nil {

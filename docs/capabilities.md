@@ -23,7 +23,8 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Layout**: its output is ranges of its inputs and zeros.
 - **Invertible**: its build of its input's inverse gives back the input (decryption).
 - **Delta**: builds from [base, delta]; chains are limited in depth. "holds base": the base
-  is held whole while it builds.
+  is held whole while it builds; "holds a stored base": only a base stored as it is, which
+  reads slowly at random.
 - **Est. MB/s**: its speed until real builds are measured.
 - **Parallel**: what runs on several cores.
 
@@ -32,7 +33,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 | `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks |  |  |  | ✓ |  | 500 |  |
 | `aes-ctr@1` | Its input XORed with an AES counter-mode keystream, as an encrypted container's body was, framed by the container's head and tail. | its own bytes: the counter is computed for any offset |  |  |  | ✓ |  | 1000 |  |
 | `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | the inputs' bytes in the range, reading only the runs that cover it |  |  | ✓ |  |  | 1000 |  |
-| `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  | holds base | 400 |  |
+| `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  | holds a stored base | 400 |  |
 | `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start |  | ✓ |  |  |  | 300 | Decode: go-rapidgzip workers |
 | `partclone@1` | A partclone image, format 0001, of a filesystem image. | the range's blocks, the head, and a byte of each stored block since the checkpoint before it |  |  |  |  |  | 1000 |  |
 | `preflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, preflate-rs corrections, and the stream's frame index (Index), so that a range of the stream is rebuilt from the frames that own it. | the frames owning it (4 MiB, ~18-20 ms each), resumed from the first, frames cached; a stream not position-determined, from its start |  |  |  |  |  | 60 |  |

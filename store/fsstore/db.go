@@ -587,7 +587,9 @@ func (d *db) read(hs []reassemble.Hash, f func(querier) error) error {
 	if b == nil {
 		b = d.ambient.Load()
 	}
-	if b == nil {
+	// Nor does a read of rows it has not written wait for stmtMu: a begin waiting for its Lock
+	// behind running reads would hold back every read after it.
+	if b == nil || !b.wrote(hs) {
 		return f(d.rd)
 	}
 	b.stmtMu.RLock()

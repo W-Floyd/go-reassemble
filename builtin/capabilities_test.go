@@ -93,7 +93,8 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Layout**: its output is ranges of its inputs and zeros.
 - **Invertible**: its build of its input's inverse gives back the input (decryption).
 - **Delta**: builds from [base, delta]; chains are limited in depth. "holds base": the base
-  is held whole while it builds.
+  is held whole while it builds; "holds a stored base": only a base stored as it is, which
+  reads slowly at random.
 - **Est. MB/s**: its speed until real builds are measured.
 - **Parallel**: what runs on several cores.
 
@@ -118,8 +119,11 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 		delta := ""
 		if d, ok := op.(reassemble.DeltaOp); ok {
 			delta = "✓"
-			if d.HoldsBase() {
+			switch {
+			case d.HoldsBase(true) && d.HoldsBase(false):
 				delta = "holds base"
+			case d.HoldsBase(true):
+				delta = "holds a stored base"
 			}
 		}
 		row("`"+op.ID().String()+"`", synopsis(op, opLead), ranged, mark(random), mark(dec), mark(layout), mark(inv), delta,

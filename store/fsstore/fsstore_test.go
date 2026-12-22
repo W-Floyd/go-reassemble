@@ -999,3 +999,50 @@ func TestMembers(t *testing.T) {
 		t.Errorf("ids with a member's prefix %v (%v), a ref's %v (%v)", ids, ierr, refIDs, rerr)
 	}
 }
+
+// TestReadsBesideBegin checks that a read of rows a batch has not written does not queue
+// behind a begin waiting for the batch's statements to drain.
+func TestReadsBesideBegin(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	data := []byte("small blob")
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
+	dg.Write(data)
+	d := dg.Sum()
+	tf, _ := s.CreateTemp()
+	tf.Write(data)
+	if err := s.AdoptBlob(tf, d); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Batch(func() error {
+		b := s.db.ambient.Load()
+		b.stmtMu.RLock() // a read running inside SQLite
+		begun := make(chan error, 1)
+		go func() { begun <- s.db.begin(b) }()
+		time.Sleep(50 * time.Millisecond) // begin waits for stmtMu.Lock
+		read := make(chan error, 1)
+		go func() {
+			bl, err := s.OpenBlob(d.ID)
+			if err == nil {
+				bl.Close()
+			}
+			read <- err
+		}()
+		select {
+		case err = <-read:
+		case <-time.After(5 * time.Second):
+			err = errors.New("read waited behind begin")
+		}
+		b.stmtMu.RUnlock()
+		if berr := <-begun; err == nil {
+			err = berr
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -123,7 +123,7 @@ func (depthDeltaOp) Build(context.Context, Env, json.RawMessage, []Input, int64,
 	return nil
 }
 func (depthDeltaOp) DecodeMemory(base, t int64) int64 { return 0 }
-func (depthDeltaOp) HoldsBase() bool                  { return true }
+func (depthDeltaOp) HoldsBase(bool) bool              { return true }
 
 type depthSpliceOp struct{}
 

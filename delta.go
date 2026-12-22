@@ -141,8 +141,9 @@ type AloneSizer interface {
 type DeltaOp interface {
 	// DecodeMemory is about what Build holds beyond its inputs' builds.
 	DecodeMemory(base, target int64) int64
-	// HoldsBase is whether Build holds the base whole, while it is built.
-	HoldsBase() bool
+	// HoldsBase is whether Build holds the base whole, while it is built, for a base read as
+	// stored (stored) or built.
+	HoldsBase(stored bool) bool
 }
 
 func (a *Archive) encodeMemory(base, target int64) int64 {
@@ -175,11 +176,10 @@ func (a *Archive) buildMemory(n *node) int64 {
 	}
 	if d, ok := a.deltaOp(n.recipe.Op); ok && len(n.inputs) > 0 && n.inputs[0] != nil {
 		b := n.inputs[0]
-		held := int64(0)
-		if d.HoldsBase() {
-			held = b.size
+		if d.HoldsBase(b.blob || b.held != nil) {
+			return max(b.size+a.buildMemory(b), d.DecodeMemory(b.size, n.size))
 		}
-		return max(held+a.buildMemory(b), d.DecodeMemory(b.size, n.size))
+		return a.buildMemory(b) + d.DecodeMemory(b.size, n.size) // the base builds as it is read
 	}
 	var m int64
 	for _, c := range n.inputs {
@@ -194,18 +194,18 @@ func (a *Archive) buildMemory(n *node) int64 {
 // target, and the most of encoding against the largest base held whole (or building it),
 // measuring the target alone beside the delta found, and building that delta to check it.
 func (a *Archive) searchMemory(t int64, bases []*node) int64 {
-	var b, build int64
+	var b, build, held int64
+	d, _ := a.reg.Op(a.reg.Differ().Op())
+	dop, _ := d.(DeltaOp)
 	for _, n := range bases {
 		b, build = max(b, n.size), max(build, a.buildMemory(n))
+		if dop != nil && dop.HoldsBase(n.blob || n.held != nil) {
+			held = max(held, n.size)
+		}
 	}
 	var decode int64
-	if d, ok := a.reg.Op(a.reg.Differ().Op()); ok {
-		if d, ok := d.(DeltaOp); ok {
-			decode = d.DecodeMemory(b, t)
-			if d.HoldsBase() {
-				decode += b
-			}
-		}
+	if dop != nil {
+		decode = dop.DecodeMemory(b, t) + held
 	}
 	return t + max(b+max(build, a.encodeMemory(b, t)), t+a.encodeMemory(0, t), t+max(build, decode))
 }

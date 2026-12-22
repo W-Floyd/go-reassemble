@@ -83,6 +83,11 @@ var tunables = []tunable{
 			preflate.SequentialUpTo = int(n)
 			return nil, err
 		}},
+	{"build-cache", "disk kept of objects built whole for random reads, such as delta bases, once nothing reads them, for the next read; what is costliest to build for its size and most read stays", "2G",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			return reassemble.WithBuildCache(n), err
+		}},
 	{"build-ahead", "memory the next inputs of a file built from parts may fill, built while the current one is read; 0: each built only when read", "256M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

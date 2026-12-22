@@ -58,12 +58,21 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	return nil
 }
 
-// Build reads the base whole into memory, once in order, then the patch once in order. The
-// patch reads the base at random, a cover at a time, and covers can be tens of bytes: read
-// where it is stored, each decoded a 1 MiB frame, 87 GB read for a 2 GB target.
+// Build reads a stored base whole into memory, once in order, then the patch once in order.
+// The patch reads the base at random, a cover at a time, and covers can be tens of bytes: read
+// where it is stored, each decoded a 1 MiB frame, 87 GB read for a 2 GB target. A base that is
+// built is read as it is built, from a temporary file the archive shares between its readers:
+// read whole, a 340 MB base was rebuilt for each of the 61 deltas against it.
 func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
 	if err := parse(params); err != nil {
 		return err
+	}
+	if !inputs[0].Stored() {
+		base, err := inputs[0].ReaderAt()
+		if err != nil {
+			return err
+		}
+		return patch(ctx, base, inputs, size, w)
 	}
 	buf := hdiffpatch.NewBuffer(int(inputs[0].Size()))
 	defer buf.Free()
@@ -77,13 +86,17 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return fmt.Errorf("reading base: %w", err)
 	}
-	patch, err := inputs[1].Open()
+	return patch(ctx, bytes.NewReader(base), inputs, size, w)
+}
+
+func patch(ctx context.Context, base io.ReaderAt, inputs []reassemble.Input, size int64, w io.Writer) error {
+	p, err := inputs[1].Open()
 	if err != nil {
 		return err
 	}
-	defer patch.Close()
+	defer p.Close()
 	bw := bufio.NewWriterSize(&ctxWriter{ctx, w}, 1<<20)
-	if _, err := hdiffpatch.Patch(bytes.NewReader(base), inputs[0].Size(), bufio.NewReaderSize(patch, 1<<20), inputs[1].Size(), size, bw); err != nil {
+	if _, err := hdiffpatch.Patch(base, inputs[0].Size(), bufio.NewReaderSize(p, 1<<20), inputs[1].Size(), size, bw); err != nil {
 		return err
 	}
 	return bw.Flush()
@@ -105,8 +118,8 @@ func (c *ctxWriter) Write(p []byte) (int, error) {
 // DecodeMemory is about what Build holds: its step and caches, and zstd's window.
 func (Op) DecodeMemory(base, target int64) int64 { return hdiffpatch.PatchMemory() + 2<<20 }
 
-// HoldsBase is true: Build reads the base into memory.
-func (Op) HoldsBase() bool { return true }
+// HoldsBase is whether the base is stored: Build reads a stored base into memory.
+func (Op) HoldsBase(stored bool) bool { return stored }
 
 // Differ makes hdiffpatch@1 patches for the archive's delta search with HDiffPatch's
 // in-memory diff.

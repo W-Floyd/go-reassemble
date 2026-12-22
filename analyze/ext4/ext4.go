@@ -34,8 +34,12 @@ const inlineRuns = 64
 
 const (
 	sbOffset  = 1024
+	logBSAt   = sbOffset + 0x18
 	magicAt   = sbOffset + 0x38
+	revAt     = sbOffset + 0x4C
 	ext4Magic = 0xEF53
+	maxLogBS  = 6 // 64 KiB blocks
+	maxRev    = 1
 	inodeRoot = 2
 	sModeMask = 0o7777
 )
@@ -52,9 +56,12 @@ func (Analyzer) Relists() (from, to int) { return 2, 3 }
 func (Analyzer) Structure(kind string) bool { return kind == KindMetadata }
 
 // Sniff declines an image's own metadata child: it holds the superblock, not the blocks it
-// describes.
+// describes. The magic alone matches one object in 65,536 by chance. The block count is not
+// held to size: a truncated image may still decompose.
 func (Analyzer) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
-	return hint.Kind != KindMetadata && len(head) >= magicAt+2 && size >= 2*sbOffset && binary.LittleEndian.Uint16(head[magicAt:]) == ext4Magic
+	le := binary.LittleEndian
+	return hint.Kind != KindMetadata && len(head) >= revAt+4 && size >= 2*sbOffset &&
+		le.Uint16(head[magicAt:]) == ext4Magic && le.Uint32(head[revAt:]) <= maxRev && le.Uint32(head[logBSAt:]) <= maxLogBS
 }
 
 // fileRun maps Count blocks of the image, from Block, to input Input from InputBlock.

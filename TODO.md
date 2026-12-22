@@ -192,8 +192,6 @@ scoped by recipe ID. Left:
   `TestIngestRebuild` (`-t ext2`, `-O ^extent,^64bit`).
 - go-ext4's `BlockRuns` looks up each block separately: 0.5 s of a 3 GB image's 32 s
   ingest. Walking extents would make it proportional to extents.
-- `analyze/ext4` accepts a PNG now and then on the 2-byte superblock magic alone; check
-  more superblock fields before trying it.
 - sqliteblob skeletons (UFI_MD: 120 MB, ~25 MB zstd) delta to ~70% of themselves between
   releases, so pack keeps them whole (UpdateDate, record headers, size prefixes and the PK
   index change). The UFI databases rebuild byte-exact from their rows instead (spike:

@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>go-reassemble in wasm</title>
+<input type="file" id="f" multiple>
+<pre id="out">loading</pre>
+<script src="wasm_exec.js"></script>
+<script>
+const out = document.getElementById("out"), f = document.getElementById("f");
+const go = new Go();
+WebAssembly.instantiateStreaming(fetch("wasm.wasm"), go.importObject).then(r => { go.run(r.instance); out.textContent = "ready\n"; });
+f.onchange = async () => {
+  for (const file of f.files) {
+    try { out.textContent += await reassembleRoundTrip(file.name, new Uint8Array(await file.arrayBuffer())); }
+    catch (e) { out.textContent += "FAIL " + file.name + ": " + e + "\n"; }
+  }
+};
+</script>

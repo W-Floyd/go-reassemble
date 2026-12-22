@@ -2325,6 +2325,9 @@ func TestDecrypt(t *testing.T) {
 					t.Errorf("after recheck: %d recipes, blob %v", len(rs), blobErr)
 				}
 			}
+			if err := a.SetBuildCache(0); err != nil { // what the rescans' reads kept
+				t.Fatal(err)
+			}
 			var got bytes.Buffer
 			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), pkg) {
 				t.Fatalf("rebuild differs (%v)", err)

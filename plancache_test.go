@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -168,5 +170,50 @@ func check(t *testing.T, ctx context.Context, cached, fresh *reassemble.Archive,
 	}
 	if c, f := open(cached), open(fresh); (c == nil) != (f == nil) {
 		t.Errorf("%s: %s plans with error %v, fresh %v", step, h, c, f)
+	}
+}
+
+// slowLookups is a store whose LookupForPlan takes a while, recording the most at once.
+type slowLookups struct {
+	reassemble.Store
+	now, most atomic.Int64
+}
+
+func (s *slowLookups) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
+	n := s.now.Add(1)
+	defer s.now.Add(-1)
+	for m := s.most.Load(); n > m && !s.most.CompareAndSwap(m, n); m = s.most.Load() {
+	}
+	time.Sleep(5 * time.Millisecond)
+	return s.Store.(reassemble.PlanLookup).LookupForPlan(hs)
+}
+
+// TestPlanLookupsBounded checks plans made at once look up in the store a few at a time.
+func TestPlanLookupsBounded(t *testing.T) {
+	st := memstore.New()
+	reg := reassemble.NewRegistry()
+	if err := reg.RegisterOp(catOp{}); err != nil {
+		t.Fatal(err)
+	}
+	var hs []reassemble.Hash
+	for i := range 32 {
+		b := putBlob(t, st, []byte{byte(i), 'b'})
+		r := catRecipe(t, st, []byte{'X', byte(i), 'b'}, reassemble.InputSpec{Data: []byte("X")}, reassemble.RefTo(b.ID, b.Size))
+		if _, err := st.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+		hs = append(hs, r.Target.ID)
+	}
+	sl := &slowLookups{Store: st}
+	a := newArchive(t, sl, reg)
+	var g errgroup.Group
+	for _, h := range hs {
+		g.Go(func() error { _, err := a.Plan(h); return err })
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if m := sl.most.Load(); m > 4 || m < 2 {
+		t.Errorf("%d plans looked up at once, want 2 to 4", m)
 	}
 }

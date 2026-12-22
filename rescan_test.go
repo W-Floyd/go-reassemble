@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -414,4 +415,102 @@ func TestRescanSettled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRescanReadsAsBuilt checks an analyzer revising a decomposed object reads past its head
+// as the object is built, not once all of it is.
+func TestRescanReadsAsBuilt(t *testing.T) {
+	const size, before = 4 << 20, 1 << 20 // built up to before, then held until read
+	content := fill(5, size)
+	ctx := context.Background()
+	st := memstore.New()
+	op := &heldOp{content: content, at: before, gate: make(chan struct{})}
+	dg := reassemble.NewDigester(reassemble.DefaultHash)
+	dg.Write(content)
+	r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()), Op: op.ID().String(),
+		Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{},
+		Meta: &reassemble.Meta{Analyzer: "probe@1"}} // decomposed by an older version
+	if _, err := st.PutRecipe(r); err != nil {
+		t.Fatal(err)
+	}
+	h := r.Target.ID
+	reg := reassemble.NewRegistry()
+	if err := reg.RegisterOp(op); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan error, 1)
+	if err := reg.RegisterAnalyzer(probeAna{off: before - 100, read: read}, 10); err != nil {
+		t.Fatal(err)
+	}
+	var planned atomic.Int64 // plan tasks of the object's
+	a := newArchive(t, st, reg, reassemble.WithObserver(func(e reassemble.Event) {
+		if te, ok := e.(reassemble.TaskStarted); ok && te.Status.Kind == "plan" && te.Status.Name == h.String() {
+			planned.Add(1)
+		}
+	}))
+	close(op.gate)
+	if _, err := a.Verify(ctx, h, false); err != nil { // records its range table, for the head's read
+		t.Fatal(err)
+	}
+	op.gate = make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Rescan(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the analyzer's read past the head waited for the whole object")
+	}
+	close(op.gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if planned.Load() == 0 {
+		t.Error("its plan was no task")
+	}
+}
+
+// heldOp builds content, holding at byte at until gate is closed.
+type heldOp struct {
+	content []byte
+	at      int
+	gate    chan struct{}
+}
+
+func (*heldOp) ID() reassemble.OpID                         { return reassemble.OpID{Name: "held", Version: 1} }
+func (*heldOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1e9} }
+func (*heldOp) Check(json.RawMessage, []int64, int64) error { return nil }
+func (o *heldOp) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _ int64, w io.Writer) error {
+	if _, err := w.Write(o.content[:o.at]); err != nil {
+		return err
+	}
+	select {
+	case <-o.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	_, err := w.Write(o.content[o.at:])
+	return err
+}
+
+// probeAna@2 reads a byte at off and reports the read, proposing nothing.
+type probeAna struct {
+	off  int64
+	read chan error
+}
+
+func (probeAna) ID() reassemble.OpID                       { return reassemble.OpID{Name: "probe", Version: 2} }
+func (probeAna) Sniff([]byte, int64, reassemble.Hint) bool { return true }
+func (p probeAna) Analyze(_ context.Context, obj reassemble.Object, _ reassemble.Emitter) (*reassemble.Proposal, error) {
+	_, err := obj.ReadAt(make([]byte, 1), p.off)
+	select {
+	case p.read <- err:
+	default:
+	}
+	return nil, nil
 }

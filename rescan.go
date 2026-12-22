@@ -607,25 +607,33 @@ type builtObject struct {
 
 	mu   sync.Mutex
 	head []byte // nil until read
-	f    TempFile
-	r    io.ReaderAt
 	err  error
+
+	once    sync.Once // the rest, read at random
+	in      *nodeInput
+	release func()
+	r       io.ReaderAt
+	rerr    error
 }
 
 func (o *builtObject) ReadAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
-	if o.head == nil && o.err == nil && o.f == nil && off+int64(len(p)) <= min(o.d.Size, headSize) {
+	if o.head == nil && o.err == nil && off+int64(len(p)) <= min(o.d.Size, headSize) {
 		o.head, o.err = o.buildHead()
 	}
-	if o.f == nil && o.err == nil && (o.head == nil || off+int64(len(p)) > int64(len(o.head))) {
-		o.err = o.build()
-	}
-	head, r, err := o.head, o.r, o.err
+	head, err := o.head, o.err
 	o.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
-	if r == nil {
+	if head == nil || off+int64(len(p)) > int64(len(head)) {
+		o.once.Do(func() { o.rerr = o.build() })
+		if o.rerr != nil {
+			return 0, o.rerr
+		}
+		return o.r.ReadAt(p, off)
+	}
+	{
 		if off >= int64(len(head)) {
 			return 0, io.EOF
 		}
@@ -635,7 +643,6 @@ func (o *builtObject) ReadAt(p []byte, off int64) (int, error) {
 		}
 		return n, nil
 	}
-	return r.ReadAt(p, off)
 }
 
 func (o *builtObject) buildHead() ([]byte, error) {
@@ -651,22 +658,35 @@ func (o *builtObject) buildHead() ([]byte, error) {
 	return b, err
 }
 
+// build reads the object at random as an op reads an input: through its op if Random, else
+// from a build of it shared with its other readers, read as it is written. Built whole and
+// checked first, a 2 GiB image waited for all of it before its analyzer read an inode. What
+// is read is unchecked: the recipe an analyzer proposes from it is checked as any is.
 func (o *builtObject) build() error {
-	f, err := o.a.store.CreateTemp()
+	release, err := o.a.pinRead(o.h)
 	if err != nil {
 		return err
 	}
-	if err := o.a.Build(o.ctx, o.h, f); err != nil {
-		f.Discard()
+	n, err := o.a.planFor(o.ctx, o.h)
+	if err != nil {
+		release()
 		return err
 	}
-	o.f, o.r = f, o.prog.readerAt(o.h, f)
+	o.in, o.release = &nodeInput{a: o.a, ctx: o.ctx, n: n}, release
+	ra, err := o.in.ReaderAt()
+	if err != nil {
+		return err
+	}
+	o.r = o.prog.readerAt(o.h, ra)
 	return nil
 }
 
 func (o *builtObject) discard() {
-	if o.f != nil {
-		o.f.Discard()
+	if o.in != nil {
+		o.in.close()
+	}
+	if o.release != nil {
+		o.release()
 	}
 }
 

@@ -68,6 +68,8 @@ type archive struct {
 	cache   lru    // kept between range reads (WithRangeCache)
 	builds  builds // built for random reads (WithBuildCache)
 	settled rescanSettled
+	// planSlots bounds the plans looking up in the store at once (planLookups).
+	planSlots chan struct{}
 
 	// held are ingested children's spooled bytes, kept until their parent's proposal is
 	// verified: building a child again from the recipe just verified for it repeats the
@@ -183,7 +185,8 @@ func WithTool(tool string) Option { return func(a *Archive) { a.tool = tool } }
 func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = now } }
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
-	a := &Archive{store: store, archive: &archive{root: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now}}
+	a := &Archive{store: store, archive: &archive{root: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now,
+		planSlots: make(chan struct{}, planLookups)}}
 	a.pins = pins{owner: newPinOwner(), linger: DefaultPinLinger, readers: map[Hash]*reader{}}
 	WithLogger(discardLog)(a)
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)
@@ -269,6 +272,7 @@ type planner struct {
 	noHeld bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked  map[Hash]looked
+	task    *Task      // counts objects looked up, if set
 	gen     Generation // the store's, when the plan began
 	heldGen uint64     // the archive's held bytes', then
 	cached  bool       // whether the archive's lookCache serves this plan
@@ -302,6 +306,12 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 		p.looked = map[Hash]looked{}
 	}
 	p.begin()
+	// A few plans look up at once, so that they finish and fill the cache for the others:
+	// 40 at once shared the store's 9 connections, each crawling.
+	if p.a.planSlots != nil {
+		p.a.planSlots <- struct{}{}
+		defer func() { <-p.a.planSlots }()
+	}
 	level := []Hash{h}
 	for len(level) > 0 {
 		var next []Hash
@@ -318,6 +328,7 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 		for _, x := range level {
 			if l, ok := p.a.looks.get(p.gen, p.cached, x); ok {
 				p.looked[x] = l
+				p.task.Add(1)
 				children(l)
 			} else {
 				ask = append(ask, x)
@@ -338,6 +349,7 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 				p.a.looks.put(p.gen, p.cached, x, l)
 				children(l)
 			}
+			p.task.Add(int64(k))
 			ask = ask[k:]
 		}
 		level = level[:0]
@@ -540,6 +552,7 @@ func (p *planner) lookup(h Hash) (size int64, recipes []*Recipe, err error) {
 		l := p.looked[h]
 		return l.size, l.recipes, nil
 	}
+	p.task.Add(1)
 	size, err = p.a.store.BlobSize(h)
 	if errors.Is(err, ErrNotFound) {
 		size, err = -1, nil
@@ -553,6 +566,18 @@ func (p *planner) lookup(h Hash) (size int64, recipes []*Recipe, err error) {
 
 func (a *Archive) planner() *planner {
 	return &planner{a: a, memo: map[Hash]*node{}, path: map[Hash]bool{}}
+}
+
+// planLookups is how many plans look up in the store at once (planner.lookAhead).
+const planLookups = 4
+
+// planFor plans h under a task of ctx's, "plan", counting the objects looked up.
+func (a *Archive) planFor(ctx context.Context, h Hash) (*node, error) {
+	_, t := a.countTask(ctx, "plan", h.String(), "objects", 0)
+	defer t.End()
+	p := a.planner()
+	p.task = t
+	return p.plan(h)
 }
 
 // plan picks the cheapest way to build h. Recipes can form cycles (a container built from

@@ -12,14 +12,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
 type Store struct {
-	gen     atomic.Uint64 // writes that change what LookupForPlan returns
+	genMu   sync.Mutex
+	gen     uint64            // writes that change what LookupForPlan returns
+	changes []reassemble.Hash // what the last of them wrote
 	id      reassemble.HashAlgo
 	mu      sync.Mutex
 	blobs   map[reassemble.Hash][]byte
@@ -107,8 +108,8 @@ func (s *Store) Identity() reassemble.HashAlgo { return s.id }
 
 // PutBlob stores b, for setting up tests.
 func (s *Store) PutBlob(b []byte) reassemble.Digests {
-	defer s.gen.Add(1)
 	d := s.id.Digests(b)
+	defer s.changed(d.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blobs[d.ID] = bytes.Clone(b)
@@ -165,7 +166,7 @@ func (s *Store) CreateTemp() (reassemble.TempFile, error) { return &tempFile{}, 
 func (s *Store) CreateBlobTemp() (reassemble.TempFile, error) { return s.CreateTemp() }
 
 func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
-	defer s.gen.Add(1)
+	defer s.changed(d.ID)
 	f, ok := tf.(*tempFile)
 	if !ok {
 		return fmt.Errorf("memstore: %T is not this store's temporary file", tf)
@@ -179,7 +180,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 }
 
 func (s *Store) DeleteBlob(h reassemble.Hash) error {
-	defer s.gen.Add(1)
+	defer s.changed(h)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.blobs, h)
@@ -246,8 +247,36 @@ func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
 }
 
 func (s *Store) Generation() (reassemble.Generation, error) {
-	return reassemble.Generation{s.gen.Load()}, nil
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return reassemble.Generation{s.gen}, nil
 }
+
+// maxChanges bounds Store.changes.
+const maxChanges = 1 << 16
+
+// changed counts a change to h's blob or recipes, made just before.
+func (s *Store) changed(h reassemble.Hash) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	s.gen++
+	if len(s.changes) == maxChanges {
+		s.changes = append(s.changes[:0], s.changes[maxChanges/2:]...)
+	}
+	s.changes = append(s.changes, h)
+}
+
+func (s *Store) PlanChanges(from, to reassemble.Generation) ([]reassemble.Hash, bool) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	first := s.gen - uint64(len(s.changes)) // the generation before changes'
+	if from[0] < first || to[0] < from[0] || to[0] > s.gen {
+		return nil, false
+	}
+	return slices.Clone(s.changes[from[0]-first : to[0]-first]), true
+}
+
+func (s *Store) Uncommitted() bool { return false }
 
 func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, map[reassemble.Hash][]*reassemble.Recipe, error) {
 	sizes, recipes := map[reassemble.Hash]int64{}, map[reassemble.Hash][]*reassemble.Recipe{}
@@ -263,7 +292,7 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 }
 
 func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
-	defer s.gen.Add(1)
+	defer s.changed(r.Target.ID)
 	id, err := r.ID()
 	if err != nil {
 		return id, err
@@ -290,7 +319,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 }
 
 func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) error {
-	defer s.gen.Add(1)
+	defer s.changed(target)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.recipes[target][id]
@@ -312,7 +341,7 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
-	defer s.gen.Add(1)
+	defer s.changed(target)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if m := s.recipes[target]; m != nil {

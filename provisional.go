@@ -452,9 +452,10 @@ var errDiverged = errors.New("reassemble: differs from the bytes kept for it")
 // nothing.
 func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
 	plain := *n
-	plain.provisional = false
+	plain.provisional, plain.fixed = false, true
 	kept, err := a.store.OpenBlob(n.hash)
 	if errors.Is(err, ErrNotFound) { // settled since it was planned: proven
+		plain.fixed = false
 		return a.exec(ctx, &plain, w, mode)
 	}
 	if err != nil {
@@ -488,6 +489,9 @@ func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mod
 	}
 	if _, cerr := io.Copy(kw.out, io.NewSectionReader(kept, kw.off, n.size-kw.off)); cerr != nil {
 		return Digests{}, cerr
+	}
+	if isLazy(err) { // the plan's failure, not the recipe's
+		return dg.Sum(), nil
 	}
 	if serr := a.settle(n.recipe, false, err); serr != nil {
 		return Digests{}, serr

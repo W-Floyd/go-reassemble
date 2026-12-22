@@ -831,9 +831,8 @@ func scanRecipes(on querier, q string, args []any) ([]*reassemble.Recipe, error)
 }
 
 // decodedRecipes keeps decoded recipes by ID and row: the ID leaves out Meta, which the row
-// holds, and stores may differ in it. A range read of a
-// recipe of thousands of inputs decoded it again for every block read, a plan cache emptied
-// by any write of blobs or recipes, by any process, between them.
+// holds, and stores may differ in it. An archive's plan cache is emptied by another process's
+// writes: without this, range reads beside them decode a recipe of thousands of inputs each time.
 var decodedRecipes = &recipeCache{max: 64 << 20, m: map[reassemble.Hash]*list.Element{}}
 
 type recipeCache struct {

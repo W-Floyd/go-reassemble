@@ -336,10 +336,14 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 // is read whole, which ops build on more cores than a range.
 func (s *segInput) part() bool {
 	ni, ok := s.in.(*nodeInput)
-	if !ok || innerChecks(ni.ctx) || 2*(s.want.end-s.want.start) > ni.n.size {
+	if !ok || innerChecks(ni.ctx) || 2*(s.want.end-s.want.start) > ni.Size() {
 		return false
 	}
-	_, ok = ni.n.op.(Ranged)
+	n, err := ni.node()
+	if err != nil {
+		return false
+	}
+	_, ok = n.op.(Ranged)
 	return ok
 }
 

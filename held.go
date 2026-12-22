@@ -122,7 +122,7 @@ func (a *Archive) openUnheld(ctx context.Context, n *node) (Blob, error) {
 	if !errors.Is(err, ErrNotFound) {
 		return b, err
 	}
-	p := a.planner()
+	p := a.plannerFor(ctx)
 	p.noHeld = true
 	m, err := p.plan(n.hash)
 	if err != nil {

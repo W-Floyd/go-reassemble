@@ -198,6 +198,8 @@ type node struct {
 	// kept for it, which a mismatch serves instead (execProvisional); ranges and random
 	// reads take those bytes
 	provisional bool
+	lazy        *lazyNode // chosen by a lazyPlan: inputs are had by input
+	fixed       bool      // built only by this recipe, which the build is to prove
 }
 
 // UnbuildableError says why no option for an object could be used.
@@ -234,10 +236,12 @@ type planner struct {
 	proven bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked  map[Hash]looked
-	task    *Task      // counts objects looked up, if set
-	gen     Generation // the store's, when the plan began
+	task    *Task // counts objects looked up, if set
+	ctx     context.Context
+	looks   *lookCache // the archive's, or its work's
+	epoch   uint64     // looks', when the plan began
 	heldGen uint64     // the archive's held bytes', then
-	cached  bool       // whether the archive's lookCache serves this plan
+	cached  bool       // whether looks serves this plan
 	begun   bool
 }
 
@@ -246,8 +250,43 @@ func (p *planner) begin() {
 	if !p.begun {
 		p.begun = true
 		p.heldGen = p.a.heldGen.Load() // before the store's: a plan cached is never newer than its key
-		p.gen, p.cached = p.a.looks.start(p.a.store)
+		p.looks = &p.a.looks
+		if p.a.uncommitted() { // seen by this work alone
+			if p.a.work == nil {
+				return
+			}
+			p.looks = &p.a.work.looks
+			p.looks.setMax(p.a.looks.max / 8)
+		}
+		p.epoch, p.cached = p.looks.start(p.a.store)
 	}
+}
+
+// uncommitted is whether the store's answers may hold writes not committed.
+func (a *Archive) uncommitted() bool {
+	c, ok := a.store.(PlanChanger)
+	return ok && c.Uncommitted()
+}
+
+// ask looks hs up in the store, at most lookAheadBatch of them, and keeps the answers.
+func (p *planner) ask(pl PlanLookup, hs []Hash) ([]looked, error) {
+	sizes, recipes, err := pl.LookupForPlan(hs)
+	if err != nil {
+		return nil, err
+	}
+	// Asked again after: a batch may have begun to write since the plan did, and its rows be
+	// among the answers.
+	keep := p.cached && (p.looks != &p.a.looks || !p.a.uncommitted())
+	out := make([]looked, len(hs))
+	for i, x := range hs {
+		l := looked{size: -1, recipes: recipes[x]}
+		if n, ok := sizes[x]; ok {
+			l.size = n
+		}
+		out[i] = l
+		p.looks.put(p.epoch, keep, x, l)
+	}
+	return out, nil
 }
 
 // plansCached is whether whole plans are kept and reused: not for a plan as if a blob were
@@ -271,7 +310,11 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 	// A few plans look up at once, so that they finish and fill the cache for the others:
 	// 40 at once shared the store's 9 connections, each crawling.
 	if p.a.planSlots != nil {
-		p.a.planSlots <- struct{}{}
+		select {
+		case p.a.planSlots <- struct{}{}:
+		case <-p.ctx.Done():
+			return context.Cause(p.ctx)
+		}
 		defer func() { <-p.a.planSlots }()
 	}
 	level := []Hash{h}
@@ -288,7 +331,7 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 		}
 		var ask []Hash
 		for _, x := range level {
-			if l, ok := p.a.looks.get(p.gen, p.cached, x); ok {
+			if l, ok := p.looks.get(p.cached, x); ok {
 				p.looked[x] = l
 				p.task.Add(1)
 				children(l)
@@ -297,19 +340,17 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 			}
 		}
 		for len(ask) > 0 {
+			if err := context.Cause(p.ctx); err != nil {
+				return err
+			}
 			k := min(len(ask), lookAheadBatch)
-			sizes, recipes, err := pl.LookupForPlan(ask[:k])
+			found, err := p.ask(pl, ask[:k])
 			if err != nil {
 				return err
 			}
-			for _, x := range ask[:k] {
-				l := looked{size: -1, recipes: recipes[x]}
-				if n, ok := sizes[x]; ok {
-					l.size = n
-				}
-				p.looked[x] = l
-				p.a.looks.put(p.gen, p.cached, x, l)
-				children(l)
+			for i, x := range ask[:k] {
+				p.looked[x] = found[i]
+				children(found[i])
 			}
 			p.task.Add(int64(k))
 			ask = ask[k:]
@@ -326,22 +367,29 @@ func (p *planner) lookAhead(pl PlanLookup, h Hash) error {
 	return nil
 }
 
-// lookCache keeps planning's lookups from one plan to the next while the store's generation
-// stands, least recently used dropped past max bytes: a range of a tar of 87,000 objects
-// otherwise planned for 1 s before building a byte. Its entries are the store's answers,
-// so a plan made from them is the plan a fresh lookup would give.
+// lookCache keeps planning's lookups from one plan to the next, least recently used dropped
+// past max bytes: a range of a tar of 87,000 objects otherwise planned for 1 s before
+// building a byte. As the store's generation moves, what changed goes, if the store can say
+// (PlanChanger), else everything: a pack commits several times a second, for hours. Its
+// entries are the store's answers, so a plan made from them is the plan a fresh lookup would
+// give, but that a cached plan (plans) may miss a cheaper way that has come since.
 type lookCache struct {
 	mu    sync.Mutex
 	max   int64 // WithPlanCache's
 	gen   Generation
 	valid bool
-	m     map[Hash]*list.Element // of *lookEntry
-	lru   list.List
-	bytes int64
-	// plans are objects' own plans (planned from nothing, not beneath another), made at gen
-	// with held bytes at plansHeld: a node is immutable once planned, so concurrent builds
-	// share them. Counted in bytes, a node a few hundred; dropped all at once.
-	plans      map[Hash]*node
+	// epoch counts gen's moves. A plan is made over a while: what it looked up at an epoch is
+	// put only if not changed since, by changed (each object's last), or by floor for all.
+	epoch   uint64
+	floor   uint64
+	changed map[Hash]uint64
+	m       map[Hash]*list.Element // of *lookEntry
+	lru     list.List
+	bytes   int64
+	// plans are objects' own plans (planned from nothing, not beneath another), made with held
+	// bytes at plansHeld: a node is immutable once planned, so concurrent builds share them.
+	// Counted in bytes, a node a few hundred.
+	plans      map[Hash]*cachedPlan
 	plansHeld  uint64
 	plansBytes int64
 }
@@ -352,86 +400,150 @@ type lookEntry struct {
 	bytes int64
 }
 
+type cachedPlan struct {
+	n     *node
+	of    map[Hash]struct{} // every object in it
+	bytes int64
+}
+
 // DefaultPlanCache is WithPlanCache's default.
 const DefaultPlanCache = 256 << 20
+
+// maxChanged bounds lookCache.changed.
+const maxChanged = 1 << 16
 
 // WithPlanCache bounds the memory the archive keeps planning's lookups in (DefaultPlanCache;
 // 0: none kept), for stores that report their generation (Generationer).
 func WithPlanCache(bytes int64) Option { return func(a *Archive) { a.looks.max = bytes } }
 
-// start reads the store's generation for a plan, emptying the cache if it has changed. ok is
-// false if nothing is to be cached or read from it.
-func (c *lookCache) start(st Store) (gen Generation, ok bool) {
+func (c *lookCache) setMax(n int64) {
+	c.mu.Lock()
+	c.max = n
+	c.mu.Unlock()
+}
+
+// start reads the store's generation for a plan, dropping from the cache what has changed.
+// ok is false if nothing is to be cached or read from it.
+func (c *lookCache) start(st Store) (epoch uint64, ok bool) {
 	g, isGen := st.(Generationer)
-	if !isGen || c.max <= 0 {
-		return gen, false
+	c.mu.Lock()
+	off := c.max <= 0
+	c.mu.Unlock()
+	if !isGen || off {
+		return 0, false
 	}
 	gen, err := g.Generation()
 	if err != nil {
-		return gen, false
+		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || c.gen != gen {
-		c.gen, c.valid, c.m, c.bytes = gen, true, map[Hash]*list.Element{}, 0
-		c.lru.Init()
-		c.dropPlans()
+	if c.valid && c.gen == gen {
+		return c.epoch, true
 	}
-	return gen, true
+	if pc, ok := st.(PlanChanger); ok && c.valid {
+		if hs, ok := pc.PlanChanges(c.gen, gen); ok {
+			c.gen = gen
+			c.epoch++
+			c.drop(hs)
+			return c.epoch, true
+		}
+		if _, ok := pc.PlanChanges(gen, c.gen); ok { // read before another plan moved the cache on
+			return c.epoch, true
+		}
+	}
+	c.epoch++
+	c.gen, c.valid, c.m, c.bytes = gen, true, map[Hash]*list.Element{}, 0
+	c.floor, c.changed = c.epoch, nil
+	c.lru.Init()
+	c.plans, c.plansBytes = nil, 0
+	return c.epoch, true
 }
+
+// drop removes hs, changed at c.epoch, and the plans they are in; c.mu is held.
+func (c *lookCache) drop(hs []Hash) {
+	if len(c.changed)+len(hs) > maxChanged {
+		c.floor, c.changed = c.epoch, nil
+	}
+	if c.changed == nil {
+		c.changed = map[Hash]uint64{}
+	}
+	for _, h := range hs {
+		c.changed[h] = c.epoch
+		if e, ok := c.m[h]; ok {
+			c.bytes -= c.lru.Remove(e).(*lookEntry).bytes
+			delete(c.m, h)
+		}
+		for top, p := range c.plans {
+			if _, ok := p.of[h]; ok {
+				delete(c.plans, top)
+				c.plansBytes -= p.bytes
+				c.bytes -= p.bytes
+			}
+		}
+	}
+}
+
+// since is whether h may have changed after epoch; c.mu is held.
+func (c *lookCache) since(epoch uint64, h Hash) bool { return epoch < c.floor || c.changed[h] > epoch }
 
 func (c *lookCache) dropPlans() {
 	c.bytes -= c.plansBytes
 	c.plans, c.plansBytes = nil, 0
 }
 
-// plan is h's cached plan, made at gen with held bytes at held.
-func (c *lookCache) plan(gen Generation, held uint64, h Hash) (*node, bool) {
+// plan is h's cached plan, made with held bytes at held.
+func (c *lookCache) plan(held uint64, h Hash) (*node, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || c.gen != gen || c.plansHeld != held {
+	if !c.valid || c.plansHeld != held {
 		return nil, false
 	}
-	n, ok := c.plans[h]
-	return n, ok
+	if p, ok := c.plans[h]; ok {
+		return p.n, true
+	}
+	return nil, false
 }
 
-func (c *lookCache) putPlan(gen Generation, held uint64, n *node) {
+func (c *lookCache) putPlan(epoch, held uint64, n *node) {
+	of := map[Hash]struct{}{}
+	k := int64(0)
+	countNodes(n, map[*node]bool{}, of, &k)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || c.gen != gen {
+	if !c.valid {
 		return
+	}
+	for h := range of {
+		if c.since(epoch, h) {
+			return
+		}
 	}
 	if c.plansHeld != held {
 		c.dropPlans()
 		c.plansHeld = held
 	}
 	if c.plans == nil {
-		c.plans = map[Hash]*node{}
+		c.plans = map[Hash]*cachedPlan{}
 	}
 	if _, dup := c.plans[n.hash]; dup {
 		return
 	}
-	k := int64(0)
-	countNodes(n, map[*node]bool{}, &k)
 	if c.bytes+k > c.max {
 		c.dropPlans() // lookups, which plans are made from, are worth more
 		return
 	}
-	c.plans[n.hash] = n
+	c.plans[n.hash] = &cachedPlan{n, of, k}
 	c.plansBytes += k
 	c.bytes += k
 }
 
-func (c *lookCache) get(gen Generation, ok bool, h Hash) (looked, bool) {
+func (c *lookCache) get(ok bool, h Hash) (looked, bool) {
 	if !ok {
 		return looked{}, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || c.gen != gen {
-		return looked{}, false
-	}
 	e, hit := c.m[h]
 	if !hit {
 		return looked{}, false
@@ -440,22 +552,18 @@ func (c *lookCache) get(gen Generation, ok bool, h Hash) (looked, bool) {
 	return e.Value.(*lookEntry).l, true
 }
 
-// put keeps what was looked up at gen, read after it: if the cache has moved on to another
-// generation since, it is dropped.
-func (c *lookCache) put(gen Generation, ok bool, h Hash, l looked) {
+// put keeps what a plan begun at epoch looked up, unless it has changed since.
+func (c *lookCache) put(epoch uint64, ok bool, h Hash, l looked) {
 	if !ok {
 		return
 	}
 	n := int64(96)
 	for _, r := range l.recipes {
-		n += 256 + int64(len(r.Op)+len(r.Params)) + 96*int64(len(r.Inputs))
-		for _, in := range r.Inputs {
-			n += int64(len(in.Data))
-		}
+		n += recipeBytes(r)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || c.gen != gen || n > c.max {
+	if !c.valid || c.since(epoch, h) || n > c.max {
 		return
 	}
 	if e, dup := c.m[h]; dup {
@@ -471,15 +579,25 @@ func (c *lookCache) put(gen Generation, ok bool, h Hash, l looked) {
 	}
 }
 
-// countNodes adds what n's tree holds of nodes, each once, to k.
-func countNodes(n *node, seen map[*node]bool, k *int64) {
+// recipeBytes is about what r takes in memory.
+func recipeBytes(r *Recipe) int64 {
+	n := 256 + int64(len(r.Op)+len(r.Params)) + 96*int64(len(r.Inputs))
+	for _, in := range r.Inputs {
+		n += int64(len(in.Data))
+	}
+	return n
+}
+
+// countNodes adds what n's tree holds of nodes, each once, to k, and their objects to of.
+func countNodes(n *node, seen map[*node]bool, of map[Hash]struct{}, k *int64) {
 	if n == nil || seen[n] {
 		return
 	}
 	seen[n] = true
-	*k += 160 + 8*int64(len(n.inputs))
+	of[n.hash] = struct{}{}
+	*k += 224 + 8*int64(len(n.inputs))
 	for _, c := range n.inputs {
-		countNodes(c, seen, k)
+		countNodes(c, seen, of, k)
 	}
 }
 
@@ -488,7 +606,7 @@ func countNodes(n *node, seen map[*node]bool, k *int64) {
 // does not plan from the store. Without a cache, or with a store that does not report its
 // generation, it only checks they can be built.
 func (a *Archive) Preload(ctx context.Context, hs ...Hash) error {
-	p := a.planner()
+	p := a.plannerFor(ctx)
 	for _, h := range hs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -526,8 +644,15 @@ func (p *planner) lookup(h Hash) (size int64, recipes []*Recipe, err error) {
 	return size, recipes, err
 }
 
-func (a *Archive) planner() *planner {
-	return &planner{a: a, memo: map[Hash]*node{}, path: map[Hash]bool{}}
+func (a *Archive) planner() *planner { return a.plannerFor(context.Background()) }
+
+// plannerFor is a planner that stops looking up in the store once ctx ends.
+func (a *Archive) plannerFor(ctx context.Context) *planner {
+	return &planner{a: a, ctx: ctx, memo: map[Hash]*node{}, path: map[Hash]bool{}}
+}
+
+func (a *Archive) planWhole(ctx context.Context, h Hash) (*node, error) {
+	return a.plannerFor(ctx).plan(h)
 }
 
 // planLookups is how many plans look up in the store at once (planner.lookAhead).
@@ -537,7 +662,7 @@ const planLookups = 4
 func (a *Archive) planFor(ctx context.Context, h Hash) (*node, error) {
 	_, t := a.countTask(ctx, "plan", h.String(), "objects", 0)
 	defer t.End()
-	p := a.planner()
+	p := a.plannerFor(ctx)
 	p.task = t
 	return p.plan(h)
 }
@@ -556,7 +681,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 	// may lead back to them.
 	top := len(p.path) == 0 && p.plansCached()
 	if top {
-		if n, ok := p.a.looks.plan(p.gen, p.heldGen, h); ok {
+		if n, ok := p.looks.plan(p.heldGen, h); ok {
 			p.memo[h] = n
 			return n, nil
 		}
@@ -615,17 +740,18 @@ func (p *planner) plan(h Hash) (*node, error) {
 	}
 	p.memo[h] = best
 	if top {
-		p.a.looks.putPlan(p.gen, p.heldGen, best)
+		p.looks.putPlan(p.epoch, p.heldGen, best)
 	}
 	return best, nil
 }
 
-func (p *planner) planRecipe(r *Recipe) (*node, error) {
+// checkOp is r's op, r checked by it.
+func (a *Archive) checkOp(r *Recipe) (Op, error) {
 	id, err := r.OpID()
 	if err != nil {
 		return nil, err
 	}
-	op, ok := p.a.reg.Op(id)
+	op, ok := a.reg.Op(id)
 	if !ok {
 		return nil, fmt.Errorf("op %s is not registered", id)
 	}
@@ -636,6 +762,15 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	if err := op.Check(r.Params, sizes, r.Target.Size); err != nil {
 		return nil, fmt.Errorf("%s: %w", id, err)
 	}
+	return op, nil
+}
+
+func (p *planner) planRecipe(r *Recipe) (*node, error) {
+	op, err := p.a.checkOp(r)
+	if err != nil {
+		return nil, err
+	}
+	id := r.Op
 	n := &node{hash: r.Target.ID, size: r.Target.Size, recipe: r, rid: &recipeID{}, op: op, inputs: make([]*node, len(r.Inputs)),
 		cost: op.Estimate().Seconds(r.Target.Size)}
 	for i, in := range r.Inputs {
@@ -716,7 +851,7 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 		return err
 	}
 	defer release()
-	n, err := a.planner().plan(h)
+	n, err := a.plannerFor(ctx).plan(h)
 	if err != nil {
 		return err
 	}
@@ -733,7 +868,7 @@ func (a *Archive) BuildRecipe(ctx context.Context, r *Recipe, w io.Writer) (Dige
 	if err := r.Validate(); err != nil {
 		return Digests{}, err
 	}
-	n, err := a.planner().planRecipe(r)
+	n, err := a.plannerFor(ctx).planRecipe(r)
 	if err != nil {
 		return Digests{}, err
 	}
@@ -746,15 +881,15 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 	if err != nil {
 		return nil, 0, err
 	}
-	n, err := a.planner().plan(h)
+	n, err := a.plannerFor(ctx).plan(h)
 	if err != nil {
 		release()
 		return nil, 0, err
 	}
 	// Opened again, it is built whole and what was read already skipped: the identity
 	// check at its end covers every byte.
-	reopen := func(off int64) (io.ReadCloser, error) {
-		n, err := a.planner().plan(h)
+	reopen := func(off int64, _ error) (io.ReadCloser, error) {
+		n, err := a.plannerFor(ctx).plan(h)
 		if err != nil {
 			return nil, err
 		}
@@ -771,9 +906,9 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 // resuming reads [off, end) of an object through open, and opens it again from where it
 // stopped when a read fails for want of something it planned to read: pack, compact and
 // GC's pruning delete a blob or a recipe once another recipe builds the same object, and a
-// plan made before then still names it.
+// plan made before then still names it. So does one planned lazily whose choice failed.
 type resuming struct {
-	open     func(off int64) (io.ReadCloser, error)
+	open     func(off int64, failed error) (io.ReadCloser, error)
 	r        io.ReadCloser
 	off, end int64
 	resumed  int
@@ -787,12 +922,12 @@ func (r *resuming) Read(p []byte) (int, error) {
 	for {
 		n, err := r.r.Read(p)
 		r.off += int64(n)
-		if err == nil || err == io.EOF || !errors.Is(err, ErrNotFound) || r.off >= r.end || r.resumed >= maxResumes {
+		if err == nil || err == io.EOF || !errors.Is(err, ErrNotFound) && !isLazy(err) || r.off >= r.end || r.resumed >= maxResumes {
 			return n, err
 		}
 		r.resumed++
 		r.r.Close()
-		next, oerr := r.open(r.off)
+		next, oerr := r.open(r.off, err)
 		if oerr != nil {
 			r.r = io.NopCloser(&failing{oerr})
 			return n, oerr
@@ -842,7 +977,7 @@ func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadC
 	if err != nil {
 		return nil, err
 	}
-	node, err := a.planner().plan(h)
+	node, err := a.planRange(ctx, h)
 	if err != nil {
 		release()
 		return nil, err
@@ -857,8 +992,13 @@ func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadC
 		release()
 		return nil, err
 	}
-	reopen := func(off int64) (io.ReadCloser, error) {
-		node, err := a.planner().plan(h)
+	whole := false // what was chosen lazily failed: planned to its end from here
+	reopen := func(off int64, failed error) (io.ReadCloser, error) {
+		plan := a.planRange
+		if whole = whole || isLazy(failed); whole {
+			plan = a.planWhole
+		}
+		node, err := plan(ctx, h)
 		if err != nil {
 			return nil, err
 		}
@@ -901,7 +1041,7 @@ func (a *Archive) pipeRange(ctx context.Context, node *node, off, n int64) *pipe
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pw.CloseWithError(a.buildRange(ctx, node, off, n, pw))
+		pw.CloseWithError(a.retrying(ctx, node, off, n, pw, false, func(w io.Writer) error { return a.buildRange(ctx, node, off, n, w) }))
 	}()
 	return &pipeReader{pr, done}
 }
@@ -1056,7 +1196,7 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 		return Digests{}, err
 	}
 	defer release()
-	n, err := a.planner().plan(h)
+	n, err := a.plannerFor(ctx).plan(h)
 	if err != nil {
 		return Digests{}, err
 	}
@@ -1268,10 +1408,10 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMod
 func (a *Archive) inputsOf(ctx context.Context, n *node) []Input {
 	inputs := make([]Input, len(n.inputs))
 	for i, c := range n.inputs {
-		if c == nil {
+		if n.recipe.Inputs[i].Ref == nil {
 			inputs[i] = inlineInput(n.recipe.Inputs[i].Data)
 		} else {
-			inputs[i] = &nodeInput{a: a, ctx: ctx, n: c}
+			inputs[i] = &nodeInput{a: a, ctx: ctx, n: c, of: n, i: i}
 		}
 	}
 	return inputs
@@ -1344,9 +1484,26 @@ func (s *sectionCloser) Close() error { return s.close() }
 type nodeInput struct {
 	a       *Archive
 	ctx     context.Context
-	n       *node
+	n       *node // nil until node, if planned lazily: input i of of
+	of      *node
+	i       int
+	mu      sync.Mutex // guards n
 	ra      io.ReaderAt
 	closers []func() error
+}
+
+// node is the input's node, chosen now if it was not yet.
+func (in *nodeInput) node() (*node, error) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.n == nil {
+		n, err := in.of.input(in.ctx, in.i)
+		if err != nil {
+			return nil, err
+		}
+		in.n = n
+	}
+	return in.n, nil
 }
 
 // openStored reads a node that needs no building.
@@ -1364,10 +1521,23 @@ func (a *Archive) openStored(ctx context.Context, n *node) (Blob, error) {
 	return a.store.OpenBlob(n.hash)
 }
 
-func (in *nodeInput) Size() int64  { return in.n.size }
-func (in *nodeInput) Stored() bool { return in.n.blob || in.n.isHeld() }
+func (in *nodeInput) Size() int64 {
+	if in.of != nil {
+		return in.of.recipe.Inputs[in.i].Size()
+	}
+	return in.n.size
+}
+
+// Stored is false of an input that cannot be had: opening it says why.
+func (in *nodeInput) Stored() bool {
+	n, err := in.node()
+	return err == nil && (n.blob || n.isHeld())
+}
 
 func (in *nodeInput) Open() (io.ReadCloser, error) {
+	if _, err := in.node(); err != nil {
+		return nil, err
+	}
 	if in.Stored() {
 		return in.a.openStored(in.ctx, in.n)
 	}
@@ -1378,6 +1548,9 @@ func (in *nodeInput) Open() (io.ReadCloser, error) {
 }
 
 func (in *nodeInput) OpenRange(off, n int64) (io.ReadCloser, error) {
+	if _, err := in.node(); err != nil {
+		return nil, err
+	}
 	if off >= 0 && n >= 0 && !in.Stored() && !in.n.provisional {
 		// A Ranged op builds a range without what comes before it: a build in progress is
 		// no help unless it has reached the range.
@@ -1412,7 +1585,7 @@ func (a *Archive) pipe(ctx context.Context, n *node) *pipeReader {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pw.CloseWithError(a.runInner(ctx, n, pw))
+		pw.CloseWithError(a.retrying(ctx, n, 0, n.size, pw, false, func(w io.Writer) error { return a.runInner(ctx, n, w) }))
 	}()
 	return &pipeReader{pr, done}
 }
@@ -1435,6 +1608,9 @@ func (r *pipeReader) Close() error {
 func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 	if in.ra != nil {
 		return in.ra, nil
+	}
+	if _, err := in.node(); err != nil {
+		return nil, err
 	}
 	if in.Stored() || in.n.provisional {
 		b, err := in.a.openStored(in.ctx, in.n)

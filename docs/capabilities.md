@@ -104,13 +104,14 @@ these optional interfaces when its store has them.
   writes so far, keeping it open.
 - **Generations**: says when blobs or recipes may have changed, by anyone, so plans' lookups
   are kept between builds.
+- **Plan changes**: says which objects changed, so only their lookups are dropped.
 - **Plan lookup**: answers planning's lookups for many objects in one call.
 - **Stored size**: says what each blob takes on disk.
 - **Walks**: streams its recipes and blobs, stopping when asked.
 - **Counts**: counts Stats' per-object figures in a few queries.
 - **Lacks**: finds the objects lacking alias kinds in a query, for the alias step.
 
-| Store | What | Batches | Checkpoints | Generations | Plan lookup | Stored size | Walks | Counts | Lacks |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `fsstore` | A reassemble.Store on disk, in a directory that several processes may share. | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `memstore` | A reassemble.Store in memory, for tests and fixtures. |  |  | ✓ | ✓ |  |  |  |  |
+| Store | What | Batches | Checkpoints | Generations | Plan changes | Plan lookup | Stored size | Walks | Counts | Lacks |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fsstore` | A reassemble.Store on disk, in a directory that several processes may share. | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `memstore` | A reassemble.Store in memory, for tests and fixtures. |  |  | ✓ | ✓ | ✓ |  |  |  |  |

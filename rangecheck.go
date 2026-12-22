@@ -55,7 +55,7 @@ func (a *Archive) checkRange(ctx context.Context, node *node, off, n int64) (io.
 		case err == nil:
 			c.kept = kept
 			plain := *node
-			plain.provisional = false
+			plain.provisional, plain.fixed = false, true
 			build = &plain
 		case errors.Is(err, ErrNotFound): // proven since it was planned
 			plain := *node
@@ -110,6 +110,11 @@ func (a *Archive) leaves(ctx context.Context, node *node) ([][32]byte, error) {
 		return nil, err
 	}
 	if t == nil {
+		if node.lazy != nil { // built whole
+			if node, err = a.plannerFor(ctx).plan(node.hash); err != nil {
+				return nil, err
+			}
+		}
 		d, err := a.exec(ctx, node, io.Discard, digestID) // digestID's digester records the table
 		if err == nil {
 			err = built(node, d)
@@ -166,8 +171,10 @@ func (c *checkedRange) next() error {
 			if err == nil {
 				err = fmt.Errorf("bytes [%d, %d) fail its range table", start, start+size)
 			}
-			if serr := c.a.settle(c.node.recipe, false, err); serr != nil {
-				return serr
+			if !isLazy(err) { // else the plan's
+				if serr := c.a.settle(c.node.recipe, false, err); serr != nil {
+					return serr
+				}
 			}
 			c.r.Close()
 			end := min(c.node.size, ((start+c.skip+c.left-1)/chunktree.GroupSize+1)*chunktree.GroupSize)

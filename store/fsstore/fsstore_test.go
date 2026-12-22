@@ -1298,3 +1298,93 @@ func TestCloseBesideReader(t *testing.T) {
 		t.Errorf("ref after Close: %v, %v", got, err)
 	}
 }
+
+// PlanChanges names what commits of this process changed between two generations, and says
+// it does not know if another process's, or a rollback, is among them.
+func TestPlanChanges(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	other, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	put := func(st reassemble.Store, b string) reassemble.Hash {
+		t.Helper()
+		f, err := st.CreateTemp()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Write([]byte(b))
+		d := st.Identity().Digests([]byte(b))
+		if err := st.AdoptBlob(f, d); err != nil {
+			t.Fatal(err)
+		}
+		return d.ID
+	}
+	first := put(s, "first")
+	errBack := errors.New("back")
+	for _, tt := range []struct {
+		name   string
+		change func() []reassemble.Hash // what it changed
+		known  bool
+	}{
+		{"nothing", func() []reassemble.Hash { return nil }, true},
+		{"a note", func() []reassemble.Hash { s.AddNote("ns", []string{"v"}); return nil }, true},
+		{"a blob stored again", func() []reassemble.Hash { put(s, "first"); return nil }, true},
+		{"two blobs, one deleted", func() []reassemble.Hash {
+			hs := []reassemble.Hash{put(s, "a"), put(s, "b"), first}
+			s.DeleteBlob(first)
+			return hs
+		}, true},
+		{"a batch, checkpointed", func() (hs []reassemble.Hash) {
+			if err := s.BatchScope(func(v reassemble.Store) error {
+				before, _ := s.Generation()
+				hs = append(hs, put(v, "c"))
+				if g, _ := s.Generation(); g != before || s.Uncommitted() || !v.(*Store).Uncommitted() {
+					t.Errorf("uncommitted: the store at %v from %v", g, before)
+				}
+				if err := v.(*Store).Checkpoint(); err != nil {
+					return err
+				}
+				hs = append(hs, put(v, "d"))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return hs
+		}, true},
+		{"a batch rolled back", func() []reassemble.Hash {
+			s.BatchScope(func(v reassemble.Store) error { put(v, "e"); return errBack })
+			return nil
+		}, false},
+		{"another process's", func() []reassemble.Hash { put(s, "f"); put(other, "g"); put(s, "h"); return nil }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			from, err := s.Generation()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[reassemble.Hash]bool{}
+			for _, h := range tt.change() {
+				want[h] = true
+			}
+			to, err := s.Generation()
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs, ok := s.PlanChanges(from, to)
+			got := map[reassemble.Hash]bool{}
+			for _, h := range hs {
+				got[h] = true
+			}
+			if ok != tt.known || ok && !maps.Equal(got, want) {
+				t.Errorf("%v, known %v; want %v, %v", got, ok, want, tt.known)
+			}
+		})
+	}
+}

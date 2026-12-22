@@ -207,6 +207,7 @@ these optional interfaces when its store has them.
   writes so far, keeping it open.
 - **Generations**: says when blobs or recipes may have changed, by anyone, so plans' lookups
   are kept between builds.
+- **Plan changes**: says which objects changed, so only their lookups are dropped.
 - **Plan lookup**: answers planning's lookups for many objects in one call.
 - **Stored size**: says what each blob takes on disk.
 - **Walks**: streams its recipes and blobs, stopping when asked.
@@ -214,7 +215,7 @@ these optional interfaces when its store has them.
 - **Lacks**: finds the objects lacking alias kinds in a query, for the alias step.
 
 `)
-	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan lookup", "Stored size", "Walks", "Counts", "Lacks")
+	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan changes", "Plan lookup", "Stored size", "Walks", "Counts", "Lacks")
 	names := make([]string, 0, len(stores))
 	for n := range stores {
 		names = append(names, n)
@@ -225,12 +226,13 @@ these optional interfaces when its store has them.
 		_, batch := st.(reassemble.Batcher)
 		_, cp := st.(reassemble.Checkpointer)
 		_, gen := st.(reassemble.Generationer)
+		_, changes := st.(reassemble.PlanChanger)
 		_, plan := st.(reassemble.PlanLookup)
 		_, sized := st.(reassemble.StoredSizer)
 		_, walks := st.(reassemble.Walker)
 		_, counts := st.(reassemble.StatsCounter)
 		_, lacks := st.(reassemble.AliasLacker)
-		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(plan), mark(sized), mark(walks), mark(counts), mark(lacks))
+		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(changes), mark(plan), mark(sized), mark(walks), mark(counts), mark(lacks))
 	}
 	return b.Bytes(), undeclared
 }

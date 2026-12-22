@@ -1,6 +1,7 @@
 package fsstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -316,6 +317,9 @@ type base struct {
 	// dataWrites counts those of blobs' and recipes' rows, and batch ends.
 	dataWrites atomic.Uint64
 	noPlanGen  bool
+	// rollbacks counts batches that ended uncommitted: plans may have been made of their writes.
+	rollbacks atomic.Uint64
+	changes   changeLog
 	// wlock queues this process's writers for SQLite's single write lock, first come first
 	// served: a batch holds it from its first write to its next commit (Checkpoint) or its
 	// end, so with several open they take turns at each commit, rather than the one that
@@ -358,6 +362,8 @@ type batch struct {
 	// rd, so builds within an ingest read on rd too.
 	dirtyMu sync.Mutex
 	dirty   map[reassemble.Hash]bool
+	// changed is how many of those rows its transaction has written: plan_gen's triggers' count.
+	changed int64
 
 	pendingMu sync.Mutex
 	toSync    []string
@@ -554,13 +560,98 @@ func (d *db) generation() (reassemble.Generation, error) {
 	if err := d.ver.QueryRowContext(ctx, q).Scan(&v); err != nil {
 		return reassemble.Generation{}, err
 	}
-	g := reassemble.Generation{v, d.dataWrites.Load()}
 	// A batch's reads see its uncommitted writes, which no other batch's do: what it plans
 	// from them is its own, not the generation any other reads at.
 	if b := d.cur(); b != nil && b.tx.Load() != nil {
-		g[1] ^= b.id * 0x9e3779b97f4a7c15
+		return reassemble.Generation{v, (d.dataWrites.Load() ^ b.id*0x9e3779b97f4a7c15) | 1<<63}, nil
 	}
-	return g, nil
+	return reassemble.Generation{v, d.rollbacks.Load()}, nil
+}
+
+// changeLog is what this process's last commits changed of blobs' and recipes' rows. SQLite
+// has one writer at a time, so commits whose plan_gen counts meet had none of another
+// process's between them.
+type changeLog struct {
+	mu  sync.Mutex
+	cs  []change // in order
+	len int      // of their hs in all
+}
+
+type change struct {
+	from, to uint64 // plan_gen before and after
+	hs       []reassemble.Hash
+}
+
+// maxChanges bounds changeLog.len.
+const maxChanges = 1 << 16
+
+func (l *changeLog) add(c change) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cs = append(l.cs, c)
+	l.len += len(c.hs)
+	k := 0
+	for ; l.len > maxChanges; k++ {
+		l.len -= len(l.cs[k].hs)
+	}
+	l.cs = slices.Delete(l.cs, 0, k)
+}
+
+// undo takes back the commit to gen to, which failed.
+func (l *changeLog) undo(to uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n := len(l.cs); n > 0 && l.cs[n-1].to == to {
+		l.len -= len(l.cs[n-1].hs)
+		l.cs = l.cs[:n-1]
+	}
+}
+
+func (l *changeLog) between(from, to uint64) ([]reassemble.Hash, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var hs []reassemble.Hash
+	i, _ := slices.BinarySearchFunc(l.cs, from, func(c change, v uint64) int { return cmp.Compare(c.from, v) })
+	for ; from != to; i++ {
+		if i >= len(l.cs) || l.cs[i].from != from || l.cs[i].to > to {
+			return nil, false
+		}
+		hs = append(hs, l.cs[i].hs...)
+		from = l.cs[i].to
+	}
+	return hs, true
+}
+
+func (s *Store) PlanChanges(from, to reassemble.Generation) ([]reassemble.Hash, bool) {
+	if from[1] != to[1] || s.db.noPlanGen {
+		return nil, false
+	}
+	return s.db.changes.between(from[0], to[0])
+}
+
+func (s *Store) Uncommitted() bool {
+	b := s.db.cur()
+	return b != nil && b.tx.Load() != nil
+}
+
+// commit commits tx, which changed n blob or recipe rows, those of hs. wlock is held. They
+// are logged first: a reader of the generation it makes finds them.
+func (d *db) commit(tx *sql.Tx, hs []reassemble.Hash, n int64) error {
+	if n == 0 {
+		return tx.Commit()
+	}
+	var to uint64
+	if err := tx.QueryRowContext(ctx, `SELECT n FROM plan_gen`).Scan(&to); err != nil {
+		tx.Rollback()
+		return err
+	}
+	d.changes.add(change{to - uint64(n), to, hs})
+	err := tx.Commit()
+	if err != nil {
+		d.changes.undo(to)
+		d.rollbacks.Add(1)
+	}
+	return err
 }
 
 const readPragmas = "?_pragma=busy_timeout(10000)&_pragma=query_only(1)&_pragma=cache_size(-32768)"
@@ -677,8 +768,15 @@ func (b *batch) wrote(hs []reassemble.Hash) bool {
 // clean forgets what the batch wrote, once committed or rolled back. stmtMu is held alone.
 func (b *batch) clean() {
 	b.dirtyMu.Lock()
-	b.dirty = nil
+	b.dirty, b.changed = nil, 0
 	b.dirtyMu.Unlock()
+}
+
+// wroteAll are the objects whose rows b's transaction wrote, and how many rows.
+func (b *batch) wroteAll() ([]reassemble.Hash, int64) {
+	b.dirtyMu.Lock()
+	defer b.dirtyMu.Unlock()
+	return slices.Collect(maps.Keys(b.dirty)), b.changed
 }
 
 // rowOf is row for a read of only hs's blob and recipe rows.
@@ -784,7 +882,7 @@ func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q strin
 		if b == nil {
 			d.wlock.Lock()
 			defer d.wlock.Unlock()
-			res, err := d.execAlone(prep, q, args...)
+			res, err := d.execAlone(of, prep, q, args...)
 			d.writes.Add(1)
 			if len(of) > 0 {
 				d.dataWrites.Add(1)
@@ -812,7 +910,9 @@ func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q strin
 		}
 		res, err := tx.ExecContext(ctx, q, args...)
 		if err == nil && len(of) > 0 {
+			n, _ := res.RowsAffected()
 			b.dirtyMu.Lock()
+			b.changed += n
 			if b.dirty == nil {
 				b.dirty = map[reassemble.Hash]bool{}
 			}
@@ -831,8 +931,8 @@ func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q strin
 }
 
 // execAlone runs prep and q in no batch. wlock is held.
-func (d *db) execAlone(prep func(*batch) error, q string, args ...any) (sql.Result, error) {
-	if prep == nil {
+func (d *db) execAlone(of []reassemble.Hash, prep func(*batch) error, q string, args ...any) (sql.Result, error) {
+	if prep == nil && len(of) == 0 {
 		return d.DB.ExecContext(ctx, q, args...)
 	}
 	tx, err := d.DB.Begin()
@@ -840,14 +940,20 @@ func (d *db) execAlone(prep func(*batch) error, q string, args ...any) (sql.Resu
 		return nil, err
 	}
 	defer tx.Rollback()
-	if err := prep(nil); err != nil {
-		return nil, err
+	if prep != nil {
+		if err := prep(nil); err != nil {
+			return nil, err
+		}
 	}
 	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
-	return res, tx.Commit()
+	var n int64
+	if len(of) > 0 {
+		n, _ = res.RowsAffected()
+	}
+	return res, d.commit(tx, of, n)
 }
 
 // errEnded is begin's answer for a batch that has ended: the write goes where one does with
@@ -955,6 +1061,10 @@ func (s *Store) finish(b *batch, err error) error {
 	b.beginMu.Lock()
 	b.stmtMu.Lock()
 	tx := b.tx.Load()
+	hs, n := b.wroteAll()
+	if err != nil && n > 0 {
+		d.rollbacks.Add(1) // before Uncommitted says no: a plan made of them is not kept
+	}
 	toSync, toRemove := b.end()
 	if err == nil {
 		err = syncPaths(toSync)
@@ -962,8 +1072,9 @@ func (s *Store) finish(b *batch, err error) error {
 	if tx != nil {
 		if err != nil {
 			tx.Rollback()
+			d.rollbacks.Add(1)
 		} else {
-			err = tx.Commit()
+			err = d.commit(tx, hs, n)
 		}
 		b.tx.Store(nil)
 		d.wlock.Unlock()
@@ -1012,7 +1123,8 @@ func (s *Store) Checkpoint() error {
 		b.pendingMu.Unlock()
 		return err
 	}
-	err := tx.Commit()
+	hs, n := b.wroteAll()
+	err := d.commit(tx, hs, n)
 	b.tx.Store(nil)
 	d.wlock.Unlock()
 	b.clean() // committed, or, failed, rolled back: either way rd's view is the store's

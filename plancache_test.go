@@ -29,6 +29,14 @@ func (c *lookCounter) Generation() (reassemble.Generation, error) {
 	return c.Store.(reassemble.Generationer).Generation()
 }
 
+// changing is a lookCounter of a store that says what changed.
+type changing struct {
+	*lookCounter
+	reassemble.PlanChanger
+}
+
+func (c changing) Generation() (reassemble.Generation, error) { return c.PlanChanger.Generation() }
+
 // TestPlanCacheFollowsTheStore changes a store step by step, through the archive's store,
 // another store open on the same directory (another process, to SQLite), and a batch rolled
 // back, and after each step plans as an archive keeping no lookups does: a cached lookup is
@@ -62,7 +70,7 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			lc := &lookCounter{Store: st}
-			cached := newArchive(t, lc, reg)
+			cached := newArchive(t, changing{lc, st.(reassemble.PlanChanger)}, reg)
 			fresh := newArchive(t, st, reg, reassemble.WithPlanCache(0))
 
 			a := putBlob(t, st, []byte("aaaa"))
@@ -129,8 +137,9 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 				}
 			}
 
-			// Preloaded, an object plans with no lookups until the store's blobs or recipes
-			// change: pins and notes, by this process or another, are not such a change.
+			// Preloaded, an object plans with no lookups until its blobs or recipes, or those it
+			// is built from, change: this process's writes of others' are not such a change, nor
+			// anyone's pins and notes.
 			if err := cached.Preload(ctx, x.Target.ID, y.Target.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -142,6 +151,7 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			putBlob(t, st, []byte("another"))
 			n := lc.n.Load()
 			for _, h := range []reassemble.Hash{x.Target.ID, y.Target.ID} {
 				r, _, err := cached.Open(ctx, h)

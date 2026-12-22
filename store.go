@@ -286,6 +286,18 @@ type Generationer interface {
 	Generation() (Generation, error)
 }
 
+// PlanChanger is a Generationer that knows what changed: an archive then drops only that from
+// what it keeps for planning.
+type PlanChanger interface {
+	Generationer
+	// PlanChanges returns every object whose blob or recipes changed from one generation to
+	// another, later one; ok is false if it does not know them all.
+	PlanChanges(from, to Generation) (changed []Hash, ok bool)
+	// Uncommitted is whether reads through this handle may see writes not committed, which
+	// others do not and a rollback takes back: its generations are then its own.
+	Uncommitted() bool
+}
+
 // PlanLookup is a Store that answers planning's lookups for many objects in one call: a
 // build of a container plans every member, two lookups each (8,000 members: 0.4 s, one
 // statement at a time).

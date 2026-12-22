@@ -327,6 +327,7 @@ type work struct {
 	owner string
 	mu    sync.Mutex // across the store write, so a second pin of h waits for the first's
 	mine  map[Hash]bool
+	looks lookCache // planning's lookups while its batch holds writes no one else sees
 
 	claimsMu sync.Mutex
 	claims   []func() // rescan claims let go of, released at the next commit (claimObject)

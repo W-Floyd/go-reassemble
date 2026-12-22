@@ -851,7 +851,7 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE]] [--redo-opaque] [--redo-drop] [--dry-run]] [--aliases] [-v]",
+		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE]] [--redo-opaque] [--redo-drop [--redo-head-only]] [--dry-run]] [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
@@ -865,7 +865,9 @@ preflate@1 --redo-min-size 64M moves streams rankflate takes now off preflate.
 false proposal leaves. --redo-drop rechecks those recipes instead of redoing them, from
 their own params and inputs (no secrets needed): an object with one its analyzer would not
 propose now is kept as a blob, built and checked, and that recipe removed. --dry-run counts
-what a redo would offer; with --redo-drop it rechecks and lists what would be undone.`,
+what a redo would offer; with --redo-drop it rechecks and lists what would be undone.
+--redo-head-only rechecks only as far as heads settle, and counts the objects only a full
+read could.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
@@ -875,6 +877,7 @@ what a redo would offer; with --redo-drop it rechecks and lists what would be un
 	dryRun := cmd.Flags().Bool("dry-run", false, "with --redo, count what would be offered")
 	redoOpaque := cmd.Flags().Bool("redo-opaque", false, "with --redo, only recipes whose members no analyzer read")
 	redoDrop := cmd.Flags().Bool("redo-drop", false, "with --redo, recheck recipes and undo those their analyzer refuses now")
+	headOnly := cmd.Flags().Bool("redo-head-only", false, "with --redo-drop, recheck only what heads settle and count the rest")
 	run := c.run(func(args []string) error {
 		var o reassemble.RedoOptions
 		minSize, err := sizeOrZero(*redoMin)
@@ -883,6 +886,8 @@ what a redo would offer; with --redo-drop it rechecks and lists what would be un
 			return usageError{"--redo-min-size: " + err.Error()}
 		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0 || *redoOpaque || *redoDrop):
 			return usageError{"--redo-op, --redo-min-size, --redo-opaque, --redo-drop and --dry-run go with --redo"}
+		case *headOnly && !*redoDrop:
+			return usageError{"--redo-head-only goes with --redo-drop"}
 		case *redoOp == "" && minSize > 0:
 			return usageError{"--redo-min-size goes with --redo-op"}
 		case *redoOp != "":
@@ -891,7 +896,7 @@ what a redo would offer; with --redo-drop it rechecks and lists what would be un
 			}
 			o = reassemble.RedoOp(*redoOp, minSize)
 		}
-		o.DryRun, o.Opaque, o.Drop = *dryRun, *redoOpaque, *redoDrop
+		o.DryRun, o.Opaque, o.Drop, o.HeadOnly = *dryRun, *redoOpaque, *redoDrop, *headOnly
 		return c.rescanBlobs(args, *redo, o, *aliases, *verbose)
 	})
 	// Before setup, which builds the registry.
@@ -929,6 +934,9 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 				fmt.Fprintln(c.stdout, h)
 			}
 			fmt.Fprintf(c.stdout, "%d recipes of %d objects rechecked, %d objects %s (kept as blobs), %s\n", rep.Tried, rep.Selected, rep.Dropped, verb, time.Since(start).Round(time.Millisecond))
+			if o.HeadOnly {
+				fmt.Fprintf(c.stdout, "%d objects need a full read to settle\n", rep.Unsettled)
+			}
 			return nil
 		}
 		if o.DryRun {

@@ -2300,6 +2300,15 @@ func TestDecrypt(t *testing.T) {
 				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true}); err != nil || rep.Dropped != undo {
 					t.Errorf("recheck, dry: %+v, %v; want %d undone", rep, err, undo)
 				}
+				// Heads alone judge only the image, structured; a zlib stream's (the rows' own
+				// plaintexts) is left to a full read, counted, not judged.
+				unsettled := 0
+				if tt.plain != nil {
+					unsettled = 1
+				}
+				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true, HeadOnly: true}); err != nil || rep.Dropped != 0 || rep.Unsettled != unsettled {
+					t.Errorf("recheck of heads, dry: %+v, %v; want %d unsettled", rep, err, unsettled)
+				}
 				if rs, _ := st.Recipes(encHash); len(rs) != 1 {
 					t.Errorf("a dry run changed the recipes: %d", len(rs))
 				}

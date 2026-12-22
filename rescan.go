@@ -27,6 +27,8 @@ type RescanReport struct {
 	// refuses removed (or would be, in a dry run): Undone lists them.
 	Dropped int
 	Undone  []Hash
+	// Unsettled are objects, of those with HeadOnly, that only a full read could settle.
+	Unsettled int
 }
 
 // Rescan offers stored objects to the analyzers again. It opens every blob, largest first,
@@ -666,6 +668,9 @@ type RedoOptions struct {
 	// built from what the store has and checked against its identity hash, and that recipe
 	// removed. Nothing is analyzed again, so no secrets are needed; a dry run rechecks.
 	Drop bool
+	// HeadOnly, with Drop, rechecks only as far as a recipe's head settles it: one only a full
+	// read could is counted in Unsettled and left as it is.
+	HeadOnly bool
 }
 
 // RedoOp is the RedoOptions that move recipes by op, of objects of minSize bytes and up, to
@@ -747,7 +752,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		if !ok {
 			return rep, fmt.Errorf("reassemble: analyzer %q cannot recheck its recipes", name)
 		}
-		return rep, a.undoRefused(ctx, rc, recs, todo, tgt, o.DryRun, &rep)
+		return rep, a.undoRefused(ctx, rc, recs, todo, tgt, hints, o, &rep)
 	}
 	if o.DryRun {
 		return rep, nil
@@ -809,57 +814,148 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 
 // undoRefused is RedoWith with Drop: each selected recipe is rechecked by its analyzer, and
 // an object with one it refuses is kept as a blob, those recipes gone. A dry run only
-// rechecks.
-func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][]*Recipe, todo []Hash, tgt map[Hash]Target, dry bool, rep *RescanReport) error {
+// rechecks. Heads go first, all of them: most recipes are settled there, so a count has most
+// of its answer early; then the objects left, smallest first, each read to its end.
+func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][]*Recipe, todo []Hash, tgt map[Hash]Target, hints map[Hash]Hint, o RedoOptions, rep *RescanReport) error {
+	type check struct{ refused, unsettled []*Recipe }
+	checks := make(map[Hash]*check, len(todo))
+	n := 0
 	for _, h := range todo {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var refused []*Recipe
-		for _, r := range recs[h] {
-			var opened []*rangeReaderAt
-			ok, err := rc.Recheck(ctx, r, func(i int) (io.ReaderAt, int64, error) {
-				in := r.Inputs[i]
-				if in.Ref == nil {
-					return bytes.NewReader(in.Data), int64(len(in.Data)), nil
+		checks[h] = &check{}
+		n += len(recs[h])
+	}
+	var mu sync.Mutex
+	hctx, ht := a.countTask(ctx, "rechecking heads", "", "recipes", int64(n))
+	g, gctx := errgroup.WithContext(hctx)
+	g.SetLimit(max(a.jobs, 1))
+	for _, h := range todo {
+		c := checks[h]
+		g.Go(func() error {
+			for _, r := range recs[h] {
+				ok, settled, err := a.recheck(gctx, rc, r, false, nil)
+				if err != nil {
+					return fmt.Errorf("reassemble: rechecking %s: %w", h, err)
 				}
-				ra := &rangeReaderAt{a: a, ctx: ctx, h: in.Ref.ID, size: in.Ref.Size}
-				opened = append(opened, ra)
-				return ra, in.Ref.Size, nil
-			})
-			for _, ra := range opened {
-				ra.Close()
+				ht.Add(1)
+				mu.Lock()
+				switch {
+				case !settled:
+					c.unsettled = append(c.unsettled, r)
+				case !ok:
+					c.refused = append(c.refused, r)
+				}
+				if settled {
+					rep.Tried++
+				}
+				mu.Unlock()
 			}
+			return nil
+		})
+	}
+	err := g.Wait()
+	ht.End()
+	if err != nil {
+		return err
+	}
+	var work []Hash
+	sizes := map[Hash]int64{}
+	refused, unsettled := 0, 0
+	for _, h := range todo {
+		c := checks[h]
+		switch {
+		case len(c.refused) > 0:
+			refused++
+		case len(c.unsettled) > 0:
+			unsettled++
+			if o.HeadOnly {
+				rep.Unsettled++
+				continue
+			}
+		default:
+			continue
+		}
+		if len(c.refused) == 0 || !o.DryRun {
+			work = append(work, h)
+			sizes[h] = tgt[h].Size
+		}
+	}
+	a.logf("rechecked %d recipes by their heads: %d objects refused, %d need a full read", n, refused, unsettled)
+	slices.SortFunc(work, func(x, y Hash) int { return cmp.Compare(sizes[x], sizes[y]) })
+	for _, h := range todo {
+		if c := checks[h]; len(c.refused) > 0 && o.DryRun {
+			rep.Dropped++
+			rep.Undone = append(rep.Undone, h)
+		}
+	}
+	err = concurrently(ctx, a, "redoing", work, func(h Hash) Hash { return h }, sizes, func(a *Archive, h Hash, prog *progress, _ *idlePool) error {
+		octx, t := a.withTask(ctx, "object", taskName(h, hints[h]), sizes[h])
+		defer t.End()
+		prog.track(h, t)
+		c := checks[h]
+		for _, r := range c.unsettled {
+			if len(c.refused) > 0 {
+				break
+			}
+			// Reads outside t, which counts them by offset: a build under it would be
+			// counted twice.
+			ok, _, err := a.recheck(ctx, rc, r, true, t)
 			if err != nil {
 				return fmt.Errorf("reassemble: rechecking %s: %w", h, err)
 			}
+			mu.Lock()
 			rep.Tried++
+			mu.Unlock()
 			if !ok {
-				refused = append(refused, r)
+				c.refused = append(c.refused, r)
 			}
 		}
-		if len(refused) == 0 {
-			continue
+		if len(c.refused) == 0 {
+			return nil
 		}
-		rep.Dropped++
-		rep.Undone = append(rep.Undone, h)
-		if dry {
-			continue
-		}
-		if err := a.keepAsBlob(ctx, h, tgt[h]); err != nil {
-			return err
-		}
-		for _, r := range refused {
-			id, err := r.ID()
-			if err != nil {
+		if !o.DryRun {
+			if err := a.keepAsBlob(octx, h, tgt[h]); err != nil {
 				return err
 			}
-			if err := a.store.DeleteRecipe(h, id); err != nil {
-				return err
+			for _, r := range c.refused {
+				id, err := r.ID()
+				if err != nil {
+					return err
+				}
+				if err := a.store.DeleteRecipe(h, id); err != nil {
+					return err
+				}
 			}
 		}
-	}
-	return nil
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Contains(rep.Undone, h) {
+			rep.Dropped++
+			rep.Undone = append(rep.Undone, h)
+		}
+		return nil
+	})
+	slices.SortFunc(rep.Undone, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
+	return err
+}
+
+// recheck rechecks r through rc, reading its inputs from the store; t, if set, is raised to
+// the furthest offset read.
+func (a *Archive) recheck(ctx context.Context, rc Rechecker, r *Recipe, full bool, t *Task) (ok, settled bool, err error) {
+	var opened []*rangeReaderAt
+	defer func() {
+		for _, ra := range opened {
+			ra.Close()
+		}
+	}()
+	return rc.Recheck(ctx, r, func(i int) (io.ReaderAt, int64, error) {
+		in := r.Inputs[i]
+		if in.Ref == nil {
+			return bytes.NewReader(in.Data), int64(len(in.Data)), nil
+		}
+		ra := &rangeReaderAt{a: a, ctx: ctx, h: in.Ref.ID, size: in.Ref.Size, task: t}
+		opened = append(opened, ra)
+		return ra, in.Ref.Size, nil
+	}, full)
 }
 
 // rangeReaderAt reads an object at random through OpenRange, reading on from where the last
@@ -871,6 +967,7 @@ type rangeReaderAt struct {
 	size int64
 	r    io.ReadCloser
 	at   int64
+	task *Task // raised to how far it has been read
 }
 
 func (r *rangeReaderAt) Close() {
@@ -898,6 +995,7 @@ func (r *rangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	want := min(int64(len(p)), r.size-off)
 	n, err := io.ReadFull(r.r, p[:want])
 	r.at += int64(n)
+	r.task.raise(r.at)
 	if err == nil && want < int64(len(p)) {
 		err = io.EOF
 	}

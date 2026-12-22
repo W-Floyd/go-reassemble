@@ -45,6 +45,9 @@ type Op struct{}
 func (Op) ID() reassemble.OpID        { return ID }
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1e9} }
 
+// Keyed: params hold the key.
+func (Op) Keyed() {}
+
 type parsed struct {
 	Params
 	block cipher.Block

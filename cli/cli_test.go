@@ -108,7 +108,8 @@ func TestCLI(t *testing.T) {
 	plumSHA256 := reassemble.HashSHA256.Sum([]byte("plumless")).String()
 	plumMD5 := hex.EncodeToString(func() []byte { s := md5.Sum([]byte("plumless")); return s[:] }())
 	const xxhPlum = "e6f08bec" // XXH32 of "plumless"
-	store2 := filepath.Join(dir, "store2")
+	store2, store3 := filepath.Join(dir, "store2"), filepath.Join(dir, "store3")
+	bundle, unbundled := filepath.Join(dir, "bundle"), filepath.Join(dir, "unbundled")
 
 	logFile := filepath.Join(dir, "run.jsonl")
 	noSplice := reassemble.NewRegistry()
@@ -272,6 +273,31 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store2, "aliases", "--optional", "xxh32"}, want: "1 objects read (8 bytes), 1 aliases added"},
 		{args: []string{"--store", store2, "aliases", "--kinds", "all"}, want: "1 objects read (8 bytes), 11 aliases added"},
 		{args: []string{"--store", store2, "lookup", "xxh32:" + xxhPlum}, want: plumSHA256},
+		// Bundles: rel/1 and v2, one's noise a delta of the other's, to files and to stores.
+		{args: []string{"--store", store, "--read-only", "export", "-o", bundle, "rel/1", "v2"}, log: "2 objects", same: store},
+		{args: []string{"--store", store, "export"}, wantErr: "one or more objects"},
+		{args: []string{"--store", store, "export", "nope"}, wantErr: "nope"},
+		{args: []string{"--store", store, "export", "rel/1", "rel/1"}, wantErr: "named twice"},
+		{args: []string{"unbundle", "-o", unbundled, bundle}, want: "rel/1", file: filepath.Join(unbundled, "rel", "1"),
+			has: map[string][]byte{"unbundled/v2": noise2Data}},
+		{args: []string{"unbundle", "-o", unbundled, bundle}, wantErr: "v2 exists"},
+		{args: []string{"unbundle", "-o", unbundled, archive}, wantErr: "not a bundle"},
+		{args: []string{"--store", store2, "import", bundle}, wantErr: "blake3"},
+		{args: []string{"--store", store3, "init", "--aliases", "none", "--optional-aliases", "none"}},
+		{args: []string{"--store", store3, "import", bundle}, want: "v2", log: "added"},
+		{args: []string{"--store", store3, "import", bundle}, log: "0 recipes and 0 blobs"},
+		{args: []string{"--store", store3, "verify", "--all"}, want: "2 of 2 refs ok"},
+		{args: []string{"--store", store3, "get", "-o", out, "rel/1"}, file: out},
+		{args: []string{"--store", store3, "ref", "v2", "rel/1"}},
+		{args: []string{"--store", store3, "import", bundle}, wantErr: "ref v2 is already"},
+		{args: []string{"--store", store3, "import", "--prefix", "new", bundle}},
+		{args: []string{"--store", store3, "ref"}, want: "new/v2"},
+		// For a receiver with v2.
+		{args: []string{"--store", store, "export", "-o", bundle, "--have", "v2", "rel/1"}, log: "1 objects"},
+		{args: []string{"unbundle", "-o", unbundled, bundle}, wantErr: "pass each with --have"},
+		{args: []string{"unbundle", "-o", unbundled, "--have", noise2, bundle}, file: filepath.Join(unbundled, "rel", "1")},
+		{args: []string{"--store", store, "export", "-o", bundle, "locked"}, log: "sent encrypted"},
+		{args: []string{"unbundle", "-o", unbundled, bundle}, has: map[string][]byte{"unbundled/locked": zb.Bytes()}},
 		{args: []string{"--store", store, "frobnicate"}, wantErr: "unknown command"},
 	}
 	for _, s := range steps {

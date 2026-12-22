@@ -92,6 +92,9 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Decoder**: builds without knowing its output's size: a view by it is decoded in one pass.
 - **Layout**: its output is ranges of its inputs and zeros.
 - **Invertible**: its build of its input's inverse gives back the input (decryption).
+- **Unbuilds**: its output gives an input back, by another op (Unbuilder): what a bundle's
+  receiver has, unpacked.
+- **Keyed**: its params hold a secret, which export leaves out unless told otherwise.
 - **Delta**: builds from [base, delta]; chains are limited in depth. "holds base": the base
   is held whole while it builds; "holds a stored base": only a base stored as it is, which
   reads slowly at random.
@@ -99,7 +102,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Parallel**: what runs on several cores.
 
 `)
-	head("Op", "Builds", "Range read", "Random", "Decoder", "Layout", "Invertible", "Delta", "Est. MB/s", "Parallel")
+	head("Op", "Builds", "Range read", "Random", "Decoder", "Layout", "Invertible", "Unbuilds", "Keyed", "Delta", "Est. MB/s", "Parallel")
 	ops := reg.Ops()
 	slices.SortFunc(ops, func(a, b reassemble.Op) int { return strings.Compare(a.ID().String(), b.ID().String()) })
 	for _, op := range ops {
@@ -116,6 +119,8 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 		_, dec := op.(reassemble.Decoder)
 		_, layout := op.(reassemble.Layout)
 		_, inv := op.(reassemble.Invertible)
+		_, unb := op.(reassemble.Unbuilder)
+		_, keyed := op.(reassemble.Keyed)
 		delta := ""
 		if d, ok := op.(reassemble.DeltaOp); ok {
 			delta = "✓"
@@ -126,7 +131,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 				delta = "holds a stored base"
 			}
 		}
-		row("`"+op.ID().String()+"`", synopsis(op, opLead), ranged, mark(random), mark(dec), mark(layout), mark(inv), delta,
+		row("`"+op.ID().String()+"`", synopsis(op, opLead), ranged, mark(random), mark(dec), mark(layout), mark(inv), mark(unb), mark(keyed), delta,
 			fmt.Sprintf("%.0f", op.Estimate().Throughput/1e6), parallel(op))
 	}
 

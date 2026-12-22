@@ -104,6 +104,9 @@ reassemble --store DIR rescan --redo aes       # re-propose what an analyzer dec
 reassemble --store DIR pack                    # delta blobs against other releases' files
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
 reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
+reassemble --store DIR export -o x.bundle releases/v1 releases/v2
+                                               # all that builds them, once, in one file
+reassemble unbundle -o OUT x.bundle            # rebuild them from it, with no store
 reassemble --store DIR recipe releases/v1
 reassemble --store DIR serve                   # browse it at http://127.0.0.1:8080 (development)
 ```
@@ -129,6 +132,22 @@ along the way, open what was stored before with `rescan`:
 reassemble --store DIR --secrets KEYS ingest --ref package package.tar
 reassemble --store DIR --secrets KEYS rescan
 ```
+
+A bundle carries objects to someone without the store: what they share is sent once, and
+`--have` leaves out what can be cut or unpacked from files the receiver has, who then needs
+only those files and this program. Two gzipped releases of an 11,975-file source tree, 32 MB
+each, bundle to 29.6 MB, and the second for a receiver of the first to 1.4 MB (`tar | zstd -19
+--long`: 61.2 MB; `zstd -19 --patch-from`: 29.7 MB). Run `pack` first, so that changed files
+are sent as deltas; `import` adds a bundle to a store instead of rebuilding files:
+
+```
+reassemble --store DIR export -o up.bundle --have releases/v1 releases/v2
+reassemble unbundle -o OUT --have release-v1.tar up.bundle
+reassemble --store OTHER import up.bundle
+```
+
+A delta's base goes with it, though no file asked for. Recipes holding keys and passwords
+stay behind, and what they decrypt is sent encrypted, as it was found, unless `--keys`.
 
 Every recipe is built, or proven from the bytes it was made from, and checked against the
 original's hash before it is stored, and every rebuild is checked again as it streams.

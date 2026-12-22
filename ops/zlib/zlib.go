@@ -14,6 +14,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
+	"github.com/W-Floyd/go-reassemble/ops/inflate"
 )
 
 var ID = reassemble.OpID{Name: "zlib", Version: 1}
@@ -21,6 +22,18 @@ var ID = reassemble.OpID{Name: "zlib", Version: 1}
 type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
+
+// Unbuild skips a zlib stream's 2-byte header and its Adler-32.
+func (Op) Unbuild(params json.RawMessage, size int64) (int, reassemble.OpID, any, bool) {
+	p, err := parse(params)
+	switch {
+	case err != nil:
+		return 0, reassemble.OpID{}, nil, false
+	case p.WindowBits < 0:
+		return 0, inflate.ID, inflate.Params{Length: size}, true
+	}
+	return 0, inflate.ID, inflate.Params{Offset: 2, Length: size - 6}, size >= 6
+}
 
 // Estimate: one core at level 6 on text.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 60e6} }

@@ -22,27 +22,30 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 - **Decoder**: builds without knowing its output's size: a view by it is decoded in one pass.
 - **Layout**: its output is ranges of its inputs and zeros.
 - **Invertible**: its build of its input's inverse gives back the input (decryption).
+- **Unbuilds**: its output gives an input back, by another op (Unbuilder): what a bundle's
+  receiver has, unpacked.
+- **Keyed**: its params hold a secret, which export leaves out unless told otherwise.
 - **Delta**: builds from [base, delta]; chains are limited in depth. "holds base": the base
   is held whole while it builds; "holds a stored base": only a base stored as it is, which
   reads slowly at random.
 - **Est. MB/s**: its speed until real builds are measured.
 - **Parallel**: what runs on several cores.
 
-| Op | Builds | Range read | Random | Decoder | Layout | Invertible | Delta | Est. MB/s | Parallel |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks |  |  |  | ✓ |  | 500 |  |
-| `aes-ctr@1` | Its input XORed with an AES counter-mode keystream, as an encrypted container's body was, framed by the container's head and tail. | its own bytes: the counter is computed for any offset |  |  |  | ✓ |  | 1000 |  |
-| `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | the inputs' bytes in the range, reading only the runs that cover it |  |  | ✓ |  |  | 1000 |  |
-| `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  | holds a stored base | 400 |  |
-| `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start |  | ✓ |  |  |  | 300 | Decode: go-rapidgzip workers |
-| `partclone@1` | A partclone image, format 0001, of a filesystem image. | the range's blocks, the head, and a byte of each stored block since the checkpoint before it |  |  |  |  |  | 1000 |  |
-| `preflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, preflate-rs corrections, and the stream's frame index (Index), so that a range of the stream is rebuilt from the frames that own it. | the frames owning it (4 MiB, ~18-20 ms each), resumed from the first, frames cached; a stream not position-determined, from its start |  |  |  |  |  | 60 |  |
-| `rankflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, go-rankflate's side information and its chunk index. | the chunks owning it (1 MiB, ~28 ms each), chunks cached |  |  |  |  |  | 250 |  |
-| `splice@1` | Concatenated byte ranges of its inputs, and zeros. | the inputs' bytes in the range, nothing more |  |  | ✓ |  |  | 2000 |  |
-| `sqliteblob@1` | A SQLite database whose table rows carry zlib streams (https://www.sqlite.org/fileformat2.html), from the streams' plain text and the rest of the file. | the pages in it, each with every cell cut on it made whole; plan cached | ✓ |  |  |  |  | 300 | Build: pages written on every core |
-| `zipcrypto@1` | Its input encrypted with zip's traditional PKWARE cipher, as an encrypted zip member's data is. | from the start |  |  |  |  |  | 300 |  |
-| `zipvfs@1` | A SQLite ZIPVFS database (each page compressed into a slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and everything else. | the page images in it, compressed from just their pages; plan cached |  |  |  |  |  | 300 | Build: pages compressed on every core |
-| `zlib@1` | A deflate stream (raw, or zlib-wrapped) as the pinned zlib (internal/zlib) compresses its plain text with the settings in params. | from the start |  |  |  |  |  | 60 |  |
+| Op | Builds | Range read | Random | Decoder | Layout | Invertible | Unbuilds | Keyed | Delta | Est. MB/s | Parallel |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks |  |  |  | ✓ |  | ✓ |  | 500 |  |
+| `aes-ctr@1` | Its input XORed with an AES counter-mode keystream, as an encrypted container's body was, framed by the container's head and tail. | its own bytes: the counter is computed for any offset |  |  |  | ✓ |  | ✓ |  | 1000 |  |
+| `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | the inputs' bytes in the range, reading only the runs that cover it |  |  | ✓ |  |  |  |  | 1000 |  |
+| `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  |  |  | holds a stored base | 400 |  |
+| `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start |  | ✓ |  |  |  |  |  | 300 | Decode: go-rapidgzip workers |
+| `partclone@1` | A partclone image, format 0001, of a filesystem image. | the range's blocks, the head, and a byte of each stored block since the checkpoint before it |  |  |  |  |  |  |  | 1000 |  |
+| `preflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, preflate-rs corrections, and the stream's frame index (Index), so that a range of the stream is rebuilt from the frames that own it. | the frames owning it (4 MiB, ~18-20 ms each), resumed from the first, frames cached; a stream not position-determined, from its start |  |  |  |  | ✓ |  |  | 60 |  |
+| `rankflate@1` | A raw deflate stream rebuilt byte-exact from its plain content, go-rankflate's side information and its chunk index. | the chunks owning it (1 MiB, ~28 ms each), chunks cached |  |  |  |  | ✓ |  |  | 250 |  |
+| `splice@1` | Concatenated byte ranges of its inputs, and zeros. | the inputs' bytes in the range, nothing more |  |  | ✓ |  |  |  |  | 2000 |  |
+| `sqliteblob@1` | A SQLite database whose table rows carry zlib streams (https://www.sqlite.org/fileformat2.html), from the streams' plain text and the rest of the file. | the pages in it, each with every cell cut on it made whole; plan cached | ✓ |  |  |  |  |  |  | 300 | Build: pages written on every core |
+| `zipcrypto@1` | Its input encrypted with zip's traditional PKWARE cipher, as an encrypted zip member's data is. | from the start |  |  |  |  |  | ✓ |  | 300 |  |
+| `zipvfs@1` | A SQLite ZIPVFS database (each page compressed into a slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and everything else. | the page images in it, compressed from just their pages; plan cached |  |  |  |  |  |  |  | 300 | Build: pages compressed on every core |
+| `zlib@1` | A deflate stream (raw, or zlib-wrapped) as the pinned zlib (internal/zlib) compresses its plain text with the settings in params. | from the start |  |  |  |  | ✓ |  |  | 60 |  |
 
 ## Analyzers
 

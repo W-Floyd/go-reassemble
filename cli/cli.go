@@ -153,7 +153,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.readOnly = g.Bool("read-only", false, "open the store without writing to it; reads pin nothing, so a GC elsewhere can fail them")
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
-	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.verify(), c.rescan(),
+	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.export(), c.importCmd(), c.unbundle(), c.verify(), c.rescan(),
 		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.serve(), c.ops(), c.opBuild(), c.debug(), c.benchmark())
 	if args == nil {
 		args = []string{} // nil is cobra's cue to read os.Args

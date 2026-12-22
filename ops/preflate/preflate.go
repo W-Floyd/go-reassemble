@@ -19,6 +19,7 @@ import (
 	"strconv"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/inflate"
 )
 
 var ID = reassemble.OpID{Name: "preflate", Version: 1}
@@ -26,6 +27,10 @@ var ID = reassemble.OpID{Name: "preflate", Version: 1}
 type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
+
+func (Op) Unbuild(_ json.RawMessage, size int64) (int, reassemble.OpID, any, bool) {
+	return 0, inflate.ID, inflate.Params{Length: size}, true
+}
 
 func (Op) RangeCost() string {
 	return "the frames owning it (4 MiB, ~18-20 ms each), resumed from the first, frames cached; a stream not position-determined, from its start"

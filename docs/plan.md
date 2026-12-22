@@ -916,17 +916,21 @@ A store holding releases A and B already holds, in its recipes, how B is built f
 provides: the second release of the README's example added 0.4 MB to the first's 14.3 MB. A
 patch from A to B is that difference, packed for a receiver who has A and not the store:
 
-- **Export** (`export --from A --to B`): walk B's graph as the planner would build it,
-  choosing at each object a recipe whose inputs the receiver will have, and collect what
-  remains: recipes, and the blobs no recipe makes from A (patches, preflate corrections, new
-  files). GC's walk and the planner's choice, with "what the receiver has" as a parameter.
-- **Import** (`import BUNDLE`): add those recipes and blobs to a store holding A, build B and
-  check its hash. Ops are frozen, so B comes out byte-exact on any receiver with the ops.
-- **A at the receiver.** The bundle's recipes name A's inner objects (members, plain text,
-  database rows), which the receiver gets either by ingesting A, which needs only A's bytes
-  and our analyzers, at ingest's CPU cost, or from recipes that unpack A carried in the bundle
-  (`splice@1` ranges, `inflate@1` with its index: the parent-to-child recipes of the cache
-  design), which need only A's bytes and the ops. The second keeps a receiver to building.
+- **Export** (`export --have A B...`, bundle.go): walks B's graph choosing for each object the
+  option that sends least, "what the receiver has" costing nothing, and writes the recipes and
+  the blobs left (patches, corrections, new files) as one zstd stream. Recipes that hold a
+  secret (`Keyed`) are not options without `--keys`; an object with no other is sent whole.
+- **A at the receiver.** The bundle's recipes name A's inner objects. Those are had by recipes
+  in the bundle that unpack A: `splice@1` ranges, inverted from a `Layout` op's segments, and
+  `inflate@1`, from an op's `Unbuild`. The receiver needs A's bytes and the ops, not the
+  analyzers. `inflate@1`'s index is made on import, not sent.
+- **Deltas either way.** Pack may have made A's file the delta and B's the base. Export then
+  diffs B's against A's afresh. It looks for no other pairs: that is pack's work. A delta whose
+  base serves nothing else in the bundle is sent whole where that is smaller.
+- **Import** (`import BUNDLE`, unbundle.go): adds what a store holding A lacks, storing each
+  recipe once it has built its target. `unbundle` does the same in a scratch store, unproven,
+  and checks the files built. Ops are frozen, so B comes out byte-exact on any receiver with
+  them.
 
 Against a binary patcher (bsdiff, xdelta, `zstd --patch-from`) over the packages as files,
 the difference is taken inside every container the analyzers open: a member changed inside
@@ -936,8 +940,11 @@ Courgette (executables) do this for one format each; here it is recursive, for e
 decomposed. Anchors choosing bases across the whole of A, not only the same path, make the
 bundle smaller still.
 
-Measure: a trial's store growth from its second release, against `zstd --patch-from` and
-xdelta over the two packages.
+Measured: two .tgz of an 11,975-file source tree, 32 MB each, every 50th file edited in the
+second: 1.36 MB from first to second, 1.35 MB back, against 29.7 MB by `zstd -19 --patch-from`;
+rebuilt in 5 s.
+
+To do: a trial's releases, against xdelta too.
 
 ## Library shape (Go)
 

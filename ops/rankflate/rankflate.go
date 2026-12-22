@@ -17,6 +17,7 @@ import (
 	rf "github.com/W-Floyd/go-rankflate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/inflate"
 )
 
 var ID = reassemble.OpID{Name: "rankflate", Version: 1}
@@ -24,6 +25,10 @@ var ID = reassemble.OpID{Name: "rankflate", Version: 1}
 type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
+
+func (Op) Unbuild(_ json.RawMessage, size int64) (int, reassemble.OpID, any, bool) {
+	return 0, inflate.ID, inflate.Params{Length: size}, true
+}
 
 func (Op) RangeCost() string {
 	return "the chunks owning it (1 MiB, ~28 ms each), chunks cached"

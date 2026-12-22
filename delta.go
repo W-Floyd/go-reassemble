@@ -1434,21 +1434,16 @@ func mayPair(x, y *minhash.Sigs) bool {
 	return x == nil || y == nil || x.Similarity(y) != 0
 }
 
-// schedule packs blobs, each once every older blob it may be a base of or have as one is
-// done: those at its paths, and those it or they found by content. The edges all run from
-// older to newer, so the order has no cycle.
-func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int64) error {
-	if len(blobs) == 0 {
-		return nil
-	}
-	prog := newProgress(pk.a, "packing", blobs, sizes)
+// plan orders blobs and estimates what each will cost. next has, for each, those that wait
+// for it, and waits how many each waits for.
+func (pk *packer) plan(ctx context.Context, blobs []Hash, sizes map[Hash]int64) (next [][]int, waits []int, est *packEstimator, err error) {
+	prog := newCountProgress(pk.a, "planning", blobs)
 	defer prog.stop()
 	idx := make(map[Hash]int, len(blobs))
 	for i, h := range blobs {
 		idx[h] = i
 	}
-	next := make([][]int, len(blobs))
-	waits := make([]int, len(blobs))
+	next, waits = make([][]int, len(blobs)), make([]int, len(blobs))
 	edge := func(x, y Hash) {
 		i, ok1 := idx[x]
 		j, ok2 := idx[y]
@@ -1504,17 +1499,42 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 		}
 	}
 
-	workers := cap(pk.a.slots) + 1
-	start := time.Now()
 	class, diffBytes, bases := make([]packClass, len(blobs)), make([]int64, len(blobs)), make([][]Hash, len(blobs))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(pk.a.jobs) // past what the store reads at once: gathering peers takes a core
 	for i, h := range blobs {
-		class[i], diffBytes[i], bases[i] = pk.predict(h, sizes[h])
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			prog.begin(h)
+			defer prog.end(h)
+			class[i], diffBytes[i], bases[i] = pk.predict(h, sizes[h])
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, nil, nil, err
 	}
 	settle(blobs, class, diffBytes, bases)
-	est := newPackEstimator(workers, class, diffBytes, next)
+	return next, waits, newPackEstimator(cap(pk.a.slots)+1, class, diffBytes, next), nil
+}
+
+// schedule packs blobs, each once every older blob it may be a base of or have as one is
+// done: those at its paths, and those it or they found by content. The edges all run from
+// older to newer, so the order has no cycle.
+func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int64) error {
+	if len(blobs) == 0 {
+		return nil
+	}
+	next, waits, est, err := pk.plan(ctx, blobs, sizes)
+	if err != nil {
+		return err
+	}
+	prog := newProgress(pk.a, "packing", blobs, sizes)
+	defer prog.stop()
 	prog.estimate = est.estimate
 	ctx = context.WithValue(ctx, taskKey{}, prog.task) // blobs' tasks under the pack's
-	pk.a.logf("estimated pack's work in %s", time.Since(start).Round(time.Millisecond))
 
 	var mu sync.Mutex
 	cond := sync.NewCond(&mu)
@@ -1539,7 +1559,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 		}
 		return heap.Pop(ready).(int), true
 	}
-	for range workers {
+	for range est.workers {
 		g.Go(func() error {
 			for {
 				i, ok := take()
@@ -1551,8 +1571,8 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 				est.begin(i, bt) // a whole diff's progress cannot be seen
 				err := pk.blob(bctx, blobs[i])
 				bt.End()
-				if exp, took := est.end(i); class[i].diffs() && sizes[blobs[i]] >= reportDiff {
-					pk.a.logf("pack: %s, %d bytes (%d diffed): took %s, expected %s", blobs[i], sizes[blobs[i]], diffBytes[i], took.Round(time.Second), exp.Round(time.Second))
+				if exp, took := est.end(i); est.class[i].diffs() && sizes[blobs[i]] >= reportDiff {
+					pk.a.logf("pack: %s, %d bytes (%d diffed): took %s, expected %s", blobs[i], sizes[blobs[i]], est.bytes[i], took.Round(time.Second), exp.Round(time.Second))
 				}
 				prog.end(blobs[i])
 				if err != nil {

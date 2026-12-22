@@ -3,9 +3,11 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -18,6 +20,12 @@ import (
 type triedStore struct {
 	*memstore.Store
 	tried, put func()
+	read       func(reassemble.Hash) // as an object's recipes are
+}
+
+func (s triedStore) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
+	s.read(h)
+	return s.Store.Recipes(h)
 }
 
 func (s triedStore) Tried(h reassemble.Hash, kind string) ([]string, error) {
@@ -31,7 +39,8 @@ func (s triedStore) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 }
 
 // TestPackPlanning: pack counts the blobs it has planned as a task of its own, before it
-// starts packing and so before any delta is stored.
+// starts packing and so before any delta is stored. It says what path each delta's target has
+// without reading its container's recipe, and stops while it looks for deltas to rechunk.
 func TestPackPlanning(t *testing.T) {
 	const n = 300
 	reg := reassemble.NewRegistry()
@@ -46,7 +55,10 @@ func TestPackPlanning(t *testing.T) {
 		planned int64   // when the first delta was stored
 		phases  []string
 		stored  int
+		tar     reassemble.Hash
 	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	of := func(kind string) (done, total int64, ok bool) {
 		for _, ts := range a.Tasks() {
 			if ts.Kind == kind {
@@ -70,28 +82,52 @@ func TestPackPlanning(t *testing.T) {
 		if stored++; stored == 1 && len(seen) > 0 {
 			planned = slices.Max(seen)
 		}
+	}, func(h reassemble.Hash) {
+		if h == tar {
+			t.Error("the container's recipe was read")
+		}
 	}}
 	a = newArchive(t, st, reg, reassemble.WithConcurrency(4), reassemble.WithDeltaMin(1), reassemble.WithObserver(func(e reassemble.Event) {
-		if p, ok := e.(reassemble.Phase); ok {
+		switch e := e.(type) {
+		case reassemble.Phase:
 			mu.Lock()
-			phases = append(phases, fmt.Sprintf("%s %d %s", p.Op, p.Total, p.Unit))
+			phases = append(phases, fmt.Sprintf("%s %d %s", e.Op, e.Total, e.Unit))
 			mu.Unlock()
+			if e.Op == "finding rechunks" {
+				cancel()
+			}
+		case reassemble.Delta:
+			if !strings.HasPrefix(e.Path, "in/") {
+				t.Errorf("delta of %s at %q", e.Target, e.Path)
+			}
 		}
 	}))
 	base := planNoise(1, 4<<10)
 	var size int64
+	var body []byte
+	var parts []reassemble.InputSpec
+	meta := &reassemble.Meta{Analyzer: "tar@1"}
 	for i := range n { // pairs at one path, each the base with a tail of its own
 		b := append(slices.Clone(base), planNoise(uint64(i+2), 64)...)
 		size += int64(len(b))
-		if err := st.AddPath(fmt.Sprintf("dir%c%c/f", 'a'+i/2/26, 'a'+i/2%26), st.PutBlob(b).ID); err != nil {
+		d := st.PutBlob(b)
+		if err := st.AddPath(fmt.Sprintf("dir%c%c/f", 'a'+i/2/26, 'a'+i/2%26), d.ID); err != nil {
 			t.Fatal(err)
 		}
+		body, parts = append(body, b...), append(parts, reassemble.RefTo(d.ID, d.Size))
+		meta.Entries = append(meta.Entries, reassemble.Entry{Path: fmt.Sprintf("in/%d", i), Input: i})
 	}
-	rep, err := a.Pack(context.Background())
-	if err != nil || rep.Deltas == 0 {
+	r := spliced(t, st.Store, splice.ID, body, parts...)
+	r.Meta = meta
+	if _, err := st.Store.PutRecipe(r); err != nil {
+		t.Fatal(err)
+	}
+	tar = r.Target.ID
+	rep, err := a.Pack(ctx)
+	if !errors.Is(err, context.Canceled) || rep.Deltas == 0 {
 		t.Fatalf("%+v, %v", rep, err)
 	}
-	if want := []string{fmt.Sprintf("planning %d blobs", n), fmt.Sprintf("packing %d ", size)}; !slices.Equal(phases, want) {
+	if want := []string{fmt.Sprintf("planning %d blobs", n), fmt.Sprintf("packing %d ", size), "finding rechunks 0 recipes"}; !slices.Equal(phases, want) {
 		t.Errorf("phases %q, want %q", phases, want)
 	}
 	if len(seen) != n || planned < n/2 {

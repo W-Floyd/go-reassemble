@@ -13,7 +13,7 @@ import (
 type progress struct {
 	a    *Archive
 	verb string
-	unit string // of sizes: "" bytes, or "blobs"
+	unit string // of sizes: "" bytes, or "blobs"; of a pass, "recipes"
 	// estimate, if set, gives the time left and fields saying why, in place of the
 	// estimate from bytes done
 	estimate  func() (time.Duration, []slog.Attr)
@@ -62,10 +62,20 @@ func newCountProgress(a *Archive, verb string, blobs []Hash) *progress {
 }
 
 func newUnitProgress(a *Archive, verb, unit string, blobs []Hash, sizes map[Hash]int64) *progress {
-	p := &progress{a: a, verb: verb, unit: unit, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, tasks: map[Hash]*Task{}, credit: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
+	var total int64
 	for _, h := range blobs {
-		p.bytes += sizes[h]
+		total += sizes[h]
 	}
+	return startProgress(a, verb, unit, int64(len(blobs)), total, sizes)
+}
+
+// newPassProgress is progress for a pass over n of unit, each counted by add.
+func newPassProgress(a *Archive, verb, unit string, n int64) *progress {
+	return startProgress(a, verb, unit, n, n, nil)
+}
+
+func startProgress(a *Archive, verb, unit string, n, total int64, sizes map[Hash]int64) *progress {
+	p := &progress{a: a, verb: verb, unit: unit, sizes: sizes, start: time.Now(), n: n, bytes: total, inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, tasks: map[Hash]*Task{}, credit: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
 	if unit == "" {
 		p.task = a.startTask(0, verb, "", p.bytes)
 	} else {
@@ -81,7 +91,7 @@ func newUnitProgress(a *Archive, verb, unit string, blobs []Hash, sizes map[Hash
 	if unit == "" {
 		a.logf("%s %d blobs, %s", verb, p.n, mb(p.bytes))
 	} else {
-		a.logf("%s %d blobs", verb, p.n)
+		a.logf("%s %d %s", verb, p.n, unit)
 	}
 	a.observe(Phase{Op: verb, Total: p.bytes, Unit: unit, Time: p.start})
 	go func() {
@@ -147,6 +157,15 @@ func (p *progress) track(h Hash, t *Task) {
 	if _, ok := p.inFlight[h]; ok {
 		p.tasks[h] = t
 	}
+	p.mu.Unlock()
+}
+
+// add counts one more of a pass's units done.
+func (p *progress) add() {
+	p.mu.Lock()
+	p.doneN++
+	p.doneBytes++
+	p.task.Set(p.doneBytes, 0)
 	p.mu.Unlock()
 }
 

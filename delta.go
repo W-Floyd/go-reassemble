@@ -928,8 +928,10 @@ func (a *Archive) storeDelta(ctx context.Context, f *deltaFound) error {
 	if _, err := a.putRecipe(f.rec); err != nil {
 		return err
 	}
-	hint, _ := a.containerHint(f.rec.Target.ID) // for its path alone: none is no error
-	a.observe(Delta{Target: f.rec.Target.ID, Base: f.base, Size: f.size, TargetSize: f.rec.Target.Size, Path: hint.Path,
+	if a.observer == nil {
+		return nil
+	}
+	a.observe(Delta{Target: f.rec.Target.ID, Base: f.base, Size: f.size, TargetSize: f.rec.Target.Size, Path: a.memberPath(f.rec.Target.ID),
 		Op: f.rec.Op, Chunks: len(f.parts), Via: f.via, Took: f.took})
 	return nil
 }

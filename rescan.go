@@ -111,7 +111,7 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 		t.Add(1)
 		return nil
 	}
-	if err := a.eachSummary(t, note); err != nil {
+	if err := a.eachSummary(func(n int64) { t.Set(0, n) }, note); err != nil {
 		return nil, err
 	}
 	if len(relist) > 0 {
@@ -308,6 +308,22 @@ func (a *Archive) containerHint(h Hash) (Hint, error) {
 		}
 	}
 	return Hint{}, nil
+}
+
+// memberPath is a path h has in a container, "" if none is known. The index gives it without
+// decoding a container's recipe, tens of MB of JSON for a tree of 100,000 files: pack did that
+// for each delta stored, holding the write lock.
+func (a *Archive) memberPath(h Hash) string {
+	mi, ok := a.store.(MemberIndex)
+	if !ok {
+		hint, _ := a.containerHint(h)
+		return hint.Path
+	}
+	ms, err := mi.MembershipsOf(h)
+	if err != nil || len(ms) == 0 {
+		return ""
+	}
+	return ms[0].Path
 }
 
 // blobOpen says whether blob h, without a recipe, has an analyzer of ans left to try it.

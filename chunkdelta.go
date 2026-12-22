@@ -87,13 +87,18 @@ func (a *Archive) anchorPoints(h Hash) ([]int, []uint64, error) {
 // cheap to read; and only against a base whose ranges build without building it whole,
 // which every window would otherwise do.
 func (a *Archive) chunkable(d Digests, base *node) bool {
+	return a.chunkSized(d, a.windowBase) && rangeCheap(base)
+}
+
+// chunkSized is chunkable whatever the base, windowBase telling what is already a window's.
+func (a *Archive) chunkSized(d Digests, windowBase func(Hash) bool) bool {
 	if a.chunkMin <= 0 || d.Size < 2*deltaChunk || d.Size < screenMin {
 		return false
 	}
-	if _, ok := a.reg.Op(spliceOp); !ok || !rangeCheap(base) {
+	if _, ok := a.reg.Op(spliceOp); !ok {
 		return false
 	}
-	return d.Size >= a.chunkMin || a.windowBase(d.ID)
+	return d.Size >= a.chunkMin || windowBase(d.ID)
 }
 
 // rangeCheap is whether n's ranges are read without building it whole. A chunk of a chunked
@@ -123,7 +128,18 @@ func (a *Archive) windowBase(h Hash) bool {
 	if err != nil {
 		return false
 	}
+	// Containers listing h are no windows, and their recipes the costly ones to decode.
+	lists := map[Hash]bool{}
+	if mi, ok := a.store.(MemberIndex); ok {
+		ms, _ := mi.MembershipsOf(h)
+		for _, m := range ms {
+			lists[m.Container] = true
+		}
+	}
 	for _, p := range ps {
+		if lists[p] {
+			continue
+		}
 		rs, err := a.store.Recipes(p)
 		if err != nil {
 			continue
@@ -522,15 +538,50 @@ func (pk *packer) rechunk(ctx context.Context) error {
 	if a.chunkMin <= 0 {
 		return nil
 	}
-	var rs []*Recipe
-	if err := a.store.AllRecipes(func(r *Recipe) error {
-		if r.Meta != nil && r.Meta.Analyzer == metaDelta && len(r.Inputs) >= 2 && r.Inputs[0].Ref != nil &&
-			r.Target.Size >= 2*deltaChunk && r.Target.Size >= screenMin {
-			rs = append(rs, r)
+	type whole struct {
+		d    Digests
+		base Hash
+	}
+	var ws []whole
+	seen := map[whole]bool{}
+	windows := map[Hash]bool{} // bases of chunked deltas' windows
+	var pass *progress
+	total := func(n int64) { pass = newPassProgress(a, "finding rechunks", "recipes", n) }
+	if _, ok := a.store.(RecipeSummarizer); !ok {
+		total(0)
+	}
+	err := a.eachSummary(total, func(r *RecipeSummary) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pass.add()
+		switch {
+		case r.Meta == nil:
+		case r.Meta.Analyzer == metaWindow:
+			for _, ref := range r.Refs {
+				if ref != nil {
+					windows[ref.ID] = true
+				}
+			}
+		case r.Meta.Analyzer == metaDelta && len(r.Refs) >= 2 && r.Refs[0] != nil:
+			if w := (whole{Digests(r.Target), r.Refs[0].ID}); !seen[w] {
+				seen[w] = true
+				ws = append(ws, w)
+			}
 		}
 		return nil
-	}); err != nil {
+	})
+	if pass != nil {
+		pass.stop()
+	}
+	if err != nil {
 		return err
+	}
+	ws = slices.DeleteFunc(ws, func(w whole) bool {
+		return !a.chunkSized(w.d, func(h Hash) bool { return windows[h] })
+	})
+	if len(ws) == 0 {
+		return nil
 	}
 	type cand struct {
 		r    *Recipe
@@ -538,28 +589,57 @@ func (pk *packer) rechunk(ctx context.Context) error {
 		p    *planner
 		base *node
 	}
-	var cands []cand
+	found := make([]*cand, len(ws))
+	if err := func() error {
+		var ids []Hash
+		for _, w := range ws {
+			ids = append(ids, w.d.ID)
+		}
+		prog := newCountProgress(a, "choosing rechunks", ids)
+		defer prog.stop()
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(a.jobs)
+		for i, w := range ws {
+			g.Go(func() (err error) {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				prog.begin(w.d.ID)
+				defer prog.end(w.d.ID)
+				// The allowance is in the key: raised, what it kept whole is tried again.
+				key := fmt.Sprintf("%s worth %g", deltaKey(a.reg.Differ().Op(), []Hash{w.base}), rechunkWorth)
+				tried, err := a.store.Tried(w.d.ID, triedRechunk)
+				if err != nil || slices.Contains(tried, key) {
+					return err
+				}
+				p := a.plannerFor(ctx)
+				base, err := p.plan(w.base)
+				if err != nil || !rangeCheap(base) {
+					return gctx.Err()
+				}
+				rs, err := a.store.Recipes(w.d.ID)
+				for _, r := range rs {
+					if r.Meta != nil && r.Meta.Analyzer == metaDelta && len(r.Inputs) >= 2 && r.Inputs[0].Ref != nil && r.Inputs[0].Ref.ID == w.base {
+						found[i] = &cand{r, key, p, base}
+						break
+					}
+				}
+				return err
+			})
+		}
+		return g.Wait()
+	}(); err != nil {
+		return err
+	}
+	var cands []*cand
 	var hs []Hash
 	sizes := map[Hash]int64{}
-	for _, r := range rs {
-		d := Digests(r.Target)
-		// The allowance is in the key: raised, what it kept whole is tried again.
-		key := fmt.Sprintf("%s worth %g", deltaKey(a.reg.Differ().Op(), []Hash{r.Inputs[0].Ref.ID}), rechunkWorth)
-		tried, err := a.store.Tried(d.ID, triedRechunk)
-		if err != nil {
-			return err
+	for _, c := range found {
+		if c != nil {
+			cands = append(cands, c)
+			hs = append(hs, c.r.Target.ID)
+			sizes[c.r.Target.ID] = c.r.Target.Size
 		}
-		if slices.Contains(tried, key) {
-			continue
-		}
-		p := a.planner()
-		base, err := p.plan(r.Inputs[0].Ref.ID)
-		if err != nil || !a.chunkable(d, base) {
-			continue
-		}
-		cands = append(cands, cand{r, key, p, base})
-		hs = append(hs, d.ID)
-		sizes[d.ID] = d.Size
 	}
 	if len(cands) == 0 {
 		return nil

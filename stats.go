@@ -81,25 +81,10 @@ type StatsCounts struct {
 	NoAliases, Unpacked       int
 }
 
-// Walker is a Store that streams its recipes and blobs, stopping when ctx is done; fn must
-// not write. AllRecipes and Blobs read all first, and take no context.
+// Walker is a Store that streams its blobs, stopping when ctx is done; fn must not write.
+// Blobs reads all first, and takes no context.
 type Walker interface {
-	RecipeCount(ctx context.Context) (int, error)
-	EachRecipe(ctx context.Context, fn func(*Recipe) error) error
 	EachBlob(ctx context.Context, fn func(h Hash, size int64) error) error
-}
-
-// eachRecipe calls fn with every recipe until ctx is done.
-func (a *Archive) eachRecipe(ctx context.Context, fn func(*Recipe) error) error {
-	if w, ok := a.store.(Walker); ok {
-		return w.EachRecipe(ctx, fn)
-	}
-	return a.store.AllRecipes(func(r *Recipe) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return fn(r)
-	})
 }
 
 // eachBlob calls fn with every blob until ctx is done.
@@ -141,13 +126,6 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	for _, h := range refs {
 		named[h] = -1
 	}
-	if w, ok := a.store.(Walker); ok {
-		n, err := w.RecipeCount(ctx)
-		if err != nil {
-			return st, err
-		}
-		t.Set(0, int64(n))
-	}
 	// The counts and the walk are separate reads: side by side.
 	counter, counted := a.store.(StatsCounter)
 	var objects map[Hash]bool // without a counter
@@ -180,7 +158,7 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	var patchList []Hash
 	g := newRecipeGraph(false)
 	var walked int64
-	err = a.eachRecipe(wctx, func(r *Recipe) error {
+	err = a.eachSummary(wctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
 		walked++
 		t.Set(walked, 0)
 		if objects != nil {
@@ -198,8 +176,8 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 			an = r.Meta.Analyzer
 		}
 		// A chunked delta is one delta, of its chunks' patches.
-		if r.Op == differ && len(r.Inputs) == 2 && r.Inputs[1].Ref != nil {
-			if p := r.Inputs[1].Ref; !patches[p.ID] {
+		if r.Op == differ && len(r.Refs) == 2 && r.Refs[1] != nil {
+			if p := r.Refs[1]; !patches[p.ID] {
 				patches[p.ID] = true
 				patchList = append(patchList, p.ID)
 				st.Deltas.Bytes += p.Size
@@ -213,7 +191,8 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 			st.Deltas.Count++
 			st.Deltas.Targets += r.Target.Size
 		}
-		return g.add(r, nil)
+		g.add(r, nil)
+		return nil
 	})
 	if err != nil {
 		cancel()

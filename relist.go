@@ -41,7 +41,7 @@ func (a *Archive) Relist(ctx context.Context) (RelistReport, error) {
 	var todo []Hash
 	seen := map[Hash]bool{}
 	_, t := a.countTask(ctx, "plan", "recipes", "recipes", 0)
-	err := a.eachSummary(func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
+	err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
 		if rls.of(r.Meta) != nil && !seen[r.Target.ID] {
 			seen[r.Target.ID] = true
 			todo = append(todo, r.Target.ID)
@@ -58,12 +58,21 @@ func (a *Archive) Relist(ctx context.Context) (RelistReport, error) {
 }
 
 // eachSummary calls fn with every recipe's summary, and total first, if the store
-// can tell, with how many there are.
-func (a *Archive) eachSummary(total func(int64), fn func(*RecipeSummary) error) error {
+// can tell, with how many there are, until ctx is done.
+func (a *Archive) eachSummary(ctx context.Context, total func(int64), fn func(*RecipeSummary) error) error {
 	if rs, ok := a.store.(RecipeSummarizer); ok {
-		return rs.RecipeSummaries(total, fn)
+		return rs.RecipeSummaries(ctx, total, fn)
 	}
-	return a.store.AllRecipes(func(r *Recipe) error { return fn(r.Summary()) })
+	return a.store.AllRecipes(func(r *Recipe) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id, err := r.ID()
+		if err != nil {
+			return err
+		}
+		return fn(r.Summary(id))
+	})
 }
 
 // relisterSet is Relisters, by name.

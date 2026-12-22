@@ -54,12 +54,12 @@ func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 // never dominates: a consumer may register it again, and its cost is unknown until then.
 // Dropped IDs go in dropped, so a dry run's sweep can leave them out too.
 func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
-	// AllRecipes' callback must not write while it reads, so gather the targets first.
+	// The walk must not write, so gather the targets first: those with a recipe to spare.
 	var targets []Hash
-	seen := map[Hash]bool{}
-	err := a.store.AllRecipes(func(r *Recipe) error {
-		if h := r.Target.ID; !seen[h] {
-			seen[h] = true
+	recipes := map[Hash]int{}
+	err := a.eachSummary(ctx, func(int64) {}, func(r *RecipeSummary) error {
+		h := r.Target.ID
+		if recipes[h]++; recipes[h] == 2 {
 			targets = append(targets, h)
 		}
 		return nil
@@ -134,47 +134,32 @@ func newRecipeGraph(ids bool) *recipeGraph {
 	return &recipeGraph{ids: ids, inputs: map[Hash][]Hash{}}
 }
 
-// add adds r, unless its ID is in dropped. An ID is a hash of the recipe encoded again, so
-// it is taken only when needed.
-func (g *recipeGraph) add(r *Recipe, dropped map[Hash]bool) error {
-	if g.ids || len(dropped) > 0 {
-		id, err := r.ID()
-		if err != nil {
-			return err
-		}
-		if dropped[id] {
-			return nil
-		}
-		if g.ids {
-			g.recipes = append(g.recipes, id)
-		}
+// add adds r, unless its ID is in dropped.
+func (g *recipeGraph) add(r *RecipeSummary, dropped map[Hash]bool) {
+	if dropped[r.ID] {
+		return
+	}
+	if g.ids {
+		g.recipes = append(g.recipes, r.ID)
 	}
 	h := r.Target.ID
 	g.targets = append(g.targets, h)
-	for _, in := range r.Inputs {
-		if in.Ref != nil {
-			g.inputs[h] = append(g.inputs[h], in.Ref.ID)
+	for _, ref := range r.Refs {
+		if ref != nil {
+			g.inputs[h] = append(g.inputs[h], ref.ID)
 		}
 	}
-	return nil
 }
 
 // sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
 // anything.
 func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
 	g := newRecipeGraph(!dry)
-	var total int64
-	if w, ok := a.store.(Walker); ok {
-		n, err := w.RecipeCount(ctx)
-		if err != nil {
-			return err
-		}
-		total = int64(n)
-	}
-	_, t := a.countTask(ctx, "gc", "reading recipes", "recipes", total)
-	err := a.eachRecipe(ctx, func(r *Recipe) error {
+	_, t := a.countTask(ctx, "gc", "reading recipes", "recipes", 0)
+	err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
 		t.Add(1)
-		return g.add(r, dropped)
+		g.add(r, dropped)
+		return nil
 	})
 	t.End()
 	if err != nil {

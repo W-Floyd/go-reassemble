@@ -1159,11 +1159,15 @@ func TestRecipeSummaries(t *testing.T) {
 	// Before AllRecipes, which leaves them decoded whole.
 	var got []*reassemble.RecipeSummary
 	var total int64
-	if err := s.RecipeSummaries(func(n int64) { total = n }, func(r *reassemble.RecipeSummary) error { got = append(got, r); return nil }); err != nil {
+	if err := s.RecipeSummaries(t.Context(), func(n int64) { total = n }, func(r *reassemble.RecipeSummary) error { got = append(got, r); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	var want []*reassemble.RecipeSummary
-	if err := s.AllRecipes(func(r *reassemble.Recipe) error { want = append(want, r.Summary()); return nil }); err != nil {
+	if err := s.AllRecipes(func(r *reassemble.Recipe) error {
+		id, err := r.ID()
+		want = append(want, r.Summary(id))
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if total != int64(len(want)) || !reflect.DeepEqual(got, want) {
@@ -1171,7 +1175,7 @@ func TestRecipeSummaries(t *testing.T) {
 	}
 	errStop := errors.New("stop")
 	n := 0
-	err = s.RecipeSummaries(func(int64) {}, func(*reassemble.RecipeSummary) error {
+	err = s.RecipeSummaries(t.Context(), func(int64) {}, func(*reassemble.RecipeSummary) error {
 		if n++; n == 300 {
 			return errStop
 		}
@@ -1179,6 +1183,13 @@ func TestRecipeSummaries(t *testing.T) {
 	})
 	if !errors.Is(err, errStop) || n != 300 {
 		t.Errorf("stopped at %d with %v", n, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	n = 0
+	err = s.RecipeSummaries(ctx, func(int64) {}, func(*reassemble.RecipeSummary) error { n++; cancel(); return nil })
+	if !errors.Is(err, context.Canceled) || n > 256 {
+		t.Errorf("cancelled, ended after %d with %v", n, err)
 	}
 }
 

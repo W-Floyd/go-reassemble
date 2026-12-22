@@ -76,12 +76,19 @@ func TestDecodeRejects(t *testing.T) {
 		{"input both forms", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[{"data":"","id":"` + strings.Repeat("ab", 32) + `","size":0}]}`, "must be"},
 		{"inline too big", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[{"data":"` + strings.Repeat("AAAA", 1366) + `"}]}`, "over"},
 		{"uppercase hex", strings.Replace(`{"reassemble":1,`+target+`,"op":"a@1","params":{},"inputs":[]}`, "abab", "ABAB", 1), "lowercase"},
+		{"input neither form", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[null]}`, "must be"},
+		{"input unknown field", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[{"data":"","y":1}]}`, "unknown field"},
+		{"no inputs", `{"reassemble":1,` + target + `,"op":"a@1","params":{}}`, "must be a list"},
 		{"entry past inputs", `{"reassemble":1,` + target + `,"op":"a@1","params":{},"inputs":[],"meta":{"entries":[{"input":0,"path":"p"}]}}`, "names input"},
 	}
 	for _, tt := range tests {
 		_, err := DecodeRecipe([]byte(tt.doc))
 		if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 			t.Errorf("%s: error %v, want %q", tt.name, err, tt.wantErr)
+		}
+		_, err = DecodeStoredSummary(Hash{}, []byte(tt.doc))
+		if skips := tt.name == "params not object" || tt.name == "inline too big"; skips != (err == nil) || !skips && !strings.Contains(err.Error(), tt.wantErr) {
+			t.Errorf("%s: summary: error %v, want %q", tt.name, err, tt.wantErr)
 		}
 	}
 }

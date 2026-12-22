@@ -95,9 +95,6 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 	rls := a.relisters(ans)
 	relist := map[Hash]bool{}
 	note := func(r *RecipeSummary) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		built[r.Target.ID] = true
 		noteRecipe(r.Target, r.Meta, p.prov, p.tgt)
 		if rls.of(r.Meta) != nil {
@@ -111,7 +108,7 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 		t.Add(1)
 		return nil
 	}
-	if err := a.eachSummary(func(n int64) { t.Set(0, n) }, note); err != nil {
+	if err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, note); err != nil {
 		return nil, err
 	}
 	if len(relist) > 0 {

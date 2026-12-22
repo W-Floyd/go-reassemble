@@ -2,8 +2,9 @@ package fsstore
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -14,9 +15,9 @@ import (
 
 // RecipeSummaries reads the rows on one goroutine and decodes them on one a CPU, each only
 // as far as a summary: an input's inline data, a recipe's params are skipped.
-func (s *Store) RecipeSummaries(total func(int64), fn func(*reassemble.RecipeSummary) error) error {
+func (s *Store) RecipeSummaries(ctx context.Context, total func(int64), fn func(*reassemble.RecipeSummary) error) error {
 	var n int64
-	if err := s.db.row(`SELECT count(*) FROM recipes`, nil, &n); err != nil {
+	if err := s.db.read(nil, func(on querier) error { return on.QueryRowContext(ctx, `SELECT count(*) FROM recipes`).Scan(&n) }); err != nil {
 		return err
 	}
 	total(n)
@@ -62,18 +63,20 @@ func (s *Store) RecipeSummaries(total func(int64), fn func(*reassemble.RecipeSum
 			return true
 		}
 		errStopped := errors.New("stopped")
-		scanErr = s.db.rows(`SELECT target, id, body FROM recipes`, nil, func(rows *sql.Rows) error {
-			var r row
-			if err := rows.Scan(&r.target, &r.id, &r.z); err != nil {
-				return err
-			}
-			if cur == nil {
-				cur = &chunk{done: make(chan struct{})}
-			}
-			if cur.rows = append(cur.rows, r); len(cur.rows) == 256 && !send() {
-				return errStopped
-			}
-			return nil
+		scanErr = s.db.read(nil, func(on querier) error {
+			return scanRowsCtx(ctx, on, `SELECT target, id, body FROM recipes`, nil, func(rows *sql.Rows) error {
+				var r row
+				if err := rows.Scan(&r.target, &r.id, &r.z); err != nil {
+					return err
+				}
+				if cur == nil {
+					cur = &chunk{done: make(chan struct{})}
+				}
+				if cur.rows = append(cur.rows, r); len(cur.rows) == 256 && !send() {
+					return errStopped
+				}
+				return nil
+			})
 		})
 		if scanErr == nil && cur != nil {
 			send()
@@ -88,7 +91,7 @@ func (s *Store) RecipeSummaries(total func(int64), fn func(*reassemble.RecipeSum
 			continue // draining
 		}
 		<-c.done
-		if err = c.err; err != nil {
+		if err = cmp.Or(ctx.Err(), c.err); err != nil {
 			close(stop)
 			continue
 		}
@@ -100,46 +103,30 @@ func (s *Store) RecipeSummaries(total func(int64), fn func(*reassemble.RecipeSum
 		}
 	}
 	wg.Wait()
-	if err == nil {
-		err = scanErr
+	if err == nil && scanErr != nil {
+		err = cmp.Or(ctx.Err(), scanErr) // a read cut short may say otherwise
 	}
 	return err
 }
 
-// summaryJSON is what a summary reads of a recipe's encoding.
-type summaryJSON struct {
-	Target reassemble.Target `json:"target"`
-	Inputs []struct {
-		ID   *reassemble.Hash `json:"id"`
-		Size int64            `json:"size"`
-	} `json:"inputs"`
-	Meta *reassemble.Meta `json:"meta"`
-}
-
 func decodeSummary(target, id, z []byte) (*reassemble.RecipeSummary, error) {
-	var key reassemble.Hash
-	if len(id) == len(key) {
-		copy(key[:], id)
-		if r := decodedRecipes.get(key, z); r != nil {
-			return r.Summary(), nil
-		}
+	key, err := hashOf(id)
+	if err != nil {
+		return nil, err
+	}
+	if r := decodedRecipes.get(key, z); r != nil {
+		return r.Summary(key), nil
 	}
 	b, err := zdec.DecodeAll(z, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
 	}
-	var j summaryJSON
-	if err := json.Unmarshal(b, &j); err != nil {
+	sm, err := reassemble.DecodeStoredSummary(key, b)
+	if err != nil {
 		return nil, fmt.Errorf("fsstore: recipe %x: %w", id, err)
 	}
-	if !bytes.Equal(j.Target.ID[:], target) {
-		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, j.Target.ID, target)
-	}
-	sm := &reassemble.RecipeSummary{Target: j.Target, Meta: j.Meta, Refs: make([]*reassemble.Ref, len(j.Inputs))}
-	for i, in := range j.Inputs {
-		if in.ID != nil {
-			sm.Refs[i] = &reassemble.Ref{ID: *in.ID, Size: in.Size}
-		}
+	if !bytes.Equal(sm.Target.ID[:], target) {
+		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, sm.Target.ID, target)
 	}
 	return sm, nil
 }

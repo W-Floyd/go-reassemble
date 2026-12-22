@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -251,28 +252,12 @@ type MetaReplacer interface {
 	ReplaceMeta(target, id Hash, m *Meta) error
 }
 
-// RecipeSummarizer is a Store that walks what Rescan plans from, every recipe's target, Meta
-// and references, faster than AllRecipes decodes each whole: 267,593 recipes took 80 s.
+// RecipeSummarizer is a Store that walks every recipe's summary, for Rescan, Stats, GC and
+// pack, faster than AllRecipes decodes each whole: 267,593 recipes took 80 s.
 type RecipeSummarizer interface {
 	// RecipeSummaries calls total with how many recipes there are, then fn for each, from one
-	// goroutine, in AllRecipes' order. fn does not write to the store.
-	RecipeSummaries(total func(int64), fn func(*RecipeSummary) error) error
-}
-
-// RecipeSummary is what Rescan reads of a recipe.
-type RecipeSummary struct {
-	Target Target
-	Meta   *Meta
-	Refs   []*Ref // each input's, nil where it is inline
-}
-
-// Summary is r's RecipeSummary.
-func (r *Recipe) Summary() *RecipeSummary {
-	s := &RecipeSummary{Target: r.Target, Meta: r.Meta, Refs: make([]*Ref, len(r.Inputs))}
-	for i, in := range r.Inputs {
-		s.Refs[i] = in.Ref
-	}
-	return s
+	// goroutine, in AllRecipes' order, until ctx is done. fn does not write to the store.
+	RecipeSummaries(ctx context.Context, total func(int64), fn func(*RecipeSummary) error) error
 }
 
 // Readers is a Store that serves only so many reads at once.

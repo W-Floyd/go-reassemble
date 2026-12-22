@@ -107,7 +107,7 @@ func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, op
 	return a
 }
 
-// byObject hides a store's StatsCounter and RecipeWalker, so Stats asks it an object at a
+// byObject hides a store's StatsCounter and RecipeSummarizer, so Stats asks it an object at a
 // time, as it did before them.
 type byObject struct {
 	reassemble.Store

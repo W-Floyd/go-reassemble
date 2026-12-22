@@ -82,35 +82,51 @@ func (s InputSpec) MarshalJSON() ([]byte, error) {
 }
 
 func (s *InputSpec) UnmarshalJSON(b []byte) error {
-	var v struct {
-		ID   *Hash   `json:"id"`
-		Size *int64  `json:"size"`
-		Data *string `json:"data"`
-	}
+	var v inputJSON
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&v); err != nil {
 		return fmt.Errorf("reassemble: input: %w", err)
 	}
-	switch {
-	case v.ID != nil && v.Size != nil && v.Data == nil:
-		if *v.Size < 0 {
-			return errors.New("reassemble: input: negative size")
-		}
-		*s = RefTo(*v.ID, *v.Size)
-	case v.ID == nil && v.Size == nil && v.Data != nil:
-		d, err := base64.StdEncoding.Strict().DecodeString(*v.Data)
-		if err != nil {
-			return fmt.Errorf("reassemble: input data: %w", err)
-		}
-		if len(d) > MaxInline {
-			return fmt.Errorf("reassemble: input data is %d bytes, over %d", len(d), MaxInline)
-		}
-		*s = InputSpec{Data: d}
-	default:
-		return errors.New("reassemble: input must be {id, size} or {data}")
+	var err error
+	*s, err = v.spec()
+	return err
+}
+
+// inputJSON is an InputSpec's encoding.
+type inputJSON struct {
+	ID   *Hash   `json:"id"`
+	Size *int64  `json:"size"`
+	Data *string `json:"data"`
+}
+
+func (v *inputJSON) spec() (InputSpec, error) {
+	ref, err := inputRef(v.ID, v.Size, v.Data != nil)
+	if err != nil || ref != nil {
+		return InputSpec{Ref: ref}, err
 	}
-	return nil
+	d, err := base64.StdEncoding.Strict().DecodeString(*v.Data)
+	if err != nil {
+		return InputSpec{}, fmt.Errorf("reassemble: input data: %w", err)
+	}
+	if len(d) > MaxInline {
+		return InputSpec{}, fmt.Errorf("reassemble: input data is %d bytes, over %d", len(d), MaxInline)
+	}
+	return InputSpec{Data: d}, nil
+}
+
+// inputRef is the object an input names, nil for one of inline data.
+func inputRef(id *Hash, size *int64, data bool) (*Ref, error) {
+	switch {
+	case id != nil && size != nil && !data:
+		if *size < 0 {
+			return nil, errors.New("reassemble: input: negative size")
+		}
+		return &Ref{*id, *size}, nil
+	case id == nil && size == nil && data:
+		return nil, nil
+	}
+	return nil, errors.New("reassemble: input must be {id, size} or {data}")
 }
 
 // Size is the input's length, inline or referenced.
@@ -165,25 +181,32 @@ func (r *Recipe) OpID() (OpID, error) { return ParseOpID(r.Op) }
 
 // Validate checks the envelope; an op's own Check validates params and inputs.
 func (r *Recipe) Validate() error {
-	if r.Schema != SchemaVersion {
-		return fmt.Errorf("reassemble: recipe schema %d is not supported (want %d)", r.Schema, SchemaVersion)
-	}
-	if _, err := r.OpID(); err != nil {
+	if err := validEnvelope(r.Schema, r.Target, r.Op, r.Meta, len(r.Inputs), r.Inputs != nil); err != nil {
 		return err
-	}
-	if r.Target.Size < 0 {
-		return errors.New("reassemble: recipe target has a negative size")
 	}
 	if len(bytes.TrimSpace(r.Params)) == 0 || bytes.TrimSpace(r.Params)[0] != '{' {
 		return errors.New("reassemble: recipe params must be an object")
 	}
-	if r.Inputs == nil {
+	return nil
+}
+
+func validEnvelope(schema int, target Target, op string, meta *Meta, inputs int, listed bool) error {
+	if schema != SchemaVersion {
+		return fmt.Errorf("reassemble: recipe schema %d is not supported (want %d)", schema, SchemaVersion)
+	}
+	if _, err := ParseOpID(op); err != nil {
+		return err
+	}
+	if target.Size < 0 {
+		return errors.New("reassemble: recipe target has a negative size")
+	}
+	if !listed {
 		return errors.New("reassemble: recipe inputs must be a list")
 	}
-	if r.Meta != nil {
-		for _, e := range r.Meta.Entries {
-			if e.Input < 0 || e.Input >= len(r.Inputs) {
-				return fmt.Errorf("reassemble: recipe entry %q names input %d of %d", e.Path, e.Input, len(r.Inputs))
+	if meta != nil {
+		for _, e := range meta.Entries {
+			if e.Input < 0 || e.Input >= inputs {
+				return fmt.Errorf("reassemble: recipe entry %q names input %d of %d", e.Path, e.Input, inputs)
 			}
 		}
 	}
@@ -232,14 +255,95 @@ func DecodeRecipe(b []byte) (*Recipe, error) {
 // DecodeStoredRecipe is DecodeRecipe for a store's own encoding (Encode's), whose params
 // are canonical already.
 func DecodeStoredRecipe(b []byte) (*Recipe, error) {
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	var r Recipe
-	if err := dec.Decode(&r); err != nil {
-		return nil, fmt.Errorf("reassemble: recipe: %w", err)
+	// Recipe's own fields, but for its inputs: InputSpec.UnmarshalJSON would parse each again.
+	var j struct {
+		Schema int             `json:"reassemble"`
+		Target Target          `json:"target"`
+		Op     string          `json:"op"`
+		Params json.RawMessage `json:"params"`
+		Inputs []inputJSON     `json:"inputs"`
+		Meta   *Meta           `json:"meta"`
+	}
+	if err := decodeStrict(b, &j); err != nil {
+		return nil, err
+	}
+	r := &Recipe{Schema: j.Schema, Target: j.Target, Op: j.Op, Params: j.Params, Meta: j.Meta}
+	if j.Inputs != nil {
+		r.Inputs = make([]InputSpec, len(j.Inputs))
+	}
+	for i := range j.Inputs {
+		var err error
+		if r.Inputs[i], err = j.Inputs[i].spec(); err != nil {
+			return nil, fmt.Errorf("reassemble: recipe: %w", err)
+		}
 	}
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	return &r, nil
+	return r, nil
+}
+
+func decodeStrict(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("reassemble: recipe: %w", err)
+	}
+	return nil
+}
+
+// RecipeSummary is what a walk over every recipe reads of each: all but its params and
+// inline data.
+type RecipeSummary struct {
+	ID     Hash // Recipe.ID
+	Target Target
+	Op     string
+	Meta   *Meta
+	Refs   []*Ref // each input's, nil where it is inline
+}
+
+// Summary is r's RecipeSummary, id being its ID, which costs encoding it.
+func (r *Recipe) Summary(id Hash) *RecipeSummary {
+	s := &RecipeSummary{ID: id, Target: r.Target, Op: r.Op, Meta: r.Meta, Refs: make([]*Ref, len(r.Inputs))}
+	for i, in := range r.Inputs {
+		s.Refs[i] = in.Ref
+	}
+	return s
+}
+
+// skipped is a value read past, present or not.
+type skipped struct{}
+
+func (*skipped) UnmarshalJSON([]byte) error { return nil }
+
+// DecodeStoredSummary is the summary of recipe id from its encoding. It rejects what
+// DecodeStoredRecipe does, params and data aside: GC sweeps what no recipe it read names, so
+// one of a later schema must fail it.
+func DecodeStoredSummary(id Hash, b []byte) (*RecipeSummary, error) {
+	var j struct {
+		Schema int      `json:"reassemble"`
+		Target Target   `json:"target"`
+		Op     string   `json:"op"`
+		Params *skipped `json:"params"`
+		Inputs []struct {
+			ID   *Hash    `json:"id"`
+			Size *int64   `json:"size"`
+			Data *skipped `json:"data"`
+		} `json:"inputs"`
+		Meta *Meta `json:"meta"`
+	}
+	if err := decodeStrict(b, &j); err != nil {
+		return nil, err
+	}
+	if err := validEnvelope(j.Schema, j.Target, j.Op, j.Meta, len(j.Inputs), j.Inputs != nil); err != nil {
+		return nil, err
+	}
+	s := &RecipeSummary{ID: id, Target: j.Target, Op: j.Op, Meta: j.Meta, Refs: make([]*Ref, len(j.Inputs))}
+	for i, in := range j.Inputs {
+		var err error
+		if s.Refs[i], err = inputRef(in.ID, in.Size, in.Data != nil); err != nil {
+			return nil, fmt.Errorf("reassemble: recipe: %w", err)
+		}
+	}
+	return s, nil
 }

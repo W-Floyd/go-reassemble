@@ -323,9 +323,9 @@ func (c *planCounter) AllRecipes(fn func(*reassemble.Recipe) error) error {
 	return c.Store.AllRecipes(fn)
 }
 
-func (c *planCounter) RecipeSummaries(total func(int64), fn func(*reassemble.RecipeSummary) error) error {
+func (c *planCounter) RecipeSummaries(ctx context.Context, total func(int64), fn func(*reassemble.RecipeSummary) error) error {
 	c.walks++
-	return c.Store.(reassemble.RecipeSummarizer).RecipeSummaries(total, fn)
+	return c.Store.(reassemble.RecipeSummarizer).RecipeSummaries(ctx, total, fn)
 }
 
 func (c *planCounter) Generation() (reassemble.Generation, error) {

@@ -129,12 +129,6 @@ func (s *Store) storedOf(ctx context.Context, q string, args []any, fn func(reas
 	return nil
 }
 
-func (s *Store) RecipeCount(ctx context.Context) (int, error) {
-	var n int
-	err := s.db.read(nil, func(on querier) error { return on.QueryRowContext(ctx, `SELECT count(*) FROM recipes`).Scan(&n) })
-	return n, err
-}
-
 // EachBlob is Blobs streamed.
 func (s *Store) EachBlob(ctx context.Context, fn func(reassemble.Hash, int64) error) error {
 	return s.db.read(nil, func(on querier) error {
@@ -149,24 +143,6 @@ func (s *Store) EachBlob(ctx context.Context, fn func(reassemble.Hash, int64) er
 				return err
 			}
 			return fn(h, size)
-		})
-	})
-}
-
-// EachRecipe streams the recipes, decoding each as it comes: AllRecipes holds them all
-// decoded at once, gigabytes on a store of millions.
-func (s *Store) EachRecipe(ctx context.Context, fn func(*reassemble.Recipe) error) error {
-	return s.db.read(nil, func(on querier) error {
-		return scanRowsCtx(ctx, on, `SELECT target, id, body FROM recipes`, nil, func(rows *sql.Rows) error {
-			var target, id, z []byte
-			if err := rows.Scan(&target, &id, &z); err != nil {
-				return err
-			}
-			r, err := decodeRecipe(target, id, z)
-			if err != nil {
-				return err
-			}
-			return fn(r)
 		})
 	})
 }

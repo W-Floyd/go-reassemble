@@ -550,10 +550,7 @@ func (pk *packer) rechunk(ctx context.Context) error {
 	if _, ok := a.store.(RecipeSummarizer); !ok {
 		total(0)
 	}
-	err := a.eachSummary(total, func(r *RecipeSummary) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	err := a.eachSummary(ctx, total, func(r *RecipeSummary) error {
 		pass.add()
 		switch {
 		case r.Meta == nil:

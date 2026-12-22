@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -55,12 +56,14 @@ func TestWorkDone(t *testing.T) {
 		// build starts tasks under top (100 bytes) and returns them, to be ended after
 		build func(ctx context.Context) []*Task
 		want  float64
+		// read is how far the blob is read in order, after a read of its last 10 bytes
+		read int64
 	}{
-		{"nothing reported", func(context.Context) []*Task { return nil }, 0},
+		{"nothing reported", func(context.Context) []*Task { return nil }, 0, 0},
 		{"read halfway, no children", func(ctx context.Context) []*Task {
 			Report(ctx, 50, 0)
 			return nil
-		}, 0.5},
+		}, 0.5, 0},
 		{"decrypted at once, child a quarter through", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "aes@1", 100)
 			an.Set(100, 0)
@@ -69,14 +72,14 @@ func TestWorkDone(t *testing.T) {
 			_, can := StartTask(cctx, "analyze", "ext4@2", 100)
 			can.Set(25, 0)
 			return []*Task{can, child, an}
-		}, 0.25},
+		}, 0.25, 0},
 		{"container read halfway, one of two members done", func(ctx context.Context) []*Task {
 			Report(ctx, 50, 0)
 			_, m1 := StartTask(ctx, "object", "a", 25)
 			m1.End()
 			_, m2 := StartTask(ctx, "object", "b", 25)
 			return []*Task{m2}
-		}, 0.25},
+		}, 0.25, 0},
 		{"container read halfway, a streamed member done, one sized unread", func(ctx context.Context) []*Task {
 			Report(ctx, 50, 0)
 			_, m1 := StartTask(ctx, "object", "a", 0)
@@ -84,7 +87,7 @@ func TestWorkDone(t *testing.T) {
 			m1.End()
 			_, m2 := StartTask(ctx, "object", "b", 25)
 			return []*Task{m2}
-		}, 0.25},
+		}, 0.25, 0},
 		// The live shape: a zip's analyzer reads its directory, not its object in order, so
 		// the object's frontier stays at its head while members are worked on.
 		{"zip read by its directory, one of two members halfway", func(ctx context.Context) []*Task {
@@ -96,14 +99,14 @@ func TestWorkDone(t *testing.T) {
 			ReportBehind(dctx, 25, 50)
 			_, m2 := StartTask(actx, "object", "b", 50)
 			return []*Task{d, m1, m2, an}
-		}, 0.25},
+		}, 0.25, 0},
 		// Credit only rises: one counted done before its work began would stay so.
 		{"a member read through, its analysis yet to start", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
 			mctx, m := StartTask(actx, "object", "a", 100)
 			Report(mctx, 100, 0)
 			return []*Task{m, an}
-		}, 0},
+		}, 0, 0},
 		{"decrypted, its zip's one member halfway through its analysis", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "ccnc@1", 100)
 			pctx, plain := StartTask(actx, "object", "plain", 100)
@@ -114,7 +117,7 @@ func TestWorkDone(t *testing.T) {
 			dctx, d := StartTask(mctx, "analyze", "deflate@1", 100)
 			ReportBehind(dctx, 50, 100)
 			return []*Task{d, m, zip, plain, an}
-		}, 0.5},
+		}, 0.5, 0},
 		// rankflate: its plain text is stored as it decodes, analyzed only once whole.
 		{"a stream analyzed halfway, its plain text stored as decoded", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
@@ -125,7 +128,7 @@ func TestWorkDone(t *testing.T) {
 			_, plain := StartTask(dctx, "object", "plain", 0)
 			plain.Add(300)
 			return []*Task{plain, d, m, an}
-		}, 0.25},
+		}, 0.25, 0},
 		// Its plain text's size then becomes known: four times the stream's, it weighs only as much.
 		{"a stream analyzed, its plain text's analysis halfway", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
@@ -138,7 +141,7 @@ func TestWorkDone(t *testing.T) {
 			ectx, e := StartTask(pctx, "analyze", "ext4@2", 400)
 			Report(ectx, 200, 0)
 			return []*Task{e, plain, d, m, an}
-		}, 0.75},
+		}, 0.75, 0},
 		{"decoded to more than it was, halfway through that", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "gzip@1", 100)
 			pctx, plain := StartTask(actx, "object", "plain", 300)
@@ -146,12 +149,26 @@ func TestWorkDone(t *testing.T) {
 			tctx, tar := StartTask(pctx, "analyze", "tar@1", 300)
 			ReportBehind(tctx, 150, 300)
 			return []*Task{tar, plain, an}
-		}, 0.5},
+		}, 0.5, 0},
+		// An analyzer that emits nothing (a locked member tried against every key) has no
+		// tree to show: how far its blob is read in order is its credit.
+		{"an analyzer reads its blob, nothing emitted", func(ctx context.Context) []*Task {
+			_, an := StartTask(ctx, "analyze", "zipcrypto@1", 100)
+			return []*Task{an}
+		}, 0.4, 40},
+		{"a container read by its directory alone", func(ctx context.Context) []*Task {
+			_, an := StartTask(ctx, "analyze", "zip@1", 100)
+			return []*Task{an}
+		}, 0, 0},
+		{"read in order counts no more than its tree", func(ctx context.Context) []*Task {
+			Report(ctx, 50, 0)
+			return nil
+		}, 0.5, 20},
 		{"members found unread count nothing", func(ctx context.Context) []*Task {
 			_, m := StartTask(ctx, "object", "a", 30)
 			_, n := StartTask(ctx, "pages", "b", 0)
 			return []*Task{m, n}
-		}, 0},
+		}, 0, 0},
 	} {
 		a := &Archive{archive: &archive{progressEvery: time.Hour}}
 		WithLogger(discardLog)(a)
@@ -161,7 +178,12 @@ func TestWorkDone(t *testing.T) {
 		ctx, top := a.withTask(context.Background(), "object", "x", 100)
 		prog.track(h, top)
 		started := tc.build(ctx)
-		if got := a.workDone([]*Task{top})[top]; got < tc.want-0.001 || got > tc.want+0.001 {
+		r := prog.readerAt(h, bytes.NewReader(make([]byte, 100)))
+		r.ReadAt(make([]byte, 10), 90)
+		for off := int64(0); off < tc.read; off += 10 {
+			r.ReadAt(make([]byte, 10), off)
+		}
+		if got := a.workDone([]*Task{top})[top]; got > tc.want+0.001 || tc.read == 0 && got < tc.want-0.001 {
 			t.Errorf("%s: %.3f done, want %.3f", tc.name, got, tc.want)
 		}
 		// The pass counts it done as far, and so does the blob's own task.

@@ -24,7 +24,9 @@ type progress struct {
 	doneN     int64
 	doneBytes int64
 	inFlight  map[Hash]time.Time
-	reached   map[Hash]int64 // the furthest offset read of each in flight, if reported
+	// reached is how far each in flight has been read from its start without a gap, if
+	// reported: a zip's directory, read first from its end, does not count.
+	reached map[Hash]int64
 	// tasks are in-flight blobs' own tasks (track), and credit the bytes of each counted
 	// done from them so far: the pass's Done moves between blobs' ends.
 	tasks      map[Hash]*Task
@@ -131,7 +133,13 @@ func (p *progress) creditInFlight() {
 	f := p.a.workDone(tops)
 	for h, t := range p.tasks {
 		size := p.sizes[h]
-		c := max(p.credit[h], min(int64(f[t]*float64(size)), size*99/100))
+		// With nothing in its tree (an analyzer that emits nothing), how far it is read; once
+		// there is, not: a decrypting analyzer reads its object at once.
+		w := int64(f[t] * float64(size))
+		if w == 0 {
+			w = p.reached[h]
+		}
+		c := max(p.credit[h], min(w, size*99/100))
 		p.credit[h] = c
 		t.raise(c)
 	}
@@ -155,7 +163,7 @@ type progressReader struct {
 func (r *progressReader) ReadAt(b []byte, off int64) (int, error) {
 	n, err := r.r.ReadAt(b, off)
 	r.p.mu.Lock()
-	if _, ok := r.p.inFlight[r.h]; ok {
+	if _, ok := r.p.inFlight[r.h]; ok && off <= r.p.reached[r.h] {
 		r.p.reached[r.h] = max(r.p.reached[r.h], off+int64(n))
 	}
 	r.p.mu.Unlock()

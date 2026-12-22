@@ -9,6 +9,7 @@ import (
 	"io"
 	"slices"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -202,5 +203,62 @@ func TestObservingAnalyzer(t *testing.T) {
 	}
 	if len(rejected) > 0 {
 		t.Errorf("rejected: %+v", rejected)
+	}
+}
+
+// halfAna reports its analysis half done, then waits for release before proposing nothing.
+type halfAna struct{ started, release chan struct{} }
+
+func (halfAna) ID() reassemble.OpID { return reassemble.OpID{Name: "half", Version: 1} }
+func (halfAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("HALF"))
+}
+func (h halfAna) Analyze(ctx context.Context, obj reassemble.Object, _ reassemble.Emitter) (*reassemble.Proposal, error) {
+	reassemble.Report(ctx, obj.Size()/2, obj.Size())
+	close(h.started)
+	<-h.release
+	return nil, nil
+}
+
+// A whole-store rescan credits a blob in flight with how far the analysis under it has got,
+// not only once it ends.
+func TestRescanCreditsInFlight(t *testing.T) {
+	obj := bytes.Repeat([]byte("HALF"), 25)
+	ctx := context.Background()
+	st := memstore.New()
+	if _, err := newArchive(t, st, reassemble.NewRegistry()).Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{Path: "half.bin"}); err != nil {
+		t.Fatal(err)
+	}
+	reg := reassemble.NewRegistry()
+	ana := halfAna{make(chan struct{}), make(chan struct{})}
+	if err := reg.RegisterAnalyzer(ana, 10); err != nil {
+		t.Fatal(err)
+	}
+	credited := make(chan int64, 1)
+	a := newArchive(t, st, reg, reassemble.WithProgressEvery(100*time.Millisecond), reassemble.WithObserver(func(e reassemble.Event) {
+		if p, ok := e.(reassemble.Progress); ok && p.Op == "rescanning" && p.BlobsDone == 0 && p.Done > 0 {
+			select {
+			case credited <- p.Done:
+			default:
+			}
+		}
+	}))
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Rescan(ctx)
+		done <- err
+	}()
+	<-ana.started
+	select {
+	case n := <-credited:
+		if n != int64(len(obj))/2 {
+			t.Errorf("credited %d bytes in flight, want %d", n, len(obj)/2)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("nothing credited while the blob was in flight")
+	}
+	close(ana.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

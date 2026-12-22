@@ -75,6 +75,14 @@ func TestWorkDone(t *testing.T) {
 			_, m2 := StartTask(ctx, "object", "b", 30)
 			return []*Task{m2}
 		}, 0.25},
+		{"container read halfway, a streamed member done, one sized unread", func(ctx context.Context) []*Task {
+			Report(ctx, 50, 0)
+			_, m1 := StartTask(ctx, "object", "a", 0)
+			m1.Add(30)
+			m1.End()
+			_, m2 := StartTask(ctx, "object", "b", 30)
+			return []*Task{m2}
+		}, 0.25},
 		{"members found unread count nothing", func(ctx context.Context) []*Task {
 			_, m := StartTask(ctx, "object", "a", 30)
 			_, n := StartTask(ctx, "pages", "b", 0)

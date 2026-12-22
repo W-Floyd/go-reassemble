@@ -259,6 +259,9 @@ func (t *Task) End() {
 	}
 	t.ended = true
 	unit, total := t.unit, t.total
+	if total == 0 { // streamed, its size unknown until it ended
+		total = t.done
+	}
 	t.mu.Unlock()
 	t.a.tasks.mu.Lock()
 	delete(t.a.tasks.m, t.id)

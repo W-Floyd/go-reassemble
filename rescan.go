@@ -246,13 +246,23 @@ func (a *Archive) blobOpen(ans analyzers, h Hash, hint Hint) (bool, error) {
 	return !slices.Contains(tried, rawKey) && ans.open(tried, hint.Kind), nil
 }
 
+// objParent is the context an object's task starts under: ctx, so each is a top task of its
+// own with objTasks, else the pass's task. Either way the pass credits the object from its
+// task's tree.
+func objParent(ctx context.Context, prog *progress, objTasks bool) context.Context {
+	if objTasks {
+		return ctx
+	}
+	return context.WithValue(ctx, taskKey{}, prog.task)
+}
+
 type rescanItem struct {
 	h    Hash
 	size int64
 }
 
 // rescanBlobs decomposes todo's blobs, deleting each a recipe now builds (unless
-// WithKeepBlobs). With objTasks, each is a top task of its own.
+// WithKeepBlobs). With objTasks, each is a top task of its own, else one under the pass's.
 func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanItem, hints map[Hash]Hint, rep *RescanReport, objTasks bool) error {
 	var mu sync.Mutex
 	sizes := map[Hash]int64{}
@@ -270,13 +280,9 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 			mu.Unlock()
 			return nil
 		}
-		octx := ctx
-		if objTasks {
-			var t *Task
-			octx, t = a.withTask(ctx, "object", taskName(b.h, hints[b.h]), b.size)
-			defer t.End()
-			prog.track(b.h, t)
-		}
+		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", taskName(b.h, hints[b.h]), b.size)
+		defer t.End()
+		prog.track(b.h, t)
 		s := a.newSession(ans)
 		s.idle = pool
 		ok, err := a.rescanBlob(octx, b.h, hints[b.h], s, prog)
@@ -384,13 +390,9 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 			mu.Unlock()
 			return nil
 		}
-		octx := ctx
-		if objTasks {
-			var t *Task
-			octx, t = a.withTask(ctx, "object", taskName(j.h, hints[j.h]), tgt[j.h].Size)
-			defer t.End()
-			prog.track(j.h, t)
-		}
+		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", taskName(j.h, hints[j.h]), tgt[j.h].Size)
+		defer t.End()
+		prog.track(j.h, t)
 		ok, err := a.reanalyze(octx, j.h, tgt[j.h], hints[j.h], sub, prog, pool)
 		if err != nil {
 			return err

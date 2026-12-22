@@ -225,11 +225,14 @@ func (a *Archive) prove(ctx context.Context, rec *Recipe, op Op, obj Object, em 
 	if err != nil {
 		return true, err
 	}
+	_, t := a.withTask(ctx, "check", rec.Op, rec.Target.Size) // as a rebuild's
+	defer t.End()
 	var x int64
 	for _, s := range segs {
 		if err := ctx.Err(); err != nil {
 			return true, err
 		}
+		t.Set(x, 0)
 		if s.Len <= 0 {
 			return true, fmt.Errorf("reassemble: %s segment of %d bytes", rec.Op, s.Len)
 		}

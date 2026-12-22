@@ -122,10 +122,23 @@ func TestWorkDone(t *testing.T) {
 			Report(mctx, 100, 0)
 			dctx, d := StartTask(mctx, "analyze", "deflate@1", 100)
 			ReportBehind(dctx, 50, 100)
-			pctx, plain := StartTask(dctx, "object", "plain", 400)
-			Report(pctx, 200, 0)
+			_, plain := StartTask(dctx, "object", "plain", 0)
+			plain.Add(300)
 			return []*Task{plain, d, m, an}
-		}, 0.1},
+		}, 0.25},
+		// Its plain text's size then becomes known: four times the stream's, it weighs only as much.
+		{"a stream analyzed, its plain text's analysis halfway", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
+			mctx, m := StartTask(actx, "object", "a", 100)
+			Report(mctx, 100, 0)
+			dctx, d := StartTask(mctx, "analyze", "deflate@1", 100)
+			ReportBehind(dctx, 100, 100)
+			pctx, plain := StartTask(dctx, "object", "plain", 400)
+			plain.Set(400, 400)
+			ectx, e := StartTask(pctx, "analyze", "ext4@2", 400)
+			Report(ectx, 200, 0)
+			return []*Task{e, plain, d, m, an}
+		}, 0.75},
 		{"decoded to more than it was, halfway through that", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "gzip@1", 100)
 			pctx, plain := StartTask(actx, "object", "plain", 300)

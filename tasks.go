@@ -323,7 +323,9 @@ func (a *Archive) Tasks() []TaskStatus {
 // directory), and a member read through before its analysis starts has done none. An analyzer that reports
 // how far it has read scales what its subtasks found by that: a container read halfway is at
 // most halfway. One that reports work behind its reads (ReportBehind: rankflate) counts that
-// work, by its bytes, beside its children's, which may wait for it to end.
+// work beside its children's, those streamed out by what is written so far: their size is
+// known only at the end, and their work waits for it. Its children weigh its own size at
+// most, so a stream's plain text, several times its size, does not hold its bar back.
 func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 	type node struct {
 		done, total, finished int64
@@ -353,15 +355,23 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 		known, got := float64(n.finished), float64(n.finished)
 		if depth < 64 {
 			for _, k := range n.kids {
-				if c := nodes[k]; c.bytes && c.total > 0 {
-					known += float64(c.total)
-					got += float64(c.total) * f(k, depth+1)
+				c := nodes[k]
+				w := c.total
+				if w == 0 && n.behind && c.object {
+					w = c.done // streamed out as it works, its size known only at the end
+				}
+				if c.bytes && w > 0 {
+					known += float64(w)
+					got += float64(w) * f(k, depth+1)
 				}
 			}
 		}
 		switch {
-		case n.behind && own > 0: // its own work, then its children's
-			return (own*float64(n.total) + got) / (float64(n.total) + known)
+		case n.behind && own > 0 && known == 0:
+			return own
+		case n.behind && own > 0: // its own work, then its children's, weighed as much at most
+			w := min(known, float64(n.total))
+			return (own*float64(n.total) + got/known*w) / (float64(n.total) + w)
 		case known == 0 && n.object && depth > 0: // read through, its analysis yet to start
 			return 0
 		case known == 0:

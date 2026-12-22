@@ -23,6 +23,17 @@ import (
 // 1.5-3x faster a core and scales across all of them. The CLI's -tune rankflate-from sets it.
 var RankflateFrom int64 = 64 << 20
 
+// rankflateRev is the go-rankflate commit go.mod pins: the next may take streams this refuses.
+const rankflateRev = "b4ea0819d743"
+
+// rankflateOffer names the streams rankflate is offered, and which rankflate: "" if none are.
+func rankflateOffer() string {
+	if RankflateFrom <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("rankflate-%s-%d", rankflateRev, RankflateFrom)
+}
+
 // RankflateChunk is the plain text per rankflate chunk: a range read rebuilds at least one.
 var RankflateChunk = 1 << 20
 

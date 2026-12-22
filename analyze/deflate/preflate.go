@@ -24,8 +24,14 @@ const minCorrections = 64
 
 const parallelDoc = "a stream of ParallelGroup or more: groups analyzed at once (ParallelWorkers)"
 
-// fingerprint is preflate's backend: a stream one leaves opaque is tried again by the next.
-func fingerprint() string { return preflate.Backend }
+// fingerprint is preflate's backend and what rankflate is offered: a stream left opaque is
+// tried again when either changes.
+func fingerprint() string {
+	if o := rankflateOffer(); o != "" {
+		return preflate.Backend + "+" + o
+	}
+	return preflate.Backend
+}
 
 // preflates reports whether byPreflate may take obj: not in a redo moving preflate's recipes.
 func preflates(ctx context.Context, obj reassemble.Object) bool {

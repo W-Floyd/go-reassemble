@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -88,5 +90,15 @@ func TestRankflatePriors(t *testing.T) {
 				t.Errorf("%d streams took a prior, want %d", n, tt.priors)
 			}
 		})
+	}
+}
+
+func TestRankflateRev(t *testing.T) {
+	mod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`go-rankflate v\S+-` + deflate.RankflateRev + `\n`).Match(mod) {
+		t.Errorf("rankflateRev %s is not the revision go.mod pins", deflate.RankflateRev)
 	}
 }

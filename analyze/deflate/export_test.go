@@ -24,3 +24,5 @@ func SetResume(from int64, hook func(k int)) func() {
 
 // RankflateResumed are the chunks rankflate analyses took from a journal.
 func RankflateResumed() int64 { return rankflateResumed.Load() }
+
+const RankflateRev = rankflateRev

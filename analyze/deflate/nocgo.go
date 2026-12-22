@@ -3,6 +3,7 @@
 package deflate
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -11,9 +12,7 @@ import (
 
 const parallelDoc = "a stream's chunks analyzed at once"
 
-// fingerprint has RankflateFrom: a stream left opaque for being under it is tried again once
-// it is lowered.
-func fingerprint() string { return fmt.Sprintf("rankflate-only-%d", RankflateFrom) }
+func fingerprint() string { return cmp.Or(rankflateOffer(), "none") }
 
 func preflates(context.Context, reassemble.Object) bool { return false }
 

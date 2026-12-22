@@ -303,6 +303,10 @@ func (a *Archive) storedAnchors(h Hash) (anchors.Set, error) {
 // spike/baserecall a cap of 64 found every base the whole index did, 16 all but one.
 const anchorSample = 256
 
+// anchorQuery is the most of an object's anchor keys finding its bases looks up: a sample, as
+// the index is, of more keys than it, for a base's that only it sampled.
+const anchorQuery = 4 * anchorSample
+
 // signCommit is how many objects pack signs between commits, at most anchorSample index rows
 // each: a store's other writers, pin renewals among them, get in between.
 var signCommit = 256
@@ -1188,7 +1192,8 @@ func (pk *packer) findBases(ctx context.Context, blobs []Hash, sizes map[Hash]in
 	if len(todo) == 0 {
 		return nil
 	}
-	prog := newProgress(pk.a, "finding bases", todo, sizes)
+	// A query a blob, of a sample of its anchors: its size does not weigh.
+	prog := newCountProgress(pk.a, "finding bases", todo)
 	defer prog.stop()
 	type bases struct {
 		found []Hash
@@ -1196,7 +1201,12 @@ func (pk *packer) findBases(ctx context.Context, blobs []Hash, sizes map[Hash]in
 	}
 	out := make([]bases, len(todo))
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(pk.a.jobs)
+	// Queries, each a read: more at once than the store serves only queue, 40 jobs for 9.
+	jobs := pk.a.jobs
+	if r, ok := pk.a.store.(Readers); ok {
+		jobs = min(jobs, max(r.Readers(), 1))
+	}
+	g.SetLimit(jobs)
 	for i, h := range todo {
 		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
@@ -1234,7 +1244,9 @@ func (pk *packer) basesOf(h Hash) ([]Hash, map[Hash]string, error) {
 	if _, keys, err := a.anchorPoints(h); err != nil {
 		return nil, nil, err
 	} else if keys != nil {
-		if byAnchors, err = a.store.AnchorHolders(keys, anchorCommon, deltaCandidates+1); err != nil {
+		// A sample, as the index holds: every key of a 2 GB object made its query 14 s.
+		keys, scale := anchors.Sample(keys, anchorQuery)
+		if byAnchors, err = a.store.AnchorHolders(keys, scale, anchorCommon, deltaCandidates+1); err != nil {
 			return nil, nil, err
 		}
 	}

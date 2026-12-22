@@ -751,7 +751,7 @@ func TestSignCommitsAsItGoes(t *testing.T) {
 				t.Fatalf("%s unsigned: %v", h, err)
 			}
 			_, keys := anchors.Points(b)
-			if hs, err := st.AnchorHolders(keys, 8, 8); err != nil || !slices.Equal(hs, []reassemble.Hash{h}) {
+			if hs, err := st.AnchorHolders(keys, 1, 8, 8); err != nil || !slices.Equal(hs, []reassemble.Hash{h}) {
 				t.Fatalf("%s: its keys are held by %v, %v", h, hs, err)
 			}
 		}

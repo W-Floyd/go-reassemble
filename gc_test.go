@@ -327,17 +327,19 @@ func TestGC(t *testing.T) {
 					wantSigned[s.b] = signedRow{1, true}
 				}
 				similar, _ := s.st.Similar([]uint64{1, 2}, 10)
-				holders, _ := s.st.AnchorHolders([]uint64{1, 2, 3}, 8, 10)
+				holders, _ := s.st.AnchorHolders([]uint64{1, 2, 3}, 1, 8, 10)
 				// Key 2 is held by a and b: over a cap of 1, it counts for neither.
-				capped, _ := s.st.AnchorHolders([]uint64{2}, 1, 10)
-				replaced, _ := s.st.AnchorHolders([]uint64{9}, 8, 10)
+				capped, _ := s.st.AnchorHolders([]uint64{2}, 1, 1, 10)
+				replaced, _ := s.st.AnchorHolders([]uint64{9}, 1, 8, 10)
+				// Asked by a sample whose keys stand for 8 each, every key held counts 8.
+				weighted, _ := s.st.AnchorHolders([]uint64{1, 2, 3}, 8, 8, 10)
 				if (len(hs) == 0) != bGone || slices.Contains(paths, s.b) == bGone || !slices.Contains(paths, s.a) ||
 					slices.Contains(heads, s.b) == bGone || !slices.Contains(heads, s.a) || (len(tried) == 0) != bGone ||
 					(sig == nil) != bGone || (sigAnchors == nil) != bGone || !maps.Equal(signed, wantSigned) ||
 					slices.Contains(similar, s.b) == bGone || !slices.Contains(similar, s.a) ||
 					!bGone && similar[0] != s.b || // most band keys shared first
 					slices.Contains(holders, s.b) == bGone || !slices.Contains(holders, s.a) || holders[0] != s.a || // its one key stands for 4, b's three for one each
-					slices.Contains(capped, s.a) == !bGone || len(replaced) > 0 {
+					slices.Contains(capped, s.a) == !bGone || len(replaced) > 0 || !bGone && weighted[0] != s.b {
 					t.Errorf("records of b: md5 %v, paths %v, heads %v, tried %v, signature %q, its anchors %q, signed %v, similar %v, anchor holders %v (capped %v)", hs, paths, heads, tried, sig, sigAnchors, signed, similar, holders, capped)
 				}
 				// Parents lists what still has a recipe taking the input: a is kept's input by both

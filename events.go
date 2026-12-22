@@ -16,15 +16,17 @@ type Phase struct {
 	Op     string // ingest, verify, build, packing, rescanning, ...
 	Object string // what it is over, if one object: a path or identity hash
 	Total  int64  // bytes it will cover, if known
+	Unit   string // of Total: "" bytes, or "blobs" for a pass that weighs each blob alike
 	Time   time.Time
 }
 
 // Progress is how far a long pass has got, reported every 30s and at its end.
 type Progress struct {
 	Op, Object  string
-	Done, Total int64 // bytes
-	Objects     int64 // stored so far, for an ingest
-	BlobsDone   int64 // for a pass over blobs (pack, rescan)
+	Done, Total int64  // bytes, or Unit
+	Unit        string // "" bytes, or "blobs" for a pass that weighs each blob alike
+	Objects     int64  // stored so far, for an ingest
+	BlobsDone   int64  // for a pass over blobs (pack, rescan)
 	Blobs       int64
 	InFlight    int
 	// Largest is the size of the largest blob in flight, worked on for LargestElapsed and

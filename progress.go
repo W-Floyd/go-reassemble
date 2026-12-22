@@ -12,6 +12,7 @@ import (
 type progress struct {
 	a    *Archive
 	verb string
+	unit string // of sizes: "" bytes, or "blobs"
 	// estimate, if set, gives the time left and fields saying why, in place of the
 	// estimate from bytes done
 	estimate  func() (time.Duration, []slog.Attr)
@@ -46,11 +47,29 @@ func WithProgressEvery(d time.Duration) Option {
 }
 
 func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *progress {
-	p := &progress{a: a, verb: verb, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, tasks: map[Hash]*Task{}, credit: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
+	return newUnitProgress(a, verb, "", blobs, sizes)
+}
+
+// newCountProgress is newProgress for a pass whose work is about the same for each blob,
+// whatever its size, weighed by blob.
+func newCountProgress(a *Archive, verb string, blobs []Hash) *progress {
+	ones := make(map[Hash]int64, len(blobs))
+	for _, h := range blobs {
+		ones[h] = 1
+	}
+	return newUnitProgress(a, verb, "blobs", blobs, ones)
+}
+
+func newUnitProgress(a *Archive, verb, unit string, blobs []Hash, sizes map[Hash]int64) *progress {
+	p := &progress{a: a, verb: verb, unit: unit, sizes: sizes, start: time.Now(), n: int64(len(blobs)), inFlight: map[Hash]time.Time{}, reached: map[Hash]int64{}, tasks: map[Hash]*Task{}, credit: map[Hash]int64{}, quit: make(chan struct{}), gone: make(chan struct{})}
 	for _, h := range blobs {
 		p.bytes += sizes[h]
 	}
-	p.task = a.startTask(0, verb, "", p.bytes)
+	if unit == "" {
+		p.task = a.startTask(0, verb, "", p.bytes)
+	} else {
+		p.task = a.startUnitTask(0, verb, "", unit, p.bytes)
+	}
 	p.task.eta = func() (time.Duration, bool) {
 		if p.estimate != nil {
 			d, _ := p.estimate()
@@ -58,8 +77,12 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 		}
 		return 0, false
 	}
-	a.logf("%s %d blobs, %s", verb, p.n, mb(p.bytes))
-	a.observe(Phase{Op: verb, Total: p.bytes, Time: p.start})
+	if unit == "" {
+		a.logf("%s %d blobs, %s", verb, p.n, mb(p.bytes))
+	} else {
+		a.logf("%s %d blobs", verb, p.n)
+	}
+	a.observe(Phase{Op: verb, Total: p.bytes, Unit: unit, Time: p.start})
 	go func() {
 		defer close(p.gone)
 		t := time.NewTicker(a.progressEvery)
@@ -187,7 +210,7 @@ func (p *progress) log() {
 	done := p.done()
 	p.task.Set(done, 0)
 	elapsed := time.Since(p.start)
-	ev := Progress{Op: p.verb, Done: done, Total: p.bytes, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
+	ev := Progress{Op: p.verb, Done: done, Total: p.bytes, Unit: p.unit, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
 	switch {
 	case p.estimate != nil && p.doneN < p.n:
 		ev.ETA, ev.Basis = p.estimate()

@@ -32,8 +32,10 @@ import (
 //     back into the database almost every commit, and any automatic one runs inside a
 //     commit, holding the write lock through its fsync of store.db; checkpoints runs them.
 //   - a 256 MB page cache: digest keys are random, so every insert lands on a different page.
+//   - journal_size_limit=256 MB: what a WAL grew to under readers is cut back to that when
+//     it next starts over, not kept.
 const dsnPragmas = "?_pragma=busy_timeout(600000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
-	"&_pragma=wal_autocheckpoint(0)&_pragma=cache_size(-262144)&_txlock=immediate"
+	"&_pragma=wal_autocheckpoint(0)&_pragma=cache_size(-262144)&_pragma=journal_size_limit(268435456)&_txlock=immediate"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB, stored INTEGER); -- data NULL: a file; stored: its bytes on disk, NULL until known
@@ -507,10 +509,15 @@ func (d *db) checkpoints() {
 		case <-t.C:
 		}
 		if w := d.writes.Load(); w != last {
-			last = w
 			d.ckMu.Lock()
-			d.DB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`) // failing, the next tries again
+			var busy, log, done int
+			err := d.DB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &log, &done)
 			d.ckMu.Unlock()
+			// Not all of it, readers' snapshots holding frames back: the next tries again,
+			// written to or not. Counted done once, a WAL grew to 12 GB under reads.
+			if err == nil && done >= log {
+				last = w
+			}
 		}
 	}
 }
@@ -588,6 +595,9 @@ func (d *db) check() error {
 
 // readConns bounds rd's reads, ver aside: enough for build-ahead's concurrent blob reads.
 var readConns = min(8, runtime.GOMAXPROCS(0))
+
+// Readers is how many reads the store serves at once.
+func (s *Store) Readers() int { return readConns }
 
 func (d *db) Close() error {
 	d.stopBackground()
@@ -1153,8 +1163,8 @@ func (s *Store) AddAnchors(h reassemble.Hash, keys []uint64, scale int) error {
 }
 
 // AnchorHolders takes the keys as one JSON array: a large object's run past SQLite's limit
-// on parameters.
-func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Hash, error) {
+// on parameters. A key's holders are counted only to common+1: zeros' are thousands.
+func (s *Store) AnchorHolders(keys []uint64, scale, common, limit int) ([]reassemble.Hash, error) {
 	if len(keys) == 0 || limit <= 0 {
 		return nil, nil
 	}
@@ -1167,9 +1177,9 @@ func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Ha
 		return nil, err
 	}
 	return s.hashes(`WITH q(key) AS (SELECT DISTINCT value FROM json_each(?)),
-		k AS (SELECT a.key FROM anchor_keys a JOIN q ON a.key = q.key GROUP BY a.key HAVING COUNT(*) <= ?)
-		SELECT a.id FROM anchor_keys a JOIN k ON a.key = k.key GROUP BY a.id ORDER BY SUM(a.scale) DESC, a.id LIMIT ?`,
-		string(j), common, limit)
+		k AS (SELECT key FROM q WHERE (SELECT count(*) FROM (SELECT 1 FROM anchor_keys a WHERE a.key = q.key LIMIT ?)) <= ?)
+		SELECT a.id FROM anchor_keys a JOIN k ON a.key = k.key GROUP BY a.id ORDER BY SUM(max(a.scale, ?)) DESC, a.id LIMIT ?`,
+		string(j), common+1, common, scale, limit)
 }
 
 func (s *Store) AddHead(head reassemble.Hash, size int64, h reassemble.Hash) error {

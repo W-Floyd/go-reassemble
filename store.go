@@ -97,10 +97,12 @@ type Store interface {
 	// AddAnchors records a sample of the anchor keys of h's bytes (internal/anchors), each
 	// standing for scale of them, for AnchorHolders; adding them again replaces them.
 	AddAnchors(h Hash, keys []uint64, scale int) error
-	// AnchorHolders returns up to limit objects holding the most of keys, each key held
-	// counting its scale, ties by hash. Only keys at most common objects hold count: one held
-	// by more (zeros, padding, shared library code) says nothing of which is a base.
-	AnchorHolders(keys []uint64, common, limit int) ([]Hash, error)
+	// AnchorHolders returns up to limit objects holding the most of keys, a sample of an
+	// object's keys each standing for scale of them (anchors.Sample), ties by hash: each key
+	// held counts the greater of its scale and the holder's. Only keys at most common objects
+	// hold count: one held by more (zeros, padding, shared library code) says nothing of which
+	// is a base.
+	AnchorHolders(keys []uint64, scale, common, limit int) ([]Hash, error)
 	// Similar returns up to limit objects recorded with any of bands, those with the most
 	// first, ties by hash.
 	Similar(bands []uint64, limit int) ([]Hash, error)
@@ -261,6 +263,11 @@ func (r *Recipe) Summary() *RecipeSummary {
 		s.Refs[i] = in.Ref
 	}
 	return s
+}
+
+// Readers is a Store that serves only so many reads at once.
+type Readers interface {
+	Readers() int
 }
 
 // Generationer is a Store that says when its blobs or recipes may have changed, by anyone:

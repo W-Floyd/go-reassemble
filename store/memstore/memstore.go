@@ -560,7 +560,7 @@ func (s *Store) dropAnchors(h reassemble.Hash) {
 	delete(s.scales, h)
 }
 
-func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Hash, error) {
+func (s *Store) AnchorHolders(keys []uint64, scale, common, limit int) ([]reassemble.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	count := map[reassemble.Hash]int{}
@@ -571,7 +571,7 @@ func (s *Store) AnchorHolders(keys []uint64, common, limit int) ([]reassemble.Ha
 		}
 		seen[k] = true
 		for h := range s.anchors[k] {
-			count[h] += s.scales[h]
+			count[h] += max(s.scales[h], scale)
 		}
 	}
 	out := slices.Collect(maps.Keys(count))

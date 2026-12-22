@@ -246,7 +246,9 @@ type deltaFound struct {
 	heads   []Hash // parts' targets' (ingest's head index)
 	patches []heldPatch
 	base    Hash
-	size    int64 // the patches' bytes
+	size    int64         // the patches' bytes
+	via     string        // what found base (Delta.Via)
+	took    time.Duration // diffing
 }
 
 // tier is how far a search got through the screening cascade.
@@ -924,7 +926,9 @@ func (a *Archive) storeDelta(ctx context.Context, f *deltaFound) error {
 	if _, err := a.putRecipe(f.rec); err != nil {
 		return err
 	}
-	a.observe(Delta{Target: f.rec.Target.ID, Base: f.base, Size: f.size})
+	hint, _ := a.containerHint(f.rec.Target.ID) // for its path alone: none is no error
+	a.observe(Delta{Target: f.rec.Target.ID, Base: f.base, Size: f.size, TargetSize: f.rec.Target.Size, Path: hint.Path,
+		Op: f.rec.Op, Chunks: len(f.parts), Via: f.via, Took: f.took})
 	return nil
 }
 
@@ -1624,8 +1628,12 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	if err != nil {
 		return err
 	}
+	start := time.Now()
 	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], atPath, p)
 	bl.Close()
+	if r.found != nil {
+		r.found.via, r.found.took = pk.via[h][r.found.base], time.Since(start)
+	}
 	pk.mu.Lock()
 	pk.rep.Signed += r.signed
 	pk.rep.Dropped += r.dropped

@@ -1871,10 +1871,13 @@ func TestDeltas(t *testing.T) {
 			// Tasks as they start and end: each pack's steps under its blob's task.
 			kindOf := map[uint64]string{}
 			var ended []reassemble.TaskStatus
+			var deltaEvents []reassemble.Delta
 			obs := func(e reassemble.Event) {
 				mu.Lock()
 				defer mu.Unlock()
 				switch e := e.(type) {
+				case reassemble.Delta:
+					deltaEvents = append(deltaEvents, e)
 				case reassemble.TaskStarted:
 					kindOf[e.Status.ID] = e.Status.Kind
 				case reassemble.TaskEnded:
@@ -2049,6 +2052,25 @@ func TestDeltas(t *testing.T) {
 				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Freed) {
 					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
 				}
+				// Each delta is an event saying what a log line of it needs.
+				checkDeltaEvents := func(when string, want int, chunked bool) {
+					t.Helper()
+					mu.Lock()
+					evs := deltaEvents
+					deltaEvents = nil
+					mu.Unlock()
+					if len(evs) != want {
+						t.Errorf("%s: %d delta events, want %d", when, len(evs), want)
+					}
+					for _, e := range evs {
+						rs, _ := st.Recipes(e.Target)
+						if len(rs) == 0 || e.TargetSize != rs[0].Target.Size || e.Op != rs[0].Op || e.Size <= 0 || e.Size >= e.TargetSize ||
+							(e.Chunks > 0) != chunked || e.Took <= 0 || !strings.HasPrefix(e.Path, "app/") {
+							t.Errorf("%s: delta event %+v", when, e)
+						}
+					}
+				}
+				checkDeltaEvents("pack", deltas, tt.chunks && !tt.rechunk)
 				// Stats counts what pack made; with no refs, gc would sweep every object.
 				// Every blob pack considered is marked, base or none (nothing unpacked).
 				if err := a.ReleasePins(); err != nil {
@@ -2069,6 +2091,7 @@ func TestDeltas(t *testing.T) {
 						if rc, err := a.Pack(ctx); err != nil || rc.Rechunked != want || rc.Deltas != 0 || rc.Tried != 0 || (want > 0) != (rc.MemoryPeak > 0) {
 							t.Errorf("pack with chunks, %d: %+v, %v; want %d rechunked", i, rc, err, want)
 						}
+						checkDeltaEvents(fmt.Sprint("pack with chunks ", i), want, true)
 					}
 				}
 			}

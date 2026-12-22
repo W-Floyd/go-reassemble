@@ -604,6 +604,7 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 		a.logf("%s: rechunked delta does not rebuild it: %v", d.ID, err)
 		return nil
 	}
+	c.found.took = diffTime
 	id, err := r.ID()
 	if err != nil {
 		return err

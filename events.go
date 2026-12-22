@@ -85,6 +85,12 @@ type Rejected struct {
 type Delta struct {
 	Target, Base Hash
 	Size         int64 // the delta's
+	TargetSize   int64
+	Path         string        // the target's in its container, as Stored.Path; "" if none
+	Op           string        // the recipe's: splice@1 when diffed in chunks
+	Chunks       int           // windows diffed, 0 when whole
+	Via          string        // what found the base: "bands", "anchors", both ("bands and anchors"), or "" (its path, or a rechunk)
+	Took         time.Duration // searching for it: building the base, diffing, rebuilding to check
 }
 
 func (Phase) event()    {}

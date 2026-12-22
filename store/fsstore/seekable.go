@@ -31,7 +31,7 @@ var (
 	// blobEnc encodes as many frames at once as there are CPUs, across every blob being
 	// stored; EncodeAll waits for a free encoder.
 	blobEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
-	blobDec, _ = zstd.NewReader(nil, zstd.WithDecoderMaxWindow(4*chunkSize))
+	blobDec, _ = zstd.NewReader(nil, zstd.WithDecoderMaxWindow(4*chunkSize), zstd.WithDecoderConcurrency(0)) // the default is 4
 )
 
 // batchFrames is how many frames of one blob are compressed at once.

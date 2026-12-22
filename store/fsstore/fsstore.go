@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -746,8 +747,13 @@ func worthCompressing(r io.ReaderAt, size int64) (bool, error) {
 }
 
 var (
-	zenc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithEncoderConcurrency(1))
-	zdec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	// Small blobs and recipe bodies, from every reader and writer in the process: one coder
+	// each would queue them all on a core. An encoder holds ~20 MiB at the default 8 MiB
+	// window, ~5 MiB at 1 MiB, which only matches farther back than a small blob reaches;
+	// stores wait on SQLite's write lock beyond a few at once.
+	zenc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithWindowSize(1<<20),
+		zstd.WithEncoderConcurrency(min(runtime.GOMAXPROCS(0), 8)))
+	zdec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
 )
 
 func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {

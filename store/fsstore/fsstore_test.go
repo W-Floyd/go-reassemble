@@ -12,10 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -481,6 +484,76 @@ func TestWALCheckpoints(t *testing.T) {
 				t.Errorf("store.db folded: %v, want %v", folded, tt.folded)
 			}
 		})
+	}
+}
+
+// TestSmallBlobsScale reads and stores many small compressed blobs (an ext4 image's files)
+// from several goroutines at once: the process's zstd coders must not take them in turn.
+func TestSmallBlobsScale(t *testing.T) {
+	procs := runtime.GOMAXPROCS(0)
+	if testing.Short() || procs < 4 {
+		t.Skip("needs 4 CPUs")
+	}
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const n = 1024
+	blobs := make([][]byte, n)
+	ds := make([]reassemble.Digests, n)
+	for i := range blobs {
+		var b []byte
+		for j := 0; len(b) < LargeBlob-1024; j++ {
+			b = fmt.Appendf(b, "file %d line %d: %x\n", i, j, sha256.Sum256([]byte{byte(i), byte(j)}))
+		}
+		blobs[i] = b
+		dg := reassemble.NewDigester(reassemble.DefaultHash)
+		dg.Write(b)
+		ds[i] = dg.Sum()
+	}
+	// timed runs each on blobs [from, from+n/2), from workers goroutines.
+	timed := func(workers, from int, each func(i int) error) time.Duration {
+		start := time.Now()
+		var g errgroup.Group
+		g.SetLimit(workers)
+		for i := from; i < from+n/2; i++ {
+			g.Go(func() error { return each(i) })
+		}
+		if err := g.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
+	}
+	for _, tt := range []struct {
+		name string
+		min  float64 // speedup; storing also waits on SQLite's write lock
+		each func(i int) error
+	}{
+		{"store", 1.8, func(i int) error {
+			tf, _ := s.CreateTemp()
+			tf.Write(blobs[i])
+			return s.AdoptBlob(tf, ds[i])
+		}},
+		{"read", 2.5, func(i int) error {
+			b, err := s.OpenBlob(ds[i].ID)
+			if err != nil {
+				return err
+			}
+			defer b.Close()
+			got, err := io.ReadAll(b)
+			if err == nil && !bytes.Equal(got, blobs[i]) {
+				err = fmt.Errorf("blob %d: wrong bytes", i)
+			}
+			return err
+		}},
+	} {
+		serial, parallel := timed(1, 0, tt.each), timed(procs, n/2, tt.each)
+		speedup := float64(serial) / float64(parallel)
+		t.Logf("%s: %.1fx with %d goroutines", tt.name, speedup, procs)
+		if speedup < tt.min {
+			t.Errorf("%s: %d goroutines go %.1fx as fast as one", tt.name, procs, speedup)
+		}
 	}
 }
 

@@ -3,7 +3,7 @@ module github.com/W-Floyd/go-reassemble
 go 1.27.4
 
 require (
-	github.com/W-Floyd/go-ext4 v0.0.0-20261221191828-079617372a8f
+	github.com/W-Floyd/go-ext4 v0.0.0-20261222175531-bd5172e27d8e
 	github.com/W-Floyd/go-rankflate v0.0.0-20261222023210-b4ea0819d743
 	github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366
 	github.com/cespare/xxhash/v2 v2.3.0

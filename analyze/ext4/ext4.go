@@ -2,7 +2,8 @@
 // into their regular files, as a
 // blockmap@1 of the files' blocks and the rest of the image: every non-zero block no file
 // claims (superblocks, inode tables, directories, the journal) goes into one metadata
-// child, so the recipe rebuilds the image exactly with no delta.
+// child, so the recipe rebuilds the image exactly with no delta. A file held in its inode
+// (inline_data) is listed too, its bytes staying in that child.
 package ext4
 
 import (
@@ -110,6 +111,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	var runs []fileRun
 	var waits []pendingFile                  // files being stored, alongside the walk
 	byInode := map[uint32]reassemble.Entry{} // hard links share an input
+	add := func(ino uint32, name, mode string, r *io.SectionReader) int64 {
+		i := int64(len(inputs))
+		inputs = append(inputs, reassemble.InputSpec{})
+		waits = append(waits, pendingFile{i, name, emit.ChildAsync(r, reassemble.Hint{Path: name})})
+		byInode[ino] = reassemble.Entry{Input: int(i), Path: name, Mode: mode}
+		entries = append(entries, byInode[ino])
+		return i
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -141,8 +150,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			continue
 		}
 		if inode.Flag(goext4.InodeFlagInlineData) {
-			// Its bytes are in its inode. Not reached: go-ext4 refuses images with any.
-			return nil, fmt.Errorf("%s: inline data", name)
+			// Its bytes are in its inode, so in the metadata: an input that no run maps, for
+			// the listing.
+			data, err := inode.InlineData()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+			add(ino, name, mode, io.NewSectionReader(bytes.NewReader(data), 0, fsize))
+			continue
 		}
 		frs, err := goext4.NewExtentNavigatorWithReadSeeker(rs, inode).BlockRuns()
 		if err != nil {
@@ -157,11 +172,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		// Its own copy of the runs: the slack check below trims frs, and an object read in place
 		// is read again when the image's recipe is verified.
 		fa := reassemble.NewPieces(obj, filePieces(frs, bs, fsize))
-		i := int64(len(inputs))
-		inputs = append(inputs, reassemble.InputSpec{})
-		waits = append(waits, pendingFile{i, name, emit.ChildAsync(io.NewSectionReader(fa, 0, fsize), reassemble.Hint{Path: name})})
-		byInode[ino] = reassemble.Entry{Input: int(i), Path: name, Mode: mode}
-		entries = append(entries, byInode[ino])
+		i := add(ino, name, mode, io.NewSectionReader(fa, 0, fsize))
 
 		if len(frs) == 0 {
 			continue // all holes

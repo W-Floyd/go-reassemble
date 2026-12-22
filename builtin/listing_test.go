@@ -183,11 +183,16 @@ func TestContainersListEveryFile(t *testing.T) {
 	}
 	if mke2fs() != "" {
 		args := []string{"-t", "ext4", "-b", "4096", "-O", "^has_journal"}
+		inline := []string{"-t", "ext4", "-b", "4096", "-I", "256", "-O", "^has_journal,inline_data"}
 		tests = append(tests,
 			test{"ext4", makeExt4(t, []file{{"d/empty", nil}, {"d/big", []byte(big)}, {"small", []byte("small")}}, "4M", args...),
 				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "small 644 5 smal"}},
 			test{"ext4, only empty", makeExt4(t, []file{{"d/empty", nil}}, "4M", args...), []string{"d/empty 644 empty"}},
-			test{"ext4, hard links", ext4WithLinks(t, big), []string{"big 755 81000 big ", "e1 600 empty", "e2 600 empty", "link 755 81000 big "}},
+			test{"ext4, hard links", ext4WithLinks(t, big, args...), []string{"big 755 81000 big ", "e1 600 empty", "e2 600 empty", "link 755 81000 big "}},
+			// Within i_block, past it in an xattr, and in blocks.
+			test{"ext4, inline data", makeExt4(t, []file{{"d/empty", nil}, {"d/big", []byte(big)}, {"tiny", []byte("tiny")}, {"d/small", []byte(big[:100])}}, "4M", inline...),
+				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "d/small 644 100 big ", "tiny 644 4 tiny"}},
+			test{"ext4, inline data, hard links", ext4WithLinks(t, big[:100], inline...), []string{"big 755 100 big ", "e1 600 empty", "e2 600 empty", "link 755 100 big "}},
 		)
 	}
 	ctx := context.Background()
@@ -357,8 +362,9 @@ func TestContainersListEveryFile(t *testing.T) {
 	}
 }
 
-// ext4WithLinks is an image of a file and an empty one, each with a second name.
-func ext4WithLinks(t *testing.T, data string) []byte {
+// ext4WithLinks is an image, made by mke2fs with args, of a file and an empty one, each with a
+// second name.
+func ext4WithLinks(t *testing.T, data string, args ...string) []byte {
 	dir, img := t.TempDir(), filepath.Join(t.TempDir(), "fs.img")
 	for _, f := range []struct {
 		name, link, data string
@@ -372,7 +378,8 @@ func ext4WithLinks(t *testing.T, data string) []byte {
 			t.Fatal(err)
 		}
 	}
-	if out, err := exec.Command(mke2fs(), "-q", "-F", "-d", dir, "-t", "ext4", "-b", "4096", "-O", "^has_journal", img, "4M").CombinedOutput(); err != nil {
+	args = append([]string{"-q", "-F", "-d", dir}, args...)
+	if out, err := exec.Command(mke2fs(), append(args, img, "4M")...).CombinedOutput(); err != nil {
 		t.Fatalf("mke2fs: %v: %s", err, out)
 	}
 	b, err := os.ReadFile(img)

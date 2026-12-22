@@ -30,8 +30,9 @@ var RankflateChunk = 1 << 20
 // chunk about 6 times over, on every worker.
 const rankflateMaxChunk = 256 << 20
 
-// Counts, for tests: rankflate analyses that fell back to preflate, and that took a prior.
-var rankflateFallbacks, rankflatePriors atomic.Int64
+// Counts, for tests: rankflate analyses that fell back to preflate, that took a prior, and
+// chunks resumed from a journal.
+var rankflateFallbacks, rankflatePriors, rankflateResumed atomic.Int64
 
 // byRankflate proposes rankflate@1 for obj, storing its plain text as a child as rankflate
 // decodes it. Side information past maxCorrections of the stream stops it early. Like
@@ -66,9 +67,10 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	}()
 	known, fitted := priors.begin(ctx, obj.Hint().Group)
 	defer fitted(nil) // a fit that failed: those waiting fit their own
+	jr := openResume(ctx, obj, emit)
 	go func() {
 		defer close(done)
-		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, &rf.Options{
+		o := &rf.Options{
 			ChunkSize:    RankflateChunk,
 			Verify:       true,
 			VerifySample: sample,
@@ -77,13 +79,16 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 			Progress:     prog,
 			Priors:       known,
 			Fitted:       func(p rf.Prior) { fitted(&p) },
-		})
+		}
+		jr.options(o)
+		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, o)
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
 	pr.CloseWithError(errors.New("deflate: plain text no longer read")) // unblocks AnalyzeStream if Child gave up
 	<-done
 	reassemble.ReportBehind(ctx, prog.Snapshot().Done, size)
+	jr.end(cmp.Or(aerr, err))
 	switch {
 	case aerr != nil:
 		return nil, aerr
@@ -93,6 +98,7 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	if res.FromPrior {
 		rankflatePriors.Add(1)
 	}
+	rankflateResumed.Add(int64(jr.resumed()))
 	reportEnd(obj, res.Index.End)
 	if res.Index.End != size {
 		return nil, fmt.Errorf("the stream ends at %d of %d bytes", res.Index.End, size)
@@ -116,7 +122,7 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 		return nil, err
 	}
 	reassemble.LogOf(ctx).Info("deflate: rankflate", "object", obj.Hint().Path, "size", size, "plain", res.Index.Plain,
-		"side", res.Index.Side, "chunks", len(res.Index.Chunks), "stored", res.Stored, "params", fmt.Sprint(res.Params), "prior", res.FromPrior, "share", res.Share)
+		"side", res.Index.Side, "chunks", len(res.Index.Chunks), "resumed", jr.resumed(), "stored", res.Stored, "params", fmt.Sprint(res.Params), "prior", res.FromPrior, "share", res.Share)
 	return &reassemble.Proposal{Op: rankflate.ID, Params: struct{}{}, Inputs: []reassemble.InputSpec{p, s, xi}, Verified: !held, Provisional: held}, nil
 }
 

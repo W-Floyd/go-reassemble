@@ -489,28 +489,49 @@ func TestOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	old := time.Now().Add(-2 * staleAfter)
+	// A journal outlives its process, unless unused for long.
 	for _, tt := range []struct {
 		name       string
+		journal    bool
 		held, aged bool
 		kept       bool
 	}{
-		{"orphan", false, true, false},
-		{"held", true, true, true},
-		{"new, not yet locked", false, false, true},
+		{"orphan", false, false, true, false},
+		{"held", false, true, true, true},
+		{"new, not yet locked", false, false, false, true},
+		{"journal unused for long", true, false, true, false},
+		{"journal in use", true, true, true, true},
+		{"journal of a process gone", true, false, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f, err := createTemp(s.TempDir(), "blob-*")
-			if err != nil {
-				t.Fatal(err)
+			var name string
+			var closer io.Closer
+			old := time.Now().Add(-2 * staleAfter)
+			if tt.journal {
+				s, err := Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				j, err := s.Journal(strings.ReplaceAll(tt.name, " ", "-"))
+				if err != nil || j == nil {
+					t.Fatal(j, err)
+				}
+				name, closer, old = j.(*journal).f.Name(), j, time.Now().Add(-2*journalTTL)
+				s.Close()
+			} else {
+				f, err := createTemp(s.TempDir(), "blob-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				name, closer = f.Name(), f
 			}
 			if !tt.held {
-				f.Close() // as the death of its process would
+				closer.Close() // as the death of its process would
 			} else {
-				defer f.Close()
+				defer closer.Close()
 			}
 			if tt.aged {
-				if err := os.Chtimes(f.Name(), old, old); err != nil {
+				if err := os.Chtimes(name, old, old); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -519,8 +540,89 @@ func TestOrphans(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Close()
-			if _, err := os.Stat(f.Name()); (err == nil) != tt.kept {
+			if _, err := os.Stat(name); (err == nil) != tt.kept {
 				t.Errorf("kept %v, want %v (%v)", err == nil, tt.kept, err)
+			}
+		})
+	}
+}
+
+// A journal reads back what was appended, in order, up to a record a crash tore; Keep drops
+// what follows the records kept, and another use cannot open it meanwhile.
+func TestJournal(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// steps act on the journal opened afresh for each, in turn: "+x" appends x after
+		// what was read, "keep:n" reads n and keeps them, "torn" writes half a record,
+		// "remove" removes it.
+		steps []string
+		want  []string // what a last open reads
+	}{
+		{"appended across opens", []string{"+a", "+b", "+c"}, []string{"a", "b", "c"}},
+		{"a torn record dropped", []string{"+a", "torn", "+b"}, []string{"a", "b"}},
+		{"kept, the rest dropped", []string{"+a", "+b", "+c", "keep:1", "+d"}, []string{"a", "d"}},
+		{"removed", []string{"+a", "remove"}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := InitWith(t.TempDir(), Settings{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			open := func() reassemble.Journal {
+				j, err := s.Journal("rankflate-x")
+				if err != nil || j == nil {
+					t.Fatal(j, err)
+				}
+				return j
+			}
+			readAll := func(j reassemble.Journal) []string {
+				var got []string
+				for {
+					rec, err := j.Next()
+					if err != nil {
+						return got
+					}
+					got = append(got, string(rec))
+				}
+			}
+			for _, step := range tt.steps {
+				j := open()
+				if again, err := s.Journal("rankflate-x"); again != nil || err != nil {
+					t.Fatalf("%s: opened twice (%v)", step, err)
+				}
+				switch {
+				case step == "torn":
+					readAll(j)
+					jj := j.(*journal)
+					jj.f.Seek(0, io.SeekEnd)
+					jj.f.Write([]byte{9, 'x'})
+				case step == "remove":
+					if err := j.Remove(); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				case strings.HasPrefix(step, "keep:"):
+					var n int
+					fmt.Sscan(step[5:], &n)
+					for range n {
+						j.Next()
+					}
+					if err := j.Keep(n); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					readAll(j)
+					if err := j.Append([]byte(step[1:])); err != nil {
+						t.Fatal(err)
+					}
+				}
+				j.Close()
+			}
+			j := open()
+			defer j.Close()
+			if got := readAll(j); !slices.Equal(got, tt.want) {
+				t.Errorf("read %q, want %q", got, tt.want)
 			}
 		})
 	}

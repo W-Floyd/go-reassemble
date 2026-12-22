@@ -44,3 +44,14 @@ func RankflateFallbacks() int64 { return rankflateFallbacks.Load() }
 
 // RankflatePriors are the rankflate analyses that took another stream's parameters.
 func RankflatePriors() int64 { return rankflatePriors.Load() }
+
+// SetResume sets ResumeFrom, and a func told of each chunk journaled, for a test, returning a
+// func that restores them.
+func SetResume(from int64, hook func(k int)) func() {
+	of, oh := ResumeFrom, checkpointed
+	ResumeFrom, checkpointed = from, hook
+	return func() { ResumeFrom, checkpointed = of, oh }
+}
+
+// RankflateResumed are the chunks rankflate analyses took from a journal.
+func RankflateResumed() int64 { return rankflateResumed.Load() }

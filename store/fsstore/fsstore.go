@@ -149,6 +149,7 @@ func open(dir string, create *Settings, ro bool) (s *Store, err error) {
 		if err := removeOrphans(tmp); err != nil {
 			return nil, err
 		}
+		removeStaleJournals(filepath.Join(dir, journalsDir))
 	}
 	db, err := openDB(dir, create, ro)
 	if err != nil {

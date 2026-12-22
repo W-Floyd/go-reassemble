@@ -2,6 +2,8 @@ github.com/W-Floyd/go-ext4 v0.0.0-20261221191828-079617372a8f h1:Jn3ghAoyJCGhmNH
 github.com/W-Floyd/go-ext4 v0.0.0-20261221191828-079617372a8f/go.mod h1:WXcGU+lr0bsbTKwhoq6czOsU+0DVGGSLiw5Rto+Lwyc=
 github.com/W-Floyd/go-rankflate v0.0.0-20261221232715-34972496c611 h1:Vjbt3xaLsVWPNbqrt5ZlxzI9g9qx2W35DcKgQKGGeYc=
 github.com/W-Floyd/go-rankflate v0.0.0-20261221232715-34972496c611/go.mod h1:G+nV0IEwQ2oE4SkLqGLRA5QMLGxjYi0siEQVTVP+1JE=
+github.com/W-Floyd/go-rankflate v0.0.0-20261222023210-b4ea0819d743 h1:YtMBFPcbt5gUCBJQDKBC1ReEiWbWhvsqcnavi0nsQ9k=
+github.com/W-Floyd/go-rankflate v0.0.0-20261222023210-b4ea0819d743/go.mod h1:G+nV0IEwQ2oE4SkLqGLRA5QMLGxjYi0siEQVTVP+1JE=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261221214644-29b7df54f57f h1:ewcqeXaWfr/DjJ4a4XgxVrsteSVTYpgyYJfMLx2UCgw=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261221214644-29b7df54f57f/go.mod h1:Ja4ODUyMG+NPq8KmAAIkcXGmF1HVK/R6BoNozZzOKtU=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=

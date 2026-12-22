@@ -285,6 +285,81 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 	}
 }
 
+// TestHeldChildOutlivesItsReaders: a child two analyses share is held for both, and its
+// bytes stay until the last lets go and the last read of them is closed; a plan made on them
+// before they went reads the blob instead.
+func TestHeldChildOutlivesItsReaders(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// settled is how many analyses settle the child; the steps run in order: "plan",
+		// "open", "read", "end" (the next analysis to end).
+		settled int
+		steps   []string
+		stored  bool // the child is a blob too
+		fails   bool // the read
+	}{
+		{"read open as its analysis ends", 1, []string{"plan", "open", "end", "read"}, false, false},
+		{"shared, the first to settle ends before the plan", 2, []string{"end", "plan", "open", "read"}, false, false},
+		{"shared, both end while it is read", 2, []string{"plan", "open", "end", "end", "read"}, false, false},
+		{"planned, then let go: its blob", 1, []string{"plan", "end", "open", "read"}, true, false},
+		{"planned, then let go, not stored", 1, []string{"plan", "end", "open", "read"}, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			a := newArchive(t, st, reassemble.NewRegistry())
+			child := noise(12, 1<<20)
+			if tt.stored {
+				putBlob(t, st, child)
+			}
+			var h reassemble.Hash
+			var ends []func()
+			for range tt.settled {
+				var end func()
+				if h, end, err = a.SettleChild(struct{ io.Reader }{bytes.NewReader(child)}); err != nil { // spooled, as a stream
+					t.Fatal(err)
+				}
+				ends = append(ends, end)
+			}
+			var open func() (io.ReadCloser, error)
+			var r io.ReadCloser
+			for _, step := range tt.steps {
+				switch step {
+				case "plan":
+					if open, err = a.PlanStored(h); err != nil {
+						t.Fatal(err)
+					}
+				case "open":
+					if r, err = open(); err != nil {
+						if !tt.fails {
+							t.Fatal(err)
+						}
+						return
+					}
+					defer r.Close()
+				case "end":
+					ends[0]()
+					ends = ends[1:]
+				case "read":
+					got, err := io.ReadAll(r)
+					if err == nil && !bytes.Equal(got, child) {
+						err = errors.New("wrong bytes")
+					}
+					if (err != nil) != tt.fails {
+						t.Errorf("read %d of %d bytes: %v", len(got), len(child), err)
+					}
+				}
+			}
+			if tt.fails {
+				t.Error("read bytes let go")
+			}
+		})
+	}
+}
+
 // TestFirstOpenStallsNoOne has another process hold the store's write lock while readers
 // open objects, one for the first time: none waits for the lock, the new pin holds off this
 // process's GC at once, and reaches the other process once the lock is free.

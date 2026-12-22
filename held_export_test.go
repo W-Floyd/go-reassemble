@@ -1,0 +1,36 @@
+package reassemble
+
+import "io"
+
+// SettleChild spools r and settles it as a child of an analysis under way, holding its bytes
+// as Emitter.Child does, and returns its hash and what the analysis's end calls.
+func (a *Archive) SettleChild(r io.Reader) (Hash, func(), error) {
+	src, d, err := a.open(r)
+	if err != nil {
+		return Hash{}, nil, err
+	}
+	e := &emitter{a: a}
+	if _, err := e.settle(d, src, nil); err != nil {
+		return Hash{}, nil, err
+	}
+	return d.ID, e.release, nil
+}
+
+// PlanStored plans h, and returns what opens its bytes as planned, without building: held
+// bytes, or its blob.
+func (a *Archive) PlanStored(h Hash) (open func() (io.ReadCloser, error), err error) {
+	n, err := a.planner().plan(h)
+	if err != nil {
+		return nil, err
+	}
+	return func() (io.ReadCloser, error) {
+		b, err := a.openStored(n)
+		if err != nil {
+			return nil, err
+		}
+		return struct {
+			io.Reader
+			io.Closer
+		}{io.NewSectionReader(b, 0, n.size), b}, nil
+	}, nil
+}

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
+	"os"
 	"runtime/pprof"
 	"slices"
 	"sync"
@@ -567,13 +569,16 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		if slices.Contains(tried, key) {
 			continue
 		}
-		keys = append(keys, key)
 		if !an.Sniff(head, size, hint) {
+			keys = append(keys, key)
 			continue
 		}
 		actx, at := a.withTask(ctx, "analyze", an.ID().String(), size)
 		rec, err := a.propose(actx, an, obj, em)
 		at.End()
+		if err == nil || !notVerdict(err) {
+			keys = append(keys, key)
+		}
 		if err != nil {
 			if pendingObject(obj) {
 				held = append(held, rejection{an, err})
@@ -606,6 +611,15 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		return false, nil
 	}
 	return false, a.store.AddTried(obj.Digests().ID, hint.Kind, keys)
+}
+
+// notVerdict reports whether err says nothing of whether an analyzer can decompose its
+// object, so that it is not recorded as tried: the work cut short, the store failing to read
+// or find what it was building from.
+func notVerdict(err error) bool {
+	var pe *fs.PathError
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrClosed) || errors.Is(err, ErrNotFound) || errors.As(err, &pe)
 }
 
 // propose runs an analyzer and verifies its proposal by building it.
@@ -931,7 +945,7 @@ type emitter struct {
 	reserved int64
 
 	mu      sync.Mutex
-	held    []heldFile
+	held    []Hash            // children whose bytes it holds
 	origins map[Hash][]origin // where children were read from, to prove the proposal
 	pending sync.WaitGroup    // ChildAsync children not yet done
 }
@@ -948,11 +962,6 @@ func (e *emitter) HoldForProof(size int64) bool {
 	return true
 }
 
-type heldFile struct {
-	hash Hash
-	src  *source
-}
-
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
 	if err == nil {
@@ -965,9 +974,12 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 // verified, and gives its input.
 func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 	if src != nil {
-		if err == nil && !e.noHold && e.a.hold(d.ID, src, d.Size) {
+		if err == nil && !e.noHold {
+			if !e.a.hold(d.ID, src, d.Size) {
+				src.Discard() // held already: this emitter holds those too
+			}
 			e.mu.Lock()
-			e.held = append(e.held, heldFile{d.ID, src})
+			e.held = append(e.held, d.ID)
 			e.mu.Unlock()
 		} else {
 			src.Discard()
@@ -1014,8 +1026,7 @@ func (e *emitter) wait() { e.pending.Wait() }
 func (e *emitter) release() {
 	e.wait()
 	for _, h := range e.held {
-		e.a.release(h.hash)
-		h.src.Discard()
+		e.a.release(h)
 	}
 	e.held = nil
 }

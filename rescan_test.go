@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -203,6 +206,50 @@ func TestObservingAnalyzer(t *testing.T) {
 	}
 	if len(rejected) > 0 {
 		t.Errorf("rejected: %+v", rejected)
+	}
+}
+
+// errAna fails on every object with the error its contents name.
+type errAna map[string]error
+
+func (errAna) ID() reassemble.OpID { return reassemble.OpID{Name: "err", Version: 1} }
+func (errAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("ERR"))
+}
+func (e errAna) Analyze(_ context.Context, obj reassemble.Object, _ reassemble.Emitter) (*reassemble.Proposal, error) {
+	buf := make([]byte, obj.Size())
+	if _, err := obj.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	return nil, e[string(buf)]
+}
+
+// TestTriedOnVerdicts: an analyzer that fails on an object has tried it only if the failure is
+// its verdict, not the work cut short or the store failing it.
+func TestTriedOnVerdicts(t *testing.T) {
+	ana := errAna{
+		"ERR declined":  errors.New("not this format"),
+		"ERR closed":    fmt.Errorf("blockmap@1: input 1842: %w", os.ErrClosed),
+		"ERR read":      &fs.PathError{Op: "read", Path: "blob", Err: syscall.EIO},
+		"ERR missing":   fmt.Errorf("input: %w", reassemble.ErrNotFound),
+		"ERR cancelled": context.Canceled,
+	}
+	reg := reassemble.NewRegistry()
+	if err := reg.RegisterAnalyzer(ana, 10); err != nil {
+		t.Fatal(err)
+	}
+	st := memstore.New()
+	a := newArchive(t, st, reg)
+	for obj, want := range map[string]bool{
+		"ERR declined": true, "ERR closed": false, "ERR read": false, "ERR missing": false, "ERR cancelled": false,
+	} {
+		d, err := a.Ingest(context.Background(), bytes.NewReader([]byte(obj)), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tried, _ := st.Tried(d.ID, ""); slices.Contains(tried, "err@1") != want {
+			t.Errorf("%q: tried %v, want err@1 there: %v", obj, tried, want)
+		}
 	}
 }
 

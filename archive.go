@@ -80,7 +80,7 @@ type archive struct {
 	provHeld  atomic.Int64
 	proofHold int64
 	heldMu    sync.Mutex
-	held      map[Hash]*io.SectionReader
+	held      map[Hash]*holding
 	heldGen   atomic.Uint64 // changes with held: plans made with held bytes are cached under it
 
 	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
@@ -112,28 +112,51 @@ type archive struct {
 	effort   Effort
 }
 
-func (a *Archive) hold(h Hash, ra io.ReaderAt, size int64) bool {
+// holding is a child's bytes held, for every emitter that settled the child (refs): one
+// that found it held already holds it too, and its bytes go once the last lets go.
+type holding struct {
+	sr   *io.SectionReader
+	src  *source
+	refs int
+}
+
+// hold holds src, h's bytes, or takes another reference to those held already, in which case
+// it returns false and src is the caller's to discard.
+func (a *Archive) hold(h Hash, src *source, size int64) bool {
 	a.heldMu.Lock()
 	defer a.heldMu.Unlock()
-	if _, ok := a.held[h]; ok {
+	if hd, ok := a.held[h]; ok {
+		hd.refs++
 		return false
 	}
 	if a.held == nil {
-		a.held = map[Hash]*io.SectionReader{}
+		a.held = map[Hash]*holding{}
 	}
-	a.held[h] = io.NewSectionReader(ra, 0, size)
+	a.held[h] = &holding{sr: io.NewSectionReader(src, 0, size), src: src, refs: 1}
 	a.heldGen.Add(1)
 	return true
 }
 
+// release lets go of one reference to h's held bytes, discarding them with the last: a read
+// under way has them pinned (openStored), and its discard waits for it.
 func (a *Archive) release(h Hash) {
 	a.heldMu.Lock()
-	defer a.heldMu.Unlock()
+	hd := a.held[h]
+	if hd == nil {
+		a.heldMu.Unlock()
+		return
+	}
+	if hd.refs--; hd.refs > 0 {
+		a.heldMu.Unlock()
+		return
+	}
 	delete(a.held, h)
 	a.heldGen.Add(1)
+	a.heldMu.Unlock()
+	hd.src.Discard()
 }
 
-func (a *Archive) heldBytes(h Hash) *io.SectionReader {
+func (a *Archive) heldBytes(h Hash) *holding {
 	a.heldMu.Lock()
 	defer a.heldMu.Unlock()
 	return a.held[h]
@@ -205,14 +228,15 @@ const diskSpeed = 1e9
 
 // node is one object in a build plan: its bytes are read from a blob, or built by a recipe.
 type node struct {
-	hash   Hash
-	size   int64
-	blob   bool
-	held   *io.SectionReader // bytes an ingest in progress already has
-	recipe *Recipe
-	op     Op
-	inputs []*node // nil where the recipe's input is inline
-	cost   float64 // estimated seconds
+	hash    Hash
+	size    int64
+	blob    bool
+	held    *io.SectionReader // bytes an ingest in progress already has
+	heldSrc *source           // held's, to pin while it is read; nil for bytes in memory
+	recipe  *Recipe
+	op      Op
+	inputs  []*node // nil where the recipe's input is inline
+	cost    float64 // estimated seconds
 	// provisional: built through a provisional recipe, compared as it goes with the bytes
 	// kept for it, which a mismatch serves instead (execProvisional); ranges and random
 	// reads take those bytes
@@ -573,8 +597,8 @@ func (p *planner) plan(h Hash) (*node, error) {
 	var reasons []string
 	if p.without != nil && *p.without == h {
 		// planned as if deleted
-	} else if ra := p.a.heldBytes(h); ra != nil && !p.noHeld {
-		best = &node{hash: h, size: ra.Size(), held: ra, cost: float64(ra.Size()) / diskSpeed}
+	} else if hd := p.a.heldBytes(h); hd != nil && !p.noHeld {
+		best = &node{hash: h, size: hd.sr.Size(), held: hd.sr, heldSrc: hd.src, cost: float64(hd.sr.Size()) / diskSpeed}
 	} else if size >= 0 {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
 	}
@@ -1319,15 +1343,31 @@ type nodeInput struct {
 
 // openStored reads a node that needs no building.
 func (a *Archive) openStored(n *node) (Blob, error) {
-	if n.held != nil {
-		return heldBlob{io.NewSectionReader(n.held, 0, n.size)}, nil
+	switch {
+	case n.held == nil:
+	case n.heldSrc == nil:
+		return heldBlob{io.NewSectionReader(n.held, 0, n.size), func() {}}, nil
+	case n.heldSrc.pin(): // the hold may be let go meanwhile; its bytes stay until Close
+		return heldBlob{io.NewSectionReader(n.held, 0, n.size), n.heldSrc.unpin}, nil
+	default: // let go since it was planned: stored by now, unless decomposed
+		b, err := a.store.OpenBlob(n.hash)
+		if err != nil {
+			return nil, fmt.Errorf("%s: held bytes let go since planned: %w", n.hash, err)
+		}
+		return b, nil
 	}
 	return a.store.OpenBlob(n.hash)
 }
 
-type heldBlob struct{ *io.SectionReader }
+type heldBlob struct {
+	*io.SectionReader
+	unpin func()
+}
 
-func (heldBlob) Close() error { return nil }
+func (b heldBlob) Close() error {
+	b.unpin()
+	return nil
+}
 
 func (in *nodeInput) Size() int64  { return in.n.size }
 func (in *nodeInput) Stored() bool { return in.n.blob || in.n.held != nil }

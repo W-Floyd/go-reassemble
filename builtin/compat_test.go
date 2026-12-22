@@ -504,6 +504,58 @@ func fixtures(t *testing.T) []fixture {
 			fs = append(fs, fixture{c.name, recipe(ID("hdiffpatch", 1), struct{}{}, ref(base), ref(p)), [][]byte{base, p}, fixText, false})
 		}
 	}
+	// rankflate@1, a fixture for each model it has taken streams with since zlib's
+	// (go-rankflate 3497249), the model checked: made once, as Go's encoder and go-rankflate's
+	// golden streams are read only then.
+	if *genFixtures {
+		golden := func(name string) []byte {
+			dir, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/W-Floyd/go-rankflate").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(dir)), "testdata", "golden", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		goflate := func(level int) []byte {
+			var b bytes.Buffer
+			w, _ := flate.NewWriter(&b, level)
+			w.Write(fixFrames)
+			w.Close()
+			return b.Bytes()
+		}
+		for _, m := range []struct {
+			name   string
+			stream []byte
+			model  int // go-rankflate's: 1 go-table, 2 libdeflate, 3 zlib-ng-slow, 4 zlib-exact
+		}{
+			{"zlib-6-exact", zlib6Frames, 4},
+			{"zlib-1-exact", zlib1Frames, 4},
+			{"go-6", goflate(6), 1},
+			{"go-1", goflate(1), 1},
+			{"libdeflate-6", golden("vec.libdeflate-gzip6.deflate"), 2},
+			{"zlib-ng-9", golden("vec.zlib-ng9.deflate"), 3},
+		} {
+			var plain, side bytes.Buffer
+			res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(m.stream), int64(len(m.stream)), &plain, &side, &rankflate.Options{ChunkSize: 16 << 10, Verify: true, VerifySample: 1})
+			if err != nil {
+				t.Fatalf("%s: %v", m.name, err)
+			}
+			if res.Params.Model != m.model {
+				t.Fatalf("%s: model %d, want %d", m.name, res.Params.Model, m.model)
+			}
+			rx := res.Index.Encode()
+			idx := reassemble.InputSpec{Data: rx}
+			ins := [][]byte{plain.Bytes(), side.Bytes()}
+			if len(rx) > reassemble.MaxInline {
+				idx = ref(rx)
+				ins = append(ins, rx)
+			}
+			fs = append(fs, fixture{m.name, recipe(ID("rankflate", 1), struct{}{}, ref(plain.Bytes()), ref(side.Bytes()), idx), ins, m.stream, true})
+		}
+	}
 	want := map[string][]byte{
 		"ranges-zeros-backwards": slices.Concat(a[10:30], make([]byte, 7), b, a[:10]),
 		"inline-data":            slices.Concat([]byte("hello"), a[90:], []byte("ello")),

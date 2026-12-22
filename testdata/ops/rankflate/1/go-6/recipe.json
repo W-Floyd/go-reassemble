@@ -1,0 +1,22 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    },
+    {
+      "id": "0c1fb06a2c8bd86a3815273e04368649fba92637454896e16ae3c89660634fa3",
+      "size": 349
+    },
+    {
+      "data": "AREAAAAA//8DFIVTAv//AxSVUgL//wMU3FEA//8DFJpSBP//AxStUgT//wMUr1IA//8DFKJSBv//AxTjUQL//wMUl1IG//8DFLVRBf//AxrFUgX//wMUh1IE//8DFNRSAv//AxT+UQL//wMU8lEDz4QBF7gVBwAUAw=="
+    }
+  ],
+  "op": "rankflate@1",
+  "params": {},
+  "reassemble": 1,
+  "target": {
+    "id": "10ea8541c9e850d18671603ca2229a9fce39d4920f69155bd0e333fc43e04038",
+    "size": 160520
+  }
+}

@@ -71,7 +71,17 @@ func (w *growingWriter) Write(p []byte) (int, error) {
 	return k, err
 }
 
-func (g *growing) ReadAt(p []byte, off int64) (int, error) {
+// reader reads g until ctx ends: a wait for bytes ends with it.
+func (g *growing) reader(ctx context.Context) io.ReaderAt { return growingReader{g, ctx} }
+
+type growingReader struct {
+	g   *growing
+	ctx context.Context
+}
+
+func (r growingReader) ReadAt(p []byte, off int64) (int, error) { return r.g.readAt(r.ctx, p, off) }
+
+func (g *growing) readAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("reassemble: negative offset %d", off)
 	}
@@ -81,10 +91,21 @@ func (g *growing) ReadAt(p []byte, off int64) (int, error) {
 		g.horizon = want
 		g.cond.Broadcast()
 	}
-	for g.written < want && !g.done {
+	if g.written < want && !g.done {
+		stop := context.AfterFunc(ctx, func() {
+			g.mu.Lock()
+			g.cond.Broadcast()
+			g.mu.Unlock()
+		})
+		defer stop()
+	}
+	for g.written < want && !g.done && ctx.Err() == nil {
 		g.cond.Wait()
 	}
 	written, err := g.written, g.err
+	if !g.done && err == nil {
+		err = ctx.Err()
+	}
 	g.mu.Unlock()
 	if written < want {
 		if err == nil {
@@ -147,5 +168,3 @@ func (g *growing) unpin() error {
 	}
 	return nil
 }
-
-var _ io.ReaderAt = (*growing)(nil)

@@ -297,6 +297,18 @@ func (t *Task) status(now time.Time) TaskStatus {
 	return s
 }
 
+// moved is how many tasks have started, and a sum that changes as those in flight get on.
+func (ts *tasks) moved() (started, done int64) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for _, t := range ts.m {
+		t.mu.Lock()
+		done += t.done + 1
+		t.mu.Unlock()
+	}
+	return int64(ts.next), done
+}
+
 // Tasks reports every task in flight, parents before their children, for a status page to
 // draw as a tree. Safe to call at any time, from any goroutine.
 func (a *Archive) Tasks() []TaskStatus {

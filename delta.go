@@ -246,6 +246,7 @@ type deltaFound struct {
 	heads   []Hash // parts' targets' (ingest's head index)
 	patches []heldPatch
 	base    Hash
+	had     []Hash        // read by it and had already through base (dropHad)
 	size    int64         // the patches' bytes
 	via     string        // what found base (Delta.Via)
 	took    time.Duration // diffing
@@ -960,7 +961,15 @@ func (a *Archive) deltaBase(h Hash) (Hash, bool, error) {
 			continue
 		}
 		if r.Meta != nil && r.Meta.Analyzer == metaChunks {
-			return a.chunkBase(r.Inputs[0].Ref.ID)
+			for _, in := range r.Inputs { // one had already may not tell (dropHad)
+				if in.Ref == nil {
+					continue
+				}
+				if b, ok, err := a.chunkBase(in.Ref.ID); ok || err != nil {
+					return b, ok, err
+				}
+			}
+			continue
 		}
 		if _, ok := a.deltaOp(r.Op); ok {
 			return r.Inputs[0].Ref.ID, true, nil
@@ -1693,8 +1702,26 @@ func deltaKey(op OpID, cands []Hash) string {
 	return op.String() + " " + hex.EncodeToString(h.Sum(nil)[:16])
 }
 
+// standsApart checks that what f takes as stored, its base and what is had through it, builds
+// without h, f's target: then h builds through f whatever other bytes or recipe of its own is
+// deleted. In the batch that deletes them, it takes the write lock first, so that no other
+// batch changes the answer meanwhile.
+func (a *Archive) standsApart(h Hash, f *deltaFound) error {
+	if err := a.store.DropPins(a.now()); err != nil {
+		return err
+	}
+	p := a.planner()
+	p.path[h] = true
+	for _, x := range append([]Hash{f.base}, f.had...) {
+		if _, err := p.plan(x); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // commit stores f and deletes h's blob, in one batch. Searches run concurrently, so it
-// checks that f's base still builds without h's blob: a commit since the search may have
+// checks that f's base still builds without h (standsApart): a commit since the search may have
 // deleted a blob its plan used, and the plan now found may need h. The search built h
 // through f with the plan it checked then; every recipe a plan uses was checked when it
 // was stored.
@@ -1710,9 +1737,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 		if err := pk.flush(a); err != nil {
 			return err
 		}
-		p := a.planner()
-		p.without = &h
-		if _, err := p.plan(f.base); err != nil {
+		if err := a.standsApart(h, f); err != nil {
 			a.logf("%s: keeping the blob: %v", h, err)
 			return nil
 		}

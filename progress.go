@@ -3,6 +3,7 @@ package reassemble
 import (
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 )
@@ -87,16 +88,45 @@ func newUnitProgress(a *Archive, verb, unit string, blobs []Hash, sizes map[Hash
 		defer close(p.gone)
 		t := time.NewTicker(a.progressEvery)
 		defer t.Stop()
+		w := stallWatch{after: stallAfter, since: time.Now()}
 		for {
 			select {
 			case <-t.C:
 				p.log()
+				w.check(a, verb)
 			case <-p.quit:
 				return
 			}
 		}
 	}()
 	return p
+}
+
+// stallAfter is how long nothing moves, builds waiting, before a pass logs which wait on
+// which, and again each time as long after.
+var stallAfter = 5 * time.Minute
+
+type stallWatch struct {
+	after time.Duration
+	last  [3]int64
+	since time.Time
+}
+
+// check logs the builds waited for if no task of a's and no build has moved for w.after.
+func (w *stallWatch) check(a *Archive, verb string) {
+	started, done := a.tasks.moved()
+	now := [3]int64{started, done, a.builds.moved()}
+	if now != w.last {
+		w.last, w.since = now, time.Now()
+		return
+	}
+	if time.Since(w.since) < w.after {
+		return
+	}
+	if bs := a.builds.waiting(); len(bs) > 0 {
+		a.logf("%s: nothing has moved for %s; builds waited for: %s", verb, w.after, strings.Join(bs, "; "))
+	}
+	w.since = time.Now()
 }
 
 func (p *progress) begin(h Hash) {

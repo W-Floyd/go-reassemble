@@ -210,6 +210,16 @@ func (e *UnbuildableError) Error() string {
 	return fmt.Sprintf("reassemble: %s cannot be built: %s", e.Hash, strings.Join(e.Reasons, "; "))
 }
 
+// buildsWithout checks h can be built without its blob: before the blob is deleted, in the
+// batch that deletes it, after its first write (which takes the write lock), so that no other
+// batch takes away in between what the plan stands on.
+func (a *Archive) buildsWithout(h Hash, proven bool) error {
+	p := a.planner()
+	p.without, p.proven = &h, proven
+	_, err := p.plan(h)
+	return err
+}
+
 type planner struct {
 	a    *Archive
 	memo map[Hash]*node
@@ -220,6 +230,8 @@ type planner struct {
 	// noHeld plans without bytes an ingest holds, which it may discard while a build reads
 	// them: for alias workers, which outlive the proposals they are held for.
 	noHeld bool
+	// proven plans without's provisional recipe as any other: it is about to be settled.
+	proven bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked  map[Hash]looked
 	task    *Task      // counts objects looked up, if set
@@ -582,7 +594,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
 	}
 	for _, r := range recipes {
-		if p.a.isProvisional(r) {
+		if p.a.isProvisional(r) && !(p.proven && *p.without == h) {
 			reasons = append(reasons, r.Op+": provisional")
 			continue
 		}
@@ -944,7 +956,7 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		}
 		if g != nil {
 			defer release()
-			_, err := io.Copy(w, io.NewSectionReader(g, off, n))
+			_, err := io.Copy(w, io.NewSectionReader(g.reader(ctx), off, n))
 			return err
 		}
 	}
@@ -1391,7 +1403,7 @@ func (in *nodeInput) shared(off, n int64, reached bool) io.ReadCloser {
 		release()
 		return nil
 	}
-	return &sharedReader{io.NewSectionReader(g, off, n), release}
+	return &sharedReader{io.NewSectionReader(g.reader(in.ctx), off, n), release}
 }
 
 // pipe builds n in a goroutine, for reading as it is written.
@@ -1447,8 +1459,8 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 		if err != nil {
 			return nil, err
 		}
-		in.ra, in.closers = g, append(in.closers, release)
-		return g, nil
+		in.ra, in.closers = g.reader(in.ctx), append(in.closers, release)
+		return in.ra, nil
 	}
 	f, err := in.a.store.CreateTemp()
 	if err != nil {

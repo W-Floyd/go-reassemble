@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // tempStore gives temporary files in memory that fail once discarded, as fsstore's do.
@@ -71,7 +74,7 @@ func TestSharedBuildPins(t *testing.T) {
 	n := &node{hash: Hash{1}, size: int64(len(content)), recipe: &Recipe{Op: "bytes@1", Params: p}, op: bytesOp{}}
 	read := func(g *growing) error {
 		b := make([]byte, len(content))
-		if _, err := g.ReadAt(b, 0); err != nil {
+		if _, err := g.reader(context.Background()).ReadAt(b, 0); err != nil {
 			return err
 		}
 		if !bytes.Equal(b, content) {
@@ -112,5 +115,164 @@ func TestSharedBuildPins(t *testing.T) {
 				t.Errorf("left %d readers, discarding %v", g.readers, g.discarding)
 			}
 		})
+	}
+}
+
+// readOp is its input, read at random, once gate, if any, is closed.
+type readOp struct {
+	bytesOp
+	gate <-chan struct{}
+}
+
+func (o readOp) Build(_ context.Context, _ Env, _ json.RawMessage, in []Input, size int64, w io.Writer) error {
+	if o.gate != nil {
+		<-o.gate
+	}
+	ra, err := in[0].ReaderAt()
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(w, io.NewSectionReader(ra, 0, size))
+	return err
+}
+
+// stuckOp builds nothing until its context ends.
+type stuckOp struct{ bytesOp }
+
+func (stuckOp) Build(ctx context.Context, _ Env, _ json.RawMessage, _ []Input, _ int64, _ io.Writer) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestSharedBuildCycles reads objects by plans that, each finite, build one object from
+// another by turns: no build waits for itself through those it reads, whoever started them.
+// One waiting for a build that is stuck ends with its reader or its own close, and is logged.
+func TestSharedBuildCycles(t *testing.T) {
+	content := bytes.Repeat([]byte("cycle "), 100)
+	size := int64(len(content))
+	params, _ := json.Marshal(content)
+	leaf := func(h byte) *node {
+		return &node{hash: Hash{h}, size: size, recipe: &Recipe{Op: "bytes@1", Params: params}, op: bytesOp{}}
+	}
+	stuck := func(h byte) *node {
+		return &node{hash: Hash{h}, size: size, recipe: &Recipe{Op: "stuck@1"}, op: stuckOp{}}
+	}
+	from := func(h byte, gate <-chan struct{}, in *node) *node {
+		return &node{hash: Hash{h}, size: size, recipe: &Recipe{Op: "read@1", Inputs: []InputSpec{RefTo(in.hash, size)}}, op: readOp{gate: gate}, inputs: []*node{in}}
+	}
+	const w, x, y = 1, 2, 3
+	gate := func() chan struct{} { return make(chan struct{}) }
+	for _, tt := range []struct {
+		name  string
+		plans func(gate <-chan struct{}) []*node // read at once, before gate is closed
+		// stuck: they end only when cancelled ("cancel") or closed ("close")
+		stuck string
+	}{
+		{"itself", func(g <-chan struct{}) []*node { return []*node{from(w, g, from(x, nil, leaf(w)))} }, ""},
+		{"itself, through two", func(g <-chan struct{}) []*node { return []*node{from(w, g, from(x, nil, from(y, nil, leaf(w))))} }, ""},
+		{"two, each from the other", func(g <-chan struct{}) []*node {
+			return []*node{from(w, g, from(x, nil, leaf(y))), from(x, g, from(w, nil, leaf(y)))}
+		}, ""},
+		{"three, in a ring", func(g <-chan struct{}) []*node {
+			return []*node{from(w, g, from(x, nil, leaf(9))), from(x, g, from(y, nil, leaf(9))), from(y, g, from(w, nil, leaf(9)))}
+		}, ""},
+		{"stuck, cancelled", func(g <-chan struct{}) []*node { return []*node{from(w, g, stuck(x)), stuck(x)} }, "cancel"},
+		{"stuck, closed", func(g <-chan struct{}) []*node { return []*node{from(w, g, stuck(x)), stuck(x)} }, "close"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := &Archive{store: tempStore{}, archive: &archive{}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			g := gate()
+			plans := tt.plans(g)
+			errs := make(chan error, len(plans))
+			var gs []*growing
+			for _, n := range plans {
+				gr, release, err := a.attach(ctx, n, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gs = append(gs, gr)
+				go func() {
+					defer release()
+					b := make([]byte, size)
+					_, err := gr.reader(ctx).ReadAt(b, 0)
+					if err == nil && !bytes.Equal(b, content) {
+						err = io.ErrUnexpectedEOF
+					}
+					errs <- err
+				}()
+			}
+			close(g)
+			if tt.stuck != "" {
+				for len(a.builds.waiting()) < 2 || !strings.Contains(a.builds.waiting()[0], " reads "+Hash{x}.String()) {
+					time.Sleep(time.Millisecond) // until w reads x
+				}
+			}
+			switch tt.stuck {
+			case "cancel":
+				cancel()
+			case "close": // w alone, which reads x, which goes on
+				closed := make(chan struct{})
+				go func() { gs[0].close(); close(closed) }()
+				select {
+				case <-closed:
+				case <-time.After(10 * time.Second):
+					t.Fatal("close waits for the build w reads")
+				}
+				if err := <-errs; err == nil {
+					t.Error("read what was not built")
+				}
+				cancel()
+				plans = plans[1:]
+			}
+			for range plans {
+				select {
+				case err := <-errs:
+					if (err != nil) != (tt.stuck != "") {
+						t.Errorf("read: %v", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("still reading: %s", strings.Join(a.builds.waiting(), "; "))
+				}
+			}
+		})
+	}
+}
+
+// TestStallLogged checks a pass logs which build waits for which, once nothing has moved for
+// long enough, and nothing while something does.
+func TestStallLogged(t *testing.T) {
+	x := &sharedBuild{h: Hash{2}, g: &growing{size: 10}, refs: 2}
+	w := &sharedBuild{h: Hash{1}, g: &growing{size: 10, written: 3}, refs: 1, waits: map[*sharedBuild]int{x: 1}}
+	for _, tt := range []struct {
+		name  string
+		moves bool
+		m     map[Hash]*sharedBuild
+		want  int
+	}{
+		{"stalled", false, map[Hash]*sharedBuild{w.h: w, x.h: x}, 1},
+		{"moving", true, map[Hash]*sharedBuild{w.h: w, x.h: x}, 0},
+		{"no builds", false, nil, 0},
+	} {
+		var logs []string
+		a := &Archive{archive: &archive{}}
+		a.logf = func(f string, args ...any) { logs = append(logs, fmt.Sprintf(f, args...)) }
+		a.builds.m = tt.m
+		var s stallWatch
+		s.after = time.Minute
+		s.check(a, "packing")
+		for range 3 { // each a minute on, but logged again only a minute after the last
+			if tt.moves {
+				x.g.written++
+			}
+			if len(logs) == 0 {
+				s.since = s.since.Add(-2 * time.Minute)
+			}
+			s.check(a, "packing")
+		}
+		if len(logs) != tt.want || tt.want > 0 && !strings.Contains(logs[0], w.h.String()+" (3 of 10 bytes, 1 readers, 0 of them builds) reads "+x.h.String()) {
+			t.Errorf("%s: logged %q, want %d", tt.name, logs, tt.want)
+		}
 	}
 }

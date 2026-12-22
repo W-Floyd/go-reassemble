@@ -3,8 +3,11 @@ package reassemble
 import (
 	"container/list"
 	"context"
+	"fmt"
 	"io"
 	"math"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -63,16 +66,54 @@ type sharedBuild struct {
 	value float64 // while idle
 	refs  int
 	el    *list.Element // in idle
+	// waits are the builds this one reads, by how many readers: attach adds none that would
+	// close a cycle.
+	waits map[*sharedBuild]int
+}
+
+type buildingKey struct{}
+
+// building is the shared build ctx is part of, nil if none.
+func building(ctx context.Context) *sharedBuild {
+	s, _ := ctx.Value(buildingKey{}).(*sharedBuild)
+	return s
+}
+
+// waitsFor is whether s reads t, or a build that does. builds.mu is held.
+func (s *sharedBuild) waitsFor(t *sharedBuild) bool {
+	seen := map[*sharedBuild]bool{}
+	var walk func(s *sharedBuild) bool
+	walk = func(s *sharedBuild) bool {
+		if s == t {
+			return true
+		}
+		if seen[s] {
+			return false
+		}
+		seen[s] = true
+		for w := range s.waits {
+			if walk(w) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(s)
 }
 
 // attach is a reader of n's build: the one running or kept, or with start a new one. It
 // returns nil if there is none and start is false. A build a range read starts (ranged)
 // goes only as far as its readers ask; one that reads at random goes on to the end.
+//
+// Builds are shared by object, whatever plan each reader has of it, and plans of different
+// ages may build an object from one built from it. A build that would so wait for itself gets
+// one of its own, by its own plan, which is finite: or nil, if ranged or not to start.
 func (a *Archive) attach(ctx context.Context, n *node, start bool) (*growing, func() error, error) {
 	return a.attachGated(ctx, n, start, false)
 }
 
 func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) (*growing, func() error, error) {
+	by := building(ctx)
 	b := &a.builds
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -85,6 +126,16 @@ func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) 
 				b.kept -= s.g.size
 				go s.g.close()
 			}
+		} else if by != nil && s.waitsFor(by) {
+			if !start || ranged {
+				return nil, nil, nil
+			}
+			f, err := a.store.CreateTemp()
+			if err != nil {
+				return nil, nil, err
+			}
+			g := a.startGrowing(ctx, n, f, false)
+			return g, sync.OnceValue(g.close), nil
 		} else {
 			s.refs++
 			s.reads++
@@ -96,7 +147,7 @@ func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) 
 				b.kept -= s.g.size
 				s.el = nil
 			}
-			return s.g, a.reader(s), nil
+			return s.g, a.reader(s, by), nil
 		}
 	}
 	if !start {
@@ -110,19 +161,34 @@ func (a *Archive) attachGated(ctx context.Context, n *node, start, ranged bool) 
 		b.m = map[Hash]*sharedBuild{}
 	}
 	// Not ended by the reader that started it: by the last to let go.
-	s := &sharedBuild{h: n.hash, g: a.startGrowing(context.WithoutCancel(ctx), n, f, ranged), cost: n.cost, reads: 1, refs: 1}
+	s := &sharedBuild{h: n.hash, cost: n.cost, reads: 1, refs: 1}
+	s.g = a.startGrowing(context.WithValue(context.WithoutCancel(ctx), buildingKey{}, s), n, f, ranged)
 	b.m[n.hash] = s
-	return s.g, a.reader(s), nil
+	return s.g, a.reader(s, by), nil
 }
 
-// reader pins s's file for a reader, under b.mu, and returns what lets it go: once,
-// however often it is called, so that no reader lets go of another's hold.
-func (a *Archive) reader(s *sharedBuild) func() error {
+// reader pins s's file for a reader, part of build by if not nil, under b.mu, and returns
+// what lets it go: once, however often it is called, so that no reader lets go of another's
+// hold.
+func (a *Archive) reader(s, by *sharedBuild) func() error {
 	s.g.pin()
+	if by != nil {
+		if by.waits == nil {
+			by.waits = map[*sharedBuild]int{}
+		}
+		by.waits[s]++
+	}
 	var once sync.Once
 	var err error
 	return func() error {
 		once.Do(func() {
+			if by != nil {
+				a.builds.mu.Lock()
+				if by.waits[s]--; by.waits[s] == 0 {
+					delete(by.waits, s)
+				}
+				a.builds.mu.Unlock()
+			}
 			err = a.detach(s)
 			if uerr := s.g.unpin(); err == nil {
 				err = uerr
@@ -198,6 +264,49 @@ func (a *Archive) expire(s *sharedBuild) {
 	delete(b.m, s.h)
 	b.mu.Unlock()
 	s.g.close()
+}
+
+// moved is a number that changes as builds go on.
+func (b *builds) moved() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := int64(len(b.m))
+	for _, s := range b.m {
+		n += s.g.has()
+	}
+	return n
+}
+
+// waiting is each unfinished build with readers, and the builds it reads, for the log.
+func (b *builds) waiting() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	readBy := map[*sharedBuild]int{} // other builds
+	for _, s := range b.m {
+		for w, n := range s.waits {
+			readBy[w] += n
+		}
+	}
+	var out []string
+	for _, s := range b.m {
+		s.g.mu.Lock()
+		done, written := s.g.done, s.g.written
+		s.g.mu.Unlock()
+		if done || s.refs == 0 {
+			continue
+		}
+		l := fmt.Sprintf("%s (%d of %d bytes, %d readers, %d of them builds)", s.h, written, s.g.size, s.refs, readBy[s])
+		var on []string
+		for w := range s.waits {
+			on = append(on, w.h.String())
+		}
+		if slices.Sort(on); len(on) > 0 {
+			l += " reads " + strings.Join(on, ", ")
+		}
+		out = append(out, l)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // trim takes the least valued off idle until it holds at most max bytes.

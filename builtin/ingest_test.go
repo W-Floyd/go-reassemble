@@ -3246,3 +3246,122 @@ func TestFingerprintMigration(t *testing.T) {
 		})
 	}
 }
+
+// TestPackWindowInBase packs a target against a base X whose first chunk is itself a patch
+// against the very bytes X's first window holds, W: the delta reads W as it is had already,
+// and pack ends, keeping no recipe for W that needs W.
+func TestPackWindowInBase(t *testing.T) {
+	const chunk, window = 4 << 20, 4<<20 + 256<<10 // deltaChunk, and windowMargin past it
+	x := rnd(98, 3*chunk)
+	target := slices.Clone(x)
+	for i := 128 << 10; i < len(target); i += 256 << 10 {
+		target[i] ^= 0x5a
+	}
+	w, c0 := x[:window], x[:chunk]
+	for _, tt := range []struct {
+		name  string
+		built bool // W is spliced from two blobs, else a blob
+	}{
+		{"window built", true},
+		{"window a blob", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			st := memstore.New()
+			reg := Registry()
+			a := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithDeltaChunks(8<<20), reassemble.WithConcurrency(4),
+				reassemble.WithBuildCache(0)) // else a build kept of the window hides one waiting for itself
+			ingest := func(b []byte, path string) reassemble.Hash {
+				t.Helper()
+				d, err := a.Ingest(ctx, bytes.NewReader(b), reassemble.Hint{Path: path})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetRef(path, d.ID); err != nil {
+					t.Fatal(err)
+				}
+				return d.ID
+			}
+			xh := ingest(x, "r1/tool")
+			if _, err := a.Pack(ctx); err != nil { // signs it
+				t.Fatal(err)
+			}
+			blob := func(b []byte) reassemble.InputSpec {
+				t.Helper()
+				f, err := st.CreateTemp()
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.Write(b)
+				in := ref(b)
+				if err := st.AdoptBlob(f, reassemble.Digests(*in.Ref)); err != nil {
+					t.Fatal(err)
+				}
+				return in
+			}
+			recipe := func(of []byte, op, analyzer string, params any, in ...reassemble.InputSpec) reassemble.InputSpec {
+				t.Helper()
+				p, err := json.Marshal(params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p, err = reassemble.Canonical(p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(reassemble.Digests(*ref(of).Ref)), Op: op, Params: p, Inputs: in,
+					Meta: &reassemble.Meta{Analyzer: analyzer}}); err != nil {
+					t.Fatal(err)
+				}
+				return ref(of)
+			}
+			segs := func(lens ...int) any {
+				var s [][3]int64
+				for i, n := range lens {
+					s = append(s, [3]int64{int64(i), 0, int64(n)})
+				}
+				return map[string]any{"segments": s}
+			}
+			if tt.built {
+				recipe(w, "splice@1", "test", segs(chunk/2, window-chunk/2), blob(w[:chunk/2]), blob(w[chunk/2:]))
+			} else {
+				blob(w)
+			}
+			patch, params, err := reg.Differ().Diff(slices.Clone(w), slices.Clone(c0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			recipe(c0, "hdiffpatch@1", "delta-chunk", params, ref(w), blob(patch))
+			recipe(x, "splice@1", "delta-chunks", segs(chunk, 2*chunk), ref(c0), blob(x[chunk:]))
+			if err := st.DeleteBlob(xh); err != nil {
+				t.Fatal(err)
+			}
+
+			th := ingest(target, "r2/tool")
+			rep, err := a.Pack(ctx)
+			if err != nil || rep.Deltas != 1 {
+				t.Fatalf("pack: %+v, %v; want a delta", rep, err)
+			}
+			rs, err := st.Recipes(ref(w).Ref.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rs {
+				if slices.ContainsFunc(r.Inputs, func(in reassemble.InputSpec) bool { return in.Ref != nil && in.Ref.ID == xh }) {
+					t.Error("the window has a recipe from the base it builds")
+				}
+			}
+			if err := a.ReleasePins(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.GC(ctx, reassemble.GCOptions{PruneRecipes: true}); err != nil {
+				t.Fatal(err)
+			}
+			for _, h := range []reassemble.Hash{xh, th, ref(w).Ref.ID} {
+				if _, err := a.Verify(ctx, h, true); err != nil {
+					t.Errorf("after gc: %v", err)
+				}
+			}
+		})
+	}
+}

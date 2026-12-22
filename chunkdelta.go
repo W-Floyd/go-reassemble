@@ -323,9 +323,69 @@ func canonicalJSON(v any) (json.RawMessage, error) {
 	return Canonical(b)
 }
 
+// dropHad drops from f the parts whose objects its base is itself built through (a window of
+// X, where X's first chunk is a patch against those very bytes): they are had without f, and a
+// recipe for them from the base would need itself. f.had is what it dropped.
+func (f *deltaFound) dropHad(p *planner) error {
+	base, err := p.plan(f.base)
+	if err != nil {
+		return err
+	}
+	through := map[Hash]*node{}
+	seen := map[*node]bool{}
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n == nil || seen[n] {
+			return
+		}
+		seen[n] = true
+		through[n.hash] = n
+		for _, c := range n.inputs {
+			walk(c)
+		}
+	}
+	walk(base)
+	if through[f.rec.Target.ID] != nil {
+		return fmt.Errorf("its base %s is built through it", f.base)
+	}
+	var parts []*Recipe
+	var heads []Hash
+	read := map[Hash]bool{}
+	reads := func(r *Recipe) {
+		for _, in := range r.Inputs {
+			if in.Ref != nil {
+				read[in.Ref.ID] = true
+			}
+		}
+	}
+	for i, r := range f.parts {
+		if n := through[r.Target.ID]; n != nil {
+			f.had = append(f.had, r.Target.ID)
+			p.memo[n.hash] = n
+			continue
+		}
+		parts, heads = append(parts, r), append(heads, f.heads[i])
+		reads(r)
+	}
+	if len(f.had) == 0 {
+		return nil
+	}
+	reads(f.rec)
+	f.parts, f.heads = parts, heads
+	f.patches = slices.DeleteFunc(f.patches, func(pt heldPatch) bool { return !read[pt.id] })
+	f.size = 0
+	for _, pt := range f.patches {
+		f.size += int64(len(pt.b))
+	}
+	return nil
+}
+
 // checkFound builds f's target through p, its patches held in memory and its parts planned
-// as if stored, and reports whether it built.
+// as if stored, and reports whether it built. It drops parts not needed (dropHad).
 func (a *Archive) checkFound(ctx context.Context, p *planner, f *deltaFound) error {
+	if err := f.dropHad(p); err != nil {
+		return err
+	}
 	type was struct {
 		n   *node
 		had bool
@@ -611,12 +671,19 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 	}
 	pk.mu.Lock()
 	defer pk.mu.Unlock()
+	stored := false
 	if err := a.batch(func(a *Archive) error {
+		stored = false
+		if err := a.standsApart(d.ID, c.found); err != nil {
+			a.logf("%s: kept whole: %v", d.ID, err)
+			return nil
+		}
 		if err := a.storeDelta(ctx, c.found); err != nil {
 			return err
 		}
+		stored = true
 		return a.store.DeleteRecipe(d.ID, id)
-	}); err != nil {
+	}); err != nil || !stored {
 		return err
 	}
 	a.logf("%s: rechunked: %d bytes, whole %d %s", d.ID, c.found.size, whole, took)

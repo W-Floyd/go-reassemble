@@ -3,10 +3,12 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -466,6 +468,65 @@ func TestProvisionalTwins(t *testing.T) {
 		}
 		if notes, _ := st.Note("provisional"); len(notes) != 0 {
 			t.Fatalf("round %d: provisional notes left: %v", round, notes)
+		}
+	}
+}
+
+// TestProvisionalProvenLate proves an object's provisional recipe: its bytes go, unless what
+// the recipe reads has come to be built from the object since the proof was planned.
+func TestProvisionalProvenLate(t *testing.T) {
+	a, b := []byte("OBJ"+strings.Repeat("a", 300<<10)), bytes.Repeat([]byte("b"), 300<<10)
+	obj := slices.Concat(a, b)
+	for _, turned := range []bool{false, true} {
+		reg := reassemble.NewRegistry()
+		reg.RegisterOp(splice.Op{})
+		if err := reg.RegisterAnalyzer(proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+			if o.Size() != int64(len(obj)) {
+				return nil, errors.New("a member")
+			}
+			if !emit.HoldForProof(o.Size()) {
+				t.Error("no hold")
+			}
+			ia, err := emit.Child(bytes.NewReader(a), reassemble.Hint{})
+			if err != nil {
+				return nil, err
+			}
+			ib, err := emit.Child(bytes.NewReader(b), reassemble.Hint{})
+			return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: []splice.Segment{{0, 0, int64(len(a))}, {1, 0, int64(len(b))}}},
+				Inputs: []reassemble.InputSpec{ia, ib}, Provisional: true}, err
+		}}, 0); err != nil {
+			t.Fatal(err)
+		}
+		st := memstore.New()
+		arc := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithIngestProofs(false))
+		ctx := context.Background()
+		d, err := arc.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs, _ := st.Recipes(d.ID)
+		if len(rs) != 1 {
+			t.Fatalf("%d recipes, want one provisional", len(rs))
+		}
+		if turned { // as pack makes a member a delta of the object it is in
+			p, _ := json.Marshal(splice.Params{Segments: []splice.Segment{{0, int64(len(a)), int64(len(b))}}})
+			if err := st.DeleteBlob(putRecipe(t, st, splice.ID, b, p, reassemble.RefTo(d.ID, d.Size))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := arc.SettleProven(rs[0]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.BlobSize(d.ID); (err == nil) != turned {
+			t.Errorf("turned %v: bytes kept %v", turned, err == nil)
+		}
+		if notes, _ := st.Note("provisional"); len(notes) != 0 {
+			t.Errorf("turned %v: still provisional", turned)
+		}
+		for _, h := range []reassemble.Hash{d.ID, reassemble.HashBLAKE3.Sum(b)} {
+			if _, err := arc.Verify(ctx, h, false); err != nil {
+				t.Errorf("turned %v: %v", turned, err)
+			}
 		}
 	}
 }

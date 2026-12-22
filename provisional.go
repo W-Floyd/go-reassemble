@@ -243,15 +243,24 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	defer unlock()
 	size, _ := a.store.BlobSize(h)
 	if proven {
-		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
-			return err
-		}
 		p := Proven{ID: h, Recipe: rec.Op}
-		if !a.keepBlobs && size > 0 {
-			if err := a.store.DeleteBlob(h); err != nil {
+		if err := a.batch(func(a *Archive) error {
+			p.Released = 0
+			if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
 				return err
 			}
+			if a.keepBlobs || size <= 0 {
+				return nil
+			}
+			// Since the proof was planned, what it read may have become a delta of h.
+			if err := a.buildsWithout(h, true); err != nil {
+				a.logf("%s: %s proven, keeping the blob: %v", h, rec.Op, err)
+				return nil
+			}
 			p.Released = size
+			return a.store.DeleteBlob(h)
+		}); err != nil {
+			return err
 		}
 		*ev = p
 	} else {

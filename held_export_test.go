@@ -37,3 +37,6 @@ func (a *Archive) PlanStored(h Hash) (open func() (io.ReadCloser, error), err er
 		}{io.NewSectionReader(b, 0, n.size), b}, nil
 	}, nil
 }
+
+// SettleProven settles r, provisional, as a build through it that proved it does.
+func (a *Archive) SettleProven(r *Recipe) error { return a.settle(r, true, nil) }

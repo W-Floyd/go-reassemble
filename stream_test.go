@@ -190,7 +190,7 @@ func TestEarlyFollows(t *testing.T) {
 			var waiting func() bool
 			var release, wait func() (Digests, error)
 			if tt.pending {
-				pd := a.hashPending(context.Background(), r, int64(len(data)), top)
+				pd := a.hashPending(context.Background(), r, int64(len(data)), "f", top)
 				waiting = func() bool {
 					select {
 					case <-pd.done:

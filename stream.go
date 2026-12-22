@@ -100,7 +100,7 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 			return Digests{}, nil, err
 		} else if len(hs) == 0 { // new, probably: hashed as decomposition reads it
 			owned = false
-			pd := a.hashPending(ctx, s.topRaw, src.size, s.top)
+			pd := a.hashPending(ctx, s.topRaw, src.size, hint.Path, s.top)
 			return a.ingestPending(ctx, src, pd, hint, s, anc)
 		}
 		if d, err = a.hashPass(br, src); err != nil {

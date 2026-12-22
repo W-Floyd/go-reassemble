@@ -22,13 +22,17 @@ type pendingDigest struct {
 }
 
 // hashPending starts hashing r's size bytes, reading no further than top's furthest until
-// released.
-func (a *Archive) hashPending(ctx context.Context, r io.ReaderAt, size int64, top *streamProgress) *pendingDigest {
+// released. What is left then is reported as "hashing" name, as WithProgressMin asks: before,
+// it is just behind what top shows, and after, top shows nothing of it.
+func (a *Archive) hashPending(ctx context.Context, r io.ReaderAt, size int64, name string, top *streamProgress) *pendingDigest {
 	p := &pendingDigest{size: size, release: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(p.done)
 		dg := a.newDigester(size)
 		buf := make([]byte, min(size, passBuffer))
+		var prog *streamProgress
+		defer func() { prog.stop() }()
+		alone := int64(-1) // where it was when released
 		for off := int64(0); off < size; {
 			n := min(int64(len(buf)), size-off)
 			for top.furthest() < off+n && !p.released() {
@@ -38,11 +42,17 @@ func (a *Archive) hashPending(ctx context.Context, r io.ReaderAt, size int64, to
 				}
 				time.Sleep(earlyPoll)
 			}
+			if alone < 0 && p.released() {
+				alone = off
+				prog, _ = a.startStream(ctx, "hashing", name, size-off, nil)
+				prog.arm()
+			}
 			if _, err := r.ReadAt(buf[:n], off); err != nil {
 				p.err = err
 				return
 			}
 			dg.Write(buf[:n])
+			prog.reached(off-alone, n)
 			off += n
 		}
 		p.d = dg.Sum()

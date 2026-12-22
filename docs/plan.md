@@ -1241,7 +1241,8 @@ from the 32 KiB before it, whatever the compressor, so every range resumes mid-s
 
 A stream's fitted parameters are offered to its archive's other members as soon as they are
 known, and withdrawn if they then prove too costly for it. A stream too costly with another's
-is analyzed once more with its own. go-rankflate gains models of encoders (7-Zip's in dd942cc)
+is analyzed once more with its own. go-rankflate gains models of encoders (7-Zip's in dd942cc,
+libdeflate's levels 10 to 12 in c725a19)
 within `rankflate@1`: a refused stream is offered again by the next `rescan`, one stored with
 an approximate model by `rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1`. There
 is no way back: a build without the model cannot rebuild what is stored with it, nor import or

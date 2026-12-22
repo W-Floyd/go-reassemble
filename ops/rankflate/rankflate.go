@@ -5,7 +5,7 @@
 //
 // rankflate@1 is go-rankflate's format Version 1 as of go-rankflate e52a59e, and the models it
 // has gained since: a build from before a model calls a stream coded with it "malformed side
-// information". The latest is 7-Zip's, of dd942cc.
+// information". The latest is libdeflate's levels 10 to 12, of c725a19.
 package rankflate
 
 import (

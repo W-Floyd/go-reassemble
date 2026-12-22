@@ -505,7 +505,7 @@ func fixtures(t *testing.T) []fixture {
 		}
 	}
 	// rankflate@1, a fixture for each model it has taken streams with since zlib's
-	// (go-rankflate 3497249, 7zip's dd942cc), the model checked: made once, as Go's encoder
+	// (go-rankflate 3497249, 7zip's dd942cc, libdeflate-12's c725a19), the model checked: made once, as Go's encoder
 	// and go-rankflate's golden streams are read only then.
 	if *genFixtures {
 		golden := func(name string) []byte {
@@ -536,6 +536,7 @@ func fixtures(t *testing.T) []fixture {
 			{"go-6", goflate(6), 1},
 			{"go-1", goflate(1), 1},
 			{"libdeflate-6", golden("vec.libdeflate-gzip6.deflate"), 2},
+			{"libdeflate-12", golden("vec.libdeflate-gzip12.deflate"), 2},
 			{"zlib-ng-9", golden("vec.zlib-ng9.deflate"), 3},
 			{"7zip-1", golden("vec.7zz1.deflate"), 5},
 			{"7zip-5", golden("vec.7zz5.deflate"), 5},

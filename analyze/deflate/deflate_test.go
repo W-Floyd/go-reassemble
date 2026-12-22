@@ -81,6 +81,18 @@ func TestAnalyze(t *testing.T) {
 		}
 		return slices.Concat([]byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3}, gz[n:])
 	}
+	// libdeflate is nil without libdeflate-gzip.
+	libdeflate := func(level int) []byte {
+		cmd := exec.Command("libdeflate-gzip", fmt.Sprint("-", level), "-c")
+		cmd.Stdin = bytes.NewReader(text.Bytes())
+		gz, err := cmd.Output()
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return gz
+	}
 	for _, tt := range []struct {
 		name       string
 		splitAbove int64
@@ -113,6 +125,7 @@ func TestAnalyze(t *testing.T) {
 		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@1", false, true, false, false},
 		{"rankflate, 7-Zip -5", 1 << 62, sevenZip(5), "rankflate@1", false, true, false, false},
 		{"rankflate, 7-Zip -9", 1 << 62, sevenZip(9), "rankflate@1", false, true, false, false},
+		{"rankflate, libdeflate -12", 1 << 62, libdeflate(12), "rankflate@1", false, true, false, false},
 		{"rankflate, interrupted and resumed", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true, false, true},
 		{"rankflate, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true, true, false},
 		{"stream, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@1", false, false, true, false},
@@ -122,7 +135,7 @@ func TestAnalyze(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.data == nil {
-				t.Skip("no 7zz")
+				t.Skip("no 7zz or libdeflate-gzip")
 			}
 			defer deflate.SetSplitAbove(tt.splitAbove)()
 			// Frames of 512 KiB, retried at 1.5 MiB for a block past one: several frames in a

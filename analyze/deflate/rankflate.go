@@ -24,7 +24,7 @@ import (
 var RankflateFrom int64 = 64 << 20
 
 // rankflateRev is the go-rankflate commit go.mod pins: the next may take streams this refuses.
-const rankflateRev = "b4ea0819d743"
+const rankflateRev = "dd942cc723aa"
 
 // rankflateOffer names the streams rankflate is offered, and which rankflate: "" if none are.
 func rankflateOffer() string {
@@ -45,10 +45,25 @@ const rankflateMaxChunk = 256 << 20
 // chunks resumed from a journal.
 var rankflateFallbacks, rankflatePriors, rankflateResumed atomic.Int64
 
+// analyzeStream is rf.AnalyzeStream, but in tests.
+var analyzeStream = rf.AnalyzeStream
+
 // byRankflate proposes rankflate@1 for obj, storing its plain text as a child as rankflate
 // decodes it. Side information past maxCorrections of the stream stops it early. Like
 // split, a failure may leave the child stored, unreferenced until a GC.
-func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (p *reassemble.Proposal, err error) {
+	known, turn := priors.begin(ctx, obj.Hint().Group)
+	defer func() { turn.end(err) }()
+	p, err = rankflateWith(ctx, obj, emit, known, turn)
+	if errors.Is(err, rf.ErrPriorTooCostly) && ctx.Err() == nil {
+		reassemble.LogOf(ctx).Info("deflate: rankflate, again with parameters of its own", "object", obj.Hint().Path, "size", obj.Size(), "err", err)
+		p, err = rankflateWith(ctx, obj, emit, nil, turn)
+	}
+	return p, err
+}
+
+// rankflateWith is byRankflate, trying known first and offering turn's group what it fits.
+func rankflateWith(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, known []rf.Prior, turn *priorTurn) (*reassemble.Proposal, error) {
 	size := obj.Size()
 	pr, pw := io.Pipe()
 	var side bytes.Buffer
@@ -76,8 +91,6 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 			}
 		}
 	}()
-	known, fitted := priors.begin(ctx, obj.Hint().Group)
-	defer fitted(nil) // a fit that failed: those waiting fit their own
 	jr := openResume(ctx, obj, emit)
 	go func() {
 		defer close(done)
@@ -89,10 +102,10 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 			MaxChunk:     rankflateMaxChunk,
 			Progress:     prog,
 			Priors:       known,
-			Fitted:       func(p rf.Prior) { fitted(&p) },
+			Fitted:       turn.fitted,
 		}
 		jr.options(o)
-		res, aerr = rf.AnalyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, o)
+		res, aerr = analyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, o)
 		pw.CloseWithError(aerr)
 	}()
 	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
@@ -100,6 +113,9 @@ func byRankflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emi
 	<-done
 	reassemble.ReportBehind(ctx, prog.Snapshot().Done, size)
 	jr.end(cmp.Or(aerr, err))
+	if jr.resumes() && errors.Is(aerr, rf.ErrTooCostly) { // the journal does not say if its parameters were a prior
+		aerr = fmt.Errorf("%w, resumed: %w", rf.ErrPriorTooCostly, aerr)
+	}
 	switch {
 	case aerr != nil:
 		return nil, aerr
@@ -169,18 +185,32 @@ type priorCache struct {
 }
 
 type priorGroup struct {
-	priors  []rf.Prior    // cheapest first
+	priors  []groupPrior  // cheapest first
 	fitting chan struct{} // closed when the stream fitting first has its parameters
 }
 
+type groupPrior struct {
+	rf.Prior
+	fits int // streams that fitted it, less those then too costly with it
+}
+
+// priorTurn is one stream's analysis, among its group's.
+type priorTurn struct {
+	c       *priorCache // nil: in no group
+	group   string
+	first   chan struct{} // the group's fitting, if this stream is its first
+	offered []rf.Params
+}
+
 // begin returns the priors of group for a stream about to be analyzed, waiting for the
-// group's first fit if one is under way, and what to call with each fit the stream makes
-// (nil, at the end of its analysis, ends its turn as the group's first).
-func (c *priorCache) begin(ctx context.Context, group string) ([]rf.Prior, func(*rf.Prior)) {
+// group's first fit if one is under way, and the stream's turn, to be ended.
+func (c *priorCache) begin(ctx context.Context, group string) ([]rf.Prior, *priorTurn) {
 	if group == "" {
-		return nil, func(*rf.Prior) {}
+		return nil, &priorTurn{}
 	}
+	t := &priorTurn{c: c, group: group}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	g := c.group(group)
 	if len(g.priors) == 0 && g.fitting != nil {
 		ch := g.fitting
@@ -191,27 +221,58 @@ func (c *priorCache) begin(ctx context.Context, group string) ([]rf.Prior, func(
 		}
 		c.mu.Lock()
 	}
-	known := slices.Clone(g.priors)
-	var first chan struct{}
+	var known []rf.Prior
+	for _, p := range g.priors {
+		known = append(known, p.Prior)
+	}
 	if len(known) == 0 && g.fitting == nil {
-		first = make(chan struct{})
-		g.fitting = first
+		t.first = make(chan struct{})
+		g.fitting = t.first
 	}
-	c.mu.Unlock()
-	return known, func(p *rf.Prior) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if p != nil {
-			c.add(c.group(group), *p)
-		}
-		if first != nil {
-			close(first)
-			if g.fitting == first {
-				g.fitting = nil
+	return known, t
+}
+
+// fitted offers the group a fit the stream made, before its analysis has shown it to suit:
+// those analyzed alongside wait for it.
+func (t *priorTurn) fitted(p rf.Prior) {
+	if t.c == nil {
+		return
+	}
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	if t.c.add(t.c.group(t.group), p) {
+		t.offered = append(t.offered, p.Params)
+	}
+	t.settle()
+}
+
+// end ends the turn with the analysis's error: too costly, what it offered is withdrawn.
+func (t *priorTurn) end(err error) {
+	if t.c == nil {
+		return
+	}
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	if errors.Is(err, rf.ErrTooCostly) {
+		if g := t.c.m[t.group]; g != nil {
+			for _, p := range t.offered {
+				g.withdraw(p)
 			}
-			first = nil
 		}
 	}
+	t.settle()
+}
+
+// settle lets go those waiting for the group's first fit; c.mu is held.
+func (t *priorTurn) settle() {
+	if t.first == nil {
+		return
+	}
+	close(t.first)
+	if g := t.c.m[t.group]; g != nil && g.fitting == t.first {
+		g.fitting = nil
+	}
+	t.first = nil
 }
 
 // group returns group's entry, made if new; c.mu is held.
@@ -229,11 +290,29 @@ func (c *priorCache) group(name string) *priorGroup {
 	return g
 }
 
-// add records p for g, the cheapest first; c.mu is held.
-func (c *priorCache) add(g *priorGroup, p rf.Prior) {
-	if slices.ContainsFunc(g.priors, func(q rf.Prior) bool { return q.Params == p.Params }) || len(g.priors) == priorsPerGroup {
-		return
+// add records p for g, the cheapest first, and says whether g has it; c.mu is held.
+func (c *priorCache) add(g *priorGroup, p rf.Prior) bool {
+	if i := g.index(p.Params); i >= 0 {
+		g.priors[i].fits++
+		return true
 	}
-	g.priors = append(g.priors, p)
-	slices.SortStableFunc(g.priors, func(a, b rf.Prior) int { return cmp.Compare(a.Share, b.Share) })
+	if len(g.priors) == priorsPerGroup {
+		return false
+	}
+	g.priors = append(g.priors, groupPrior{p, 1})
+	slices.SortStableFunc(g.priors, func(a, b groupPrior) int { return cmp.Compare(a.Share, b.Share) })
+	return true
+}
+
+func (g *priorGroup) index(p rf.Params) int {
+	return slices.IndexFunc(g.priors, func(q groupPrior) bool { return q.Params == p })
+}
+
+// withdraw takes back one fit of p, and p with its last.
+func (g *priorGroup) withdraw(p rf.Params) {
+	if i := g.index(p); i >= 0 {
+		if g.priors[i].fits--; g.priors[i].fits == 0 {
+			g.priors = slices.Delete(g.priors, i, i+1)
+		}
+	}
 }

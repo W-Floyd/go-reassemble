@@ -212,6 +212,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "rescan", "--redo-drop"}, wantErr: "go with --redo"},
 		{args: []string{"--store", store, "rescan", "--redo", "aes", "--redo-drop", "--redo-head-only", "--dry-run"}, want: "0 objects need a full read"},
 		{args: []string{"--store", store, "rescan", "--redo", "aes", "--redo-head-only"}, wantErr: "goes with --redo-drop"},
+		{args: []string{"--store", store, "rescan", "--redo", "deflate", "--redo-op", "rankflate@1", "--redo-min-side", "1", "--dry-run"}, want: "0 objects, 0 bytes, would be redone"},
+		{args: []string{"--store", store, "rescan", "--redo", "deflate", "--redo-min-side", "1"}, wantErr: "goes with --redo-op"},
 		{args: []string{"--store", store, "compact"}, want: "blobs tried"},
 		{args: []string{"--store", store, "verify", "locked"}, want: "ok "},
 		{args: []string{"--store", store, "tree", filepath.Join(dir, "tree")},

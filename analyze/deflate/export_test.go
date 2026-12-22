@@ -1,5 +1,22 @@
 package deflate
 
+import (
+	"context"
+	"io"
+
+	rf "github.com/W-Floyd/go-rankflate"
+)
+
+// AnalyzeFunc is rf.AnalyzeStream's type.
+type AnalyzeFunc = func(context.Context, io.ReaderAt, int64, io.Writer, io.Writer, *rf.Options) (*rf.Result, error)
+
+// SetAnalyze has f analyze streams for rankflate in a test, returning a func that restores it.
+func SetAnalyze(f AnalyzeFunc) func() {
+	of := analyzeStream
+	analyzeStream = f
+	return func() { analyzeStream = of }
+}
+
 // SetRankflate sets RankflateFrom and RankflateChunk for a test, returning a func that
 // restores them.
 func SetRankflate(from int64, chunk int) func() {

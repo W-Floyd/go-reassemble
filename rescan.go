@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -783,6 +784,8 @@ type RedoOptions struct {
 	// Avoid are ops the analyzer is asked not to propose for an object offered (Avoided): a
 	// recipe it proposes with one anyway is dropped, and the object keeps the one it had.
 	Avoid []string
+	// Smaller keeps an object's recipes unless the one proposed now has fewer bytes of inputs.
+	Smaller bool
 	// DryRun offers nothing: Selected and SelectedBytes count what would be.
 	DryRun bool
 	// Opaque narrows the recipes to those whose members are all blobs no analyzer
@@ -806,6 +809,31 @@ func RedoOp(op string, minSize int64) RedoOptions {
 		Select: func(r *Recipe) bool { return r.Op == op && r.Target.Size >= minSize },
 		Avoid:  []string{op},
 	}
+}
+
+// RedoSide is the RedoOptions that offer again the recipes by op, of objects of minSize bytes
+// and up, whose inputs past the first (what a deflate op needs beside the plain text) are at
+// least share of the object: a better model of the encoder may need less, and a recipe is
+// replaced only by a smaller one.
+func RedoSide(op string, minSize int64, share float64) RedoOptions {
+	return RedoOptions{
+		Select: func(r *Recipe) bool {
+			return r.Op == op && r.Target.Size >= minSize && len(r.Inputs) > 1 &&
+				float64(inputBytes(r.Inputs[1:])) >= share*float64(r.Target.Size)
+		},
+		Smaller: true,
+	}
+}
+
+func inputBytes(in []InputSpec) (n int64) {
+	for _, s := range in {
+		if s.Ref != nil {
+			n += s.Ref.Size
+		} else {
+			n += int64(len(s.Data))
+		}
+	}
+	return n
 }
 
 type avoidKey struct{}
@@ -905,11 +933,17 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 			if err != nil {
 				return err
 			}
+			least := int64(math.MaxInt64) // the smallest recipe up for replacement
+			for _, r := range before {
+				if o.Smaller && selected(r) {
+					least = min(least, inputBytes(r.Inputs))
+				}
+			}
 			fresh := false
 			for id, r := range now {
 				switch {
 				case before[id] != nil:
-				case slices.Contains(o.Avoid, r.Op): // proposed anyway: the old stays
+				case slices.Contains(o.Avoid, r.Op), inputBytes(r.Inputs) >= least: // the old stays
 					if err := a.store.DeleteRecipe(h, id); err != nil {
 						return err
 					}

@@ -146,6 +146,9 @@ func (r *resumer) end(err error) {
 	r.j.Remove()
 }
 
+// resumes says whether the analysis took its parameters from the journal.
+func (r *resumer) resumes() bool { return r != nil && r.params != nil }
+
 // resumed is how many chunks were taken from the journal.
 func (r *resumer) resumed() int {
 	if r == nil {

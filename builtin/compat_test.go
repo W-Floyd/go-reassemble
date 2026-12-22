@@ -505,8 +505,8 @@ func fixtures(t *testing.T) []fixture {
 		}
 	}
 	// rankflate@1, a fixture for each model it has taken streams with since zlib's
-	// (go-rankflate 3497249), the model checked: made once, as Go's encoder and go-rankflate's
-	// golden streams are read only then.
+	// (go-rankflate 3497249, 7zip's dd942cc), the model checked: made once, as Go's encoder
+	// and go-rankflate's golden streams are read only then.
 	if *genFixtures {
 		golden := func(name string) []byte {
 			dir, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/W-Floyd/go-rankflate").Output()
@@ -529,7 +529,7 @@ func fixtures(t *testing.T) []fixture {
 		for _, m := range []struct {
 			name   string
 			stream []byte
-			model  int // go-rankflate's: 1 go-table, 2 libdeflate, 3 zlib-ng-slow, 4 zlib-exact
+			model  int // go-rankflate's: 1 go-table, 2 libdeflate, 3 zlib-ng-slow, 4 zlib-exact, 5 7zip
 		}{
 			{"zlib-6-exact", zlib6Frames, 4},
 			{"zlib-1-exact", zlib1Frames, 4},
@@ -537,6 +537,9 @@ func fixtures(t *testing.T) []fixture {
 			{"go-1", goflate(1), 1},
 			{"libdeflate-6", golden("vec.libdeflate-gzip6.deflate"), 2},
 			{"zlib-ng-9", golden("vec.zlib-ng9.deflate"), 3},
+			{"7zip-1", golden("vec.7zz1.deflate"), 5},
+			{"7zip-5", golden("vec.7zz5.deflate"), 5},
+			{"7zip-9", golden("vec.7zz9.deflate"), 5},
 		} {
 			var plain, side bytes.Buffer
 			res, err := rankflate.AnalyzeStream(context.Background(), bytes.NewReader(m.stream), int64(len(m.stream)), &plain, &side, &rankflate.Options{ChunkSize: 16 << 10, Verify: true, VerifySample: 1})

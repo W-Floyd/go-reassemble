@@ -1,0 +1,22 @@
+{
+  "inputs": [
+    {
+      "id": "254e9b773b4a2efd483a9c135ca316cf1482bc62abbe188845b4dbde91448823",
+      "size": 36864
+    },
+    {
+      "id": "5d82e540f93906c1aae565f203ff1ca36fc8c45d8309048f083a684fdbaf6485",
+      "size": 23
+    },
+    {
+      "data": "AQEAAAAAgKACF/xz"
+    }
+  ],
+  "op": "rankflate@1",
+  "params": {},
+  "reassemble": 1,
+  "target": {
+    "id": "f7130766ca0d39628a3a9b6288fc2691925a33215bb4b589a5195b6e75b7ad31",
+    "size": 14844
+  }
+}

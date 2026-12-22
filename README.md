@@ -101,6 +101,9 @@ reassemble --store DIR aliases                 # take the alias kinds objects la
 reassemble --store DIR verify --all
 reassemble --store DIR rescan                  # decompose what older versions stored whole
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
+reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1
+                                               # streams rankflate stored at 1% or more, if now smaller;
+                                               # older builds may then be unable to read them
 reassemble --store DIR pack                    # delta blobs against other releases' files
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
 reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes

@@ -1,0 +1,1145 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Minimal RFC 6724 address selection.
+
+package net
+
+import (
+	"net/netip"
+	"slices"
+)
+
+func sortByRFC6724(addrs []IPAddr) {
+	if len(addrs) < 2 {
+		return
+	}
+	sortByRFC6724withSrcs(addrs, srcAddrs(addrs))
+}
+
+func sortByRFC6724withSrcs(addrs []IPAddr, srcs []netip.Addr) {
+	if len(addrs) != len(srcs) {
+		panic("internal error")
+	}
+	addrInfos := make([]byRFC6724Info, len(addrs))
+	for i, v := range addrs {
+		addrAttrIP, _ := netip.AddrFromSlice(v.IP)
+		addrInfos[i] = byRFC6724Info{
+			addr:     addrs[i],
+			addrAttr: ipAttrOf(addrAttrIP),
+			src:      srcs[i],
+			srcAttr:  ipAttrOf(srcs[i]),
+		}
+	}
+	slices.SortStableFunc(addrInfos, compareByRFC6724)
+	for i := range addrInfos {
+		addrs[i] = addrInfos[i].addr
+	}
+}
+
+// srcAddrs tries to UDP-connect to each address to see if it has a
+// route. (This doesn't send any packets). The destination port
+// number is irrelevant.
+func srcAddrs(addrs []IPAddr) []netip.Addr {
+	srcs := make([]netip.Addr, len(addrs))
+	dst := UDPAddr{Port: 53}
+	for i := range addrs {
+		dst.IP = addrs[i].IP
+		dst.Zone = addrs[i].Zone
+		c, err := DialUDP("udp", nil, &dst)
+		if err == nil {
+			if src, ok := c.LocalAddr().(*UDPAddr); ok {
+				srcs[i], _ = netip.AddrFromSlice(src.IP)
+			}
+			c.Close()
+		}
+	}
+	return srcs
+}
+
+type ipAttr struct {
+	Scope      scope
+	Precedence uint8
+	Label      uint8
+}
+
+func ipAttrOf(ip netip.Addr) ipAttr {
+	if !ip.IsValid() {
+		return ipAttr{}
+	}
+	match := rfc6724policyTable.Classify(ip)
+	return ipAttr{
+		Scope:      classifyScope(ip),
+		Precedence: match.Precedence,
+		Label:      match.Label,
+	}
+}
+
+type byRFC6724Info struct {
+	addr     IPAddr
+	addrAttr ipAttr
+	src      netip.Addr
+	srcAttr  ipAttr
+}
+
+// compareByRFC6724 compares two byRFC6724Info records and returns an integer
+// indicating the order. It follows the algorithm and variable names from
+// RFC 6724 section 6. Returns -1 if a is preferred, 1 if b is preferred,
+// and 0 if they are equal.
+func compareByRFC6724(a, b byRFC6724Info) int {
+	DA := a.addr.IP
+	DB := b.addr.IP
+	SourceDA := a.src
+	SourceDB := b.src
+	attrDA := &a.addrAttr
+	attrDB := &b.addrAttr
+	attrSourceDA := &a.srcAttr
+	attrSourceDB := &b.srcAttr
+
+	const preferDA = -1
+	const preferDB = 1
+
+	// Rule 1: Avoid unusable destinations.
+	// If DB is known to be unreachable or if Source(DB) is undefined, then
+	// prefer DA.  Similarly, if DA is known to be unreachable or if
+	// Source(DA) is undefined, then prefer DB.
+	if !SourceDA.IsValid() && !SourceDB.IsValid() {
+		return 0 // "equal"
+	}
+	if !SourceDB.IsValid() {
+		return preferDA
+	}
+	if !SourceDA.IsValid() {
+		return preferDB
+	}
+
+	// Rule 2: Prefer matching scope.
+	// If Scope(DA) = Scope(Source(DA)) and Scope(DB) <> Scope(Source(DB)),
+	// then prefer DA.  Similarly, if Scope(DA) <> Scope(Source(DA)) and
+	// Scope(DB) = Scope(Source(DB)), then prefer DB.
+	if attrDA.Scope == attrSourceDA.Scope && attrDB.Scope != attrSourceDB.Scope {
+		return preferDA
+	}
+	if attrDA.Scope != attrSourceDA.Scope && attrDB.Scope == attrSourceDB.Scope {
+		return preferDB
+	}
+
+	// Rule 3: Avoid deprecated addresses.
+	// If Source(DA) is deprecated and Source(DB) is not, then prefer DB.
+	// Similarly, if Source(DA) is not deprecated and Source(DB) is
+	// deprecated, then prefer DA.
+
+	// TODO(bradfitz): implement? low priority for now.
+
+	// Rule 4: Prefer home addresses.
+	// If Source(DA) is simultaneously a home address and care-of address
+	// and Source(DB) is not, then prefer DA.  Similarly, if Source(DB) is
+	// simultaneously a home address and care-of address and Source(DA) is
+	// not, then prefer DB.
+
+	// TODO(bradfitz): implement? low priority for now.
+
+	// Rule 5: Prefer matching label.
+	// If Label(Source(DA)) = Label(DA) and Label(Source(DB)) <> Label(DB),
+	// then prefer DA.  Similarly, if Label(Source(DA)) <> Label(DA) and
+	// Label(Source(DB)) = Label(DB), then prefer DB.
+	if attrSourceDA.Label == attrDA.Label &&
+		attrSourceDB.Label != attrDB.Label {
+		return preferDA
+	}
+	if attrSourceDA.Label != attrDA.Label &&
+		attrSourceDB.Label == attrDB.Label {
+		return preferDB
+	}
+
+	// Rule 6: Prefer higher precedence.
+	// If Precedence(DA) > Precedence(DB), then prefer DA.  Similarly, if
+	// Precedence(DA) < Precedence(DB), then prefer DB.
+	if attrDA.Precedence > attrDB.Precedence {
+		return preferDA
+	}
+	if attrDA.Precedence < attrDB.Precedence {
+		return preferDB
+	}
+
+	// Rule 7: Prefer native transport.
+	// If DA is reached via an encapsulating transition mechanism (e.g.,
+	// IPv6 in IPv4) and DB is not, then prefer DB.  Similarly, if DB is
+	// reached via encapsulation and DA is not, then prefer DA.
+
+	// TODO(bradfitz): implement? low priority for now.
+
+	// Rule 8: Prefer smaller scope.
+	// If Scope(DA) < Scope(DB), then prefer DA.  Similarly, if Scope(DA) >
+	// Scope(DB), then prefer DB.
+	if attrDA.Scope < attrDB.Scope {
+		return preferDA
+	}
+	if attrDA.Scope > attrDB.Scope {
+		return preferDB
+	}
+
+	// Rule 9: Use the longest matching prefix.
+	// When DA and DB belong to the same address family (both are IPv6 or
+	// both are IPv4 [but see below]): If CommonPrefixLen(Source(DA), DA) >
+	// CommonPrefixLen(Source(DB), DB), then prefer DA.  Similarly, if
+	// CommonPrefixLen(Source(DA), DA) < CommonPrefixLen(Source(DB), DB),
+	// then prefer DB.
+	//
+	// However, applying this rule to IPv4 addresses causes
+	// problems (see issues 13283 and 18518), so limit to IPv6.
+	if DA.To4() == nil && DB.To4() == nil {
+		commonA := commonPrefixLen(SourceDA, DA)
+		commonB := commonPrefixLen(SourceDB, DB)
+
+		if commonA > commonB {
+			return preferDA
+		}
+		if commonA < commonB {
+			return preferDB
+		}
+	}
+
+	// Rule 10: Otherwise, leave the order unchanged.
+	// If DA preceded DB in the original list, prefer DA.
+	// Otherwise, prefer DB.
+	return 0 // "equal"
+}
+
+type policyTableEntry struct {
+	Prefix     netip.Prefix
+	Precedence uint8
+	Label      uint8
+}
+
+type policyTable []policyTableEntry
+
+// RFC 6724 section 2.1.
+// Items are sorted by the size of their Prefix.Mask.Size,
+var rfc6724policyTable = policyTable{
+	{
+		// "::1/128"
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}), 128),
+		Precedence: 50,
+		Label:      0,
+	},
+	{
+		// "::ffff:0:0/96"
+		// IPv4-compatible, etc.
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff}), 96),
+		Precedence: 35,
+		Label:      4,
+	},
+	{
+		// "::/96"
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{}), 96),
+		Precedence: 1,
+		Label:      3,
+	},
+	{
+		// "2001::/32"
+		// Teredo
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x01}), 32),
+		Precedence: 5,
+		Label:      5,
+	},
+	{
+		// "2002::/16"
+		// 6to4
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x02}), 16),
+		Precedence: 30,
+		Label:      2,
+	},
+	{
+		// "3ffe::/16"
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0x3f, 0xfe}), 16),
+		Precedence: 1,
+		Label:      12,
+	},
+	{
+		// "fec0::/10"
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0xfe, 0xc0}), 10),
+		Precedence: 1,
+		Label:      11,
+	},
+	{
+		// "fc00::/7"
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{0xfc}), 7),
+		Precedence: 3,
+		Label:      13,
+	},
+	{
+		// "::/0"
+		Prefix:     netip.PrefixFrom(netip.AddrFrom16([16]byte{}), 0),
+		Precedence: 40,
+		Label:      1,
+	},
+}
+
+// Classify returns the policyTableEntry of the entry with the longest
+// matching prefix that contains ip.
+// The table t must be sorted from largest mask size to smallest.
+func (t policyTable) Classify(ip netip.Addr) policyTableEntry {
+	// Prefix.Contains() will not match an IPv6 prefix for an IPv4 address.
+	if ip.Is4() {
+		ip = netip.AddrFrom16(ip.As16())
+	}
+	for _, ent := range t {
+		if ent.Prefix.Contains(ip) {
+			return ent
+		}
+	}
+	return policyTableEntry{}
+}
+
+// RFC 6724 section 3.1.
+type scope uint8
+
+const (
+	scopeInterfaceLocal scope = 0x1
+	scopeLinkLocal      scope = 0x2
+	scopeAdminLocal     scope = 0x4
+	scopeSiteLocal      scope = 0x5
+	scopeOrgLocal       scope = 0x8
+	scopeGlobal         scope = 0xe
+)
+
+func classifyScope(ip netip.Addr) scope {
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		return scopeLinkLocal
+	}
+	ipv6 := ip.Is6() && !ip.Is4In6()
+	ipv6AsBytes := ip.As16()
+	if ipv6 && ip.IsMulticast() {
+		return scope(ipv6AsBytes[1] & 0xf)
+	}
+	// Site-local addresses are defined in RFC 3513 section 2.5.6
+	// (and deprecated in RFC 3879).
+	if ipv6 && ipv6AsBytes[0] == 0xfe && ipv6AsBytes[1]&0xc0 == 0xc0 {
+		return scopeSiteLocal
+	}
+	return scopeGlobal
+}
+
+// commonPrefixLen reports the length of the longest prefix (looking
+// at the most significant, or leftmost, bits) that the
+// two addresses have in common, up to the length of a's prefix (i.e.,
+// the portion of the address not including the interface ID).
+//
+// If a or b is an IPv4 address as an IPv6 address, the IPv4 addresses
+// are compared (with max common prefix length of 32).
+// If a and b are different IP versions, 0 is returned.
+//
+// See https://tools.ietf.org/html/rfc6724#section-2.2
+func commonPrefixLen(a netip.Addr, b IP) (cpl int) {
+	if b4 := b.To4(); b4 != nil {
+		b = b4
+	}
+	aAsSlice := a.AsSlice()
+	if len(aAsSlice) != len(b) {
+		return 0
+	}
+	// If IPv6, only up to the prefix (first 64 bits)
+	if len(aAsSlice) > 8 {
+		aAsSlice = aAsSlice[:8]
+		b = b[:8]
+	}
+	for len(aAsSlice) > 0 {
+		if aAsSlice[0] == b[0] {
+			cpl += 8
+			aAsSlice = aAsSlice[1:]
+			b = b[1:]
+			continue
+		}
+		bits := 8
+		ab, bb := aAsSlice[0], b[0]
+		for {
+			ab >>= 1
+			bb >>= 1
+			bits--
+			if ab == bb {
+				cpl += bits
+				return
+			}
+		}
+	}
+	return
+}
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd || solaris
+
+package net
+
+import (
+	"net/netip"
+	"reflect"
+	"testing"
+)
+
+func TestSortByRFC6724(t *testing.T) {
+	tests := []struct {
+		in      []IPAddr
+		srcs    []netip.Addr
+		want    []IPAddr
+		reverse bool // also test it starting backwards
+	}{
+		// Examples from RFC 6724 section 10.2:
+
+		// Prefer matching scope.
+		{
+			in: []IPAddr{
+				{IP: ParseIP("2001:db8:1::1")},
+				{IP: ParseIP("198.51.100.121")},
+			},
+			srcs: []netip.Addr{
+				netip.MustParseAddr("2001:db8:1::2"),
+				netip.MustParseAddr("169.254.13.78"),
+			},
+			want: []IPAddr{
+				{IP: ParseIP("2001:db8:1::1")},
+				{IP: ParseIP("198.51.100.121")},
+			},
+			reverse: true,
+		},
+
+		// Prefer matching scope.
+		{
+			in: []IPAddr{
+				{IP: ParseIP("2001:db8:1::1")},
+				{IP: ParseIP("198.51.100.121")},
+			},
+			srcs: []netip.Addr{
+				netip.MustParseAddr("fe80::1"),
+				netip.MustParseAddr("198.51.100.117"),
+			},
+			want: []IPAddr{
+				{IP: ParseIP("198.51.100.121")},
+				{IP: ParseIP("2001:db8:1::1")},
+			},
+			reverse: true,
+		},
+
+		// Prefer higher precedence.
+		{
+			in: []IPAddr{
+				{IP: ParseIP("2001:db8:1::1")},
+				{IP: ParseIP("10.1.2.3")},
+			},
+			srcs: []netip.Addr{
+				netip.MustParseAddr("2001:db8:1::2"),
+				netip.MustParseAddr("10.1.2.4"),
+			},
+			want: []IPAddr{
+				{IP: ParseIP("2001:db8:1::1")},
+				{IP: ParseIP("10.1.2.3")},
+			},
+			reverse: true,
+		},
+
+		// Prefer smaller scope.
+		{
+			in: []IPAddr{
+				{IP: ParseIP("2001:db8:1::1")},
+				{IP: ParseIP("fe80::1")},
+			},
+			srcs: []netip.Addr{
+				netip.MustParseAddr("2001:db8:1::2"),
+				netip.MustParseAddr("fe80::2"),
+			},
+			want: []IPAddr{
+				{IP: ParseIP("fe80::1")},
+				{IP: ParseIP("2001:db8:1::1")},
+			},
+			reverse: true,
+		},
+
+		// Issue 13283.  Having a 10/8 source address does not
+		// mean we should prefer 23/8 destination addresses.
+		{
+			in: []IPAddr{
+				{IP: ParseIP("54.83.193.112")},
+				{IP: ParseIP("184.72.238.214")},
+				{IP: ParseIP("23.23.172.185")},
+				{IP: ParseIP("75.101.148.21")},
+				{IP: ParseIP("23.23.134.56")},
+				{IP: ParseIP("23.21.50.150")},
+			},
+			srcs: []netip.Addr{
+				netip.MustParseAddr("10.2.3.4"),
+				netip.MustParseAddr("10.2.3.4"),
+				netip.MustParseAddr("10.2.3.4"),
+				netip.MustParseAddr("10.2.3.4"),
+				netip.MustParseAddr("10.2.3.4"),
+				netip.MustParseAddr("10.2.3.4"),
+			},
+			want: []IPAddr{
+				{IP: ParseIP("54.83.193.112")},
+				{IP: ParseIP("184.72.238.214")},
+				{IP: ParseIP("23.23.172.185")},
+				{IP: ParseIP("75.101.148.21")},
+				{IP: ParseIP("23.23.134.56")},
+				{IP: ParseIP("23.21.50.150")},
+			},
+			reverse: false,
+		},
+	}
+	for i, tt := range tests {
+		inCopy := make([]IPAddr, len(tt.in))
+		copy(inCopy, tt.in)
+		srcCopy := make([]netip.Addr, len(tt.in))
+		copy(srcCopy, tt.srcs)
+		sortByRFC6724withSrcs(inCopy, srcCopy)
+		if !reflect.DeepEqual(inCopy, tt.want) {
+			t.Errorf("test %d:\nin = %s\ngot: %s\nwant: %s\n", i, tt.in, inCopy, tt.want)
+		}
+		if tt.reverse {
+			copy(inCopy, tt.in)
+			copy(srcCopy, tt.srcs)
+			for j := 0; j < len(inCopy)/2; j++ {
+				k := len(inCopy) - j - 1
+				inCopy[j], inCopy[k] = inCopy[k], inCopy[j]
+				srcCopy[j], srcCopy[k] = srcCopy[k], srcCopy[j]
+			}
+			sortByRFC6724withSrcs(inCopy, srcCopy)
+			if !reflect.DeepEqual(inCopy, tt.want) {
+				t.Errorf("test %d, starting backwards:\nin = %s\ngot: %s\nwant: %s\n", i, tt.in, inCopy, tt.want)
+			}
+		}
+
+	}
+
+}
+
+func TestRFC6724PolicyTableOrder(t *testing.T) {
+	for i := 0; i < len(rfc6724policyTable)-1; i++ {
+		if !(rfc6724policyTable[i].Prefix.Bits() >= rfc6724policyTable[i+1].Prefix.Bits()) {
+			t.Errorf("rfc6724policyTable item number %d sorted in wrong order = %d bits, next item = %d bits;", i, rfc6724policyTable[i].Prefix.Bits(), rfc6724policyTable[i+1].Prefix.Bits())
+		}
+	}
+}
+
+func TestRFC6724PolicyTableContent(t *testing.T) {
+	expectedRfc6724policyTable := policyTable{
+		{
+			Prefix:     netip.MustParsePrefix("::1/128"),
+			Precedence: 50,
+			Label:      0,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("::ffff:0:0/96"),
+			Precedence: 35,
+			Label:      4,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("::/96"),
+			Precedence: 1,
+			Label:      3,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("2001::/32"),
+			Precedence: 5,
+			Label:      5,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("2002::/16"),
+			Precedence: 30,
+			Label:      2,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("3ffe::/16"),
+			Precedence: 1,
+			Label:      12,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("fec0::/10"),
+			Precedence: 1,
+			Label:      11,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("fc00::/7"),
+			Precedence: 3,
+			Label:      13,
+		},
+		{
+			Prefix:     netip.MustParsePrefix("::/0"),
+			Precedence: 40,
+			Label:      1,
+		},
+	}
+	if !reflect.DeepEqual(rfc6724policyTable, expectedRfc6724policyTable) {
+		t.Errorf("rfc6724policyTable has wrong contend = %v; want %v", rfc6724policyTable, expectedRfc6724policyTable)
+	}
+}
+
+func TestRFC6724PolicyTableClassify(t *testing.T) {
+	tests := []struct {
+		ip   netip.Addr
+		want policyTableEntry
+	}{
+		{
+			ip: netip.MustParseAddr("127.0.0.1"),
+			want: policyTableEntry{
+				Prefix:     netip.MustParsePrefix("::ffff:0:0/96"),
+				Precedence: 35,
+				Label:      4,
+			},
+		},
+		{
+			ip: netip.MustParseAddr("2601:645:8002:a500:986f:1db8:c836:bd65"),
+			want: policyTableEntry{
+				Prefix:     netip.MustParsePrefix("::/0"),
+				Precedence: 40,
+				Label:      1,
+			},
+		},
+		{
+			ip: netip.MustParseAddr("::1"),
+			want: policyTableEntry{
+				Prefix:     netip.MustParsePrefix("::1/128"),
+				Precedence: 50,
+				Label:      0,
+			},
+		},
+		{
+			ip: netip.MustParseAddr("2002::ab12"),
+			want: policyTableEntry{
+				Prefix:     netip.MustParsePrefix("2002::/16"),
+				Precedence: 30,
+				Label:      2,
+			},
+		},
+	}
+	for i, tt := range tests {
+		got := rfc6724policyTable.Classify(tt.ip)
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%d. Classify(%s) = %v; want %v", i, tt.ip, got, tt.want)
+		}
+	}
+}
+
+func TestRFC6724ClassifyScope(t *testing.T) {
+	tests := []struct {
+		ip   netip.Addr
+		want scope
+	}{
+		{netip.MustParseAddr("127.0.0.1"), scopeLinkLocal},   // rfc6724#section-3.2
+		{netip.MustParseAddr("::1"), scopeLinkLocal},         // rfc4007#section-4
+		{netip.MustParseAddr("169.254.1.2"), scopeLinkLocal}, // rfc6724#section-3.2
+		{netip.MustParseAddr("fec0::1"), scopeSiteLocal},
+		{netip.MustParseAddr("8.8.8.8"), scopeGlobal},
+
+		{netip.MustParseAddr("ff02::"), scopeLinkLocal},  // IPv6 multicast
+		{netip.MustParseAddr("ff05::"), scopeSiteLocal},  // IPv6 multicast
+		{netip.MustParseAddr("ff04::"), scopeAdminLocal}, // IPv6 multicast
+		{netip.MustParseAddr("ff0e::"), scopeGlobal},     // IPv6 multicast
+
+		{netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0, 0, 0}), scopeGlobal}, // IPv4 link-local multicast as 16 bytes
+		{netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 2, 2, 2}), scopeGlobal}, // IPv4 global multicast as 16 bytes
+		{netip.AddrFrom4([4]byte{0xe0, 0, 0, 0}), scopeGlobal},                                       // IPv4 link-local multicast as 4 bytes
+		{netip.AddrFrom4([4]byte{0xe0, 2, 2, 2}), scopeGlobal},                                       // IPv4 global multicast as 4 bytes
+	}
+	for i, tt := range tests {
+		got := classifyScope(tt.ip)
+		if got != tt.want {
+			t.Errorf("%d. classifyScope(%s) = %x; want %x", i, tt.ip, got, tt.want)
+		}
+	}
+}
+
+func TestRFC6724CommonPrefixLength(t *testing.T) {
+	tests := []struct {
+		a    netip.Addr
+		b    IP
+		want int
+	}{
+		{netip.MustParseAddr("fe80::1"), ParseIP("fe80::2"), 64},
+		{netip.MustParseAddr("fe81::1"), ParseIP("fe80::2"), 15},
+		{netip.MustParseAddr("127.0.0.1"), ParseIP("fe80::1"), 0}, // diff size
+		{netip.AddrFrom4([4]byte{1, 2, 3, 4}), IP{1, 2, 3, 4}, 32},
+		{netip.AddrFrom4([4]byte{1, 2, 255, 255}), IP{1, 2, 0, 0}, 16},
+		{netip.AddrFrom4([4]byte{1, 2, 127, 255}), IP{1, 2, 0, 0}, 17},
+		{netip.AddrFrom4([4]byte{1, 2, 63, 255}), IP{1, 2, 0, 0}, 18},
+		{netip.AddrFrom4([4]byte{1, 2, 31, 255}), IP{1, 2, 0, 0}, 19},
+		{netip.AddrFrom4([4]byte{1, 2, 15, 255}), IP{1, 2, 0, 0}, 20},
+		{netip.AddrFrom4([4]byte{1, 2, 7, 255}), IP{1, 2, 0, 0}, 21},
+		{netip.AddrFrom4([4]byte{1, 2, 3, 255}), IP{1, 2, 0, 0}, 22},
+		{netip.AddrFrom4([4]byte{1, 2, 1, 255}), IP{1, 2, 0, 0}, 23},
+		{netip.AddrFrom4([4]byte{1, 2, 0, 255}), IP{1, 2, 0, 0}, 24},
+	}
+	for i, tt := range tests {
+		got := commonPrefixLen(tt.a, tt.b)
+		if got != tt.want {
+			t.Errorf("%d. commonPrefixLen(%s, %s) = %d; want %d", i, tt.a, tt.b, got, tt.want)
+		}
+	}
+
+}
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo
+
+package net
+
+/*
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#include <netdb.h>
+*/
+import "C"
+
+import "unsafe"
+
+const cgoAddrInfoFlags = C.AI_CANONNAME
+
+func cgoNameinfoPTR(b []byte, sa *C.struct_sockaddr, salen C.socklen_t) (int, error) {
+	gerrno, err := C.getnameinfo(sa, C.size_t(salen), (*C.char)(unsafe.Pointer(&b[0])), C.size_t(len(b)), nil, 0, C.NI_NAMEREQD)
+	return int(gerrno), err
+}
+// Copyright 2014 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo
+
+package net
+
+//#include <netdb.h>
+import "C"
+
+const cgoAddrInfoFlags = C.AI_CANONNAME
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo && (dragonfly || freebsd)
+
+package net
+
+/*
+#include <netdb.h>
+*/
+import "C"
+
+const cgoAddrInfoFlags = (C.AI_CANONNAME | C.AI_V4MAPPED | C.AI_ALL) & C.AI_MASK
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package net
+
+import "internal/syscall/unix"
+
+const cgoAddrInfoFlags = (unix.AI_CANONNAME | unix.AI_V4MAPPED | unix.AI_ALL) & unix.AI_MASK
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build !android && cgo && !netgo
+
+package net
+
+/*
+#include <netdb.h>
+*/
+import "C"
+
+// NOTE(rsc): In theory there are approximately balanced
+// arguments for and against including AI_ADDRCONFIG
+// in the flags (it includes IPv4 results only on IPv4 systems,
+// and similarly for IPv6), but in practice setting it causes
+// getaddrinfo to return the wrong canonical name on Linux.
+// So definitely leave it out.
+const cgoAddrInfoFlags =†­Ü˜€b0¡< w–ÚvdHÑ£öªº@K˜u:CÆKåºÊ7J,½±„Ú&$×9ªÊïœX‰;İİóKğÈß‚í«c¿h ¼¤ÇÛÜx²'ÖíÒA«"¸§ŸÜ7÷|J>Mö"ß§h’®}!‘şøH‘Ôˆ¦ü»QÌh5~”Mx\Û”teÕŠÀ×ïyÖ¬W´‰›Çú’/‡ÇÙŒ+œ#¡½ÎMoFÉŠ·ÃÄyš ‘³¡òKAœ-µ7Ş¾TYl¥àË6`§ej•7ú&WäÜ)+>EF ­dã_Î¡]Ã×‰²~u’Q`æ+tTY_¼ëëÃxYO<-‰¿02j†bôá ¬Ñô1ôö;áë©—E°åÃê¾şÑÜPó9IäE~$†piºœÂ•³pÆıÇrª@w"éÒ«s¾6‡)ºˆÒ<Y®ü½jv?ÂâÃT«Tàë™•Yßlgr™ôØƒZ°ÚgYSs>qHEÜà¢ø¼ÉıªlI¬Ğ£oXÚE/ª£ßuÓ¥ÒÊæ¯çªœ¢Òî»Õ|şÒœú;}ª«ÊîhtPHø0A¢ÈØÌß\ÔKDQãgö÷Şß´RÊ^Ù]RJEa‹çà&48®³Â6Ê¹Ñ)š[‡ˆn/3ÓCø4$ÂÏÎÁM2Ï˜BJ¤õ™¨p!K7P¢[Õ†2!ĞÃ¯êÍ/-w3¨ÿ2'·ÍN)~fKt"Ø .ˆ·I…Áqø|‚­ô$ĞXªü¢.ÌJˆ„]@[U^cP%él€õ”ß‹"Æa¸³‡»ìˆÚ°-ìt@$Â‚4yÃqÁ7âÿE
+Ò¥˜X„©TUÆ,t®+˜Tj°vHòãõ«Şv”éÅÓ}¬ÏÎo½è¹ù&×a[Ífî“¦/iµÄ?©vIÃßQ._Z¤}J"¾nŒ²²?q›Í0_û‹JÕâ´àéùEfÈå ×-®RïFªsç]|á6Ê-ã›Z‹ñShµg7k,rB|Øûëo¿â£oÏÓìZÈVâºh½u„$d>@ú‡Ş˜[œ¶¿ÙVD}à‚†Ø]C×¤âª&üXçXù-Ã[3Ù%rÖ	ƒ[Ún\$[QàÃÓøòXêEÊ¿ª/ÿš(§J»
+¶ï•à?6&¹©âS(¬ƒª¡y`D)¿âCu°—mèaÕÏ“³ş$XùöËrˆ–z4Vî±J¸2á¶n¿ãWónø+Q±K•¡î××XÉÏœ|«\ŸÇÒgV½ü\ÉZÉ
+•åE3ªŸÒXÂE³¡÷/:ìtÏØü¹†°@ª}¯³sÚæzÉHV¾¤	È‹ÓOè*eÛËø|Hø£Ç@P"¥Z÷k©Ïé+ X—µ¡ŸG^½5œP(NZÜ³J _ù1¯ì(dßœëó«ï!ıEDô’vIó„¢Ïİãso3¢µ±ılGŠ—Ñ½6°>ZÒ”‹¾¨^P§¨!¯_3t;Mvo
+hÅº°("kÌšOjÚ gœ¾ì6|İ&!–Bı ®ğõß‚¸%€¬„J¯Õ‰5GŞ… gEW!†%Y?43tBF®”İ—”áÀ¾R¥ú²Tà;qÓÉ®Ñ=SDó##Ş|ëŠÀü|.‡AAÉİ‹)ğòMÀÆpvÎÏÕbyê¡x­Ä>Q1º×‡™5°øĞÛPPSÉ³·Ïéƒ…:_ÀåôÄ;RÏ¹Ö²ğèŒiª½…åõÛê‹,© ¢Éã›]&@q¨§ÓıS ›1iKL·İ~òZ<èYE˜¦ÔëU¬ñµqşw“•Ê^·¥ü{`41IÔ€¸ÂÅÆ› Új.mœÄ(X2ÌõNˆÏåÔb8m!
+O‰54í÷z?Où®Ò>`»Ÿ !8DÑlği"B„‹Ç8Ñ¥a)¾¿1AÔ;+}É¡Ş+Ú»M– O½9®³m^Ê”Ô6d^4ó%êäÜU•Œ`ªšù¢—.è·×öêú³[qzÍJ$DÕ)ÿ{m ª›GVç/âòTrS[Ï`šã ”¬É†‹›ş›ÈåÔjOõ*Ôp)¸ŠÌiÑŒ€Ô%ŞÛ˜»˜¹ôQ†íó¯$ÔàĞ¥m9HsUwwZ—v¥ÓÛ¨x[À‹KêÄ,şÓgrSÄ¤g“­-v¾‰	käøõk\C_uvš›xİ3p½DWlCRG‡ó+fgÊi>¾¡A•VâÙeüsÀ¬÷¼‰GxºNµ×°ThÒ2(õİı ¾-k8‡t¥TVĞ>šH·ä*Ÿt2¯¥ôàË¥7¡IA4Q¥=Õ‹¡şğ%dVüŸ~õ¹kC§[Ï/–ş´Ú"X•sÚ÷Ö¢#Õ¤¢¤ì”ó îTYà¢B†30™ú8nüáÒ­-WºıFàOµ´ßSÏT›ƒæàU æä®î&éLø¥¿ñÊap¾•¦ó©AH®{8°^NÒÙÎ)/|¨57~2+‡ÄKƒ¸)GIü×‰¶xyéEI”½İ2Š!¬z÷í¶]°æÍyµCo¢=·®8—‹€`>³7Lõ¢U!Â“—ÁcPÄ©ïÒ'Å1}[î.WÈƒÜêúëI7ÌŠİ*ÕŸœàlÁ˜Ú—f¹)ªP<)÷ ,ˆ]]Ç½Ğ[1HÁV‡—lœ.´#´4Gwz
+;ÔDñÛ5:>˜Ñ›&á‡RY
+@ U¯ï
+{ETÚ¼]£úÈrœ¤`¹hrÿøql»ÔKfQ¿T­ŠÉ×ÀL±'çCµû°£8Ò‹pÇaGD0Ã·¾@'Â¡Ö•u¬“ú1jq•hwA¢,—ÿègğË‹¥¦dHagGhæ@[Y6ÈÉª	± ®ï8c€	ØuNàFk	 .¢GııeMYÍLÓİû•¦íöÎ‡Ñ]ş¯Ùªd¡"êİ©öÚC!oiÜ3jÀ:ŠË5qõHV@W´”ŞË¬ê‘ÊGôgò°üIà÷Ù»„¹Şmº¿òÊ2VJx´—µÍµ*K<ò5»Õ§‘ÅçrŒ½büU¡F†²«Î‘i¶üS
+fklâJùúŸËğçşÑÙ(ÖÂfŸ¡Ö_åßFÁ1ùú¾¨Çàtè€Ê3¹ÚAÀdÂÒëåâ(ïÂJ]sf92vå/uÄ§Iâ	™”ÛÃ©É_I&ØÚ²ÂRîVwãñ%şIÌ’æº¦	*íé¤áı…àäµ"¯£Š–M$3±óˆÓ ‚ÖÏˆÏõ<]9¼Ç`>L±ğ•Cä*©§²ZjT¦Î#3št‚t,	ÿEõ«x/l£İ6Ezê 1a9ÌÈ–Jøe…üì¤ŠŞ5™»Ø»¤¨îñ}ÜãƒdGÕ“x…eJ¿HrÏt¬º¤KL eèÜiü¾·(ó†¦{xÜ<p¬D )·kØ&‹XV=Dì©ÊçuàïMBæ ïmiş'ˆµšÈë–‹IZ$K/ÏÎtò«Ø¢µsİ`Q¶Ø Ô·«L®ê‰Ä‰O6²hBÎŸ›˜=ÙeD;.Îå“|v.ô>„¬€"gãè—ÏtŒs~ô)õŠ-ª’rV_·ÃSÇ«s¡íœÅş¸óà‹Y‘O1ÈùºkKÈÅd+’pNò¯M¼L VP²Íò'ØÛ²TßØPÉN¯ŒNÉL¢*HX)‘³WÑIavÀƒ6bYk·S¯a” +á?º{ğF²¸”lúÒ ï¤pq¦Lİ›¡«¸ú6!ÑpßçÔğ—Rä0+—0ó'P¾ûX
+³2Z'ĞU#1	\œƒÑ‰»‘‡$Böe­v½scqi=éb¸‡
+µxVĞß"ªæËwq`1˜3XÀ»ŞN=ÎÕÎ˜Ù·}şi²ªR¿sÏ-×™Mß…b›;ï*êî¼¬öááŒ£¥m~üUB÷`@¡ñX0äğˆ°!'P¬e…394sãF¤ƒwÌ%šëàc¤À¢Šëá¼WŒ Pêopbè‡2Ï~À¸ü³›t´¸Íñ\|g‡µoap4ÈÚ»c?Âõ?-ƒ@cî€ùÖ•ÑW|û3õZ#ŸÍ:§ùC—›íÔ÷e/~®a)´ 7–:ÄX! ˆ¦?Qb?‹âºùë–ÃòíÂR5ŸVl{ìå„'Ù{ˆ"4k×ğ(”''á-HÕÚ6õ–n“J\f“cæË%z~'ã~TW·.Q¬Ìq*¨Ft»éåÚy*9h¨½8#â»}}Í 6ÌåÆ)™^ÌÒFÁƒv$“ZOÃ’èïf§µ­6^²]d{H·ömÿ"nK„ñ­
+sŞ“åulà^tcaÔ—¾0áBl+Vf[éÂ*’†vm½d.òb®íRüùùÀ€›1Bu-KyºUÁÕ_˜;7) j²¨óg½V½D/v³	îÍ©çÚÿ£Àİ‡%(¶›ixQİİ
+„uş‚Sú×şÚõ6Æ ¢	Û¦ ÈôÑŒøa—ğ&Š¥Üİ<ZyoÕÇr/ĞQÏ´³7Õw¤âäŸÍK)#½Å°ÚÇ¡Ï×ÛÜÍ÷ËdÅ€„À9»po®6Rëì` ¾·Tß£“›®à*.Bê!¨ÍQİ‰*êÓU<?ú0ÎÀM…,ËEèÿ¤‹¥(Zl;ÁËIœ’ê$‹ ~HÎ`šP9Ê’3®u@Ç(¾€åî½
+h’I OI‹/µjşÅ|ÉJ¬r>R<7ÄÎíB l«±-¬µs\ö=%*i¡±ó@`|§±8É¥ÍUt^´´-ã1†wêçTI6_ãQ?­°Z`‡ôÖ.-ÓWPDa½à3ÿgã/Vµ]ùB!ìW6ª‰k´¯Âóy\¬ƒ¿ìÅa^A?Yiá{j%¿œ’êØ"Çrwjû÷‹GÜ*ûª­·Ö°JUßJVbE2‰±>uAÆª¸»såö¼oo'/°ùÄ9 <Ø+ÁÂ×ÇzlÊ vD^––Ë.B }ÍĞ šì$$ºU8½xoş
+Q¬ıĞÖÅfû\7/IäV«ÉØBÇŸ—.”ÓL©4WyD9y{S½/öŞß¢èu£Öú"¥G·Œt³÷^ÁŞ~}ÛMTÿ±¢Z˜V‘óìÒ‡™»KÒE//¯m¶ó ‡ãiuGê+C’¿¿dåÔt&Cô‚¬=}û$Óèü‹ÄnˆŞ«¥À‡GÁ‰¦å¬‰"ú*zZŸd<½•ïÊFøï™ˆJcÎ–d·7O	şËOèã£1Ë)Å25ŞÅ¤|îå±OåV­çÿ¢5<éfn!ªÓ1/“«4z[Õ’É²æe]ş€
+øRtßv°‘wÓQÕªqˆHéìÓd ·„Å[V‘ãôC<GÃ	ßÙ»›Ÿ§ªè=Ë%ŸÕ¨ı‚™eBş@g#XŸš[D{[“ÆÛLğË÷™"JRÑIB¾,ä'j³Õ…sH˜I»«$§İ¸z|ØÒß¦Áe"6øìóê„y¬®[fg%mÄM[†HvbCDPRU!û¨ª{_Kô
+÷ó8¥«ów®Ğğ[°–ûm/p¬$¹¸çN{
+Ä·nşæÈc	ßõáÇo…WöpßÙ¥¤a#Z<Ë‰R”¯s™h×_U5Ğß.m;¹3põ0ÑËXïvÙYé›Ø#ä†,Õ»ä¡Ó«„A•û” M=LYRò¯‡Ôv)ûiSƒöLş¶¤nìÉBÜ¨¨jT"jTÍyW™ÓûÎ>¹¹üóÍúBq{ø‘™´#}³é|ıï*_÷ªÃ*daŸú€Ş¥•Óß”
+·Î[Ò;®éø‰OÒpXÂ}T×©úÈ–·6×=áÊÑ€Œlß÷ØRøâwoïÉdw}ïâ« d?Âç%üÇ0†—å.èvzi!¶@ÄÙ’¸‘×àÈÙLİ]šÆBOu=—úÅ!t­µ-=³N÷e†áS‰çÉø§‹vßÒzú¥G}(ºÎÕŸµÚXPÿ·Ù¾ïÙyø†0ó_C.Ã`oyÑöb~<	ŒD-a¦¦ŒÂêÏNw€?#6*4ŞÈÂ½l}GX0İò~{E/~´Øùr*Ü¯HïU;}%Ç by‹l½b|
+Õ*Ÿ»^øÙÎkTZ¬´	²@	İiBÒÅ¢¹¼’ÍX¦İºLâ4Â/‘‘ÅH^şîU<®—4k.Øy˜ÏÁóZëgæyU>1Íhj(™šŞ‡¤/M\jÆwÏÌdé¤h‰¼¸©Ñ¬ÆE‹ÿ”qkÚº^àÇôc¬v£‡‚ñ-×Ö³™âıMÅ¥"êä‘¸à/´®åæ­È¡à¬ıÛ¢GÊÁ61^[»Â{i'¶6ªoç¡hš³=Œ{²ÄÑA @`6ÑıU<öşE ãv;§Xñdè-x‹¬¸á #>'†î€÷=jÜÂ}ª]6²ğòÜ8ÿ•1K‡ ª² ¢6-ßìïÓÓg&l„±¼9Å¦â9ôÑ]qW‘}øí1·y7,à­İ@€®;ÜÉë.¢,eq%ª‹ãK‰\_åz³;àGiJub™¶ì¾'D†)l¨†%ìÏ›ÄO†FÕ!µ´S(¼¼7
+à¢î;q’UĞqs,	îlus.ÙW†Æˆ±¶9ÛŒ””Ê	§Ô&Úh0g~”HãUrß©":×ÁX5Öš:í`?$ùÜÿOS¡S3§y€ÀÜá´v.%k¦<fÄ#]™âşfèòb¾´ªàhaİ¡-w¿ª¶ëJ‡P¿À™»‰¡|°eŠ8~4¬Ü}¡»™×'ù‘{.z­V+”E¹´4e>†Ü$S| Üƒ<rHä0Íû³Ñë¼*¶®„á 7S<…;ÑQÕO+0ëÄÌ qQÏ¾àB‹Åd’ó'ßBŞê"~èA	d(VÀx¹ÏïU/%ç=÷VÀº”‚dÎÓÏ0€KáÆr]©NãPc;×2ûJyy5[GdğûR *Ø%™ÇZ Yä\Ñ%ø@ZBM¡Ö¦¿²¶0üVnäôHštv¼úŞ¦Ğço’#±Ÿúso^sáñö$ÕY,†â‡EÈ¿Äªj	ÅÌ|Ü¨’›, *©?ßüWpÍ°ÍKÈÉ	$Új¬Ì3"Hcƒ+aÍn´·)ëoápÕECäo	„©[pV¡ËFÿ*3!nĞ
+ŒîIûíøs %yù©¤Ø‘3aù>_Åø.Ç°m~e:fxÙ	Á’Q¼îi@ô[ÆÍ;™Î®	&ê³+Í™ulGRl"øº¬¸êf!8é¤TBØå|¸›ëÏ–æe=®Pîäé‹¹Û.{=†8[›,ïjxl3¨yøÙ…•^Äûg¿bÖ¯–Æv¬ıî|ÍŞKğTóÎ)X¿ô7y¸ò8¨Ì—¿(†$]'5Uæ@ W,»sóX6`ËÊ*rÈåh8¨‡%ïÚ§z•Ó¹f¿ä™×h ææ«euı¶F|‚áòÙ=úˆIv‘ö£1b±1†Ùå%Yu'K¡Ôù+…ÒˆUóoA?AÚŸ»>YĞ«6=‹Jº‘NšIR¨øã³1Ğİ3ö¸¯/jìR7ĞÌNKI%¥SËáeŒĞIcš×û7F$ËÁ‰G,dÿ—phÎ KƒŞ03Ö‘ş©eW‘Åş<E:›Íu5ÖÕŞq¶ü›”Œ°|ÒÀõƒû€‹ ÜAÿÑ‰u4ÛÃj»\ó"4w˜³RÜş¬.\÷¦µf©á+¬©Òb¶M¼í‘ >Ç²gÄü²3¡ÖQÿÄİ‡év«/=,!Èg”+ÑóäŒ _L(#%Œ•İû´ÄPà£ÃN&¼¥Š ıˆLÏ’¿foDhíßÅteõ¼PE^$—¯ò­ä&W³±h¡z»†Ä¦hã8Şûl{-³¾aéiükÓ†KÎŒ±Ğ‰áBË°§â\‚ˆTDü¿‘Àlÿ¨u®÷ ù¹#íÖŒR_é»	vé„!Ñ_nnAvx µm Á"»ªöÛáwÙ×šô©bayHOÕÜÍó¯:K C.AI_CANONNAME | C.AI_V4MAPPED | C.AI_ALL
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo
+
+package net
+
+/*
+#include <netdb.h>
+*/
+import "C"
+
+const cgoAddrInfoFlags = C.AI_CANONNAME
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo
+
+package net
+
+/*
+#include <netdb.h>
+*/
+import "C"
+
+const cgoAddrInfoFlags = C.AI_CANONNAME
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo && ((linux && !android) || netbsd || solaris)
+
+package net
+
+/*
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#include <netdb.h>
+*/
+import "C"
+
+import "unsafe"
+
+func cgoNameinfoPTR(b []byte, sa *C.struct_sockaddr, salen C.socklen_t) (int, error) {
+	gerrno, err := C.getnameinfo(sa, salen, (*C.char)(unsafe.Pointer(&b[0])), C.socklen_t(len(b)), nil, 0, C.NI_NAMEREQD)
+	return int(gerrno), err
+}
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo && (android || freebsd || dragonfly || openbsd)
+
+package net
+
+/*
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#include <netdb.h>
+*/
+import "C"
+
+import "unsafe"
+
+func cgoNameinfoPTR(b []byte, sa *C.struct_sockaddr, salen C.socklen_t) (int, error) {
+	gerrno, err := C.getnameinfo(sa, salen, (*C.char)(unsafe.Pointer(&b[0])), C.size_t(len(b)), nil, 0, C.NI_NAMEREQD)
+	return int(gerrno), err
+}
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo && (android || linux || solaris)
+
+package net
+
+/*
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#include <netinet/in.h>
+*/
+import "C"
+
+import (
+	"syscall"
+	"unsafe"
+)
+
+func cgoSockaddrInet4(ip IP) *C.struct_sockaddr {
+	sa := syscall.RawSockaddrInet4{Family: syscall.AF_INET}
+	copy(sa.Addr[:], ip)
+	return (*C.struct_sockaddr)(unsafe.Pointer(&sa))
+}
+
+func cgoSockaddrInet6(ip IP, zone int) *C.struct_sockaddr {
+	sa := syscall.RawSockaddrInet6{Family: syscall.AF_INET6, Scope_id: uint32(zone)}
+	copy(sa.Addr[:], ip)
+	return (*C.struct_sockaddr)(unsafe.Pointer(&sa))
+}
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo && (aix || dragonfly || freebsd || netbsd || openbsd)
+
+package net
+
+/*
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#include <netinet/in.h>
+*/
+import "C"
+
+import (
+	"syscall"
+	"unsafe"
+)
+
+func cgoSockaddrInet4(ip IP) *C.struct_sockaddr {
+	sa := syscall.RawSockaddrInet4{Len: syscall.SizeofSockaddrInet4, Family: syscall.AF_INET}
+	copy(sa.Addr[:], ip)
+	return (*C.struct_sockaddr)(unsafe.Pointer(&sa))
+}
+
+func cgoSockaddrInet6(ip IP, zone int) *C.struct_sockaddr {
+	sa := syscall.RawSockaddrInet6{Len: syscall.SizeofSockaddrInet6, Family: syscall.AF_INET6, Scope_id: uint32(zone)}
+	copy(sa.Addr[:], ip)
+	return (*C.struct_sockaddr)(unsafe.Pointer(&sa))
+}
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build cgo && !netgo
+
+package net
+
+/*
+#cgo LDFLAGS: -lsocket -lnsl
+#include <netdb.h>
+*/
+import "C"
+
+const cgoAddrInfoFlags = C.AI_CANONNAME | C.AI_V4MAPPED | C.AI_ALL
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file holds stub versions of the cgo functions called on Unix systems.
+// We build this file:
+// - if using the netgo build tag on a Unix system
+// - on a Unix system without the cgo resolver functions
+//   (Darwin always provides the cgo functions, in cgo_unix_syscall.go)
+// - on wasip1, where cgo is never available
+
+//go:build (netgo && unix) || (unix && !cgo && !darwin) || js || wasip1
+
+package net
+
+import "context"
+
+// cgoAvailable set to false to indicate that the cgo resolver
+// is not available on this system.
+const cgoAvailable = false
+
+func cgoLookupHost(ctx context.Context, name string) (addrs []string, err error) {
+	panic("cgo stub: cgo not available")
+}
+
+func cgoLookupPort(ctx context.Context, network, service string) (port int, err error) {
+	panic("cgo stub: cgo not available")
+}
+
+func cgoLookupIP(ctx context.Context, network, name string) (addrs []IPAddr, err error) {
+	panic("cgo stub: cgo not available")
+}
+
+func cgoLookupCNAME(ctx context.Context, name string) (cname string, err error) {
+	panic("cgo stub: cgo not available")
+}
+
+func cgoLookupPTR(ctx context.Context, addr string) (ptrs []string, err error) {
+	panic("cgo stub: cgo not available")
+}
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file is called cgo_unix.go, but to allow syscalls-to-libc-based
+// implementations to share the code, it does not use cgo directly.
+// Instead of C.foo it uses _C_foo, which is defined in either
+// cgo_unix_cgo.go or cgo_unix_syscall.go
+
+//go:build !netgo && ((cgo && unix) || darwin)
+
+package net
+
+import (
+	"context"
+	"errors"
+	"internal/bytealg"
+	"net/netip"
+	"runtime"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// cgoAvailable set to true to indicate that the cgo resolver
+// is available on this system.
+const cgoAvailable = true
+
+// An addrinfoErrno represents a getaddrinfo, getnameinfo-specific
+// error number. It's a signed number and a zero value is a non-error
+// by convention.
+type addrinfoErrno int
+
+func (eai addrinfoErrno) Error() string   { return _C_gai_strerror(_C_int(eai)) }
+func (eai addrinfoErrno) Temporary() bool { return eai == _C_EAI_AGAIN }
+func (eai addrinfoErrno) Timeout() bool   { return false }
+
+// isAddrinfoErrno is just for testing purposes.
+func (eai addrinfoErrno) isAddrinfoErrno() {}
+
+// doBlockingWithCtx executes a blocking function in a separate goroutine when the provided
+// context is cancellable. It is intended for use with calls that don't support context
+// cancellation (cgo, syscalls). blocking func may still be running after this function finishes.
+// For the duration of the execution of the blocking function, the thread is 'acquired' using [acquireThread],
+// blocking might not be executed when the context gets canceled early.
+func doBlockingWithCtx[T any](ctx context.Context, lookupName string, blocking func() (T, error)) (T, error) {
+	if err := acquireThread(ctx); err != nil {
+		var zero T
+		return zero, newDNSError(mapErr(err), lookupName, "")
+	}
+
+	if ctx.Done() == nil {
+		defer releaseThread()
+		return blocking()
+	}
+
+	type result struct {
+		res T
+		err error
+	}
+
+	res := make(chan result, 1)
+	go func() {
+		defer releaseThread()
+		var r result
+		r.res, r.err = blocking()
+		res <- r
+	}()
+
+	select {
+	case r := <-res:
+		return r.res, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, newDNSError(mapErr(ctx.Err()), lookupName, "")
+	}
+}
+
+func cgoLookupHost(ctx context.Context, name string) (hosts []string, err error) {
+	addrs, err := cgoLookupIP(ctx, "ip", name)
+	if err != nil {
+		return nil, err
+	}
+	for _, addr := range addrs {
+		hosts = append(hosts, addr.String())
+	}
+	return hosts, nil
+}
+
+func cgoLookupPort(ctx context.Context, network, service string) (port int, err error) {
+	var hints _C_struct_addrinfo
+	switch network {
+	case "ip": // no hints
+	case "tcp", "tcp4", "tcp6":
+		*_C_ai_socktype(&hints) = _C_SOCK_STREAM
+		*_C_ai_protocol(&hints) = _C_IPPROTO_TCP
+	case "udp", "udp4", "udp6":
+		*_C_ai_socktype(&hints) = _C_SOCK_DGRAM
+		*_C_ai_protocol(&hints) = _C_IPPROTO_UDP
+	default:
+		return 0, &DNSError{Err: "unknown network", Name: network + "/" + service}
+	}
+	switch ipVersion(network) {
+	case '4':
+		*_C_ai_family(&hints) = _C_AF_INET
+	case '6':
+		*_C_ai_family(&hints) = _C_AF_INET6
+	}
+
+	return doBlockingWithCtx(ctx, network+"/"+service, func() (int, error) {
+		return cgoLookupServicePort(&hints, network, service)
+	})
+}
+
+func cgoLookupServicePort(hints *_C_struct_addrinfo, network, service string) (port int, err error) {
+	cservice, err := syscall.ByteSliceFromString(service)
+	if err != nil {
+		return 0, &DNSError{Err: err.Error(), Name: network + "/" + service}
+	}
+	// Lowercase the C service name.
+	for i, b := range cservice[:len(service)] {
+		cservice[i] = lowerASCII(b)
+	}
+	var res *_C_struct_addrinfo
+	gerrno, err := _C_getaddrinfo(nil, (*_C_char)(unsafe.Pointer(&cservice[0])), hints, &res)
+	if gerrno != 0 {
+		switch gerrno {
+		case _C_EAI_SYSTEM:
+			if err == nil { // see golang.org/issue/6232
+				err = syscall.EMFILE
+			}
+			return 0, newDNSError(err, network+"/"+service, "")
+		case _C_EAI_SERVICE, _C_EAI_NONAME: // Darwin returns EAI_NONAME.
+			return 0, newDNSError(errUnknownPort, network+"/"+service, "")
+		default:
+			return 0, newDNSError(addrinfoErrno(gerrno), network+"/"+service, "")
+		}
+	}
+	defer _C_freeaddrinfo(res)
+
+	for r := res; r != nil; r = *_C_ai_next(r) {
+		switch *_C_ai_family(r) {
+		case _C_AF_INET:
+			sa := (*syscall.RawSockaddrInet4)(unsafe.Pointer(*_C_ai_addr(r)))
+			p := (*[2]byte)(unsafe.Pointer(&sa.Port))
+			return int(p[0])<<8 | int(p[1]), nil
+		case _C_AF_INET6:
+			sa := (*syscall.RawSockaddrInet6)(unsafe.Pointer(*_C_ai_addr(r)))
+			p := (*[2]byte)(unsafe.Pointer(&sa.Port))
+			return int(p[0])<<8 | int(p[1]), nil
+		}
+	}
+	return 0, newDNSError(errUnknownPort, network+"/"+service, "")
+}
+
+func cgoLookupHostIP(network, name string) (addrs []IPAddr, err error) {
+	var hints _C_struct_addrinfo
+	*_C_ai_flags(&hints) = cgoAddrInfoFlags
+	*_C_ai_socktype(&hints) = _C_SOCK_STREAM
+	*_C_ai_family(&hints) = _C_AF_UNSPEC
+	switch ipVersion(network) {
+	case '4':
+		*_C_ai_family(&hints) = _C_AF_INET
+	case '6':
+		*_C_ai_family(&hints) = _C_AF_INET6
+	}
+
+	h, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return nil, &DNSError{Err: err.Error(), Name: name}
+	}
+	var res *_C_struct

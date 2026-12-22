@@ -1239,6 +1239,14 @@ or more first, preflate the rest and any it fails: inputs plain text, side infor
 a chunk index. Every chunk (about 1 MiB of plain text, cut at a block boundary) rebuilds
 from the 32 KiB before it, whatever the compressor, so every range resumes mid-stream.
 
+A stream's fitted parameters are offered to its archive's other members as soon as they are
+known, and withdrawn if they then prove too costly for it. A stream too costly with another's
+is analyzed once more with its own. go-rankflate gains models of encoders (7-Zip's in dd942cc)
+within `rankflate@1`: a refused stream is offered again by the next `rescan`, one stored with
+an approximate model by `rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1`. There
+is no way back: a build without the model cannot rebuild what is stored with it, nor import or
+unbundle it, and fails with "malformed side information".
+
 ### Observability and steering
 
 The archive reports progress on every task, and controls when background work

@@ -851,7 +851,7 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 
 func (c *command) rescan() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE]] [--redo-opaque] [--redo-drop [--redo-head-only]] [--dry-run]] [--aliases] [-v]",
+		Use:   "rescan [--redo ANALYZER [--redo-op OP [--redo-min-size SIZE] [--redo-min-side PERCENT]] [--redo-opaque] [--redo-drop [--redo-head-only]] [--dry-run]] [--aliases] [-v]",
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
@@ -863,6 +863,10 @@ as an index for range reads, reaches what was stored before. --redo-op OP narrow
 recipes using OP, of objects of --redo-min-size and up, and moves them to whatever else the
 analyzer proposes now, keeping those it proposes nothing else for: --redo deflate --redo-op
 preflate@1 --redo-min-size 64M moves streams rankflate takes now off preflate.
+--redo-min-side PERCENT instead offers those of OP's recipes whose inputs past the first are at
+least that share of the object, OP allowed, and replaces a recipe only with a smaller one:
+--redo deflate --redo-op rankflate@1 --redo-min-side 1 reaches streams whose encoder rankflate
+had no close model of.
 --redo-opaque narrows it to recipes whose members are all blobs no analyzer read: what a
 false proposal leaves. --redo-drop rechecks those recipes instead of redoing them, from
 their own params and inputs (no secrets needed): an object with one its analyzer would not
@@ -876,6 +880,7 @@ read could.`,
 	redo := cmd.Flags().String("redo", "", "re-propose what this analyzer decomposed, replacing its recipes")
 	redoOp := cmd.Flags().String("redo-op", "", "with --redo, only the recipes using this op (name@version), moved to another")
 	redoMin := cmd.Flags().String("redo-min-size", "0", "with --redo-op, only objects this size and up")
+	redoSide := cmd.Flags().Float64("redo-min-side", 0, "with --redo-op, only recipes needing this % of the object beside their first input, for smaller ones")
 	dryRun := cmd.Flags().Bool("dry-run", false, "with --redo, count what would be offered")
 	redoOpaque := cmd.Flags().Bool("redo-opaque", false, "with --redo, only recipes whose members no analyzer read")
 	redoDrop := cmd.Flags().Bool("redo-drop", false, "with --redo, recheck recipes and undo those their analyzer refuses now")
@@ -886,17 +891,23 @@ read could.`,
 		switch {
 		case err != nil:
 			return usageError{"--redo-min-size: " + err.Error()}
-		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0 || *redoOpaque || *redoDrop):
-			return usageError{"--redo-op, --redo-min-size, --redo-opaque, --redo-drop and --dry-run go with --redo"}
+		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0 || *redoSide != 0 || *redoOpaque || *redoDrop):
+			return usageError{"--redo-op, --redo-min-size, --redo-min-side, --redo-opaque, --redo-drop and --dry-run go with --redo"}
 		case *headOnly && !*redoDrop:
 			return usageError{"--redo-head-only goes with --redo-drop"}
 		case *redoOp == "" && minSize > 0:
 			return usageError{"--redo-min-size goes with --redo-op"}
+		case *redoOp == "" && *redoSide != 0:
+			return usageError{"--redo-min-side goes with --redo-op"}
+		case !(*redoSide >= 0 && *redoSide <= 100):
+			return usageError{"--redo-min-side: want a percentage"}
 		case *redoOp != "":
 			if _, err := reassemble.ParseOpID(*redoOp); err != nil {
 				return usageError{"--redo-op: " + err.Error()}
 			}
-			o = reassemble.RedoOp(*redoOp, minSize)
+			if o = reassemble.RedoOp(*redoOp, minSize); *redoSide > 0 {
+				o = reassemble.RedoSide(*redoOp, minSize, *redoSide/100)
+			}
 		}
 		o.DryRun, o.Opaque, o.Drop, o.HeadOnly = *dryRun, *redoOpaque, *redoDrop, *headOnly
 		return c.rescanBlobs(args, *redo, o, *aliases, *verbose)

@@ -7,11 +7,13 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,6 +65,22 @@ func TestAnalyze(t *testing.T) {
 		w.Close()
 		return gz.Bytes()
 	}
+	// sevenZip is nil without 7-Zip.
+	sevenZip := func(level int) []byte {
+		cmd := exec.Command("7zz", "a", "-tgzip", fmt.Sprint("-mx=", level), "-si", "-so", "x.gz")
+		cmd.Stdin = bytes.NewReader(text.Bytes())
+		gz, err := cmd.Output()
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		n := 10
+		if gz[3] == 8 { // a name: the members here have none
+			n += bytes.IndexByte(gz[10:], 0) + 1
+		}
+		return slices.Concat([]byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3}, gz[n:])
+	}
 	for _, tt := range []struct {
 		name       string
 		splitAbove int64
@@ -93,6 +111,8 @@ func TestAnalyze(t *testing.T) {
 		{"rankflate, fastest", 1 << 62, goGzip(gzip.BestSpeed), "rankflate@1", false, true, false, false},
 		{"rankflate, stored blocks", 1 << 62, goGzip(gzip.NoCompression), "rankflate@1", false, true, false, false},
 		{"rankflate, zlib -6", 1 << 62, zlibGzip(text.Bytes(), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "rankflate@1", false, true, false, false},
+		{"rankflate, 7-Zip -5", 1 << 62, sevenZip(5), "rankflate@1", false, true, false, false},
+		{"rankflate, 7-Zip -9", 1 << 62, sevenZip(9), "rankflate@1", false, true, false, false},
 		{"rankflate, interrupted and resumed", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true, false, true},
 		{"rankflate, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "rankflate@1", false, true, true, false},
 		{"stream, proven as analyzed", 1 << 62, goGzip(gzip.DefaultCompression), "preflate@1", false, false, true, false},
@@ -101,6 +121,9 @@ func TestAnalyze(t *testing.T) {
 		{"one block past a frame", 1 << 62, zlibGzip(slices.Concat(text.Bytes(), make([]byte, 1<<20), text.Bytes()), izlib.Params{Level: 6, WindowBits: -15, MemLevel: 9}), "preflate@1", false, false, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.data == nil {
+				t.Skip("no 7zz")
+			}
 			defer deflate.SetSplitAbove(tt.splitAbove)()
 			// Frames of 512 KiB, retried at 1.5 MiB for a block past one: several frames in a
 			// stream of a MiB or more, whichever way it went.
@@ -297,7 +320,8 @@ func TestAnalyze(t *testing.T) {
 // A redo by op moves deflate streams off preflate to what deflate proposes now, rankflate
 // for those it takes first, and keeps the preflate recipe of one it cannot: deflate, asked
 // to avoid preflate, fails rather than analyze it again with preflate, and an analyzer that
-// proposes the avoided op anyway leaves the old recipe in place.
+// proposes the avoided op anyway leaves the old recipe in place. One by side information
+// replaces a recipe holding that much only with a smaller one.
 func TestRedoOp(t *testing.T) {
 	var text bytes.Buffer
 	r := rand.New(rand.NewPCG(7, 8))
@@ -308,6 +332,8 @@ func TestRedoOp(t *testing.T) {
 	w, _ := gzip.NewWriterLevel(&gz, gzip.DefaultCompression)
 	w.Write(text.Bytes())
 	w.Close()
+	poor := rankflate.Params{K: 4, NiceLength: 8, MaxDist: 32768 - 262}
+	worse := rankflate.Params{K: 1, NiceLength: 4, MaxDist: 32768 - 262}
 	for _, tt := range []struct {
 		name     string
 		from     int64 // RankflateFrom for the redo (0: off)
@@ -315,15 +341,34 @@ func TestRedoOp(t *testing.T) {
 		ignore   bool // deflate proposes preflate's recipe though asked not to
 		selected int
 		op       string // the stream's recipe after
+		revised  int
+		// side, if set, redoes by it a stream stored by rankflate with poor parameters;
+		// params are the redo's (nil: fitted).
+		side   float64
+		params *rankflate.Params
 	}{
-		{"taken by rankflate", 1, 1, false, 1, "rankflate@1"},
-		{"under the minimum size", 1, 1 << 40, false, 0, "preflate@1"},
-		{"rankflate off: kept", 0, 1, false, 1, "preflate@1"},
-		{"avoided op proposed anyway: kept", 0, 1, true, 1, "preflate@1"},
+		{"taken by rankflate", 1, 1, false, 1, "rankflate@1", 1, 0, nil},
+		{"under the minimum size", 1, 1 << 40, false, 0, "preflate@1", 0, 0, nil},
+		{"rankflate off: kept", 0, 1, false, 1, "preflate@1", 0, 0, nil},
+		{"avoided op proposed anyway: kept", 0, 1, true, 1, "preflate@1", 0, 0, nil},
+		{"much side information: replaced", 1, 1, false, 1, "rankflate@1", 1, 0.01, nil},
+		{"less than asked for", 1, 1, false, 0, "rankflate@1", 0, 0.9, nil},
+		{"much, under the minimum size", 1, 1 << 40, false, 0, "rankflate@1", 0, 0.01, nil},
+		{"none smaller: kept", 1, 1, false, 1, "rankflate@1", 0, 0.01, &worse},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			defer deflate.SetParallel(0, 0, 0)()
 			defer deflate.SetRankflate(0, 0)()
+			var params *rankflate.Params
+			defer deflate.SetAnalyze(func(ctx context.Context, r io.ReaderAt, size int64, plain, side io.Writer, o *rankflate.Options) (*rankflate.Result, error) {
+				o.Params, o.MaxSide = params, 0
+				return rankflate.AnalyzeStream(ctx, r, size, plain, side, o)
+			})()
+			before := "preflate@1"
+			if tt.side > 0 {
+				before, params = "rankflate@1", &poor
+				deflate.SetRankflate(1, 64<<10)
+			}
 			st := memstore.New()
 			reg := builtin.Registry()
 			a := newArchive(t, st, reg, reassemble.WithProofHold(0))
@@ -341,9 +386,10 @@ func TestRedoOp(t *testing.T) {
 				})
 				return ops, size
 			}
-			if ops, _ := stream(); !slices.Equal(ops, []string{"preflate@1"}) {
-				t.Fatalf("ingested as %q, want preflate@1", ops)
+			if ops, _ := stream(); !slices.Equal(ops, []string{before}) {
+				t.Fatalf("ingested as %q, want %s", ops, before)
 			}
+			params = tt.params
 			deflate.SetRankflate(tt.from, 64<<10)
 			if tt.ignore {
 				if err := reg.ReplaceAnalyzer(heedless{}); err != nil {
@@ -352,7 +398,10 @@ func TestRedoOp(t *testing.T) {
 				// Other frames: a recipe unlike the one stored, which would replace it.
 				defer deflate.SetPreflateFrame(256<<10, 768<<10)()
 			}
-			o := reassemble.RedoOp("preflate@1", tt.minSize)
+			o := reassemble.RedoOp(before, tt.minSize)
+			if tt.side > 0 {
+				o = reassemble.RedoSide(before, tt.minSize, tt.side)
+			}
 			o.DryRun = true
 			rep, err := a.RedoWith(ctx, "deflate", o)
 			_, size := stream()
@@ -361,12 +410,8 @@ func TestRedoOp(t *testing.T) {
 			}
 			o.DryRun = false
 			rep, err = a.RedoWith(ctx, "deflate", o)
-			revised := 0
-			if tt.op != "preflate@1" {
-				revised = 1
-			}
-			if err != nil || rep.Tried != tt.selected || rep.Revised != revised {
-				t.Errorf("redo: %+v, %v; want %d tried, %d revised", rep, err, tt.selected, revised)
+			if err != nil || rep.Tried != tt.selected || rep.Revised != tt.revised {
+				t.Errorf("redo: %+v, %v; want %d tried, %d revised", rep, err, tt.selected, tt.revised)
 			}
 			if ops, _ := stream(); !slices.Equal(ops, []string{tt.op}) {
 				t.Errorf("after redo: %q, want %s", ops, tt.op)

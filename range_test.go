@@ -1324,8 +1324,13 @@ func TestBuildAheadScales(t *testing.T) {
 		}
 		return float64(copies) / time.Since(start).Seconds()
 	}
-	rate(8) // warm the chunk pool
-	few, many := rate(8), rate(400)
+	// The first 400 grow the heap to 2 GiB, mostly the kernel's time; 8 take a millisecond, one
+	// sample of which may be off severalfold.
+	rate(400)
+	var few, many float64
+	for range 5 {
+		few, many = max(few, rate(8), rate(8), rate(8)), max(many, rate(400))
+	}
 	t.Logf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)
 	if many < few/3 { // 1/6 with one lock
 		t.Errorf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)

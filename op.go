@@ -191,6 +191,7 @@ type Proposal struct {
 	Params  any // marshaled with encoding/json, then made canonical
 	Inputs  []InputSpec
 	Entries []Entry
+	Empty   []EmptyFile
 	// Verified says the analyzer built the object from exactly Inputs with Op's own code
 	// and compared every byte with it, so ingest need not build it again (unless
 	// WithRebuildAll): for an op as costly as preflate, checking frames as analysis makes
@@ -251,6 +252,23 @@ type Streamer interface {
 	Stream(ctx context.Context, r io.Reader, size int64, span func(Span) error) error
 }
 
+// Relister is an Analyzer of containers whose earlier versions listed fewer of their files
+// (Meta's Entries and Empty) than it does, laying them out the same: Archive.Relist brings
+// their recipes up to date. It runs Analyze over what the recipe alone lays out, members read
+// as zeros but for those of at most RelistReads bytes, so Analyze must read no more of them,
+// and must emit each member it lists, under its entry's path and kind.
+type Relister interface {
+	// Relists returns the versions, from up to but not including to, whose recipes lack only
+	// what version to lists.
+	Relists() (from, to int)
+	// Structure reports whether an entry of kind is of the container's own bytes, which
+	// Analyze reads, not a member's.
+	Structure(kind string) bool
+}
+
+// RelistReads is the largest member Relist reads.
+const RelistReads = 64
+
 // Viewer is an Analyzer that gives views of an object (Emitter.View) once its recipe for it is
 // stored, on either path: a Streamer sees its object only in passing, and a view with a
 // decode op is checked against the whole object.
@@ -258,13 +276,17 @@ type Viewer interface {
 	Views(ctx context.Context, obj Object, emit Emitter) error
 }
 
-// Span is a run of a streamed object's bytes.
+// Span is a run of a streamed object's bytes. One with a Member and no length is a file with
+// no bytes there: its Off is ignored, and it may come at any point until Stream returns.
 type Span struct {
 	Off, Len int64
 	Member   *Entry // nil: the container's own bytes (headers, padding, directory)
 	// Final says Member is complete as reported: ingest may analyze the member as soon as
 	// its bytes are read, while the rest of the container still streams.
 	Final bool
+	// Link is, for a Member with no length, the Member of an earlier span whose file it is a
+	// hard link to: an entry of the same input, or empty if that is. nil: it is empty.
+	Link *Entry
 }
 
 // Role is what an analyzer's decomposition is for.

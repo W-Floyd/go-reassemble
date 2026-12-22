@@ -271,7 +271,7 @@ func fillMembers(tx *sql.Tx) error {
 				j++
 			}
 			for _, m := range reassemble.FirstMembers(page[i:j]) {
-				if _, err := ins.Exec(m.Container[:], m.Path, m.Member[:], m.Size); err != nil {
+				if _, err := ins.Exec(m.Container[:], m.Path, memberID(m), m.Size); err != nil {
 					return err
 				}
 			}

@@ -35,10 +35,10 @@ type Ref struct {
 	Size int64  `json:"size"`
 }
 
-// Member is an object a container holds.
+// Member is a file a container holds.
 type Member struct {
 	Path string `json:"path" doc:"its path in the container"`
-	ID   string `json:"id"`
+	ID   string `json:"id" doc:"empty for an empty file, which is no object"`
 	Size int64  `json:"size"`
 }
 
@@ -206,7 +206,7 @@ func (s *server) object(_ context.Context, in *idInput) (*objectOutput, error) {
 		o.Decoded = content.String()
 	}
 	for _, m := range members {
-		o.Members = append(o.Members, Member{m.path, m.id.String(), m.size})
+		o.Members = append(o.Members, Member{m.path, idOf(m.id), m.size})
 	}
 	vs, err := st.Views(content)
 	if err != nil {
@@ -220,8 +220,16 @@ func (s *server) object(_ context.Context, in *idInput) (*objectOutput, error) {
 
 type member struct {
 	path string
-	id   reassemble.Hash
+	id   reassemble.Hash // zero for an empty file
 	size int64
+}
+
+// idOf is h as the API gives it: "" for the zero hash an empty file has.
+func idOf(h reassemble.Hash) string {
+	if h == (reassemble.Hash{}) {
+		return ""
+	}
+	return h.String()
 }
 
 // membersOf is what h, of recipes rs, holds, as tree lays it out: the members of the content
@@ -240,21 +248,9 @@ func membersOf(st reassemble.Store, h reassemble.Hash, rs []*reassemble.Recipe) 
 			return content, nil, err
 		}
 	}
-	// The first recipe with any member, as reassemble.FirstMembers: what the store indexes.
 	var out []member
-	for _, r := range rs {
-		if r.Meta == nil {
-			continue
-		}
-		for _, e := range r.Meta.Entries {
-			if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
-				in := r.Inputs[e.Input].Ref
-				out = append(out, member{e.Path, in.ID, in.Size})
-			}
-		}
-		if len(out) > 0 {
-			break
-		}
+	for _, m := range reassemble.FirstMembers(rs) {
+		out = append(out, member{m.Path, m.Member, m.Size})
 	}
 	return content, out, nil
 }

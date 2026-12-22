@@ -166,12 +166,12 @@ type Store interface {
 	DropPins(now time.Time) error
 }
 
-// Membership is one entry of a container's member listing: the entries of its first recipe,
-// by ID, that has any, as Recipes orders them.
+// Membership is one entry of a container's member listing: the entries and empty files of its
+// first recipe, by ID, that has any, as Recipes orders them.
 type Membership struct {
 	Container Hash
 	Path      string
-	Member    Hash
+	Member    Hash  // zero for an empty file, which no object of the container's is
 	Size      int64 // the member's
 }
 
@@ -193,7 +193,8 @@ type MemberIndex interface {
 	// MembersMatching calls fn with each membership q selects until fn returns false: largest
 	// first when q.Sub is empty, else in no order.
 	MembersMatching(q MemberQuery, fn func(Membership) bool) error
-	// MembershipsOf returns where h is a member.
+	// MembershipsOf returns where h is a member. Empty files are not looked for by it, being
+	// everywhere: none for the empty object, unless a container's input is it.
 	MembershipsOf(h Hash) ([]Membership, error)
 	// RefsMatching calls fn with each ref whose name holds s, case ignored, in no order, until
 	// fn returns false.
@@ -216,8 +217,8 @@ func PrefixRange(prefix string) (lo, hi Hash, err error) {
 	return lo, hi, err
 }
 
-// FirstMembers is the entries of the first of rs that has any: what MemberIndex lists of
-// their target.
+// FirstMembers is the entries and empty files of the first of rs that has any: what
+// MemberIndex lists of their target.
 func FirstMembers(rs []*Recipe) []Membership {
 	for _, r := range rs {
 		if r.Meta == nil {
@@ -230,6 +231,9 @@ func FirstMembers(rs []*Recipe) []Membership {
 				out = append(out, Membership{r.Target.ID, e.Path, in.ID, in.Size})
 			}
 		}
+		for _, e := range r.Meta.Empty {
+			out = append(out, Membership{Container: r.Target.ID, Path: e.Path})
+		}
 		if len(out) > 0 {
 			return out
 		}
@@ -240,6 +244,12 @@ func FirstMembers(rs []*Recipe) []Membership {
 // Generation identifies a state of a store's blobs and recipes: equal generations, equal
 // answers to BlobSize, Recipes and LookupForPlan.
 type Generation [2]uint64
+
+// MetaReplacer is a Store that can replace a stored recipe's Meta, which is not part of its ID.
+type MetaReplacer interface {
+	// ReplaceMeta makes m the meta of target's recipe id: ErrNotFound if it has none such.
+	ReplaceMeta(target, id Hash, m *Meta) error
+}
 
 // RecipeSummarizer is a Store that walks what Rescan plans from, every recipe's target, Meta
 // and references, faster than AllRecipes decodes each whole: 267,593 recipes took 80 s.

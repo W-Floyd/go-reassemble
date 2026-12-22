@@ -615,8 +615,14 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		fo, isFile := obj.(*fileObject)
 		prov := isFile && fo.provisional == rec
 		if !prov {
-			if _, err := a.putRecipe(rec); err != nil {
+			id, err := a.putRecipe(rec)
+			if err != nil {
 				return false, err
+			}
+			if _, stored := obj.(*builtObject); stored {
+				if err := a.renewMeta(rec, id); err != nil {
+					return false, err
+				}
 			}
 		}
 		d := obj.Digests()
@@ -698,7 +704,7 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 		Op:     p.Op.String(),
 		Params: params,
 		Inputs: inputs,
-		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: p.Entries},
+		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: p.Entries, Empty: p.Empty},
 	}
 	if !a.rebuildAll {
 		if op, ok := a.reg.Op(p.Op); ok {

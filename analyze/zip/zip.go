@@ -8,24 +8,31 @@ import (
 	"archive/zip"
 	"bytes"
 	"cmp"
+	"compress/flate"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "zip", Version: 1}
+var ID = reassemble.OpID{Name: "zip", Version: 2} // 2 lists empty files
 
 type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
+
+// Relists: version 1 left out empty files.
+func (Analyzer) Relists() (from, to int) { return 1, 2 }
+
+func (Analyzer) Structure(kind string) bool { return false }
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return bytes.HasPrefix(head, []byte("PK\x03\x04"))
@@ -89,7 +96,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	ms, err := members(z, obj.Size())
+	ms, empty, err := members(z, obj, obj.Size())
 	if err != nil {
 		return nil, err
 	}
@@ -117,6 +124,9 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		b.Entry(b.Pending(in, m.len), m.entry)
 		done = m.off + m.len
 	}
+	for _, e := range empty {
+		b.Empty(e.Path, e.Mode)
+	}
 	if err := literal(obj.Size()); err != nil {
 		return nil, err
 	}
@@ -129,20 +139,31 @@ type member struct {
 	entry    reassemble.Entry
 }
 
-// members lists the members with data that the central directory places in the archive, in
-// order. Of overlapping members the first is kept; the overlap is left to the residue.
-func members(z *zip.Reader, size int64) ([]member, error) {
+// members lists the members with data that the central directory places in the archive z reads
+// from r, in order, and its empty files, in the directory's. Of overlapping members the first
+// is kept; the overlap is left to the residue.
+func members(z *zip.Reader, r io.ReaderAt, size int64) ([]member, []reassemble.Entry, error) {
 	var ms []member
+	var empty []reassemble.Entry
 	for _, f := range z.File {
 		off, err := f.DataOffset()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		e := reassemble.Entry{Path: f.Name, Kind: Kind(f), Mode: strconv.FormatUint(uint64(f.Mode()), 8)}
 		n := int64(f.CompressedSize64)
+		if n == 0 && f.UncompressedSize64 == 0 && f.Mode().IsRegular() && !strings.HasSuffix(f.Name, "/") {
+			empty = append(empty, e)
+		}
 		if n <= 0 || n > size-off {
 			continue
 		}
-		ms = append(ms, member{f, off, n, reassemble.Entry{Path: f.Name, Kind: Kind(f), Mode: strconv.FormatUint(uint64(f.Mode()), 8)}})
+		if e.Kind == MethodKind(zip.Deflate) && f.UncompressedSize64 == 0 && f.Mode().IsRegular() && !strings.HasSuffix(f.Name, "/") {
+			if e.Empty, err = inflatesToNothing(r, off, n); err != nil {
+				return nil, nil, err
+			}
+		}
+		ms = append(ms, member{f, off, n, e})
 	}
 	slices.SortFunc(ms, func(a, b member) int { return cmp.Compare(a.off, b.off) })
 	kept := ms[:0]
@@ -153,8 +174,23 @@ func members(z *zip.Reader, size int64) ([]member, error) {
 			done = m.off + m.len
 		}
 	}
-	if ms = kept; len(ms) == 0 {
-		return nil, errors.New("no members with data")
+	if len(kept) == 0 && len(empty) == 0 {
+		return nil, nil, errors.New("no files")
 	}
-	return ms, nil
+	return kept, empty, nil
+}
+
+// inflatesToNothing reports whether the n bytes at off are a deflate stream of no bytes: the
+// size a zip declares may be false. One over RelistReads bytes, which no encoder writes, is
+// not looked at.
+func inflatesToNothing(r io.ReaderAt, off, n int64) (bool, error) {
+	if n > reassemble.RelistReads {
+		return false, nil
+	}
+	b := make([]byte, n)
+	if k, err := r.ReadAt(b, off); int64(k) < n {
+		return false, err
+	}
+	k, err := io.ReadFull(flate.NewReader(bytes.NewReader(b)), make([]byte, 1))
+	return k == 0 && err == io.EOF, nil
 }

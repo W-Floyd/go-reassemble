@@ -121,12 +121,22 @@ func (s InputSpec) Size() int64 {
 	return int64(len(s.Data))
 }
 
-// Entry names a recipe input as its container named it. Not used to build.
+// Entry names a recipe input as its container named it. Not used to build. Hard links to one
+// file are entries of one input.
 type Entry struct {
 	Input int    `json:"input"`
 	Path  string `json:"path"`
 	Mode  string `json:"mode,omitempty"`
 	Kind  string `json:"kind,omitempty"` // the Hint.Kind it was emitted with, for rescan
+	// Empty says the input, compressed, is of an empty file, as read, not declared. Set for
+	// deflate only: an encrypted member's Kind may carry its size.
+	Empty bool `json:"empty,omitempty"`
+}
+
+// EmptyFile is a file of no bytes a container holds: no input is it.
+type EmptyFile struct {
+	Path string `json:"path"`
+	Mode string `json:"mode,omitempty"`
 }
 
 // Meta is provenance and browsing aids. It is not part of a recipe's ID.
@@ -135,6 +145,9 @@ type Meta struct {
 	Tool     string  `json:"tool,omitempty"`
 	Created  string  `json:"created,omitempty"`
 	Entries  []Entry `json:"entries,omitempty"`
+	// Empty are the container's empty files, in its order, but for those stored compressed,
+	// which are Entries.
+	Empty []EmptyFile `json:"empty,omitempty"`
 }
 
 // Recipe builds Target by applying one op to its inputs.

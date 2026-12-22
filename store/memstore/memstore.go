@@ -289,6 +289,28 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	return id, nil
 }
 
+func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) error {
+	defer s.gen.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.recipes[target][id]
+	if r == nil {
+		return fmt.Errorf("%w: recipe %s of %s", reassemble.ErrNotFound, id, target)
+	}
+	c := *r
+	c.Meta = m
+	b, err := c.Encode()
+	if err != nil {
+		return err
+	}
+	n, err := reassemble.DecodeRecipe(b)
+	if err != nil {
+		return err
+	}
+	s.recipes[target][id] = n
+	return nil
+}
+
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 	defer s.gen.Add(1)
 	s.mu.Lock()
@@ -816,7 +838,7 @@ func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error
 	defer s.mu.Unlock()
 	var out []reassemble.Membership
 	for _, m := range s.firstMembers() {
-		if m.Member == h {
+		if m.Member == h && h != (reassemble.Hash{}) {
 			out = append(out, m)
 		}
 	}
@@ -847,6 +869,7 @@ func (s *Store) IDsWithPrefix(prefix string, limit int) ([]reassemble.Hash, erro
 	for _, m := range s.firstMembers() {
 		seen[m.Member] = true
 	}
+	delete(seen, reassemble.Hash{}) // empty files'
 	for _, h := range s.refs {
 		seen[h] = true
 	}

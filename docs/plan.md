@@ -136,6 +136,11 @@ A recipe is one JSON document. Schema version 1:
 answer "which packages contain this file", without that information being part of the
 build.
 
+`empty` lists the container's empty files, `path` and `mode` only: no input is one. An empty
+file stored deflated has an input, the deflate stream, so it is an entry, with `"empty": true`.
+A recipe from an analyzer version that listed less is brought up to date by `Relist` (which
+`rescan` runs first), from the recipe alone: only its `meta` changes.
+
 **Canonical form and recipe ID.** Recipes are encoded as RFC 8785 (JCS) canonical JSON:
 sorted keys, no insignificant whitespace, integers only. A recipe's ID is the SHA-256 of
 the canonical encoding of the document *without* `meta`, so the same recipe found by two

@@ -855,6 +855,8 @@ func (c *command) rescan() *cobra.Command {
 		Short: "decompose stored blobs with the current analyzers",
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
+Containers whose analyzer now lists more of their files (empty ones, hard links) are listed
+again first, from their recipes alone.
 --redo ANALYZER instead offers everything that analyzer (aes, or aes@1) decomposed to it again,
 replacing its recipes with what it proposes now: what a newer form of its recipe adds, such
 as an index for range reads, reaches what was stored before. --redo-op OP narrows it to the
@@ -950,6 +952,9 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 		return c.syncTrees(st, a, tree.Full)
 	}
 	rep, err := a.Rescan(c.ctx)
+	if rep.Relisted > 0 {
+		fmt.Fprintf(c.stdout, "%d containers' files listed again\n", rep.Relisted)
+	}
 	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes freed, %s\n",
 		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Freed, time.Since(start).Round(time.Millisecond))
 	if err != nil {

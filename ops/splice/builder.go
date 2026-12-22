@@ -15,6 +15,7 @@ type Builder struct {
 	l       splicelayout.Layout
 	inputs  []slot // inputs other than the residue
 	entries []reassemble.Entry
+	empty   []reassemble.EmptyFile
 }
 
 // slot is an input, or one still being stored (Pending) that Finish waits for.
@@ -102,6 +103,11 @@ func (b *Builder) Entry(i int, e reassemble.Entry) {
 	b.entries = append(b.entries, e)
 }
 
+// Empty lists a file of no bytes.
+func (b *Builder) Empty(path, mode string) {
+	b.empty = append(b.empty, reassemble.EmptyFile{Path: path, Mode: mode})
+}
+
 // Finish stores the residue through emit and returns the proposal.
 func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	if err := b.resolve(); err != nil {
@@ -112,7 +118,20 @@ func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) 
 	for _, sl := range b.inputs {
 		inputs = append(inputs, sl.in)
 	}
-	if res := b.l.Residue.Bytes(); len(res) > 0 {
+	final := b.l.Final()
+	if res := b.l.Residue.Bytes(); len(inputs) == 0 && len(res) > reassemble.MaxInline {
+		// Maybe the whole object, which cannot be its own input.
+		head, err := emit.Data(res[:reassemble.MaxInline])
+		if err != nil {
+			return nil, err
+		}
+		rest, err := emit.Raw(bytes.NewReader(res[reassemble.MaxInline:]))
+		if err != nil {
+			return nil, err
+		}
+		inputs = []reassemble.InputSpec{head, rest}
+		final = splicelayout.CutResidue(final, reassemble.MaxInline)
+	} else if len(res) > 0 {
 		var in reassemble.InputSpec
 		var err error
 		if len(res) <= reassemble.MaxInline {
@@ -127,7 +146,7 @@ func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) 
 		inputs = append([]reassemble.InputSpec{in}, inputs...)
 	}
 	segs := []Segment{}
-	for _, s := range b.l.Final() {
+	for _, s := range final {
 		segs = append(segs, Segment(s))
 	}
 	entries := make([]reassemble.Entry, len(b.entries))
@@ -138,5 +157,5 @@ func (b *Builder) Finish(emit reassemble.Emitter) (*reassemble.Proposal, error) 
 	if inputs == nil {
 		inputs = []reassemble.InputSpec{}
 	}
-	return &reassemble.Proposal{Op: ID, Params: Params{segs}, Inputs: inputs, Entries: entries}, nil
+	return &reassemble.Proposal{Op: ID, Params: Params{segs}, Inputs: inputs, Entries: entries, Empty: b.empty}, nil
 }

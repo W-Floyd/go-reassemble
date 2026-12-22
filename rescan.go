@@ -18,6 +18,7 @@ import (
 
 // RescanReport says what a rescan changed.
 type RescanReport struct {
+	Relisted          int // containers whose recipes list files they did not (Relist)
 	Tried, Decomposed int
 	Skipped           int   // objects every analyzer had already left opaque
 	Revised           int   // decomposed objects a newer analyzer version gave a recipe
@@ -33,7 +34,8 @@ type RescanReport struct {
 	Unsettled int
 }
 
-// Rescan offers stored objects to the analyzers again. It opens every blob, largest first,
+// Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
+// container whose recipe only lists too little is not built and analyzed for it. It opens every blob, largest first,
 // so objects stored before an analyzer existed are decomposed; a blob whose new recipe
 // verifies is deleted, unless WithKeepBlobs. It then builds and re-analyzes decomposed objects
 // whose recipe came from an older version of an analyzer that still accepts them, and blobs
@@ -52,6 +54,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 		return RescanReport{}, err
 	}
 	var rep RescanReport
+	rep.Relisted = plan.relisted
 	rep.Skipped = plan.skipped
 	if err := a.rescanBlobs(ctx, ans, plan.blobs, plan.hints, &rep, false); err != nil {
 		return rep, err
@@ -74,6 +77,7 @@ type rescanPlan struct {
 	blobs                []rescanItem
 	jobs                 []rescanJob
 	skipped, jobsSkipped int
+	relisted             int
 	kinds                []string // the hints' kinds, which kind fingerprints depend on
 }
 
@@ -87,12 +91,17 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 	// recipe, so a newer version registered now can be offered it. tgt carries the full
 	// digests to re-open it by.
 	built := map[Hash]bool{}
+	rls := a.relisters(ans)
+	relist := map[Hash]bool{}
 	note := func(r *RecipeSummary) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		built[r.Target.ID] = true
 		noteRecipe(r.Target, r.Meta, p.prov, p.tgt)
+		if rls.of(r.Meta) != nil {
+			relist[r.Target.ID] = true
+		}
 		for _, e := range r.Meta.entries() {
 			if ref := r.Refs[e.Input]; ref != nil {
 				p.hints[ref.ID] = Hint{Path: e.Path, Kind: e.Kind, Group: containerGroup(r.Target)}
@@ -101,14 +110,17 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 		t.Add(1)
 		return nil
 	}
-	var err error
-	if rs, ok := a.store.(RecipeSummarizer); ok {
-		err = rs.RecipeSummaries(func(n int64) { t.Set(0, n) }, note)
-	} else {
-		err = a.store.AllRecipes(func(r *Recipe) error { return note(r.Summary()) })
-	}
-	if err != nil {
+	if err := a.eachSummary(t, note); err != nil {
 		return nil, err
+	}
+	if len(relist) > 0 {
+		t.End()
+		rep, done, err := a.relist(ctx, rls, slices.Collect(maps.Keys(relist)))
+		if err != nil {
+			return nil, err
+		}
+		rls.relisted(done, p.prov)
+		p.relisted = rep.Listed
 	}
 	kinds := map[string]bool{}
 	for _, h := range p.hints {
@@ -166,7 +178,8 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 	tgt := map[Hash]Target{}
 	var rep RescanReport
 	var blobs []rescanItem
-	var built []Hash
+	var built, relist []Hash
+	rls := a.relisters(ans)
 	seen := map[Hash]bool{}
 	for _, h := range hs {
 		if seen[h] {
@@ -209,8 +222,17 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 		for _, r := range rs {
 			noteRecipe(r.Target, r.Meta, prov, tgt)
 		}
+		if slices.ContainsFunc(rs, func(r *Recipe) bool { return rls.of(r.Meta) != nil }) {
+			relist = append(relist, h)
+		}
 		built = append(built, h)
 	}
+	lr, done, err := a.relist(ctx, rls, relist)
+	if err != nil {
+		return rep, err
+	}
+	rls.relisted(done, prov)
+	rep.Relisted = lr.Listed
 	slices.SortFunc(blobs, func(x, y rescanItem) int { return cmp.Compare(y.size, x.size) })
 	if err := a.rescanBlobs(ctx, ans, blobs, hints, &rep, true); err != nil {
 		return rep, err

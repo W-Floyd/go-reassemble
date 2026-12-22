@@ -39,7 +39,7 @@
         <tbody>
           <template x-for="h in found.hits" :key="h.path + h.id">
             <tr class="border-b border-slate-100 hover:bg-slate-50">
-              <td class="p-2 break-all"><a :href="hashOf(h.trail)" class="text-blue-700 hover:underline" :class="h.path ? '' : 'font-mono'" x-text="h.path || h.id + ' (no ref reaches it)'"></a></td>
+              <td class="p-2 break-all"><a :href="hashOf(h.id ? h.trail : h.trail.slice(0, -1))" class="text-blue-700 hover:underline" :class="h.path ? '' : 'font-mono'" x-text="h.path || h.id + ' (no ref reaches it)'"></a></td>
               <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(h.size)"></td>
             </tr>
           </template>
@@ -166,7 +166,7 @@
           <tbody>
             <template x-for="m in members()" :key="m.path + m.id">
               <tr class="border-b border-slate-100 hover:bg-slate-50">
-                <td class="p-2 break-all"><a :href="hashOf([...trail, {id: m.id, name: m.path}])" class="text-blue-700 hover:underline" :class="m.path ? '' : 'italic'" x-text="m.path || '(unnamed) ' + short(m.id)"></a></td>
+                <td class="p-2 break-all"><a :href="m.id ? hashOf([...trail, {id: m.id, name: m.path}]) : null" :class="[m.id && 'text-blue-700 hover:underline', !m.path && 'italic']" x-text="m.path || '(unnamed) ' + short(m.id)"></a></td>
                 <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(m.size)"></td>
               </tr>
             </template>

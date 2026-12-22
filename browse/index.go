@@ -89,7 +89,8 @@ func (w *walker) up(x reassemble.Hash, below []Step, depth int, open map[reassem
 	return true
 }
 
-// Step is one object on the way to a search result, as the page's trail names it.
+// Step is one object on the way to a search result, as the page's trail names it. An empty
+// file, which is no object, has no ID.
 type Step struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -357,7 +358,7 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		own := strings.ToLower(names[len(names)-1])
 		id := trail[len(trail)-1].ID
 		key := path
-		if in.Distinct {
+		if in.Distinct && id != "" { // an empty file is its path alone
 			key = id
 		}
 		if full || seen[key] || !all(strings.ToLower(path), words) || q.ext != "" && !strings.HasSuffix(own, "."+q.ext) || !strings.HasPrefix(names[0], q.in) {
@@ -465,14 +466,15 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 				return true // judged by its own name and size: no path from a ref would pass
 			}
 			// An object taken already, distinct, is not walked again.
-			if in.Distinct && seen[m.Member.String()] {
+			id := idOf(m.Member)
+			if in.Distinct && seen[id] {
 				return true
 			}
 			for _, y := range w.holdersOf(m.Container) {
-				if in.Distinct && seen[m.Member.String()] {
+				if in.Distinct && seen[id] {
 					break
 				}
-				w.up(y, []Step{{m.Member.String(), m.Path}}, 0, map[reassemble.Hash]bool{}, take)
+				w.up(y, []Step{{id, m.Path}}, 0, map[reassemble.Hash]bool{}, take)
 				if full {
 					going = false
 					return false

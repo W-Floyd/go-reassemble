@@ -63,6 +63,12 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 			if err := l.report(span); err != nil {
 				return err
 			}
+			if l.csize <= reassemble.RelistReads { // members may look at it
+				if err := c.fill(int(l.csize)); err != nil {
+					return err
+				}
+				kept = append(kept, run{c.off, bytes.Clone(c.buf[:l.csize])})
+			}
 			if err := c.skip(int64(l.csize)); err != nil {
 				return err
 			}
@@ -74,6 +80,9 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 			l.csize = uint64(n)
 			if err := l.report(span); err != nil {
 				return err
+			}
+			if n <= reassemble.RelistReads {
+				kept = append(kept, run{c.off, bytes.Clone(c.buf[:n])})
 			}
 			c.consume(n)
 			d := c.descriptor(l)
@@ -111,19 +120,28 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 	} else {
 		kept = append(kept, run{start, c.buf})
 	}
-	return check(&keptView{size, kept}, size, locals)
+	empty, err := check(&keptView{size, kept}, size, locals)
+	if err != nil {
+		return err
+	}
+	for i := range empty {
+		if err := span(reassemble.Span{Member: &empty[i]}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // check matches the central directory, read from the bytes kept, against the local headers
-// streamed, and fills in the members' entries from it.
-func check(view io.ReaderAt, size int64, locals []*local) error {
+// streamed, and fills in the members' entries from it. It returns the empty files.
+func check(view io.ReaderAt, size int64, locals []*local) ([]reassemble.Entry, error) {
 	z, err := zip.NewReader(view, size)
 	if err != nil {
-		return fmt.Errorf("central directory: %w", err)
+		return nil, fmt.Errorf("central directory: %w", err)
 	}
-	ms, err := members(z, size)
+	ms, empty, err := members(z, view, size)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	byData := make(map[int64]*local, len(locals))
 	for _, l := range locals {
@@ -132,16 +150,16 @@ func check(view io.ReaderAt, size int64, locals []*local) error {
 	for _, f := range z.File {
 		off, err := f.DataOffset()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		l := byData[off]
 		switch {
 		case l == nil:
-			return fmt.Errorf("%s: no local header streamed at %d", f.Name, off)
+			return nil, fmt.Errorf("%s: no local header streamed at %d", f.Name, off)
 		case l.name != f.Name:
-			return fmt.Errorf("local header %q is %q in the central directory", l.name, f.Name)
+			return nil, fmt.Errorf("local header %q is %q in the central directory", l.name, f.Name)
 		case l.csize != f.CompressedSize64 || l.usize != f.UncompressedSize64 || l.crc != f.CRC32:
-			return fmt.Errorf("%s: sizes or CRC differ from the central directory", f.Name)
+			return nil, fmt.Errorf("%s: sizes or CRC differ from the central directory", f.Name)
 		}
 	}
 	var streamed []*local
@@ -151,15 +169,15 @@ func check(view io.ReaderAt, size int64, locals []*local) error {
 		}
 	}
 	if len(streamed) != len(ms) {
-		return fmt.Errorf("streamed %d members, the central directory has %d", len(streamed), len(ms))
+		return nil, fmt.Errorf("streamed %d members, the central directory has %d", len(streamed), len(ms))
 	}
 	for i, m := range ms {
 		if l := streamed[i]; l.data != m.off || int64(l.csize) != m.len {
-			return fmt.Errorf("%s: streamed at [%d, +%d), the central directory has [%d, +%d)", m.f.Name, l.data, l.csize, m.off, m.len)
+			return nil, fmt.Errorf("%s: streamed at [%d, +%d), the central directory has [%d, +%d)", m.f.Name, l.data, l.csize, m.off, m.len)
 		}
 		*streamed[i].entry = m.entry
 	}
-	return nil
+	return empty, nil
 }
 
 // local is a local header as streamed, its sizes and CRC from its descriptor if it has one.

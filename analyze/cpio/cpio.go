@@ -16,15 +16,23 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "cpio", Version: 1}
+var ID = reassemble.OpID{Name: "cpio", Version: 2} // 2 lists empty files and hard links
 
-const headerLen = 110
+const (
+	headerLen = 110
+	trailer   = "TRAILER!!!" // the name of an archive's last header
+)
 
 type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
+
+// Relists: version 1 left out empty files and hard links.
+func (Analyzer) Relists() (from, to int) { return 1, 2 }
+
+func (Analyzer) Structure(kind string) bool { return false }
 
 func isMagic(b []byte) bool {
 	return bytes.HasPrefix(b, []byte("070701")) || bytes.HasPrefix(b, []byte("070702"))
@@ -36,7 +44,12 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 
 type header struct {
 	mode, fileSize, nameSize int64
+	nlink                    int64
+	inode                    inode
 }
+
+// inode is what a file's hard links share: its number and device.
+type inode struct{ ino, major, minor int64 }
 
 func parseHeader(h []byte) (header, error) {
 	if !isMagic(h) {
@@ -47,14 +60,13 @@ func parseHeader(h []byte) (header, error) {
 	}
 	var r header
 	var err error
-	if r.mode, err = field(1); err != nil {
-		return r, err
-	}
-	if r.fileSize, err = field(6); err != nil {
-		return r, err
-	}
-	if r.nameSize, err = field(11); err != nil {
-		return r, err
+	for _, f := range []struct {
+		i  int
+		to *int64
+	}{{0, &r.inode.ino}, {1, &r.mode}, {4, &r.nlink}, {6, &r.fileSize}, {7, &r.inode.major}, {8, &r.inode.minor}, {11, &r.nameSize}} {
+		if *f.to, err = field(f.i); err != nil {
+			return r, err
+		}
 	}
 	return r, nil
 }
@@ -62,102 +74,113 @@ func parseHeader(h []byte) (header, error) {
 func align4(n int64) int64 { return (n + 3) &^ 3 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	size := obj.Size()
-	var b splice.Builder
-	var done int64
-	literal := func(end int64) error {
-		p := make([]byte, end-done)
-		if _, err := obj.ReadAt(p, done); err != nil && err != io.EOF {
+	return splice.FromSpans(obj, emit, func(span func(reassemble.Span) error) error {
+		_, err := walk(ctx, obj, obj.Size(), nil, span)
+		return err
+	})
+}
+
+// links resolves an archive's files without data: a hard link's data is with one of its
+// names, usually the last, and the others have size 0 as an empty file does.
+type links struct {
+	span   func(reassemble.Span) error
+	data   map[inode]*reassemble.Entry // the name each linked file's data came with
+	waits  []waiting                   // names whose data has not come
+	listed bool
+}
+
+type waiting struct {
+	e  *reassemble.Entry
+	of inode
+}
+
+func (l *links) add(h header, e *reassemble.Entry, off int64) error {
+	l.listed = true
+	if h.fileSize == 0 {
+		if h.nlink > 1 {
+			if of := l.data[h.inode]; of != nil {
+				return l.span(reassemble.Span{Member: e, Link: of})
+			}
+			l.waits = append(l.waits, waiting{e, h.inode})
+			return nil
+		}
+		return l.span(reassemble.Span{Member: e, Final: true})
+	}
+	if err := l.span(reassemble.Span{Off: off, Len: h.fileSize, Member: e, Final: true}); err != nil || h.nlink <= 1 {
+		return err
+	}
+	if l.data == nil {
+		l.data = map[inode]*reassemble.Entry{}
+	}
+	l.data[h.inode] = e
+	left := l.waits[:0]
+	for _, w := range l.waits {
+		if w.of != h.inode {
+			left = append(left, w)
+		} else if err := l.span(reassemble.Span{Member: w.e, Link: e}); err != nil {
 			return err
 		}
-		b.Literal(p)
-		done = end
-		return nil
 	}
-	hdr := make([]byte, headerLen)
-	members := 0
-	for off := int64(0); off+headerLen <= size; {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	l.waits = left
+	return nil
+}
+
+// end lists the names whose data never came: at an archive's end, as inodes are its own.
+func (l *links) end() error {
+	for _, w := range l.waits {
+		if err := l.span(reassemble.Span{Member: w.e, Final: true}); err != nil {
+			return err
 		}
-		if _, err := obj.ReadAt(hdr, off); err != nil {
-			return nil, err
-		}
-		if !isMagic(hdr) {
-			if members == 0 {
-				return nil, errors.New("bad magic")
-			}
-			// Between concatenated archives there may be zero padding.
-			next, ok := skipZeros(obj, off, size)
-			if !ok {
-				break
-			}
-			off = next
-			continue
-		}
-		h, err := parseHeader(hdr)
-		if err != nil {
-			return nil, fmt.Errorf("header at %d: %w", off, err)
-		}
-		if h.nameSize <= 0 || h.fileSize < 0 {
-			return nil, fmt.Errorf("header at %d: bad sizes", off)
-		}
-		name := make([]byte, h.nameSize)
-		if _, err := obj.ReadAt(name, off+headerLen); err != nil {
-			return nil, err
-		}
-		path := string(bytes.TrimRight(name, "\x00"))
-		data := off + align4(headerLen+h.nameSize)
-		next := data + align4(h.fileSize)
-		if data+h.fileSize > size {
-			return nil, fmt.Errorf("%s runs past the end of the archive", path)
-		}
-		if h.mode&0o170000 == 0o100000 && h.fileSize > 0 {
-			if err := literal(data); err != nil {
-				return nil, err
-			}
-			in := emit.ChildAsync(io.NewSectionReader(obj, data, h.fileSize), reassemble.Hint{Path: path})
-			b.Entry(b.Pending(in, h.fileSize), reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)})
-			done = data + h.fileSize
-			members++
-		}
-		off = min(next, size)
 	}
-	if members == 0 {
-		return nil, errors.New("no regular files")
-	}
-	if err := literal(size); err != nil {
-		return nil, err
-	}
-	return b.Finish(emit)
+	l.waits, l.data = nil, nil
+	return nil
 }
 
 // Stream reports the members Analyze would emit, reading the archive once.
 func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
 	sr := &forward{r: r}
-	sized := size >= 0
-	if !sized {
-		// Read on until a header does not fit, as Analyze stops where one would not.
-		size = math.MaxInt64
+	if size >= 0 {
+		_, err := walk(ctx, sr, size, nil, span)
+		return err
 	}
+	// Read on until a header does not fit, as Analyze stops where one would not.
+	done, err := walk(ctx, sr, math.MaxInt64, func() bool { return sr.ended }, span)
+	if err != nil {
+		return err
+	}
+	n, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, r, make([]byte, 64<<10))
+	if err != nil {
+		return err
+	}
+	if size = sr.pos + n; size > done {
+		return span(reassemble.Span{Off: done, Len: size - done})
+	}
+	return nil
+}
+
+// walk reports the spans of the archives in r, of size bytes. With ended, which says whether r
+// has, size is only a bound: walk leaves the last span to its caller, and returns where it
+// starts.
+func walk(ctx context.Context, r io.ReaderAt, size int64, ended func() bool, span func(reassemble.Span) error) (int64, error) {
 	var done int64
 	hdr := make([]byte, headerLen)
-	members := 0
+	l := links{span: span}
 	for off := int64(0); off+headerLen <= size; {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
-		if err := sr.readAt(hdr, off); err != nil {
-			if !sized && sr.ended {
+		if _, err := r.ReadAt(hdr, off); err != nil {
+			if ended != nil && ended() {
 				break
 			}
-			return err
+			return 0, err
 		}
 		if !isMagic(hdr) {
-			if members == 0 {
-				return errors.New("bad magic")
+			if !l.listed {
+				return 0, errors.New("bad magic")
 			}
-			next, ok := skipZeros(sr, off, size)
+			// Between concatenated archives there may be zero padding.
+			next, ok := skipZeros(r, off, size)
 			if !ok {
 				break
 			}
@@ -166,47 +189,48 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 		}
 		h, err := parseHeader(hdr)
 		if err != nil {
-			return fmt.Errorf("header at %d: %w", off, err)
+			return 0, fmt.Errorf("header at %d: %w", off, err)
 		}
 		if h.nameSize <= 0 || h.fileSize < 0 {
-			return fmt.Errorf("header at %d: bad sizes", off)
+			return 0, fmt.Errorf("header at %d: bad sizes", off)
 		}
 		name := make([]byte, h.nameSize)
-		if err := sr.readAt(name, off+headerLen); err != nil {
-			return err
+		if _, err := r.ReadAt(name, off+headerLen); err != nil {
+			return 0, err
 		}
 		path := string(bytes.TrimRight(name, "\x00"))
 		data := off + align4(headerLen+h.nameSize)
 		next := data + align4(h.fileSize)
 		if data+h.fileSize > size {
-			return fmt.Errorf("%s runs past the end of the archive", path)
+			return 0, fmt.Errorf("%s runs past the end of the archive", path)
 		}
-		if h.mode&0o170000 == 0o100000 && h.fileSize > 0 {
-			if err := span(reassemble.Span{Off: done, Len: data - done}); err != nil {
-				return err
+		if h.mode&0o170000 == 0o100000 {
+			if h.fileSize > 0 {
+				if err := span(reassemble.Span{Off: done, Len: data - done}); err != nil {
+					return 0, err
+				}
+				done = data + h.fileSize
 			}
-			if err := span(reassemble.Span{Off: data, Len: h.fileSize, Member: &reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)}, Final: true}); err != nil {
-				return err
+			if err := l.add(h, &reassemble.Entry{Path: path, Mode: strconv.FormatInt(h.mode&0o7777, 8)}, data); err != nil {
+				return 0, err
 			}
-			done = data + h.fileSize
-			members++
+		} else if path == trailer {
+			if err := l.end(); err != nil {
+				return 0, err
+			}
 		}
 		off = min(next, size)
 	}
-	if members == 0 {
-		return errors.New("no regular files")
+	if err := l.end(); err != nil {
+		return 0, err
 	}
-	if !sized {
-		n, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, r, make([]byte, 64<<10))
-		if err != nil {
-			return err
-		}
-		size = sr.pos + n
+	if !l.listed {
+		return 0, errors.New("no regular files")
 	}
-	if size > done {
-		return span(reassemble.Span{Off: done, Len: size - done})
+	if ended == nil && size > done {
+		return size, span(reassemble.Span{Off: done, Len: size - done})
 	}
-	return nil
+	return done, nil
 }
 
 // forward reads a stream at offsets that only go forwards, but for the bytes of the last

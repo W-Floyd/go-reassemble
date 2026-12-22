@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -941,7 +942,61 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	return id, err
 }
 
-// syncMembers makes target's member rows its first recipe's entries, by ID, that has any:
+// ReplaceMeta rewrites the recipe's row. Its ID and inputs do not depend on m.
+func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) error {
+	rs, err := s.Recipes(target)
+	if err != nil {
+		return err
+	}
+	was := map[reassemble.Membership]int{}
+	for _, m := range reassemble.FirstMembers(rs) {
+		was[m]++
+	}
+	rs = slices.Clone(rs)
+	for i, r := range rs {
+		if rid, err := r.ID(); err != nil {
+			return err
+		} else if rid != id {
+			continue
+		}
+		c := *r
+		c.Meta = m
+		b, err := c.Encode()
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.write([]reassemble.Hash{target}, `UPDATE recipes SET body = ? WHERE target = ? AND id = ?`, zenc.EncodeAll(b, nil), target[:], id[:]); err != nil {
+			return err
+		}
+		// Rows added where that is all, as a list that grew needs: each costs its path's index.
+		rs[i] = &c
+		var added []reassemble.Membership
+		for _, m := range reassemble.FirstMembers(rs) {
+			if was[m] > 0 {
+				was[m]--
+			} else {
+				added = append(added, m)
+			}
+		}
+		for _, n := range was {
+			if n > 0 {
+				return s.syncMembers(target)
+			}
+		}
+		return s.addMembers(target, added)
+	}
+	return fmt.Errorf("%w: recipe %s of %s", reassemble.ErrNotFound, id, target)
+}
+
+// memberID is what a member row holds of m's object: nothing for an empty file.
+func memberID(m reassemble.Membership) []byte {
+	if m.Member == (reassemble.Hash{}) {
+		return []byte{}
+	}
+	return m.Member[:]
+}
+
+// syncMembers makes target's member rows its first recipe's, by ID, that has any:
 // a recipe added or removed may change which that is.
 func (s *Store) syncMembers(target reassemble.Hash) error {
 	rs, err := s.Recipes(target)
@@ -952,8 +1007,13 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 	if _, err := s.db.write(of, `DELETE FROM members WHERE container = ?`, target[:]); err != nil {
 		return err
 	}
-	for _, m := range reassemble.FirstMembers(rs) {
-		if _, err := s.db.write(of, `INSERT INTO members (container, path, member, size) VALUES (?, ?, ?, ?)`, target[:], m.Path, m.Member[:], m.Size); err != nil {
+	return s.addMembers(target, reassemble.FirstMembers(rs))
+}
+
+func (s *Store) addMembers(target reassemble.Hash, ms []reassemble.Membership) error {
+	of := []reassemble.Hash{target}
+	for _, m := range ms {
+		if _, err := s.db.write(of, `INSERT INTO members (container, path, member, size) VALUES (?, ?, ?, ?)`, target[:], m.Path, memberID(m), m.Size); err != nil {
 			return err
 		}
 	}
@@ -1039,9 +1099,11 @@ func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Me
 		if err != nil {
 			return err
 		}
-		mh, err := hashOf(m)
-		if err != nil {
-			return err
+		var mh reassemble.Hash
+		if len(m) > 0 {
+			if mh, err = hashOf(m); err != nil {
+				return err
+			}
 		}
 		if !fn(reassemble.Membership{Container: ch, Path: path, Member: mh, Size: size}) {
 			return errStop

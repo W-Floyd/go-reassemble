@@ -1,6 +1,6 @@
 // Package tree keeps a directory in step with a store's refs, for browsing: each ref at its
-// name, a container as a directory of its members, decoded content under the encoded
-// member's name. A blob the store keeps as a file is hard-linked to it, so the tree costs
+// name, a container as a directory of its members, empty files included, decoded content under
+// the encoded member's name. A blob the store keeps as a file is hard-linked to it, so the tree costs
 // no space for it; anything else (a blob held in store.db, a delta) is written once and its
 // repeats linked to that copy. The tree's state is a manifest inside it (Manifest), so a
 // sync touches only what changed.
@@ -229,7 +229,8 @@ func query(db *sql.DB, q string, fn func(*sql.Rows) error) error {
 }
 
 // Walk lists what ref name, object h, puts in a tree: each file's path (relative, by its
-// object) and the directories, some of them empty, that must exist. A member whose name
+// object, an empty file's being that of no bytes, which the store may not hold) and the
+// directories, some of them empty, that must exist. A member whose name
 // another already holds, as a file or a directory, is logged to log and counted, not listed.
 func Walk(st *fsstore.Store, name string, h reassemble.Hash, log io.Writer) (files map[string]reassemble.Hash, dirs map[string]bool, clashes int, err error) {
 	if !safeRef(name) {
@@ -279,7 +280,7 @@ func (w *walker) place(h reassemble.Hash, path string) error {
 		if decoders[id.Name] && r.Inputs[0].Ref != nil {
 			return w.place(r.Inputs[0].Ref.ID, path)
 		}
-		if container == nil && r.Meta != nil && len(r.Meta.Entries) > 0 {
+		if container == nil && r.Meta != nil && (len(r.Meta.Entries) > 0 || len(r.Meta.Empty) > 0) {
 			container = r
 		}
 	}
@@ -302,13 +303,24 @@ func (w *walker) place(h reassemble.Hash, path string) error {
 			}
 			continue
 		}
-		if in := container.Inputs[e.Input].Ref; in != nil {
+		if e.Empty {
+			w.empty(p)
+		} else if in := container.Inputs[e.Input].Ref; in != nil {
 			if err := w.place(in.ID, p); err != nil {
 				return err
 			}
 		}
 	}
+	for _, e := range container.Meta.Empty {
+		w.empty(filepath.Join(path, memberName(e.Path)))
+	}
 	return nil
+}
+
+func (w *walker) empty(path string) {
+	if !w.taken(path, false) {
+		w.files[path] = w.st.Identity().Sum(nil)
+	}
 }
 
 // taken reports, and logs, a clash at path: a file already there, a directory where a file
@@ -500,8 +512,11 @@ func (s *syncer) write(id reassemble.Hash, name string) error {
 	cw := &countWriter{w: f}
 	bw := bufio.NewWriterSize(cw, 1<<20)
 	b, err := s.st.OpenBlob(id)
-	built := errors.Is(err, reassemble.ErrNotFound)
+	empty := errors.Is(err, reassemble.ErrNotFound) && id == s.st.Identity().Sum(nil)
+	built := errors.Is(err, reassemble.ErrNotFound) && !empty
 	switch {
+	case empty:
+		err = nil
 	case built:
 		err = s.a.Build(s.ctx, id, bw)
 	case err == nil:

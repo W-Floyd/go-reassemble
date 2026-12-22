@@ -1,6 +1,7 @@
 package tree_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/tree"
 )
@@ -81,5 +83,62 @@ func TestSync(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, tree.Manifest)); err != nil {
 		t.Errorf("manifest: %v", err)
+	}
+}
+
+// A container's empty files are files of the tree, stored or deflated, and stay through a
+// check of storage, as does a container of nothing else.
+func TestEmptyFiles(t *testing.T) {
+	zipOf := func(files map[string]string) []byte {
+		var b bytes.Buffer
+		w := zip.NewWriter(&b)
+		for n, data := range files {
+			h := &zip.FileHeader{Name: n}
+			if strings.HasSuffix(n, ".z") {
+				h.Method = zip.Deflate
+			}
+			fw, err := w.CreateHeader(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.WriteString(fw, data)
+		}
+		w.Close()
+		return b.Bytes()
+	}
+	refs := map[string]map[string]string{
+		"some": {"d/a": "", "d/b.z": "", "full": "full", "full.z": strings.Repeat("full ", 100)},
+		"none": {"a": "", "b": ""},
+	}
+	dir := t.TempDir()
+	st, err := fsstore.Init(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	a := reassemble.New(st, builtin.Registry())
+	defer a.Close()
+	ctx := context.Background()
+	for ref, files := range refs {
+		d, err := a.Ingest(ctx, bytes.NewReader(zipOf(files)), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef(ref, d.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(dir, "tree")
+	for _, mode := range []tree.Mode{tree.Refs, tree.Full} {
+		if rep, err := tree.Sync(ctx, st, a, out, mode, io.Discard); err != nil || rep.Clashes != 0 {
+			t.Fatalf("%+v, %v", rep, err)
+		}
+		for ref, files := range refs {
+			for n, want := range files {
+				if b, err := os.ReadFile(filepath.Join(out, ref, filepath.FromSlash(n))); err != nil || string(b) != want {
+					t.Errorf("%s/%s: %q, %v, want %q", ref, n, b, err, want)
+				}
+			}
+		}
 	}
 }

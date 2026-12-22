@@ -99,3 +99,20 @@ func (l *Layout) Final() [][3]int64 {
 	}
 	return segs
 }
+
+// CutResidue renumbers segs, Final's of a layout with no input but its residue, for the
+// residue as two inputs: its first n bytes and the rest.
+func CutResidue(segs [][3]int64, n int64) [][3]int64 {
+	var out [][3]int64
+	for _, s := range segs {
+		switch {
+		case s[0] == Zeros || s[1]+s[2] <= n:
+			out = append(out, s)
+		case s[1] >= n:
+			out = append(out, [3]int64{1, s[1] - n, s[2]})
+		default:
+			out = append(out, [3]int64{0, s[1], n - s[1]}, [3]int64{1, 0, s[1] + s[2] - n})
+		}
+	}
+	return out
+}

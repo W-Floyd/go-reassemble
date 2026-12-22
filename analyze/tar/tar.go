@@ -6,8 +6,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 
@@ -15,13 +17,18 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "tar", Version: 1}
+var ID = reassemble.OpID{Name: "tar", Version: 2} // 2 lists empty files and hard links
 
 type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
+
+// Relists: version 1 left out empty files and hard links.
+func (Analyzer) Relists() (from, to int) { return 1, 2 }
+
+func (Analyzer) Structure(kind string) bool { return false }
 
 // Sniff accepts a ustar or GNU magic, or a pre-POSIX header whose checksum is right.
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
@@ -73,62 +80,28 @@ func (c *counter) Seek(off int64, whence int) (int64, error) {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	c := &counter{r: io.NewSectionReader(obj, 0, obj.Size())}
-	tr := tar.NewReader(c)
-	var b splice.Builder
-	var done int64 // bytes of the archive already in the builder
-	literal := func(end int64) error {
-		p := make([]byte, end-done)
-		if _, err := obj.ReadAt(p, done); err != nil && err != io.EOF {
-			return err
-		}
-		b.Literal(p)
-		done = end
-		return nil
-	}
-	members := 0
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !contiguous(h) || h.Size == 0 {
-			continue
-		}
-		start := c.n
-		if start+h.Size > obj.Size() {
-			return nil, fmt.Errorf("%s runs past the end of the archive", h.Name)
-		}
-		if err := literal(start); err != nil {
-			return nil, err
-		}
-		in := emit.ChildAsync(io.NewSectionReader(obj, start, h.Size), reassemble.Hint{Path: h.Name})
-		b.Entry(b.Pending(in, h.Size), reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)})
-		done = start + h.Size
-		members++
-	}
-	if members == 0 {
-		return nil, fmt.Errorf("no regular files")
-	}
-	if err := literal(obj.Size()); err != nil {
-		return nil, err
-	}
-	return b.Finish(emit)
+	return splice.FromSpans(obj, emit, func(span func(reassemble.Span) error) error {
+		c := &counter{r: io.NewSectionReader(obj, 0, obj.Size())}
+		return walk(ctx, c, func() int64 { return c.n }, false, obj.Size(), span)
+	})
 }
 
 // Stream reports the members Analyze would emit, reading the archive once.
 func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
 	c := &readCounter{r: r}
-	tr := tar.NewReader(c)
-	buf := make([]byte, 256<<10)
+	return walk(ctx, c, func() int64 { return c.n }, true, size, span)
+}
+
+// walk reports the spans of the archive r, which pos says how much of has been read; through
+// says to read members through, not leave them to archive/tar to skip.
+func walk(ctx context.Context, r io.Reader, pos func() int64, through bool, size int64, span func(reassemble.Span) error) error {
+	tr := tar.NewReader(r)
+	var buf []byte
+	if through {
+		buf = make([]byte, 256<<10)
+	}
 	var done int64
-	members := 0
+	files := map[string]*reassemble.Entry{} // the last of each name, for the links to it
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -140,10 +113,30 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 		if err != nil {
 			return err
 		}
-		if !contiguous(h) || h.Size == 0 {
+		e := &reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)}
+		name := path.Clean(h.Name)
+		if h.Typeflag == tar.TypeLink {
+			// To a file not listed, sparse or in another archive, it is not either.
+			if of := files[path.Clean(h.Linkname)]; of != nil {
+				if err := span(reassemble.Span{Member: e, Link: of}); err != nil {
+					return err
+				}
+				files[name] = e
+			}
 			continue
 		}
-		start := c.n
+		if !contiguous(h) || h.Size == 0 && strings.HasSuffix(h.Name, "/") {
+			delete(files, name)
+			continue
+		}
+		files[name] = e
+		if h.Size == 0 {
+			if err := span(reassemble.Span{Member: e, Final: true}); err != nil {
+				return err
+			}
+			continue
+		}
+		start := pos()
 		if size >= 0 && start+h.Size > size {
 			return fmt.Errorf("%s runs past the end of the archive", h.Name)
 		}
@@ -152,24 +145,24 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 				return err
 			}
 		}
-		if err := span(reassemble.Span{Off: start, Len: h.Size, Member: &reassemble.Entry{Path: h.Name, Mode: strconv.FormatInt(h.Mode, 8)}, Final: true}); err != nil {
+		if err := span(reassemble.Span{Off: start, Len: h.Size, Member: e, Final: true}); err != nil {
 			return err
 		}
-		// Read through, in large pieces: archive/tar would skip it 8 KiB at a time.
-		if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, tr, buf); err != nil {
-			return err
+		if through { // in large pieces: archive/tar would skip it 8 KiB at a time
+			if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, tr, buf); err != nil {
+				return err
+			}
 		}
 		done = start + h.Size
-		members++
 	}
-	if members == 0 {
-		return fmt.Errorf("no regular files")
+	if len(files) == 0 {
+		return errors.New("no regular files")
 	}
 	if size < 0 {
-		if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, c, buf); err != nil {
+		if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, r, buf); err != nil {
 			return err
 		}
-		size = c.n
+		size = pos()
 	}
 	if size > done {
 		return span(reassemble.Span{Off: done, Len: size - done})

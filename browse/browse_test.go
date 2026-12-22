@@ -385,3 +385,60 @@ func TestDistinct(t *testing.T) {
 		}
 	}
 }
+
+// Empty files are listed and found, but have no ID to follow: each is its path alone, however
+// many a search finds, and the empty object is nowhere.
+func TestEmptyFiles(t *testing.T) {
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	for n, data := range map[string]string{"a/keep.txt": "", "b/keep.txt": "", "c/full.txt": "full\n"} {
+		tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: int64(len(data))})
+		io.WriteString(tw, data)
+	}
+	tw.Close()
+	for _, kind := range []string{"mem", "fs"} {
+		st := newStore(t, kind)
+		a := reassemble.New(st, builtin.Registry())
+		defer a.Close()
+		d, err := a.Ingest(context.Background(), bytes.NewReader(tb.Bytes()), reassemble.Hint{Path: "r.tar"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef("r", d.ID); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(browse.Handler(a))
+		defer srv.Close()
+		get := func(path string, v any) {
+			t.Helper()
+			res, err := http.Get(srv.URL + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if err := json.NewDecoder(res.Body).Decode(v); err != nil || res.StatusCode != http.StatusOK {
+				t.Fatalf("%s %s: %s, %v", kind, path, res.Status, err)
+			}
+		}
+		var o browse.Object
+		get("/api/objects/"+d.ID.String(), &o)
+		for _, m := range o.Members {
+			if empty := strings.Contains(m.Path, "keep"); empty != (m.ID == "" && m.Size == 0) {
+				t.Errorf("%s: member %+v", kind, m)
+			}
+		}
+		if len(o.Members) != 3 {
+			t.Errorf("%s: members %+v, want 3", kind, o.Members)
+		}
+		for q, want := range map[string]int{"keep": 2, "txt": 3, "size:0": 2, "size:%3E0+txt": 1, st.Identity().Sum(nil).String(): 0} {
+			var r browse.Results
+			get("/api/search?q="+q, &r)
+			if len(r.Hits) != want {
+				t.Errorf("%s: %s finds %+v, want %d", kind, q, r.Hits, want)
+			}
+		}
+		if ms, err := st.(reassemble.MemberIndex).MembershipsOf(st.Identity().Sum(nil)); err != nil || len(ms) != 0 {
+			t.Errorf("%s: the empty object is at %v, %v", kind, ms, err)
+		}
+	}
+}

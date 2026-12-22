@@ -22,7 +22,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 )
 
-var ID = reassemble.OpID{Name: "ext4", Version: 2}
+var ID = reassemble.OpID{Name: "ext4", Version: 3} // 3 lists empty files, and hard links' modes
 
 // KindMetadata marks the child holding an image's non-file blocks, so that rescan and
 // delta search treat it apart from the files.
@@ -44,6 +44,11 @@ type Analyzer struct{}
 func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "files analyzed at once (ChildAsync)" }
+
+// Relists: version 2 left out empty files and hard links' modes.
+func (Analyzer) Relists() (from, to int) { return 2, 3 }
+
+func (Analyzer) Structure(kind string) bool { return kind == KindMetadata }
 
 // Sniff declines an image's own metadata child: it holds the superblock, not the blocks it
 // describes.
@@ -101,9 +106,10 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	// Input 0 is the metadata child, emitted last, once the files' blocks are known.
 	inputs := []reassemble.InputSpec{{}}
 	var entries []reassemble.Entry
+	var empty []reassemble.EmptyFile
 	var runs []fileRun
-	var waits []pendingFile       // files being stored, alongside the walk
-	byInode := map[uint32]int64{} // hard links share an input
+	var waits []pendingFile                  // files being stored, alongside the walk
+	byInode := map[uint32]reassemble.Entry{} // hard links share an input
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -119,8 +125,9 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			continue
 		}
 		ino := de.Data().Inode
-		if i, ok := byInode[ino]; ok {
-			entries = append(entries, reassemble.Entry{Input: int(i), Path: name})
+		if e, ok := byInode[ino]; ok {
+			e.Path = name
+			entries = append(entries, e)
 			continue
 		}
 		inode, err := openInode(int(ino))
@@ -128,8 +135,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		fsize := int64(inode.Size())
-		if fsize == 0 || inode.Flag(goext4.InodeFlagInlineData) {
-			continue // no blocks of its own: its bytes are metadata
+		mode := strconv.FormatInt(int64(inode.Data().IMode&sModeMask), 8)
+		if fsize == 0 {
+			empty = append(empty, reassemble.EmptyFile{Path: name, Mode: mode})
+			continue
+		}
+		if inode.Flag(goext4.InodeFlagInlineData) {
+			// Its bytes are in its inode. Not reached: go-ext4 refuses images with any.
+			return nil, fmt.Errorf("%s: inline data", name)
 		}
 		frs, err := goext4.NewExtentNavigatorWithReadSeeker(rs, inode).BlockRuns()
 		if err != nil {
@@ -147,8 +160,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		i := int64(len(inputs))
 		inputs = append(inputs, reassemble.InputSpec{})
 		waits = append(waits, pendingFile{i, name, emit.ChildAsync(io.NewSectionReader(fa, 0, fsize), reassemble.Hint{Path: name})})
-		byInode[ino] = i
-		entries = append(entries, reassemble.Entry{Input: int(i), Path: name, Mode: strconv.FormatInt(int64(inode.Data().IMode&sModeMask), 8)})
+		byInode[ino] = reassemble.Entry{Input: int(i), Path: name, Mode: mode}
+		entries = append(entries, byInode[ino])
 
 		if len(frs) == 0 {
 			continue // all holes
@@ -169,8 +182,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			}
 		}
 	}
-	if len(entries) == 0 {
-		return nil, errors.New("ext4: no regular files with blocks")
+	if len(entries) == 0 && len(empty) == 0 {
+		return nil, errors.New("ext4: no regular files")
 	}
 
 	for _, w := range waits {
@@ -209,7 +222,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		inputs = append(inputs, in)
 		params.RunsInput = &i
 	}
-	return &reassemble.Proposal{Op: blockmap.ID, Params: params, Inputs: inputs, Entries: entries}, nil
+	return &reassemble.Proposal{Op: blockmap.ID, Params: params, Inputs: inputs, Entries: entries, Empty: empty}, nil
 }
 
 // claim sorts runs by image block and trims any overlap: a block claimed twice (shared

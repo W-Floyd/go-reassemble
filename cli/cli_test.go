@@ -185,7 +185,7 @@ func TestCLI(t *testing.T) {
 		// The built-in analyzers decode nothing one way.
 		{args: []string{"--store", store, "views", "rel/1"}},
 		{args: []string{"--store", store, "views"}, wantErr: "views takes one object"},
-		{args: []string{"--store", store, "ops"}, want: "analyzer  tar@1"},
+		{args: []string{"--store", store, "ops"}, want: "analyzer  tar@2"},
 		// An op runs on files without a store, for a later build that lacks it.
 		{args: []string{"op-build", "--op", "splice@1", "--params", `{"segments":[[0,0,4],[1,4,4]]}`, "--size", "8", plum, buck}, want: "plumeroo"},
 		{args: []string{"op-build", "--op", "splice@1", "--params", `{"segments":[[0,0,4],[1,4,4]]}`, "--size", "8", "--range", "3,3", plum, buck}, want: "mer"},

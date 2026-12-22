@@ -30,16 +30,16 @@ func TestProveSplice(t *testing.T) {
 			{64, make([]byte, 64)},
 		}
 		ins := []spanInput{
-			{45, 8, RefTo(DefaultHash.Sum(a), 8), Entry{Path: "a"}},
-			{56, 8, RefTo(DefaultHash.Sum(b), 8), Entry{Path: "b"}},
+			{45, 8, RefTo(DefaultHash.Sum(a), 8)},
+			{56, 8, RefTo(DefaultHash.Sum(b), 8)},
 		}
 		whole := slices.Concat(runs[0].b, a, runs[1].b, b, runs[2].b)
 		dg := NewDigester(DefaultHash)
 		dg.Write(whole)
 		d := dg.Sum()
-		segs, residue, inputs, entries := layoutSplice(runs, ins)
+		segs, residue, inputs, _ := layoutSplice(runs, ins)
 		inputs = append([]InputSpec{{Data: residue}}, inputs...)
-		rec := &Recipe{Schema: SchemaVersion, Target: TargetOf(d), Op: spliceID.String(), Inputs: inputs, Meta: &Meta{Entries: entries}}
+		rec := &Recipe{Schema: SchemaVersion, Target: TargetOf(d), Op: spliceID.String(), Inputs: inputs}
 		return &proof{rec, segs, d, runs, []spanHash{{45, 8, DefaultHash.Sum(a)}, {56, 8, DefaultHash.Sum(b)}}, residue}
 	}
 	tests := []struct {

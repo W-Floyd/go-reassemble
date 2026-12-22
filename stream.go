@@ -290,6 +290,9 @@ type pass struct {
 
 	runs    []run // the container's own bytes, contiguous runs merged
 	members []*passMember
+	files   []passFile     // the member spans, in the order reported
+	fileOf  map[*Entry]int // files' members, for links to them
+	spanned int            // of files, those with bytes: members once routed
 	cur     *passMember
 	mh      *Digester // cur's
 	scratch int       // members held in scratch space
@@ -299,6 +302,12 @@ type pass struct {
 type run struct {
 	off int64
 	b   []byte
+}
+
+// passFile is a member span's entry, and which of members holds its bytes, -1 for none.
+type passFile struct {
+	entry  *Entry
+	member int
 }
 
 type passMember struct {
@@ -333,12 +342,36 @@ func (p *pass) Read(b []byte) (int, error) {
 }
 
 func (p *pass) span(s Span) error {
+	if s.Member != nil && s.Len == 0 {
+		m := -1
+		if s.Link != nil {
+			i, ok := p.fileOf[s.Link]
+			if !ok {
+				return fmt.Errorf("reassemble: %s links to no member reported", s.Member.Path)
+			}
+			m = i
+		}
+		p.list(s.Member, m)
+		return nil
+	}
 	if s.Off != p.end || s.Len <= 0 || p.size >= 0 && s.Len > p.size-s.Off {
 		return fmt.Errorf("reassemble: span [%d, +%d) does not follow %d in %d bytes", s.Off, s.Len, p.end, p.size)
 	}
 	p.end += s.Len
+	if s.Member != nil {
+		p.list(s.Member, p.spanned)
+		p.spanned++
+	}
 	p.queue = append(p.queue, s)
 	return p.feed(nil)
+}
+
+func (p *pass) list(e *Entry, member int) {
+	p.files = append(p.files, passFile{e, member})
+	if p.fileOf == nil {
+		p.fileOf = map[*Entry]int{}
+	}
+	p.fileOf[e] = member
 }
 
 // feed hands b, read after any pending bytes, to the spans reported for them.
@@ -515,7 +548,7 @@ func (p *pass) discard() {
 // Members are ingested as Emitter.ChildAsync would, from their scratch copies; one whose
 // head matched but that was not stored after all is read again from src first.
 func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests, src *source) (*Recipe, error) {
-	if len(p.members) == 0 {
+	if len(p.files) == 0 {
 		return nil, errors.New("no members")
 	}
 	em, s, cancel := p.em, p.em.s, p.cancel
@@ -556,14 +589,24 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 			cancel()
 		}
 		m := p.members[i]
-		ins[i] = spanInput{m.off, m.len, in, *m.entry}
+		ins[i] = spanInput{m.off, m.len, in}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	segs, residue, inputs, entries := layoutSplice(p.runs, ins)
-	if len(residue) > 0 {
+	segs, residue, inputs, inputOf := layoutSplice(p.runs, ins)
+	if len(inputs) == 0 && len(residue) > MaxInline {
+		// Maybe the whole object, which cannot be its own input.
+		inputs = []InputSpec{{Data: residue[:MaxInline]}}
+		segs = splicelayout.CutResidue(segs, MaxInline)
+		residue = residue[MaxInline:]
+		in, err := em.Raw(bytes.NewReader(residue))
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, in)
+	} else if len(residue) > 0 {
 		var in InputSpec
 		if len(residue) <= MaxInline {
 			in, err = em.Data(residue)
@@ -582,13 +625,24 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 	if params, err = Canonical(params); err != nil {
 		return nil, err
 	}
+	var entries []Entry
+	var empty []EmptyFile
+	for _, f := range p.files {
+		if f.member < 0 {
+			empty = append(empty, EmptyFile{f.entry.Path, f.entry.Mode})
+			continue
+		}
+		e := *f.entry
+		e.Input = inputOf[f.member]
+		entries = append(entries, e)
+	}
 	rec := &Recipe{
 		Schema: SchemaVersion,
 		Target: TargetOf(d),
 		Op:     spliceID.String(),
 		Params: params,
 		Inputs: inputs,
-		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: entries},
+		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: entries, Empty: empty},
 	}
 	if err := rec.Validate(); err != nil {
 		return nil, err
@@ -640,13 +694,13 @@ type spliceParams struct {
 type spanInput struct {
 	off, len int64
 	in       InputSpec
-	entry    Entry
 }
 
 // layoutSplice lays out a streamed container as splice.Builder does for its analyzer: each
 // run of the container's own bytes a literal, each member all of its input, the same input
-// once. The residue, if any, is to be input 0, before inputs; entries are numbered so.
-func layoutSplice(runs []run, members []spanInput) (segs [][3]int64, residue []byte, inputs []InputSpec, entries []Entry) {
+// once. The residue, if any, is to be input 0, before inputs; inputOf, each member's input, is
+// numbered so.
+func layoutSplice(runs []run, members []spanInput) (segs [][3]int64, residue []byte, inputs []InputSpec, inputOf []int) {
 	var l splicelayout.Layout
 	r := 0
 	literal := func(end int64) {
@@ -662,18 +716,16 @@ func layoutSplice(runs []run, members []spanInput) (segs [][3]int64, residue []b
 			inputs = append(inputs, m.in)
 		}
 		l.Add([3]int64{int64(i), 0, m.len})
-		e := m.entry
-		e.Input = i
-		entries = append(entries, e)
+		inputOf = append(inputOf, i)
 	}
 	literal(1<<63 - 1)
 	residue = l.Residue.Bytes()
 	if len(residue) > 0 {
-		for i := range entries {
-			entries[i].Input++
+		for i := range inputOf {
+			inputOf[i]++
 		}
 	}
-	return l.Final(), residue, inputs, entries
+	return l.Final(), residue, inputs, inputOf
 }
 
 // spanHash is a member span and the identity hash of the bytes the pass read there.

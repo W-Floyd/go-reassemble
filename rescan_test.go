@@ -547,7 +547,12 @@ func TestRescanReadFailureNotTried(t *testing.T) {
 			if err := reg.RegisterAnalyzer(opaqueAna{}, 10); err != nil {
 				t.Fatal(err)
 			}
-			a := newArchive(t, st, reg, reassemble.WithBuildCache(0))
+			var rejected []reassemble.Rejected
+			a := newArchive(t, st, reg, reassemble.WithBuildCache(0), reassemble.WithObserver(func(e reassemble.Event) {
+				if r, ok := e.(reassemble.Rejected); ok {
+					rejected = append(rejected, r)
+				}
+			}))
 			if _, err := a.Verify(ctx, r.Target.ID, false); err != nil { // its range table
 				t.Fatal(err)
 			}
@@ -558,6 +563,9 @@ func TestRescanReadFailureNotTried(t *testing.T) {
 			tried, _ := st.Tried(r.Target.ID, "")
 			if got := slices.Contains(tried, "opaque@2"); got != tt.wantTried {
 				t.Errorf("tried %v, want opaque@2 there: %v", tried, tt.wantTried)
+			}
+			if len(rejected) != 1 || rejected[0].Retry == tt.wantTried {
+				t.Errorf("rejected %+v, want one, to be retried: %v", rejected, !tt.wantTried)
 			}
 		})
 	}

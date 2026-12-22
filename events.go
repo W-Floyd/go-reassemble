@@ -79,6 +79,9 @@ type Rejected struct {
 	ID       Hash
 	Path     string
 	Err      error
+	// Retry: Err says nothing of the object (the work cut short, a read failing), so the
+	// analyzer is not recorded as having tried it, and a later rescan tries it again.
+	Retry bool
 }
 
 // Delta is a blob replaced by a delta against Base.

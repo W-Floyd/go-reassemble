@@ -559,8 +559,13 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 	var held []rejection // while obj's hash is pending, reported once it is known
 	reject := func(an Analyzer, err error) {
 		d := obj.Digests()
-		a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
-		a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err})
+		retry := notVerdict(err)
+		if retry {
+			a.logf("%s %s: %s cut short, to be tried again: %v", d.ID, hint.Path, an.ID(), err)
+		} else {
+			a.logf("%s %s: %s rejected: %v", d.ID, hint.Path, an.ID(), err)
+		}
+		a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err, Retry: retry})
 	}
 	defer func() {
 		for _, r := range held {
@@ -747,13 +752,16 @@ type source struct {
 	mu        sync.Mutex
 	cond      *sync.Cond // on mu, for revoke
 	pins      int        // alias workers yet to read tmp, or reading it
-	readers   int        // alias workers reading it now
+	readers   int        // reads under way (begin)
 	discarded bool       // by its owner, which pins put off
-	revoked   bool       // tmp is being adopted, so no longer to be read
+	revoked   bool       // no longer to be read: tmp is being adopted, or its parent is going
 }
 
+// Discard lets s go: a scratch copy once nothing has it pinned; one read in place, whose
+// parent may go next, once the reads of it begun have ended.
 func (s *source) Discard() {
 	if s.tmp == nil {
+		s.revoke()
 		return
 	}
 	s.mu.Lock()
@@ -786,7 +794,7 @@ func (s *source) unpin() {
 	}
 }
 
-// begin starts a pinned read of s, until end; false if s is no longer to be read.
+// begin starts a read of s, pinned or in place, until end; false if s is no longer to be read.
 func (s *source) begin() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -805,8 +813,8 @@ func (s *source) end() {
 	s.mu.Unlock()
 }
 
-// revoke stops pinned reads of s, waiting for those under way, before its scratch copy is
-// adopted: a pin outlives the copy's use by the ingest, not its adoption.
+// revoke stops reads of s, waiting for those under way, before its scratch copy is adopted
+// or its parent let go: a pin outlives the copy's use by the ingest, not its adoption.
 func (s *source) revoke() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -970,7 +978,7 @@ type emitter struct {
 	reserved int64
 
 	mu      sync.Mutex
-	held    []Hash            // children whose bytes it holds
+	held    []heldChild       // children whose bytes it holds
 	origins map[Hash][]origin // where children were read from, to prove the proposal
 	pending sync.WaitGroup    // ChildAsync children not yet done
 }
@@ -1000,11 +1008,9 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 	if src != nil {
 		if err == nil && !e.noHold {
-			if !e.a.hold(d.ID, src, d.Size) {
-				src.Discard() // held already: this emitter holds those too
-			}
+			c := e.a.hold(d.ID, src, d.Size)
 			e.mu.Lock()
-			e.held = append(e.held, d.ID)
+			e.held = append(e.held, c)
 			e.mu.Unlock()
 		} else {
 			src.Discard()
@@ -1050,8 +1056,8 @@ func (e *emitter) wait() { e.pending.Wait() }
 // release lets go of the children's bytes once the parent's proposals are settled.
 func (e *emitter) release() {
 	e.wait()
-	for _, h := range e.held {
-		e.a.release(h)
+	for _, c := range e.held {
+		e.a.release(c)
 	}
 	e.held = nil
 }

@@ -1,6 +1,9 @@
 package reassemble
 
-import "io"
+import (
+	"context"
+	"io"
+)
 
 // SettleChild spools r and settles it as a child of an analysis under way, holding its bytes
 // as Emitter.Child does, and returns its hash and what the analysis's end calls.
@@ -24,7 +27,7 @@ func (a *Archive) PlanStored(h Hash) (open func() (io.ReadCloser, error), err er
 		return nil, err
 	}
 	return func() (io.ReadCloser, error) {
-		b, err := a.openStored(n)
+		b, err := a.openStored(context.Background(), n)
 		if err != nil {
 			return nil, err
 		}

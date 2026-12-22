@@ -99,7 +99,7 @@ func (a *Archive) chunkable(d Digests, base *node) bool {
 // rangeCheap is whether n's ranges are read without building it whole. A chunk of a chunked
 // delta is built whole, but it is a chunk at most, from its window.
 func rangeCheap(n *node) bool {
-	if n.blob || n.held != nil || n.provisional {
+	if n.blob || n.isHeld() || n.provisional {
 		return true
 	}
 	if n.recipe == nil {

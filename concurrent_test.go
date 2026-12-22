@@ -3,10 +3,13 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -297,12 +300,20 @@ func TestHeldChildOutlivesItsReaders(t *testing.T) {
 		steps   []string
 		stored  bool // the child is a blob too
 		fails   bool // the read
+		inPlace bool // read through its analysis's object, gone as that ends
+		built   bool // the child is stored decomposed
 	}{
-		{"read open as its analysis ends", 1, []string{"plan", "open", "end", "read"}, false, false},
-		{"shared, the first to settle ends before the plan", 2, []string{"end", "plan", "open", "read"}, false, false},
-		{"shared, both end while it is read", 2, []string{"plan", "open", "end", "end", "read"}, false, false},
-		{"planned, then let go: its blob", 1, []string{"plan", "end", "open", "read"}, true, false},
-		{"planned, then let go, not stored", 1, []string{"plan", "end", "open", "read"}, false, true},
+		{"read open as its analysis ends", 1, []string{"plan", "open", "end", "read"}, false, false, false, false},
+		{"shared, the first to settle ends before the plan", 2, []string{"end", "plan", "open", "read"}, false, false, false, false},
+		{"shared, both end while it is read", 2, []string{"plan", "open", "end", "end", "read"}, false, false, false, false},
+		{"planned, then let go: its blob", 1, []string{"plan", "end", "open", "read"}, true, false, false, false},
+		{"planned, then let go, not stored", 1, []string{"plan", "end", "open", "read"}, false, true, false, false},
+		{"planned, then let go: built", 1, []string{"plan", "end", "open", "read"}, false, false, false, true},
+		{"in place, the first ends before the open", 2, []string{"plan", "end", "open", "read"}, false, false, true, false},
+		{"in place, the first ends while it is read", 2, []string{"plan", "open", "end", "read"}, false, false, true, false},
+		{"in place, both end while it is read: its blob", 2, []string{"plan", "open", "end", "end", "read"}, true, false, true, false},
+		{"in place, both end while it is read: built", 2, []string{"plan", "open", "end", "end", "read"}, false, false, true, true},
+		{"in place, both end while it is read, not stored", 2, []string{"plan", "open", "end", "end", "read"}, false, true, true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st, err := fsstore.Init(t.TempDir())
@@ -310,19 +321,37 @@ func TestHeldChildOutlivesItsReaders(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer st.Close()
-			a := newArchive(t, st, reassemble.NewRegistry())
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(catOp{}); err != nil {
+				t.Fatal(err)
+			}
+			a := newArchive(t, st, reg)
 			child := noise(12, 1<<20)
 			if tt.stored {
 				putBlob(t, st, child)
+			}
+			if tt.built {
+				d, k := reassemble.NewDigester(reassemble.DefaultHash), len(child)/2
+				d.Write(child)
+				x, y := putBlob(t, st, child[:k]), putBlob(t, st, child[k:])
+				if _, err := st.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(d.Sum()), Op: "cat@1",
+					Params: []byte("{}"), Inputs: []reassemble.InputSpec{reassemble.RefTo(x.ID, x.Size), reassemble.RefTo(y.ID, y.Size)}}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var h reassemble.Hash
 			var ends []func()
 			for range tt.settled {
 				var end func()
-				if h, end, err = a.SettleChild(struct{ io.Reader }{bytes.NewReader(child)}); err != nil { // spooled, as a stream
+				var r io.Reader = struct{ io.Reader }{bytes.NewReader(child)} // spooled, as a stream
+				parent := &goingReader{r: bytes.NewReader(child)}
+				if tt.inPlace {
+					r = io.NewSectionReader(parent, 0, int64(len(child)))
+				}
+				if h, end, err = a.SettleChild(r); err != nil {
 					t.Fatal(err)
 				}
-				ends = append(ends, end)
+				ends = append(ends, func() { end(); parent.gone.Store(true) })
 			}
 			var open func() (io.ReadCloser, error)
 			var r io.ReadCloser
@@ -351,10 +380,191 @@ func TestHeldChildOutlivesItsReaders(t *testing.T) {
 					if (err != nil) != tt.fails {
 						t.Errorf("read %d of %d bytes: %v", len(got), len(child), err)
 					}
+					if tt.fails {
+						return
+					}
 				}
 			}
 			if tt.fails {
 				t.Error("read bytes let go")
+			}
+		})
+	}
+}
+
+// goingReader is an object read in place, until it is gone.
+type goingReader struct {
+	r    io.ReaderAt
+	gone atomic.Bool
+}
+
+func (g *goingReader) ReadAt(p []byte, off int64) (int, error) {
+	if g.gone.Load() {
+		return 0, errors.New("read after its analysis")
+	}
+	return g.r.ReadAt(p, off)
+}
+
+// twinAna@2 splits "TWINx" and "TWINy" objects into a body of their own and the member at
+// their end, both read in place: x settles the member first, y second, and y's proposal
+// waits until x is gone.
+type twinAna struct{ xSettled, ySettled, xGone chan struct{} }
+
+const twinMember = 199
+
+func (twinAna) ID() reassemble.OpID { return reassemble.OpID{Name: "twin", Version: 2} }
+func (twinAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("TWIN"))
+}
+func (tw twinAna) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	var head [5]byte
+	if _, err := obj.ReadAt(head[:], 0); err != nil {
+		return nil, err
+	}
+	wait := func(c chan struct{}) error {
+		select {
+		case <-c:
+			return nil
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("%c: the twin never came", head[4])
+		}
+	}
+	y := head[4] == 'y'
+	if y {
+		if err := wait(tw.xSettled); err != nil {
+			return nil, err
+		}
+	}
+	in, err := emit.Data(head[:])
+	if err != nil {
+		return nil, err
+	}
+	inputs := []reassemble.InputSpec{in}
+	at := obj.Size() - twinMember
+	for _, s := range []struct {
+		name   string
+		off, n int64
+	}{{"body", 5, at - 5}, {"member", at, twinMember}} {
+		in, err := emit.Child(io.NewSectionReader(obj, s.off, s.n), reassemble.Hint{Path: s.name})
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, in)
+	}
+	if y {
+		close(tw.ySettled)
+		err = wait(tw.xGone)
+	} else {
+		close(tw.xSettled)
+		err = wait(tw.ySettled)
+	}
+	return &reassemble.Proposal{Op: catOp{}.ID(), Params: struct{}{}, Inputs: inputs}, err
+}
+
+// contentsOp builds the contents its params index.
+type contentsOp [][]byte
+
+func (contentsOp) ID() reassemble.OpID                         { return reassemble.OpID{Name: "contents", Version: 1} }
+func (contentsOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1e9} }
+func (contentsOp) Check(json.RawMessage, []int64, int64) error { return nil }
+func (o contentsOp) Build(_ context.Context, _ reassemble.Env, params json.RawMessage, _ []reassemble.Input, _ int64, w io.Writer) error {
+	var p struct{ I int }
+	if err := json.Unmarshal(params, &p); err != nil {
+		return err
+	}
+	_, err := w.Write(o[p.I])
+	return err
+}
+
+// TestSharedMemberOutlivesItsParent analyzes two objects sharing a member at once, however
+// they are read: the second's proposal is checked by a build once the first, whose member
+// was held before its own, is gone.
+func TestSharedMemberOutlivesItsParent(t *testing.T) {
+	for _, parents := range []string{"built", "blobs", "files"} {
+		t.Run(parents, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := fsstore.Init(filepath.Join(dir, "store"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			member := noise(20, twinMember)
+			putBlob(t, st, member) // stored already: a new one becomes a blob, and is not held
+			contents := contentsOp{
+				slices.Concat([]byte("TWINx"), noise(21, 300<<10), member),
+				slices.Concat([]byte("TWINy"), noise(22, 300<<10), member)}
+			x, y := sha256of(contents[0]), sha256of(contents[1])
+			tw := twinAna{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+			reg := reassemble.NewRegistry()
+			if err := errors.Join(reg.RegisterOp(catOp{}), reg.RegisterOp(contents), reg.RegisterAnalyzer(tw, 10)); err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var rejected []reassemble.Rejected
+			a := newArchive(t, st, reg, reassemble.WithRebuildAll(true), reassemble.WithBuildCache(0), reassemble.WithConcurrency(4), reassemble.WithProgressMin(1),
+				reassemble.WithObserver(func(e reassemble.Event) {
+					switch e := e.(type) {
+					case reassemble.TaskEnded:
+						if e.Status.Kind == "object" && e.Status.Name == x.String() {
+							close(tw.xGone)
+						}
+					case reassemble.Rejected:
+						mu.Lock()
+						rejected = append(rejected, e)
+						mu.Unlock()
+					}
+				}))
+			ctx := context.Background()
+			switch parents {
+			case "files":
+				var wg sync.WaitGroup
+				for i, c := range contents {
+					p := filepath.Join(dir, fmt.Sprint(i))
+					if err := os.WriteFile(p, c, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					wg.Go(func() {
+						f, err := os.Open(p)
+						if err == nil {
+							_, err = a.Ingest(ctx, f, reassemble.Hint{})
+							f.Close()
+						}
+						if err != nil {
+							t.Error(err)
+						}
+						if i == 0 {
+							close(tw.xGone)
+						}
+					})
+				}
+				wg.Wait()
+			case "blobs":
+				for _, c := range contents {
+					putBlob(t, st, c)
+				}
+			case "built":
+				for i, c := range contents {
+					dg := reassemble.NewDigester(reassemble.DefaultHash)
+					dg.Write(c)
+					if _, err := st.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(dg.Sum()), Op: "contents@1",
+						Params: fmt.Appendf(nil, `{"I":%d}`, i), Inputs: []reassemble.InputSpec{}, Meta: &reassemble.Meta{Analyzer: "twin@1"}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if parents != "files" {
+				if _, err := a.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, r := range rejected {
+				t.Errorf("%s rejected (retry %v): %v", r.ID, r.Retry, r.Err)
+			}
+			for _, h := range []reassemble.Hash{x, y} {
+				rs, err := st.Recipes(h)
+				if err != nil || !slices.ContainsFunc(rs, func(r *reassemble.Recipe) bool { return r.Op == "cat@1" }) {
+					t.Errorf("%s was not decomposed: %d recipes, %v", h, len(rs), err)
+				}
 			}
 		})
 	}

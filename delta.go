@@ -176,7 +176,7 @@ func (a *Archive) buildMemory(n *node) int64 {
 	}
 	if d, ok := a.deltaOp(n.recipe.Op); ok && len(n.inputs) > 0 && n.inputs[0] != nil {
 		b := n.inputs[0]
-		if d.HoldsBase(b.blob || b.held != nil) {
+		if d.HoldsBase(b.blob || b.isHeld()) {
 			return max(b.size+a.buildMemory(b), d.DecodeMemory(b.size, n.size))
 		}
 		return a.buildMemory(b) + d.DecodeMemory(b.size, n.size) // the base builds as it is read
@@ -199,7 +199,7 @@ func (a *Archive) searchMemory(t int64, bases []*node) int64 {
 	dop, _ := d.(DeltaOp)
 	for _, n := range bases {
 		b, build = max(b, n.size), max(build, a.buildMemory(n))
-		if dop != nil && dop.HoldsBase(n.blob || n.held != nil) {
+		if dop != nil && dop.HoldsBase(n.blob || n.isHeld()) {
 			held = max(held, n.size)
 		}
 	}

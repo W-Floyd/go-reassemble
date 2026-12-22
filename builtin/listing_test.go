@@ -189,6 +189,9 @@ func TestContainersListEveryFile(t *testing.T) {
 				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "small 644 5 smal"}},
 			test{"ext4, only empty", makeExt4(t, []file{{"d/empty", nil}}, "4M", args...), []string{"d/empty 644 empty"}},
 			test{"ext4, hard links", ext4WithLinks(t, big, args...), []string{"big 755 81000 big ", "e1 600 empty", "e2 600 empty", "link 755 81000 big "}},
+			// Its second block of group descriptors is in group 16.
+			test{"ext4, meta_bg", makeExt4(t, []file{{"d/empty", nil}, {"d/big", []byte(big)}, {"small", []byte("small")}}, "8M", "-t", "ext4", "-b", "1024", "-g", "256", "-O", "^has_journal,^resize_inode,meta_bg,64bit"),
+				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "small 644 5 smal"}},
 			// Within i_block, past it in an xattr, and in blocks.
 			test{"ext4, inline data", makeExt4(t, []file{{"d/empty", nil}, {"d/big", []byte(big)}, {"tiny", []byte("tiny")}, {"d/small", []byte(big[:100])}}, "4M", inline...),
 				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "d/small 644 100 big ", "tiny 644 4 tiny"}},
@@ -204,13 +207,19 @@ func TestContainersListEveryFile(t *testing.T) {
 		}
 		return rs[0]
 	}
-	// earlier is r's meta as the version before stored it.
+	from := map[string]int{}
+	for _, an := range Registry().Analyzers() {
+		if rl, ok := an.(reassemble.Relister); ok {
+			from[an.ID().Name], _ = rl.Relists()
+		}
+	}
+	// earlier is r's meta as the earliest version relisted stored it.
 	earlier := func(t *testing.T, r *reassemble.Recipe) *reassemble.Meta {
 		id, err := reassemble.ParseOpID(r.Meta.Analyzer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		id.Version--
+		id.Version = from[id.Name]
 		m := *r.Meta
 		m.Analyzer, m.Empty, m.Entries = id.String(), nil, nil
 		seen := map[int]bool{}

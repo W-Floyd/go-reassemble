@@ -23,7 +23,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 )
 
-var ID = reassemble.OpID{Name: "ext4", Version: 3} // 3 lists empty files, and hard links' modes
+var ID = reassemble.OpID{Name: "ext4", Version: 4} // 3 lists empty files, and hard links' modes; 4 reads meta_bg
 
 // KindMetadata marks the child holding an image's non-file blocks, so that rescan and
 // delta search treat it apart from the files.
@@ -50,8 +50,9 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "files analyzed at once (ChildAsync)" }
 
-// Relists: version 2 left out empty files and hard links' modes.
-func (Analyzer) Relists() (from, to int) { return 2, 3 }
+// Relists: version 2 left out empty files and hard links' modes. 3's recipes lack nothing, but
+// one not relisted would be analyzed again in full.
+func (Analyzer) Relists() (from, to int) { return 2, 4 }
 
 func (Analyzer) Structure(kind string) bool { return kind == KindMetadata }
 

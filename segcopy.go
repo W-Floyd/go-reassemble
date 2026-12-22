@@ -47,7 +47,7 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 		for ; BuildAhead > 0 && ahead < len(firsts) &&
 			aheadOK(ahead-cur, sizes[ahead]-sizes[cur+1], inputs[firsts[ahead].input].Size()); ahead++ {
 			if s := st[firsts[ahead].input]; s.r == nil && !s.done {
-				if err := s.open(env, true); err != nil {
+				if err := s.open(ctx, env, true); err != nil {
 					return err
 				}
 			}
@@ -161,7 +161,7 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 					if oerr != nil {
 						return fmt.Errorf("input %d [%d, +%d): %w", q.input, q.off, q.n, oerr)
 					}
-					q.r = newAheadReader(r, q.n)
+					q.r = newAheadReader(ctx, r, q.n)
 				}
 				ahead++
 			}
@@ -328,13 +328,13 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 }
 
 // open starts reading the stream, ahead of its first read if ahead.
-func (s *segInput) open(env Env, ahead bool) error {
+func (s *segInput) open(ctx context.Context, env Env, ahead bool) error {
 	r, err := s.in.Open()
 	if err != nil {
 		return err
 	}
 	if ahead {
-		r = newAheadReader(r, s.in.Size())
+		r = newAheadReader(ctx, r, s.in.Size())
 	}
 	s.r = r
 	if len(s.saved) > 0 {
@@ -358,7 +358,7 @@ func (s *segInput) copy(env Env, w io.Writer, off, end int64, buf []byte) error 
 		return copySection(w, s.ra, off, end-off, buf)
 	}
 	if s.r == nil {
-		if err := s.open(env, false); err != nil {
+		if err := s.open(context.Background(), env, false); err != nil {
 			return err
 		}
 	}

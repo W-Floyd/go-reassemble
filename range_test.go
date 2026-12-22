@@ -1,11 +1,14 @@
 package reassemble_test
 
 import (
+	"time"
+
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sync/errgroup"
 	"io"
 	"math"
 	"math/rand"
@@ -1207,5 +1210,39 @@ func TestOpenRangeChecksTheBytes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestBuildAheadScales checks that copies running at once, each building its small inputs
+// ahead, keep their total throughput as they grow in number: with one lock and one wakeup for
+// the process, each chunk woke every reader and fill waiting.
+func TestBuildAheadScales(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	const inputs, size = 64, 96 << 10
+	var ins []reassemble.Input
+	var segs []reassemble.Segment
+	for i := range inputs {
+		ins = append(ins, &countInput{b: fill(byte(i), size)})
+		segs = append(segs, reassemble.Segment{Input: int64(i), Len: size})
+	}
+	rate := func(copies int) float64 {
+		st := memstore.New()
+		start := time.Now()
+		var g errgroup.Group
+		for range copies {
+			g.Go(func() error { return reassemble.CopySegments(context.Background(), st, ins, segs, io.Discard) })
+		}
+		if err := g.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		return float64(copies) / time.Since(start).Seconds()
+	}
+	rate(8) // warm the chunk pool
+	few, many := rate(8), rate(400)
+	t.Logf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)
+	if many < few/3 { // 1/6 with one lock
+		t.Errorf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)
 	}
 }

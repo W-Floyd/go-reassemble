@@ -917,6 +917,7 @@ func (a *Archive) pipeRange(ctx context.Context, node *node, off, n int64) *pipe
 
 // buildRange writes [off, off+n) of node's bytes to w.
 func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io.Writer) error {
+	ctx = withAheadGroup(ctx)
 	if node.recipe == nil {
 		// Only a blob or held node has no recipe, and openRange serves those from storage;
 		// a recipe-less node here means the planner broke that invariant.
@@ -1227,6 +1228,7 @@ func built(n *node, d Digests) error {
 
 // exec builds n to w and digests it as mode says.
 func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
+	ctx = withAheadGroup(ctx)
 	if n.provisional {
 		return a.execProvisional(ctx, n, w, mode)
 	}

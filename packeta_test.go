@@ -160,3 +160,34 @@ func TestPackOrder(t *testing.T) {
 		}
 	}
 }
+
+// peers merges its keys' objects newest first, each once and never the blob itself; name keys
+// come before path keys where another object shares one.
+func TestPackPeers(t *testing.T) {
+	a, b, c, d := Hash{1}, Hash{2}, Hash{3}, Hash{4} // by age
+	pk := &packer{age: map[Hash]int{a: 0, b: 1, c: 2, d: 3}, byKey: map[string][]Hash{}, keys: map[Hash][]string{
+		a: {"=x1", "x"}, b: {"=x2", "x", "=y", "y"}, c: {"=x2", "x", "=y", "y"}, d: {"=z", "x", "y"},
+	}}
+	for _, h := range []Hash{a, b, c, d} {
+		for _, k := range pk.keys[h] {
+			pk.byKey[k] = append(pk.byKey[k], h)
+		}
+	}
+	for h, want := range map[Hash][]Hash{a: {d, c, b}, b: {c}, c: {b}, d: {c, b, a}} {
+		if got := slices.Collect(pk.peers(h)); !slices.Equal(got, want) {
+			t.Errorf("peers of %x: %x, want %x", h[0], got, want)
+		}
+		at := pk.atPathOf(h)
+		for x := range pk.keys {
+			if at(x) != slices.Contains(want, x) {
+				t.Errorf("%x at the path of %x: %v", x[0], h[0], at(x))
+			}
+		}
+		for x := range pk.peers(h) { // stopping early
+			if x != want[0] {
+				t.Errorf("newest peer of %x: %x", h[0], x[0])
+			}
+			break
+		}
+	}
+}

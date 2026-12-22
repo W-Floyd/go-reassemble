@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"path"
 	"slices"
 	"strings"
@@ -478,9 +479,9 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 // tie), a smaller one against all. Tier 2: a target from probeMin is probed (probe). Tier
 // 3: the full diff, stored if under deltaWorth of the target alone. (A cheap stream diff at
 // tier 2 turned related pairs away: see docs/plan.md.)
-// via names the search that found each of found, and atPath the objects at the target's path,
-// for the log.
-func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, atPath map[Hash]bool, p *planner) (r searchResult, err error) {
+// via names the search that found each of found, and atPath tells objects at the target's
+// path, for the log.
+func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, atPath func(Hash) bool, p *planner) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := obj.Digests()
 	r.conclusive = true
@@ -637,7 +638,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 				sims[c.n.hash] += ", also by " + v
 			}
 		} else if v := via[c.n.hash]; v != "" {
-			if atPath[c.n.hash] { // the path would have found it too
+			if atPath(c.n.hash) { // the path would have found it too
 				sims[c.n.hash] += ", at its path, also by " + v
 			} else {
 				sims[c.n.hash] += ", by " + v
@@ -1120,8 +1121,8 @@ type packer struct {
 	// Read before any search, and only read during them.
 	age     map[Hash]int // order first recorded at a path
 	keys    map[Hash][]string
-	byKey   map[string][]Hash
-	similar map[Hash][]Hash // found by content: by band keys, then by anchors, best first
+	byKey   map[string][]Hash // each by age
+	similar map[Hash][]Hash   // found by content: by band keys, then by anchors, best first
 	// via names the search that found each of similar's: "bands", "anchors", or both,
 	// logged with each pair to measure them against each other and against the path.
 	via map[Hash]map[Hash]string
@@ -1152,6 +1153,9 @@ func (pk *packer) run(ctx context.Context) error {
 		return nil
 	}); err != nil {
 		return err
+	}
+	for _, hs := range pk.byKey { // a key can get an older object, first seen at another key, after a newer
+		slices.SortFunc(hs, func(x, y Hash) int { return pk.age[x] - pk.age[y] })
 	}
 	sizes := map[Hash]int64{}
 	if err := a.store.Blobs(func(h Hash, size int64) error {
@@ -1414,15 +1418,43 @@ func (pk *packer) pathKeys(h Hash) []string {
 	return paths
 }
 
-// peers are the other objects at h's paths, newest first.
-func (pk *packer) peers(h Hash) []Hash {
-	var out []Hash
-	for _, k := range pk.pathKeys(h) {
-		out = append(out, pk.byKey[k]...)
+// peers are the other objects at h's paths, newest first. Few are wanted of what may be tens
+// of thousands at a key, so they are merged as asked for.
+func (pk *packer) peers(h Hash) iter.Seq[Hash] {
+	return func(yield func(Hash) bool) {
+		var left [][]Hash
+		for _, k := range pk.pathKeys(h) {
+			left = append(left, pk.byKey[k])
+		}
+		for {
+			newest := -1
+			for _, hs := range left {
+				if len(hs) > 0 {
+					newest = max(newest, pk.age[hs[len(hs)-1]])
+				}
+			}
+			if newest < 0 {
+				return
+			}
+			var x Hash
+			for i, hs := range left { // it may be at several keys
+				if len(hs) > 0 && pk.age[hs[len(hs)-1]] == newest {
+					x, left[i] = hs[len(hs)-1], hs[:len(hs)-1]
+				}
+			}
+			if x != h && !yield(x) {
+				return
+			}
+		}
 	}
-	slices.SortFunc(out, func(x, y Hash) int { return pk.age[y] - pk.age[x] })
-	out = slices.Compact(out)
-	return slices.DeleteFunc(out, func(x Hash) bool { return x == h })
+}
+
+// atPathOf reports whether an object is among h's peers.
+func (pk *packer) atPathOf(h Hash) func(Hash) bool {
+	keys := pk.pathKeys(h)
+	return func(x Hash) bool {
+		return x != h && slices.ContainsFunc(pk.keys[x], func(k string) bool { return slices.Contains(keys, k) })
+	}
 }
 
 // maxPairwise is the most blobs at one path key whose pairs schedule checks one by one.
@@ -1474,7 +1506,7 @@ func (pk *packer) plan(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 	}
 	for k, hs := range pk.byKey {
 		var members []Hash
-		for _, h := range slices.SortedFunc(slices.Values(hs), func(x, y Hash) int { return pk.age[x] - pk.age[y] }) {
+		for _, h := range hs {
 			if _, ok := idx[h]; ok && slices.Contains(pk.pathKeys(h), k) {
 				members = append(members, h)
 			}
@@ -1614,14 +1646,10 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	// the path, only for what it cannot. The path's candidates are still noted, to log
 	// whether it would have found the base content search chose.
 	var peers []Hash
-	atPath := map[Hash]bool{}
-	for _, x := range pk.peers(h) {
-		atPath[x] = true
-	}
 	if size < screenMin {
 		peers = a.packCandidates(p, h, pk.peers(h), deltaCandidates)
 	}
-	similar := a.packCandidates(p, h, pk.similar[h], len(pk.similar[h]))
+	similar := a.packCandidates(p, h, slices.Values(pk.similar[h]), len(pk.similar[h]))
 	cands := slices.Concat(peers, similar)
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
 	cands = slices.Compact(cands)
@@ -1658,7 +1686,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		return err
 	}
 	start := time.Now()
-	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], atPath, p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], pk.atPathOf(h), p)
 	bl.Close()
 	if r.found != nil {
 		r.found.via, r.found.took = pk.via[h][r.found.base], time.Since(start)
@@ -1693,9 +1721,9 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 // packCandidates are up to n of hs, in order, that h may be a delta of: not too deep, and
 // not needing h's blob, since a base that needs it could never let it go, and would only add
 // a cycle. p plans without h's blob; its plans are reused by the search.
-func (a *Archive) packCandidates(p *planner, h Hash, hs []Hash, n int) []Hash {
+func (a *Archive) packCandidates(p *planner, h Hash, hs iter.Seq[Hash], n int) []Hash {
 	var out []Hash
-	for _, x := range hs {
+	for x := range hs {
 		if len(out) == n {
 			break
 		}

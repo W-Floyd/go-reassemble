@@ -107,8 +107,11 @@ func (pk *packer) predict(h Hash, size int64) (packClass, int64, []Hash) {
 	}
 	var peers []Hash
 	if size < screenMin { // as pack.blob: the path only for what content search cannot see
-		peers = pk.peers(h)
-		peers = peers[:min(len(peers), deltaCandidates)]
+		for x := range pk.peers(h) {
+			if peers = append(peers, x); len(peers) == deltaCandidates {
+				break
+			}
+		}
 	}
 	cands := slices.Concat(peers, pk.similar[h])
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })

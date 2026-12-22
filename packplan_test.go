@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/big"
 	"slices"
 	"sync"
 	"testing"
@@ -98,9 +99,11 @@ func TestPackPlanning(t *testing.T) {
 	}
 }
 
-// TestPackPlanOrder: the plan is the same whatever the number of workers.
+// TestPackPlanOrder: the plan is the same whatever the number of workers. Two blobs at one
+// path are ordered if either is small enough to have bases by path, or one between them is,
+// in edges few to a blob.
 func TestPackPlanOrder(t *testing.T) {
-	const n = 3000
+	const n = 1500
 	st, reg := memstore.New(), reassemble.NewRegistry()
 	reg.SetDiffer(spliceDiffer{})
 	var blobs []reassemble.Hash
@@ -108,8 +111,30 @@ func TestPackPlanOrder(t *testing.T) {
 	for i := range n {
 		d := st.PutBlob(planNoise(uint64(i), 16+i%97))
 		blobs = append(blobs, d.ID)
-		sizes[d.ID] = d.Size
+		if sizes[d.ID] = d.Size; i%3 != 0 {
+			sizes[d.ID] = 64 << 10 // found by content alone
+		}
 		keys[d.ID] = []string{fmt.Sprintf("k%d", i%41), fmt.Sprintf("l%d", i%59)}
+	}
+	pairs := make([][]int, n)
+	for i, x := range blobs {
+		for j := i + 1; j < n; j++ {
+			y := blobs[j]
+			if (i%41 == j%41 || i%59 == j%59) && min(sizes[x], sizes[y]) < 64<<10 {
+				pairs[i] = append(pairs[i], j)
+			}
+		}
+	}
+	after := func(next [][]int) []string { // all that wait on each, through others too
+		sets, out := make([]*big.Int, n), make([]string, n)
+		for i := n - 1; i >= 0; i-- {
+			sets[i] = new(big.Int)
+			for _, j := range next[i] {
+				sets[i].Or(sets[i], sets[j]).SetBit(sets[i], j, 1)
+			}
+			out[i] = sets[i].Text(62)
+		}
+		return out
 	}
 	var want string
 	for _, workers := range []int{1, 2, 16} {
@@ -117,8 +142,16 @@ func TestPackPlanOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, js := range next { // in the order of the keys' map
-			slices.Sort(js)
+		edges := 0
+		for _, js := range next {
+			slices.Sort(js) // they come in the order of the keys' map
+			edges += len(js)
+		}
+		if !slices.Equal(after(next), after(pairs)) {
+			t.Errorf("%d workers: blobs wait for others than those they may pair with", workers)
+		}
+		if edges > 4*n {
+			t.Errorf("%d edges for %d blobs", edges, n)
 		}
 		got := fmt.Sprint(next, waits, chains)
 		if want == "" {

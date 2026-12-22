@@ -1457,15 +1457,6 @@ func (pk *packer) atPathOf(h Hash) func(Hash) bool {
 	}
 }
 
-// maxPairwise is the most blobs at one path key whose pairs schedule checks one by one.
-const maxPairwise = 2000
-
-// mayPair reports whether two blobs at one path may become each other's bases: unless both
-// have signatures sharing nothing, which screens each out as the other's base.
-func mayPair(x, y *minhash.Sigs) bool {
-	return x == nil || y == nil || x.Similarity(y) != 0
-}
-
 // plan orders blobs and estimates what each will cost. next has, for each, those that wait
 // for it, and waits how many each waits for.
 func (pk *packer) plan(ctx context.Context, blobs []Hash, sizes map[Hash]int64) (next [][]int, waits []int, est *packEstimator, err error) {
@@ -1489,40 +1480,28 @@ func (pk *packer) plan(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 		waits[j]++
 	}
 	// Blobs at one path that may become each other's bases run oldest first: at once, each
-	// could become the other's delta, and neither would build. Two whose signatures share
-	// nothing never may (both screened out), so they need no order: a release's map tiles,
-	// all at one key, ran one after another for that. A key past maxPairwise is chained
-	// whole instead, checking its pairs costing more than it saves.
-	sigs := map[Hash]*minhash.Sigs{}
-	sigOf := func(h Hash) *minhash.Sigs {
-		s, ok := sigs[h]
-		if !ok {
-			if sizes[h] >= screenMin {
-				s, _ = pk.a.signature(h)
-			}
-			sigs[h] = s
-		}
-		return s
-	}
+	// could become the other's delta, and neither would build. Only one below screenMin has
+	// bases by path, so it waits for all older there and all newer wait for it, and the
+	// larger between two such run in any order. What waits for one waits through it for all
+	// before: an edge a pair would be millions at a key.
 	for k, hs := range pk.byKey {
-		var members []Hash
+		var last *Hash // the newest below screenMin
+		var since []Hash
 		for _, h := range hs {
-			if _, ok := idx[h]; ok && slices.Contains(pk.pathKeys(h), k) {
-				members = append(members, h)
+			if _, ok := idx[h]; !ok || !slices.Contains(pk.pathKeys(h), k) {
+				continue
 			}
-		}
-		if len(members) > maxPairwise {
-			for i := 1; i < len(members); i++ {
-				edge(members[i-1], members[i])
+			if last != nil {
+				edge(*last, h)
 			}
-			continue
-		}
-		for i, x := range members {
-			for _, y := range members[i+1:] {
-				if mayPair(sigOf(x), sigOf(y)) {
-					edge(x, y)
-				}
+			if sizes[h] >= screenMin {
+				since = append(since, h)
+				continue
 			}
+			for _, x := range since {
+				edge(x, h)
+			}
+			last, since = &h, nil
 		}
 	}
 	for h, found := range pk.similar {

@@ -441,6 +441,49 @@ func TestCheckpoint(t *testing.T) {
 	s.Close()
 }
 
+// TestWALCheckpoints: no commit folds the write-ahead log into store.db, which takes the
+// write lock through an fsync of store.db; the background checkpoint does.
+func TestWALCheckpoints(t *testing.T) {
+	defer func(e time.Duration) { checkpointEvery = e }(checkpointEvery)
+	for _, tt := range []struct {
+		name   string
+		every  time.Duration
+		folded bool
+	}{
+		{"background checkpoint", 20 * time.Millisecond, true},
+		{"commits alone", time.Hour, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			checkpointEvery = tt.every
+			dir := t.TempDir()
+			s, err := Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			size := func() int64 {
+				fi, err := os.Stat(filepath.Join(dir, "store.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return fi.Size()
+			}
+			time.Sleep(100 * time.Millisecond) // Init's own writes are folded, or not
+			before := size()
+			for i := range 2000 {
+				h := reassemble.Hash(sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
+				if err := s.Pin("test", []reassemble.Hash{h}, time.Now().Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+			if folded := size() > before; folded != tt.folded {
+				t.Errorf("store.db folded: %v, want %v", folded, tt.folded)
+			}
+		})
+	}
+}
+
 // TestSettings checks a store keeps the hash it was created with and its alias kinds.
 func TestSettings(t *testing.T) {
 	dir := t.TempDir()

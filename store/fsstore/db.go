@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	_ "modernc.org/sqlite" // pure Go: cgo stays confined to preflate
 
@@ -27,11 +28,12 @@ import (
 // 14.5k with these):
 //   - synchronous=NORMAL: in WAL mode a power loss can drop the last commits, never
 //     corrupt the file; a crashed process loses nothing.
-//   - wal_autocheckpoint=100000 pages (400 MB): the default 4 MB copied each commit's
-//     scattered B-tree pages back into the database almost every commit.
+//   - wal_autocheckpoint=0: the default 4 MB copied each commit's scattered B-tree pages
+//     back into the database almost every commit, and any automatic one runs inside a
+//     commit, holding the write lock through its fsync of store.db; checkpoints runs them.
 //   - a 256 MB page cache: digest keys are random, so every insert lands on a different page.
 const dsnPragmas = "?_pragma=busy_timeout(600000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
-	"&_pragma=wal_autocheckpoint(100000)&_pragma=cache_size(-262144)&_txlock=immediate"
+	"&_pragma=wal_autocheckpoint(0)&_pragma=cache_size(-262144)&_txlock=immediate"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB, stored INTEGER); -- data NULL: a file; stored: its bytes on disk, NULL until known
@@ -288,6 +290,13 @@ type base struct {
 	// ambient is the batch Store.Batch opened: writes through the store's own handle join it.
 	ambient atomic.Pointer[batch]
 	batchMu sync.Mutex // one ambient batch at a time
+
+	soon soonPins
+	// ckMu is held by a checkpoint: removeDurable's must not find another's under way.
+	ckMu sync.Mutex
+	stop chan struct{} // closed to stop the goroutines below
+	bg   sync.WaitGroup
+	quit sync.Once
 }
 
 // batch is a group of writes that commits or rolls back together. Its transaction, tx, is
@@ -451,7 +460,49 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 		d.Close()
 		return nil, err
 	}
+	d.stop = make(chan struct{})
+	if !ro {
+		d.soon.kick = make(chan struct{}, 1)
+		d.bg.Add(2)
+		go d.checkpoints()
+		go d.flushPins()
+	}
 	return d, nil
+}
+
+// checkpointEvery is how often checkpoints folds the write-ahead log into store.db.
+var checkpointEvery = 30 * time.Second
+
+// checkpoints runs a PASSIVE checkpoint every checkpointEvery that has had writes, on a
+// connection of its own: SQLite's write lock stays free, so writers go on meanwhile.
+func (d *db) checkpoints() {
+	defer d.bg.Done()
+	t := time.NewTicker(checkpointEvery)
+	defer t.Stop()
+	last := d.writes.Load()
+	for {
+		select {
+		case <-d.stop:
+			return
+		case <-t.C:
+		}
+		if w := d.writes.Load(); w != last {
+			last = w
+			d.ckMu.Lock()
+			d.DB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`) // failing, the next tries again
+			d.ckMu.Unlock()
+		}
+	}
+}
+
+// stopBackground stops checkpoints, and flushPins once it has written what it holds.
+func (d *db) stopBackground() {
+	d.quit.Do(func() {
+		if d.stop != nil {
+			close(d.stop)
+			d.bg.Wait()
+		}
+	})
 }
 
 // generation changes whenever what reads see may have.
@@ -515,6 +566,7 @@ func (d *db) check() error {
 var readConns = min(8, runtime.GOMAXPROCS(0))
 
 func (d *db) Close() error {
+	d.stopBackground()
 	if d.ver != nil {
 		d.ver.Close()
 	}
@@ -874,6 +926,8 @@ func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
 	// yet durable. One another process's reader holds back is not complete, and the files
 	// stay, rowless: they only waste space.
 	var busy, logged, done int
+	s.db.ckMu.Lock()
+	defer s.db.ckMu.Unlock()
 	if err := s.db.rowMain(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done); err != nil {
 		return err
 	}

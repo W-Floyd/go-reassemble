@@ -269,6 +269,12 @@ type ScopedBatcher interface {
 	BatchScope(fn func(Store) error) error
 }
 
+// SoonPinner is a Store that can pin without waiting for its write lock: a pin PinSoon takes
+// is in Pinned at once in this process, and written for other processes' GC shortly after.
+type SoonPinner interface {
+	PinSoon(owner string, hs []Hash, until time.Time)
+}
+
 // Checkpointer is a Batcher that can commit an open batch's writes so far, keeping it open.
 type Checkpointer interface {
 	Checkpoint() error

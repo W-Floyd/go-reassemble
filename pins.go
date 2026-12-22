@@ -121,7 +121,7 @@ func (a *Archive) ReleasePins() error {
 	}
 	p.rmu.Unlock()
 	// Under smu: a reader opening one of these again writes its pin after this.
-	err := a.store.Pin(p.owner+"/r", idle, now)
+	err := a.pinReads(idle, now)
 	p.smu.Unlock()
 	if err != nil {
 		return err
@@ -173,7 +173,9 @@ func (a *Archive) pin(hs ...Hash) (fresh []Hash, err error) {
 
 // pinRead keeps h from GC while it is read, until release. Its first reader writes the pin
 // and later ones need not; one arriving while the first is writing it waits for it, so none
-// reads h unpinned, but a reader of another object does not wait.
+// reads h unpinned, but a reader of another object does not wait. A SoonPinner's pin holds
+// off this process's GC at once and another's once written, a moment later: a read racing
+// that GC can fail, never return wrong bytes.
 func (a *Archive) pinRead(h Hash) (release func(), err error) {
 	if a.work != nil {
 		return func() {}, a.work.pinRead(a, h)
@@ -190,7 +192,7 @@ func (a *Archive) pinRead(h Hash) (release func(), err error) {
 	p.rmu.Unlock()
 	if first {
 		p.smu.Lock()
-		err := a.store.Pin(p.owner+"/r", []Hash{h}, a.now().Add(pinTTL))
+		err := a.pinReads([]Hash{h}, a.now().Add(pinTTL))
 		p.smu.Unlock()
 		p.rmu.Lock()
 		if r.err = err; err != nil {
@@ -215,6 +217,16 @@ func (a *Archive) pinRead(h Hash) (release func(), err error) {
 			p.rmu.Unlock()
 		})
 	}, nil
+}
+
+// pinReads writes read pins: without waiting for the store's write lock where the store
+// allows (SoonPinner), so a read never queues behind a batch's commit.
+func (a *Archive) pinReads(hs []Hash, until time.Time) error {
+	if sp, ok := a.store.(SoonPinner); ok {
+		sp.PinSoon(a.pins.owner+"/r", hs, until)
+		return nil
+	}
+	return a.store.Pin(a.pins.owner+"/r", hs, until)
 }
 
 // renewLocked starts the renewer if it is not running, unless the archive is closed. p.rmu
@@ -280,7 +292,7 @@ func (a *Archive) renew(stop <-chan struct{}, done chan<- struct{}) {
 			}
 		}
 		if err == nil && len(read) > 0 {
-			err = a.store.Pin(p.owner+"/r", read, now.Add(pinTTL))
+			err = a.pinReads(read, now.Add(pinTTL))
 		}
 		if err != nil {
 			a.logf("pins: %v", err)

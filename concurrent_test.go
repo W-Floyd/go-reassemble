@@ -277,9 +277,9 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 	}
 }
 
-// TestFirstOpenStallsNoOne has another process hold the store's write lock while a reader
-// opens an object for the first time, which must wait to pin it: a read of an object already
-// pinned does not wait with it, and a second reader of the waiting object waits for its pin.
+// TestFirstOpenStallsNoOne has another process hold the store's write lock while readers
+// open objects, one for the first time: none waits for the lock, the new pin holds off this
+// process's GC at once, and reaches the other process once the lock is free.
 func TestFirstOpenStallsNoOne(t *testing.T) {
 	dir := t.TempDir()
 	st, err := fsstore.Init(dir)
@@ -324,45 +324,42 @@ func TestFirstOpenStallsNoOne(t *testing.T) {
 		})
 	}()
 	<-locked
-	firsts := make(chan error, 2)
-	for range 2 { // two readers of x: both wait for its pin
-		go func() { firsts <- read(dx.ID, x) }()
+	var once sync.Once
+	release := func() { once.Do(func() { close(unlock) }) }
+	defer release() // a failure below still lets the batch end
+	// Neither x's first open, whose pin is not written yet, nor y's waits for the lock.
+	reads := make(chan error, 3)
+	for _, r := range []struct {
+		h    reassemble.Hash
+		want []byte
+	}{{dx.ID, x}, {dx.ID, x}, {dy.ID, y}} {
+		go func() { reads <- read(r.h, r.want) }()
 	}
-	time.Sleep(100 * time.Millisecond) // the first open is waiting for the lock
-	done := make(chan error, 1)
-	go func() { done <- read(dy.ID, y) }()
-	waited := false
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Error(err)
+	for range 3 {
+		select {
+		case err := <-reads:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a read waited for another process's write lock")
 		}
-	case <-time.After(5 * time.Second):
-		t.Error("a read of a pinned object waited for another object's first open")
-		waited = true
 	}
-	select {
-	case err := <-firsts:
-		t.Errorf("x read before its pin was written: %v", err)
-	default:
+	if pinned, err := st.Pinned(time.Now()); err != nil || !slices.Contains(pinned, dx.ID) {
+		t.Errorf("x is not pinned for this process's GC: %v, %v", pinned, err)
 	}
-	close(unlock)
+	release()
 	if err := <-held; err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := <-firsts; err != nil {
-			t.Error(err)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		pinned, err := other.Pinned(time.Now())
+		if err == nil && slices.Contains(pinned, dx.ID) {
+			break
 		}
-	}
-	if waited {
-		if err := <-done; err != nil {
-			t.Errorf("y's read: %v", err)
+		if time.Now().After(deadline) {
+			t.Fatalf("x's pin never reached the other process: %v, %v", pinned, err)
 		}
-	}
-	pinned, err := other.Pinned(time.Now())
-	if err != nil || !slices.Contains(pinned, dx.ID) {
-		t.Errorf("x is not pinned: %v, %v", pinned, err)
 	}
 }
 

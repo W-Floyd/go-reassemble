@@ -174,6 +174,7 @@ func (s *Store) Close() error {
 	if s.db.ro {
 		return errors.Join(s.db.Close(), os.RemoveAll(s.tmp))
 	}
+	s.db.stopBackground()
 	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	if cerr := s.db.Close(); err == nil {
 		err = cerr

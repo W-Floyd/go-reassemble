@@ -24,7 +24,7 @@ import (
 var RankflateFrom int64 = 64 << 20
 
 // rankflateRev is the go-rankflate commit go.mod pins: the next may take streams this refuses.
-const rankflateRev = "0bcfac132a1b"
+const rankflateRev = "4861958d84eb"
 
 // rankflateOffer names the streams rankflate is offered, and which rankflate: "" if none are.
 func rankflateOffer() string {

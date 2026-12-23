@@ -816,7 +816,7 @@ func (d *db) init(create *Settings) error {
 		if err := migrateTotals(tx); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(planGenSchema); err != nil {
+		if _, err := tx.Exec(planGenSchema + recipeChangesSchema); err != nil {
 			return err
 		}
 		if err := migrateMembers(tx); err != nil {
@@ -850,7 +850,7 @@ func (d *db) init(create *Settings) error {
 	if err := migrateTotals(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(planGenSchema); err != nil {
+	if _, err := tx.Exec(planGenSchema + recipeChangesSchema); err != nil {
 		return err
 	}
 	if err := migrateMembers(tx); err != nil {

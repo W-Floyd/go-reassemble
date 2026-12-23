@@ -55,6 +55,18 @@ const (
 	metaWindow = "delta-window" // a chunk's base, a splice of the pair's base
 )
 
+// StorageOnly reports whether r is one of pack's: its target is as it was, kept as a delta.
+func (r *Recipe) StorageOnly() bool {
+	if r.Meta == nil {
+		return false
+	}
+	switch r.Meta.Analyzer {
+	case metaDelta, metaChunks, metaChunk, metaWindow:
+		return true
+	}
+	return false
+}
+
 var spliceOp = OpID{Name: "splice", Version: 1}
 
 // WithDeltaChunks sets the size from which pack diffs a target in chunks (DefaultChunkMin); 0

@@ -242,6 +242,20 @@ func FirstMembers(rs []*Recipe) []Membership {
 // answers to BlobSize, Recipes and LookupForPlan.
 type Generation [2]uint64
 
+// RecipeChanger is a Store that says what changed since a caller last asked, whoever changed
+// it, across restarts: for what is derived from objects' recipes and kept elsewhere.
+type RecipeChanger interface {
+	// RecipesChanged returns objects whose recipes changed after change number after (0:
+	// since the store began to count), oldest first, at most limit, and the number to pass
+	// next time: after itself if there are none. An object is given once, at its latest
+	// change, and one since removed too. Recipes that change only how an object is stored
+	// (Recipe.StorageOnly) do not count.
+	//
+	// What it has returned survives a power loss; a commit it has not may not. So save what
+	// was derived from an object only after a later call has not returned it.
+	RecipesChanged(ctx context.Context, after int64, limit int) (ids []Hash, last int64, err error)
+}
+
 // MetaReplacer is a Store that can replace a stored recipe's Meta, which is not part of its ID.
 type MetaReplacer interface {
 	// ReplaceMeta makes m the meta of target's recipe id: ErrNotFound if it has none such.

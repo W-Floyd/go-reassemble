@@ -45,6 +45,8 @@ type Store struct {
 	notes      map[string][]string
 	views      []reassemble.View
 	pins       map[pinKey]time.Time
+	revised    map[reassemble.Hash]int64 // each object's latest change, for RecipesChanged
+	revisions  int64
 }
 
 type pinKey struct {
@@ -102,6 +104,7 @@ func NewWith(id reassemble.HashAlgo) *Store {
 		heads:      map[headKey][]reassemble.Hash{},
 		tried:      map[triedKey][]string{},
 		notes:      map[string][]string{},
+		revised:    map[reassemble.Hash]int64{},
 	}
 }
 
@@ -315,6 +318,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	}
 	if _, ok := m[id]; !ok {
 		m[id] = c
+		s.revise(c)
 	}
 	return id, nil
 }
@@ -338,7 +342,32 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 		return err
 	}
 	s.recipes[target][id] = n
+	s.revise(n)
 	return nil
+}
+
+// revise counts a change to r. mu is held.
+func (s *Store) revise(r *reassemble.Recipe) {
+	if !r.StorageOnly() {
+		s.revisions++
+		s.revised[r.Target.ID] = s.revisions
+	}
+}
+
+func (s *Store) RecipesChanged(_ context.Context, after int64, limit int) ([]reassemble.Hash, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []reassemble.Hash
+	for h, n := range s.revised {
+		if n > after {
+			ids = append(ids, h)
+		}
+	}
+	slices.SortFunc(ids, func(a, b reassemble.Hash) int { return cmp.Compare(s.revised[a], s.revised[b]) })
+	if ids = ids[:min(len(ids), max(limit, 0))]; len(ids) == 0 {
+		return nil, after, nil
+	}
+	return ids, s.revised[ids[len(ids)-1]], nil
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
@@ -346,6 +375,9 @@ func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if m := s.recipes[target]; m != nil {
+		if r := m[id]; r != nil {
+			s.revise(r)
+		}
 		delete(m, id)
 		if len(m) == 0 {
 			delete(s.recipes, target)

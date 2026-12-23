@@ -934,7 +934,9 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		}
 	}
 	// The first one stored keeps its meta.
-	res, err := s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	res, err := s.storageOnly(r.StorageOnly(), id, func() (sql.Result, error) {
+		return s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	})
 	if err != nil {
 		return id, err
 	}
@@ -1020,7 +1022,13 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
-	res, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+	quiet, err := s.isStorageOnly(target, id)
+	if err != nil {
+		return err
+	}
+	res, err := s.storageOnly(quiet, id, func() (sql.Result, error) {
+		return s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+	})
 	if err != nil {
 		return err
 	}

@@ -231,6 +231,14 @@ type Rechecker interface {
 	Recheck(ctx context.Context, r *Recipe, input func(i int) (io.ReaderAt, int64, error), full bool) (ok, settled bool, err error)
 }
 
+// Reconsiderer is an Analyzer that chooses between readings of an object its rebuild cannot
+// tell apart, such as a cipher's IV, and can say of a recipe it proposed how it would choose
+// now, from the recipe and its inputs' heads alone: better says another reading it has now
+// is, guess that none is and nothing shows the recipe's is right.
+type Reconsiderer interface {
+	Reconsider(ctx context.Context, r *Recipe, input func(i int) (io.ReaderAt, int64, error)) (better, guess bool, err error)
+}
+
 // Streamer is an Analyzer that can also take its object as a stream, read once, and report
 // how it is laid out. Spans cover the object in order, without gaps or overlaps.
 //

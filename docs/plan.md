@@ -233,8 +233,10 @@ the key: decrypting with any key and encrypting again gives the same ciphertext,
 choice rests on that test alone. Entropy is judged over distinct 16-byte blocks, since
 ECB repeats a block wherever the plaintext does, and a wrong key turns those repeats into
 repeated noise that looks structured as a whole. Of the framings that work for the key,
-the one whose first block is a known format or zeros wins, as only that block depends on
-the IV.
+the one that gives a known format, or a first block whose bytes are as common as in the rest
+of the head or in plaintext at large, wins, as only that block depends on the IV: a wrong
+one makes noise of it. Where none stands out the best-named is a guess, which `rescan --redo aes --redo-better` finds from
+stored plaintexts' heads, and replaces once a loaded IV does better.
 Adding a secret is a reason to rescan: high-entropy blobs no key opened are recorded as
 tried with the keyring's version, and a new key makes them worth trying again.
 

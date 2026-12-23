@@ -873,7 +873,10 @@ their own params and inputs (no secrets needed): an object with one its analyzer
 propose now is kept as a blob, built and checked, and that recipe removed. --dry-run counts
 what a redo would offer; with --redo-drop it rechecks and lists what would be undone.
 --redo-head-only rechecks only as far as heads settle, and counts the objects only a full
-read could.`,
+read could. --redo-better narrows it to recipes the analyzer has a better reading for now, by
+the heads of their inputs alone: --redo aes --redo-better, with --secrets, replaces an IV that
+was a guess once another shows itself right. With --dry-run it lists those, and the guesses
+nothing better is known for.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
@@ -885,14 +888,17 @@ read could.`,
 	redoOpaque := cmd.Flags().Bool("redo-opaque", false, "with --redo, only recipes whose members no analyzer read")
 	redoDrop := cmd.Flags().Bool("redo-drop", false, "with --redo, recheck recipes and undo those their analyzer refuses now")
 	headOnly := cmd.Flags().Bool("redo-head-only", false, "with --redo-drop, recheck only what heads settle and count the rest")
+	better := cmd.Flags().Bool("redo-better", false, "with --redo, only recipes the analyzer has a better reading for now")
 	run := c.run(func(args []string) error {
 		var o reassemble.RedoOptions
 		minSize, err := sizeOrZero(*redoMin)
 		switch {
 		case err != nil:
 			return usageError{"--redo-min-size: " + err.Error()}
-		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0 || *redoSide != 0 || *redoOpaque || *redoDrop):
-			return usageError{"--redo-op, --redo-min-size, --redo-min-side, --redo-opaque, --redo-drop and --dry-run go with --redo"}
+		case *redo == "" && (*redoOp != "" || *dryRun || minSize > 0 || *redoSide != 0 || *redoOpaque || *redoDrop || *better):
+			return usageError{"--redo-op, --redo-min-size, --redo-min-side, --redo-opaque, --redo-drop, --redo-better and --dry-run go with --redo"}
+		case *better && (*redoDrop || *redoOp != ""):
+			return usageError{"--redo-better does not go with --redo-drop or --redo-op"}
 		case *headOnly && !*redoDrop:
 			return usageError{"--redo-head-only goes with --redo-drop"}
 		case *redoOp == "" && minSize > 0:
@@ -909,7 +915,7 @@ read could.`,
 				o = reassemble.RedoSide(*redoOp, minSize, *redoSide/100)
 			}
 		}
-		o.DryRun, o.Opaque, o.Drop, o.HeadOnly = *dryRun, *redoOpaque, *redoDrop, *headOnly
+		o.DryRun, o.Opaque, o.Drop, o.HeadOnly, o.Better = *dryRun, *redoOpaque, *redoDrop, *headOnly, *better
 		return c.rescanBlobs(args, *redo, o, *aliases, *verbose)
 	})
 	// Before setup, which builds the registry.
@@ -953,6 +959,12 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 			return nil
 		}
 		if o.DryRun {
+			for _, h := range rep.Better {
+				fmt.Fprintln(c.stdout, h, "better")
+			}
+			for _, h := range rep.Guessed {
+				fmt.Fprintln(c.stdout, h, "guess")
+			}
 			fmt.Fprintf(c.stdout, "%d objects, %d bytes, would be redone\n", rep.Selected, rep.SelectedBytes)
 			return err
 		}

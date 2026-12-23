@@ -2167,6 +2167,27 @@ func TestDeltas(t *testing.T) {
 	}
 }
 
+// makeDeviceTree is a flattened device tree of size bytes, padded to AES blocks: its header,
+// then nodes of a few properties each, big-endian words and padded strings.
+func makeDeviceTree(size int) []byte {
+	be := binary.BigEndian
+	words := func(b []byte, vs ...uint32) []byte {
+		for _, v := range vs {
+			b = be.AppendUint32(b, v)
+		}
+		return b
+	}
+	const strs = "compatible\x00reg\x00status\x00"
+	b := words(nil, 0xd00dfeed, uint32(size), 0x38, uint32(size-len(strs)), 0x28, 17, 16, 0, uint32(len(strs)), uint32(size-len(strs)-0x38), 0, 0, 0, 0)
+	for i := uint32(0); len(b) < size-len(strs)-96; i++ {
+		b = append(words(b, 1), fmt.Sprintf("serial@%08x\x00", 0x10000000+i*0x1000)...)
+		b = append(words(b, 3, 12, 0), "vendor,uart\x00"...)
+		b = words(b, 3, 8, 11, 0x10000000+i*0x1000, 0x1000, 2)
+	}
+	b = append(append(b, make([]byte, size-len(strs)-len(b))...), strs...)
+	return append(b, make([]byte, -size&15)...)
+}
+
 // TestDecrypt ingests a package, a tar holding an AES-encrypted ext4 image,
 // with secrets: the image must decompose to its files whatever the framing, with the key
 // and IV that are right, and none of the decoys loaded beside them.
@@ -2188,6 +2209,11 @@ func TestDecrypt(t *testing.T) {
 	broken[len(broken)-1] ^= 1
 	// As a wrong key leaves it: a stream that starts right, then noise no analyzer reads.
 	garbled := append(bytes.Clone(level0[:20000]), rnd(45, 30000)...)
+	// In a format no analyzer reads.
+	tree := makeDeviceTree(0x16038)
+	prose := bytes.Repeat([]byte("compatible = <&soc>;\n"), 1000)
+	// The right IV, tried last.
+	lateIV := map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}
 	pair := map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv)}
 	tests := []struct {
 		name    string
@@ -2200,29 +2226,36 @@ func TestDecrypt(t *testing.T) {
 		// trusting: ingested by an AES analyzer that took a sniff of the head on trust, as
 		// before confirming: rechecking the recipe then undoes it.
 		trusting bool
+		// guessed: ingested without the IV, then redone with it.
+		guessed bool
 	}{
 		{"cbc, named pair", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true, nil, nil, false},
+			map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, true, nil, nil, false, false},
 		// The right IV is named least like the key, so it is tried last: the zeros an image
 		// begins with must pick it.
 		{"cbc, iv by first block", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true, nil, nil, false},
+			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true, nil, nil, false, false},
 		{"cbc, unpadded", aescbc.Params{Mode: "cbc", Padding: "none"},
-			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true, nil, nil, false},
-		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true, nil, nil, false, false},
+		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false, false},
 		// A wrong key turns ECB's repeated blocks into repeated noise, low in entropy as a
 		// whole: it must not pass for plaintext. "a_key" is loaded, so tried, first.
 		{"ecb, wrong key first", aescbc.Params{Mode: "ecb", Padding: "pkcs7"},
-			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true, nil, nil, false},
-		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false},
+			map[string]string{"a_key": hexf(decoyKey), "image.dat": hexf(key)}, false, true, nil, nil, false, false},
+		{"iv in front", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false, false},
 		{"wrong keys only", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false, nil, nil, false},
+			map[string]string{"old_key.txt": hexf(decoyKey), "old_iv.txt": hexf(decoyIV)}, false, false, nil, nil, false, false},
 		{"opened by rescan", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
-			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true, nil, nil, false},
-		{"a zlib stream of noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, level0, []file{{"noise", noise}}, false},
+			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, true, true, nil, nil, false, false},
+		{"a zlib stream of noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, level0, []file{{"noise", noise}}, false, false},
 		// Its head sniffs as zlib, as a wrong key's might: confirming it to its end refuses it.
-		{"a zlib header over noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, false, broken, nil, false},
-		{"a zlib header over noise, taken on trust", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, garbled, nil, true},
+		{"a zlib header over noise", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, false, broken, nil, false, false},
+		{"a zlib header over noise, taken on trust", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, pair, false, true, garbled, nil, true, false},
+		{"a device tree", aescbc.Params{Mode: "cbc", Padding: "none"}, lateIV, false, true, tree, nil, false, false},
+		{"text", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, lateIV, false, true, prose, nil, false, false},
+		{"a device tree by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "none"}, lateIV, false, true, tree, nil, false, true},
+		{"text by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, lateIV, false, true, prose, nil, false, true},
+		{"an image by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, lateIV, false, true, nil, nil, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2232,6 +2265,7 @@ func TestDecrypt(t *testing.T) {
 				p.IV = hex.EncodeToString(iv)
 			}
 			plain, holds := image, files
+			unread := tt.plain != nil && tt.plain[0] != level0[0] // structured, in no format an analyzer reads
 			if tt.plain != nil {
 				plain, holds = tt.plain, tt.holds
 			}
@@ -2276,12 +2310,40 @@ func TestDecrypt(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tt.guessed {
+				ingestReg = reg.Clone()
+				wrong := []aesana.Secret{{Name: "v2", Key: key, IV: decoyIV, Mode: "cbc"}, {Name: "v2", Key: key, Mode: "ecb"}, {Name: "v2", Key: key, Mode: "cbc", IVPrefix: true}}
+				if err := ingestReg.RegisterAnalyzer(aesana.New(ingestReg, wrong), 10); err != nil {
+					t.Fatal(err)
+				}
+			}
 			a := newArchive(t, st, ingestReg, reassemble.WithLog(t.Logf))
 			d, err := a.Ingest(ctx, bytes.NewReader(pkg), reassemble.Hint{Path: "package.tar"})
 			if err != nil {
 				t.Fatal(err)
 			}
+			better := reassemble.RedoOptions{Better: true, DryRun: true}
+			if tt.guessed { // under the keys it had, a guess is all it is
+				guesses := []reassemble.Hash{ref(enc).Ref.ID}
+				if rep, err := a.RedoWith(ctx, "aes", better); err != nil || len(rep.Better) != 0 || !slices.Equal(rep.Guessed, guesses) {
+					t.Errorf("reconsidered with the IV unknown: %+v, %v", rep, err)
+				}
+			}
 			a = newArchive(t, st, withKeys, reassemble.WithLog(t.Logf))
+			if tt.guessed {
+				if rep, err := a.RedoWith(ctx, "aes", better); err != nil || rep.Selected != 1 || len(rep.Better) != 1 || rep.Tried != 0 {
+					t.Errorf("reconsidered, dry: %+v, %v", rep, err)
+				}
+				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Better: true}); err != nil || rep.Tried != 1 || rep.Revised != 1 {
+					t.Errorf("reconsidered: %+v, %v", rep, err)
+				}
+				if _, err := a.Rescan(ctx); err != nil { // the wrong plaintext, tried with the new keys
+					t.Fatal(err)
+				}
+			}
+			if rep, err := a.RedoWith(ctx, "aes", better); !tt.rescan && (err != nil || rep.Selected != 0 || len(rep.Guessed) != 0 && !tt.trusting) {
+				t.Errorf("reconsidered once right: %+v, %v", rep, err)
+			}
 			if tt.rescan {
 				if _, err := a.Rescan(ctx); err != nil {
 					t.Fatal(err)
@@ -2356,7 +2418,7 @@ func TestDecrypt(t *testing.T) {
 				// Heads alone judge only the image, structured; a zlib stream's (the rows' own
 				// plaintexts) is left to a full read, counted, not judged.
 				unsettled := 0
-				if tt.plain != nil {
+				if tt.plain != nil && !unread {
 					unsettled = 1
 				}
 				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true, HeadOnly: true}); err != nil || rep.Dropped != 0 || rep.Unsettled != unsettled {
@@ -2365,9 +2427,13 @@ func TestDecrypt(t *testing.T) {
 				if rs, _ := st.Recipes(encHash); len(rs) != 1 {
 					t.Errorf("a dry run changed the recipes: %d", len(rs))
 				}
-				// Only the false one's plaintext is a blob nothing read.
-				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true, Opaque: true}); err != nil || rep.Selected != undo || rep.Dropped != undo {
-					t.Errorf("recheck of the opaque: %+v, %v; want %d", rep, err, undo)
+				// Of the zlib streams and images, only the false one's plaintext is a blob nothing read.
+				opaque := undo
+				if unread {
+					opaque = 1
+				}
+				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true, DryRun: true, Opaque: true}); err != nil || rep.Selected != opaque || rep.Dropped != undo {
+					t.Errorf("recheck of the opaque: %+v, %v; want %d", rep, err, opaque)
 				}
 				if rep, err := a.RedoWith(ctx, "aes", reassemble.RedoOptions{Drop: true}); err != nil || rep.Dropped != undo || undo == 1 && (len(rep.Undone) != 1 || rep.Undone[0] != encHash) {
 					t.Errorf("recheck: %+v, %v; want %d undone", rep, err, undo)

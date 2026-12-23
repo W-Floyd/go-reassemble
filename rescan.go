@@ -33,6 +33,10 @@ type RescanReport struct {
 	Undone  []Hash
 	// Unsettled are objects, of those with HeadOnly, that only a full read could settle.
 	Unsettled int
+	// Guessed are objects, with Better, whose recipe is a guess nothing better is known for.
+	Guessed []Hash
+	// Better are the objects Better selected.
+	Better []Hash
 }
 
 // Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
@@ -812,6 +816,10 @@ type RedoOptions struct {
 	// HeadOnly, with Drop, rechecks only as far as a recipe's head settles it: one only a full
 	// read could is counted in Unsettled and left as it is.
 	HeadOnly bool
+	// Better narrows the recipes to those the analyzer (a Reconsiderer) has a better reading
+	// for now, by their inputs' heads: nothing else is built. A dry run finds them all, and
+	// the guesses left (RescanReport.Guessed).
+	Better bool
 }
 
 // RedoOp is the RedoOptions that move recipes by op, of objects of minSize bytes and up, to
@@ -920,6 +928,22 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		}
 		return rep, a.undoRefused(ctx, rc, recs, todo, tgt, hints, o, &rep)
 	}
+	var worse map[Hash]bool // recipe IDs, with Better
+	if o.Better {
+		rc, ok := sub.list[0].(Reconsiderer)
+		if !ok {
+			return rep, fmt.Errorf("reassemble: analyzer %q cannot reconsider its recipes", name)
+		}
+		var err error
+		if worse, err = a.reconsider(ctx, rc, todo, recs, &rep); err != nil {
+			return rep, err
+		}
+		todo = rep.Better
+		rep.Selected, rep.SelectedBytes = len(todo), 0
+		for _, h := range todo {
+			rep.SelectedBytes += sizes[h]
+		}
+	}
 	if o.DryRun {
 		return rep, nil
 	}
@@ -964,8 +988,13 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 					fresh = true
 				}
 			}
+			if o.Better { // what it proposes may be there already, beside the worse
+				for id := range now {
+					fresh = fresh || !worse[id]
+				}
+			}
 			for id, r := range before {
-				if fresh && selected(r) { // a new one beside it: the old goes
+				if fresh && selected(r) && (worse == nil || worse[id]) { // a new one beside it: the old goes
 					if err := a.store.DeleteRecipe(h, id); err != nil {
 						return err
 					}
@@ -982,6 +1011,54 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		return nil
 	})
 	return rep, err
+}
+
+// reconsider asks rc of each recipe of todo: the IDs of those it has better for, whose
+// objects go in rep.Better, those with only guesses in rep.Guessed, both in todo's order.
+func (a *Archive) reconsider(ctx context.Context, rc Reconsiderer, todo []Hash, recs map[Hash][]*Recipe, rep *RescanReport) (map[Hash]bool, error) {
+	worse := map[Hash]bool{}
+	better, guess := map[Hash]bool{}, map[Hash]bool{}
+	var mu sync.Mutex
+	ctx, t := a.countTask(ctx, "reconsidering", "", "objects", int64(len(todo)))
+	defer t.End()
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(a.jobs, 1))
+	for _, h := range todo {
+		g.Go(func() error {
+			defer t.Add(1)
+			for _, r := range recs[h] {
+				input, done := a.recipeInputs(ctx, r, nil)
+				b, u, err := rc.Reconsider(ctx, r, input)
+				done()
+				if err != nil {
+					return fmt.Errorf("reassemble: reconsidering %s: %w", h, err)
+				}
+				id, err := r.ID()
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				if b {
+					worse[id], better[h] = true, true
+				}
+				guess[h] = guess[h] || u
+				mu.Unlock()
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	for _, h := range todo {
+		switch {
+		case better[h]:
+			rep.Better = append(rep.Better, h)
+		case guess[h]:
+			rep.Guessed = append(rep.Guessed, h)
+		}
+	}
+	return worse, nil
 }
 
 // undoRefused is RedoWith with Drop: each selected recipe is rechecked by its analyzer, and
@@ -1113,21 +1190,27 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 // recheck rechecks r through rc, reading its inputs from the store; t, if set, is raised to
 // the furthest offset read.
 func (a *Archive) recheck(ctx context.Context, rc Rechecker, r *Recipe, full bool, t *Task) (ok, settled bool, err error) {
+	input, done := a.recipeInputs(ctx, r, t)
+	defer done()
+	return rc.Recheck(ctx, r, input, full)
+}
+
+// recipeInputs opens r's inputs from the store, until done; t as in recheck.
+func (a *Archive) recipeInputs(ctx context.Context, r *Recipe, t *Task) (input func(int) (io.ReaderAt, int64, error), done func()) {
 	var opened []*rangeReaderAt
-	defer func() {
-		for _, ra := range opened {
-			ra.Close()
+	return func(i int) (io.ReaderAt, int64, error) {
+			in := r.Inputs[i]
+			if in.Ref == nil {
+				return bytes.NewReader(in.Data), int64(len(in.Data)), nil
+			}
+			ra := &rangeReaderAt{a: a, ctx: ctx, h: in.Ref.ID, size: in.Ref.Size, task: t}
+			opened = append(opened, ra)
+			return ra, in.Ref.Size, nil
+		}, func() {
+			for _, ra := range opened {
+				ra.Close()
+			}
 		}
-	}()
-	return rc.Recheck(ctx, r, func(i int) (io.ReaderAt, int64, error) {
-		in := r.Inputs[i]
-		if in.Ref == nil {
-			return bytes.NewReader(in.Data), int64(len(in.Data)), nil
-		}
-		ra := &rangeReaderAt{a: a, ctx: ctx, h: in.Ref.ID, size: in.Ref.Size, task: t}
-		opened = append(opened, ra)
-		return ra, in.Ref.Size, nil
-	}, full)
 }
 
 // rangeReaderAt reads an object at random through OpenRange, reading on from where the last

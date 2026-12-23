@@ -9,6 +9,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/analyze/ext4"
 	"github.com/W-Floyd/go-reassemble/analyze/gzip"
 	partcloneana "github.com/W-Floyd/go-reassemble/analyze/partclone"
+	"github.com/W-Floyd/go-reassemble/analyze/sparse"
 	sqliteblobana "github.com/W-Floyd/go-reassemble/analyze/sqliteblob"
 	"github.com/W-Floyd/go-reassemble/analyze/tar"
 	"github.com/W-Floyd/go-reassemble/analyze/zimage"
@@ -49,7 +50,7 @@ func Registry() *reassemble.Registry {
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int
-	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {partcloneana.Analyzer{}, 145}, {bootimg.Analyzer{}, 140}, {zimage.Analyzer{}, 130}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}} {
+	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {sparse.Analyzer{}, 147}, {partcloneana.Analyzer{}, 145}, {bootimg.Analyzer{}, 140}, {zimage.Analyzer{}, 130}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}} {
 		if err := r.RegisterAnalyzer(a.a, a.p); err != nil {
 			panic(err)
 		}

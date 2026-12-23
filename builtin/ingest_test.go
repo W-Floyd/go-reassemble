@@ -321,6 +321,35 @@ func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
 	return b
 }
 
+// makeSparse is fs as an Android sparse image, its runs of zero blocks left out.
+func makeSparse(fs []byte) []byte {
+	const bs = 4096
+	le := binary.LittleEndian
+	var body []byte
+	chunks := uint32(0)
+	for at := 0; at < len(fs); chunks++ {
+		zero := func(at int) bool { return bytes.Equal(fs[at:at+bs], make([]byte, bs)) }
+		end := at + bs
+		for end < len(fs) && zero(end) == zero(at) {
+			end += bs
+		}
+		kind, data := uint16(0xcac1), fs[at:end]
+		if zero(at) {
+			kind, data = 0xcac3, nil
+		}
+		body = le.AppendUint16(body, kind)
+		body = le.AppendUint16(body, 0)
+		body = le.AppendUint32(body, uint32((end-at)/bs))
+		body = append(le.AppendUint32(body, uint32(12+len(data))), data...)
+		at = end
+	}
+	h := []byte{0x3a, 0xff, 0x26, 0xed, 1, 0, 0, 0, 28, 0, 12, 0}
+	for _, v := range []uint32{bs, uint32(len(fs) / bs), chunks, 0} {
+		h = le.AppendUint32(h, v)
+	}
+	return append(h, body...)
+}
+
 // makePartclone is fs as a partclone image, format 0001, of bs-byte blocks: each non-zero
 // block stored, and every fifth, with partclone's checksum run a byte at a time.
 func makePartclone(fs []byte, bs int) []byte {
@@ -492,6 +521,7 @@ func TestIngestRebuild(t *testing.T) {
 			ingestCase{name: "ext4 without flex_bg", data: makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3, passes: 1},
 			ingestCase{name: "partclone image of ext4", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096"), 4096), wantOp: "partclone@1", members: 3},
+			ingestCase{name: "sparse image of ext4", data: makeSparse(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096")), wantOp: "splice@1", members: 3},
 			// Over 1024 blocks stored: a checkpoint.
 			ingestCase{name: "partclone image of ext4, 1 KiB blocks", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), 1024), wantOp: "partclone@1", members: 3},
 		)

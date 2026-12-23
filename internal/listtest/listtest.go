@@ -2,6 +2,7 @@
 package listtest
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -65,6 +66,7 @@ func Check(t testing.TB, st Store) (containers, members int) {
 		checkFiles(ctx, t, st, h, l)
 	}
 	checkAliases(ctx, t, st, append(all, reassemble.Hash{0xee}))
+	checkAbove(ctx, t, st, all)
 	return containers, members
 }
 
@@ -115,6 +117,98 @@ func checkFiles(ctx context.Context, t testing.TB, st Store, h reassemble.Hash, 
 		}
 		if !reflect.DeepEqual(got[i], want) {
 			t.Errorf("%s: %q (%s) is file %+v, want %+v", h, m.Name, m.Kind, got[i], want)
+		}
+	}
+}
+
+// checkAbove is RefsOfAll, MembershipsOfAll and EncodingsOf of every object a recipe of
+// targets names, against RefsOf, what the recipes list, and MemberFiles.
+func checkAbove(ctx context.Context, t testing.TB, st Store, targets []reassemble.Hash) {
+	t.Helper()
+	refs, held, encoded := map[reassemble.Hash][]string{}, map[reassemble.Hash][]reassemble.HeldMember{}, map[reassemble.Hash][]reassemble.EncodedAs{}
+	objects := map[reassemble.Hash]bool{{}: true, {0xee}: true}
+	targets = slices.SortedFunc(slices.Values(targets), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
+	for _, h := range targets {
+		objects[h] = true
+		rs, err := st.Recipes(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rs {
+			for _, in := range r.Inputs {
+				if in.Ref != nil {
+					objects[in.Ref.ID] = true
+				}
+			}
+		}
+		if l := reassemble.ListMembers(rs); l != nil {
+			ms := slices.Clone(l.Members)
+			slices.SortStableFunc(ms, func(a, b reassemble.ListedMember) int { return cmp.Compare(a.Name, b.Name) })
+			for _, m := range ms {
+				if m.Member != (reassemble.Hash{}) {
+					held[m.Member] = append(held[m.Member], reassemble.HeldMember{Container: h, ListedMember: m})
+				}
+			}
+		}
+		fs, err := st.MemberFiles(ctx, []reassemble.ListedMember{{Member: h, Kind: "deflate"}, {Member: h, Kind: "zipcrypto-0-0badcafe-1-1234"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, l := range []reassemble.Layer{reassemble.Compressed, reassemble.Encrypted} {
+			if f := fs[i]; f.Stopped == reassemble.NoLayer && f.Data == nil {
+				// An old store has recipes it knows no parents by.
+				if ps, err := st.Parents(f.Member); err != nil {
+					t.Fatal(err)
+				} else if !slices.Contains(ps, h) {
+					continue
+				}
+				encoded[f.Member] = append(encoded[f.Member], reassemble.EncodedAs{ID: h, Layer: l})
+			}
+		}
+	}
+	hs := slices.Collect(maps.Keys(objects))
+	for _, h := range hs {
+		names, err := st.RefsOf(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(names) > 0 {
+			refs[h] = slices.Sorted(slices.Values(names))
+		}
+	}
+	hs = append(hs, hs...) // one asked for twice is answered once
+	if got, err := st.RefsOfAll(ctx, hs); err != nil || !reflect.DeepEqual(got, refs) {
+		t.Errorf("refs %q, %v, want %q", got, err, refs)
+	}
+	got, err := st.MembershipsOfAll(ctx, hs)
+	if err != nil || !reflect.DeepEqual(got, held) {
+		t.Errorf("memberships\n%+v, %v, want\n%+v", got, err, held)
+	}
+	if got, err := st.EncodingsOf(ctx, hs); err != nil || !reflect.DeepEqual(got, encoded) {
+		t.Errorf("encodings %+v, %v, want %+v", got, err, encoded)
+	}
+	ix, ok := st.(reassemble.MemberIndex)
+	if !ok {
+		return
+	}
+	for h := range objects {
+		each, err := ix.MembershipsOf(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Asked after, as it can only become so.
+		if done, err := ix.MembersComplete(); err != nil || !done {
+			return
+		}
+		all := make([]reassemble.Membership, 0, len(each))
+		for _, m := range got[h] {
+			all = append(all, reassemble.Membership{Container: m.Container, Path: m.Name, Member: m.Member, Size: m.Size})
+		}
+		slices.SortStableFunc(each, func(a, b reassemble.Membership) int {
+			return cmp.Or(bytes.Compare(a.Container[:], b.Container[:]), cmp.Compare(a.Path, b.Path))
+		})
+		if !slices.Equal(all, each) {
+			t.Errorf("%s: memberships %+v, one at a time %+v", h, all, each)
 		}
 	}
 }

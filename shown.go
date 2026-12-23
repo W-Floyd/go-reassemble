@@ -116,6 +116,23 @@ func FilesOf(ms []ListedMember, recipes func(hs []Hash, fn func(Hash, []*Recipe)
 	return out, nil
 }
 
+// EncodedAs is an object that is another in one layer, Compressed or Encrypted.
+type EncodedAs struct {
+	ID    Hash
+	Layer Layer
+}
+
+// Decodes is EncodingsOf for a store: it calls fn with each object that recipes rs's target
+// decodes to, and the layer that takes off.
+func Decodes(rs []*Recipe, fn func(to Hash, l Layer)) {
+	for _, kind := range []string{"deflate", "zipcrypto-0"} {
+		l, ops, _ := layerOf(kind)
+		if r := rebuiltBy(rs, ops); r != nil && r.Inputs[0].Ref != nil {
+			fn(r.Inputs[0].Ref.ID, l)
+		}
+	}
+}
+
 // rebuiltBy is the recipe of rs by one of ops, the first but for one a later version of its
 // analyzer made: a rescan adds that beside the old.
 func rebuiltBy(rs []*Recipe, ops []string) (best *Recipe) {

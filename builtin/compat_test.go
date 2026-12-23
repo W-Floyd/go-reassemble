@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	rankflate "github.com/W-Floyd/go-rankflate"
 
@@ -860,6 +861,13 @@ func TestHistoricalStores(t *testing.T) {
 				}
 			}
 			// Old stores stay writable, not just readable.
+			for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+				if done, err := st.MembersComplete(); err != nil || time.Now().After(end) {
+					t.Fatalf("members not complete: %v", err)
+				} else if done {
+					break
+				}
+			}
 			listtest.Check(t, st)
 			if _, err := a.Rescan(context.Background()); err != nil {
 				t.Errorf("rescan: %v", err)

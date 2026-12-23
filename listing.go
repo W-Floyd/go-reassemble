@@ -31,6 +31,26 @@ type MemberLister interface {
 	// MemberFiles returns the file each of ms, as a listing has it, is: what one compressed or
 	// encrypted decodes to, by the recipes there are now.
 	MemberFiles(ctx context.Context, ms []ListedMember) ([]MemberFile, error)
+
+	// The rest look up many objects from below, for a climb to what holds them. What finds
+	// nothing for an object leaves it out.
+
+	// RefsOfAll returns the names of the refs to each of hs, sorted.
+	RefsOfAll(ctx context.Context, hs []Hash) (map[Hash][]string, error)
+	// MembershipsOfAll returns where each of hs is a member, by container, then path, then
+	// container's order, as the containers' recipes list them now: MembershipsOf may be behind
+	// while MembersComplete is false.
+	MembershipsOfAll(ctx context.Context, hs []Hash) (map[Hash][]HeldMember, error)
+	// EncodingsOf returns the objects that decode to each of hs, by ID, of those Parents
+	// has: MemberFiles the other way, a layer at a time. One that is a container too is
+	// among them.
+	EncodingsOf(ctx context.Context, hs []Hash) (map[Hash][]EncodedAs, error)
+}
+
+// HeldMember is a member and what lists it: Name is the whole path.
+type HeldMember struct {
+	Container Hash
+	ListedMember
 }
 
 // Listing is one directory of a container.

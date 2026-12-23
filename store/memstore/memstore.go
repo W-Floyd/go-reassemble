@@ -961,6 +961,65 @@ func (s *Store) MemberFiles(_ context.Context, ms []reassemble.ListedMember) ([]
 	})
 }
 
+func (s *Store) RefsOfAll(_ context.Context, hs []reassemble.Hash) (map[reassemble.Hash][]string, error) {
+	out, want := map[reassemble.Hash][]string{}, setOf(hs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range slices.Sorted(maps.Keys(s.refs)) {
+		if h := s.refs[name]; want[h] {
+			out[h] = append(out[h], name)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) MembershipsOfAll(_ context.Context, hs []reassemble.Hash) (map[reassemble.Hash][]reassemble.HeldMember, error) {
+	out, want := map[reassemble.Hash][]reassemble.HeldMember{}, setOf(hs)
+	delete(want, reassemble.Hash{}) // that of what no object holds
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for t := range s.recipes {
+		if l := reassemble.ListMembers(s.byID(t)); l != nil {
+			for _, m := range l.Members {
+				if want[m.Member] {
+					out[m.Member] = append(out[m.Member], reassemble.HeldMember{Container: t, ListedMember: m})
+				}
+			}
+		}
+	}
+	for _, ms := range out {
+		slices.SortStableFunc(ms, func(a, b reassemble.HeldMember) int {
+			return cmp.Or(bytes.Compare(a.Container[:], b.Container[:]), cmp.Compare(a.Name, b.Name))
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) EncodingsOf(_ context.Context, hs []reassemble.Hash) (map[reassemble.Hash][]reassemble.EncodedAs, error) {
+	out, want := map[reassemble.Hash][]reassemble.EncodedAs{}, setOf(hs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for t := range s.recipes {
+		reassemble.Decodes(s.byID(t), func(to reassemble.Hash, l reassemble.Layer) {
+			if want[to] {
+				out[to] = append(out[to], reassemble.EncodedAs{ID: t, Layer: l})
+			}
+		})
+	}
+	for _, es := range out {
+		slices.SortStableFunc(es, func(a, b reassemble.EncodedAs) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	}
+	return out, nil
+}
+
+func setOf(hs []reassemble.Hash) map[reassemble.Hash]bool {
+	out := make(map[reassemble.Hash]bool, len(hs))
+	for _, h := range hs {
+		out[h] = true
+	}
+	return out
+}
+
 func (s *Store) AliasesOf(ctx context.Context, hs []reassemble.Hash, kinds ...reassemble.DigestKind) (map[reassemble.Hash]reassemble.KnownAliases, error) {
 	infos, err := s.ObjectInfos(ctx, hs)
 	if err != nil {

@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/listtest"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
 // beforeListings makes a store what a build before listings left.
@@ -62,6 +64,9 @@ func TestListings(t *testing.T) {
 		containerOf(2, `{}`, []file{{path: "all/inline", data: "x"}}),
 		containerOf(3, `{}`, []file{{path: "only/empty", none: true}}),
 		containerOf(4, `{}`, nil),
+	}
+	for _, i := range []int{1, 3} { // "a", twice more: as it is, and as if deflated
+		containers[0].Inputs[i] = containers[0].Inputs[0]
 	}
 	dir := t.TempDir()
 	s, err := Init(dir)
@@ -217,6 +222,72 @@ func TestListings(t *testing.T) {
 	var left int
 	if err := s.db.row(`SELECT (SELECT count(*) FROM listings) + (SELECT count(*) FROM members)`, nil, &left); err != nil || left != 0 {
 		t.Errorf("%d rows left (%v)", left, err)
+	}
+}
+
+// TestAbove looks up what holds objects that several containers share, out of path order, any
+// of the containers being stale.
+func TestAbove(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.db.stopBackground()
+	mem := memstore.New()
+	put := func(r *reassemble.Recipe) {
+		t.Helper()
+		for _, st := range []reassemble.Store{s, mem} {
+			if _, err := st.PutRecipe(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const shared = 0xf0 // the first byte of members' IDs
+	for c := range byte(3) {
+		r := containerOf(c+1, `{}`, []file{{path: "z"}, {path: "m", kind: "deflate"}, {path: "in", data: "x"}, {path: "a", kind: "zipcrypto-0-0badcafe-1-1234"}, {path: "none", none: true}, {path: "z", kind: "deflate"}})
+		for _, i := range []int{1, 3, 4} {
+			r.Inputs[i] = r.Inputs[0]
+		}
+		put(r)
+	}
+	for v := range 4 { // decoded by the latest version's alone
+		put(&reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: reassemble.Hash{0x51}, Size: 9}, Op: "zlib@1", Params: []byte(`{}`),
+			Inputs: []reassemble.InputSpec{reassemble.RefTo(reassemble.Hash{shared, byte(v)}, 9)}, Meta: &reassemble.Meta{Analyzer: fmt.Sprint("a@", v+1)}})
+	}
+	put(&reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: reassemble.Hash{0x50}, Size: 9}, Op: "zipcrypto@1", Params: []byte(`{}`), Inputs: []reassemble.InputSpec{reassemble.RefTo(reassemble.Hash{shared, 3}, 9)}})
+	for _, name := range []string{"b", "c", "a"} {
+		for _, st := range []reassemble.Store{s, mem} {
+			if err := st.SetRef(name, reassemble.Hash{shared}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	listtest.Check(t, mem)
+	for _, st := range []listtest.Store{s, mem} {
+		es, err := st.EncodingsOf(t.Context(), []reassemble.Hash{{shared, 3}, {shared}})
+		if want := (map[reassemble.Hash][]reassemble.EncodedAs{{shared, 3}: {{ID: reassemble.Hash{0x50}, Layer: reassemble.Encrypted}, {ID: reassemble.Hash{0x51}, Layer: reassemble.Compressed}}}); err != nil || !reflect.DeepEqual(es, want) {
+			t.Errorf("%T: encodings %+v, %v, want %+v", st, es, err, want)
+		}
+	}
+	for stale := range 8 { // a bit for each container, whose rows then say less
+		for c := range 3 {
+			h := reassemble.Hash{byte(c + 1)}
+			if err := s.syncMembers(h); err != nil {
+				t.Fatal(err)
+			}
+			if stale>>c&1 == 0 {
+				continue
+			}
+			for _, q := range []string{`UPDATE listings SET stale = 1 WHERE target = ?`, `DELETE FROM members WHERE container = ? AND path <> 'm'`, `UPDATE members SET kind = 'wrong' WHERE container = ?`} {
+				if _, err := s.db.Exec(q, h[:]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if n, _ := listtest.Check(t, s); n != 3 || t.Failed() {
+			t.Fatalf("%03b stale: %d containers", stale, n)
+		}
 	}
 }
 

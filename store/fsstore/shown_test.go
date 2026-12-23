@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -230,6 +231,13 @@ func TestShownQueries(t *testing.T) {
 		if got := shown(t, s, l.Entries); got != 3*entries {
 			t.Errorf("%d digests, want %d", got, 3*entries)
 		}
+		var hs []reassemble.Hash
+		for _, m := range l.Entries {
+			hs = append(hs, m.Member)
+		}
+		if _, held, _ := aboveAll(t, s, hs); held != entries {
+			t.Errorf("%d memberships, want %d", held, entries)
+		}
 		ns = append(ns, n.Load())
 		s.db.rd.Close()
 		s.db.rd = rd
@@ -252,15 +260,151 @@ func TestAliasesOfGone(t *testing.T) {
 	if _, ok := as[gone]; ok || err != nil || len(as) != 1 || len(as[c].Pending) != 1 {
 		t.Errorf("%+v, %v, want the container's alone, pending", as, err)
 	}
-	var plan string
-	if err := s.db.rows(`EXPLAIN QUERY PLAN `+aliasesIn, []any{idList([]reassemble.Hash{c}), `["md5"]`}, func(rows *sql.Rows) error {
-		var a, b, x int
-		var step string
-		err := rows.Scan(&a, &b, &x, &step)
-		plan += step + "\n"
-		return err
-	}); err != nil || !strings.Contains(plan, "aliases_id (id=?)") {
-		t.Errorf("seeks an object more than once: %v\n%s", err, plan)
+}
+
+// TestShownPlans has each query seek by the IDs it is given.
+func TestShownPlans(t *testing.T) {
+	s, c := shownStore(t, 9, 9)
+	for _, tt := range []struct {
+		q    string
+		args []any
+		want []string // the steps but for those of the list and of sorting
+	}{
+		{aliasesIn, []any{`["md5"]`}, []string{"SEARCH aliases USING COVERING INDEX aliases_id (id=?)"}},
+		{refsIn, nil, []string{"SEARCH refs USING INDEX refs_id (id=?)"}},
+		{membersOfIn, nil, []string{"SEARCH m USING INDEX members_member (member=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
+		{staleHolders, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
+		{smallParents, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH n USING COVERING INDEX recipe_inputs_recipe (target=? AND recipe=?)", "SEARCH r USING INDEX sqlite_autoindex_recipes_1 (target=? AND id=?)"}},
+	} {
+		var got []string
+		if err := s.db.rows(`EXPLAIN QUERY PLAN `+tt.q, append([]any{idList([]reassemble.Hash{c})}, tt.args...), func(rows *sql.Rows) error {
+			var a, b, x int
+			var step string
+			err := rows.Scan(&a, &b, &x, &step)
+			if (strings.HasPrefix(step, "SEARCH") || strings.HasPrefix(step, "SCAN")) && !strings.Contains(step, "json_each") && !strings.Contains(step, "(subquery") {
+				got = append(got, step)
+			}
+			return err
+		}); err != nil || !slices.Equal(got, tt.want) {
+			t.Errorf("%s\nplan %q, %v, want %q", tt.q, got, err, tt.want)
+		}
+	}
+}
+
+// aboveEach looks up what holds each of hs, one at a time.
+func aboveEach(tb testing.TB, s *Store, hs []reassemble.Hash) (refs, held, encoded int) {
+	must := func(err error) {
+		if err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for _, h := range hs {
+		names, err := s.RefsOf(h)
+		must(err)
+		refs += len(names)
+		ms, err := s.MembershipsOf(h)
+		must(err)
+		for _, m := range ms {
+			at, _, err := s.MemberAt(tb.Context(), m.Container, m.Path)
+			must(err)
+			if at.Member == h {
+				held++
+			}
+		}
+		ps, err := s.Parents(h)
+		must(err)
+		infos, err := s.ObjectInfos(tb.Context(), ps)
+		must(err)
+		for _, p := range ps {
+			if infos[p].Lists {
+				continue
+			}
+			rs, err := s.Recipes(p)
+			must(err)
+			reassemble.Decodes(rs, func(to reassemble.Hash, _ reassemble.Layer) {
+				if to == h {
+					encoded++
+				}
+			})
+		}
+	}
+	return refs, held, encoded
+}
+
+// aboveAll looks up of all of hs what aboveEach does.
+func aboveAll(tb testing.TB, s *Store, hs []reassemble.Hash) (refs, held, encoded int) {
+	names, err := s.RefsOfAll(tb.Context(), hs)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ms, err := s.MembershipsOfAll(tb.Context(), hs)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	es, err := s.EncodingsOf(tb.Context(), hs)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, h := range hs {
+		refs, held, encoded = refs+len(names[h]), held+len(ms[h]), encoded+len(es[h])
+	}
+	return refs, held, encoded
+}
+
+// aboveOf is n objects spread over a shownStore of size's: files, a third of them held as
+// they are, two thirds in a layer. Each has a ref.
+func aboveOf(tb testing.TB, s *Store, size, n int) (hs []reassemble.Hash) {
+	tb.Helper()
+	if err := s.Batch(func() error {
+		for k := range n {
+			var h reassemble.Hash
+			binary.BigEndian.PutUint32(h[:], uint32(k*(size/n))*2654435761)
+			h[4], h[5] = 'p', 1
+			hs = append(hs, h)
+			if err := s.SetRef(fmt.Sprintf("file/%06d", k), h); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		tb.Fatal(err)
+	}
+	return hs
+}
+
+func BenchmarkAbove(b *testing.B) {
+	const size, n = 100_000, 1000 // of size/n apart, a third are of each kind
+	s, _ := shownStore(b, size, 100)
+	hs := aboveOf(b, s, size, n)
+	for _, way := range []struct {
+		name string
+		look func(testing.TB, *Store, []reassemble.Hash) (int, int, int)
+	}{{"each", aboveEach}, {"batched", aboveAll}} {
+		b.Run(way.name, func(b *testing.B) {
+			for b.Loop() {
+				decodedRecipes = &recipeCache{max: decodedRecipes.max, m: map[reassemble.Hash]*list.Element{}}
+				if r, h, e := way.look(b, s, hs); r != n || h != 334 || e != 666 {
+					b.Fatalf("%d refs, %d memberships, %d encodings", r, h, e)
+				}
+			}
+		})
+	}
+}
+
+// TestAboveStops has a done ctx stop each lookup.
+func TestAboveStops(t *testing.T) {
+	s, _ := shownStore(t, 9, 9)
+	hs := aboveOf(t, s, 9, 9)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, look := range map[string]func() error{
+		"RefsOfAll":        func() error { _, err := s.RefsOfAll(ctx, hs); return err },
+		"MembershipsOfAll": func() error { _, err := s.MembershipsOfAll(ctx, hs); return err },
+		"EncodingsOf":      func() error { _, err := s.EncodingsOf(ctx, hs); return err },
+	} {
+		if err := look(); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

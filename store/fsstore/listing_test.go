@@ -1,0 +1,289 @@
+package fsstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/listtest"
+)
+
+// beforeListings makes a store what a build before listings left.
+var beforeListings = []string{
+	`DROP TRIGGER listings_recipe_insert`, `DROP TRIGGER listings_recipe_delete`, `DROP TRIGGER listings_recipe_update`, `DROP TABLE listings`,
+	`DROP INDEX members_path`, `DROP INDEX members_apart`, `CREATE INDEX members_container ON members (container)`,
+	`DELETE FROM members WHERE flags & 2`,
+	`ALTER TABLE members DROP COLUMN kind`, `ALTER TABLE members DROP COLUMN flags`,
+}
+
+type file struct {
+	path, kind string
+	data       string // "": a reference
+	empty      bool
+	none       bool // one of Meta.Empty
+}
+
+func containerOf(target byte, params string, files []file) *reassemble.Recipe {
+	r := &reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: reassemble.Hash{target}, Size: 10 + int64(target)}, Op: "splice@1", Params: []byte(params), Inputs: []reassemble.InputSpec{}, Meta: &reassemble.Meta{Analyzer: "test@" + fmt.Sprint(target)}}
+	for i, f := range files {
+		if f.none {
+			r.Meta.Empty = append(r.Meta.Empty, reassemble.EmptyFile{Path: f.path})
+			continue
+		}
+		in := reassemble.RefTo(reassemble.Hash{0xf0, byte(i), byte(i >> 8)}, int64(i))
+		if f.data != "" {
+			in = reassemble.InputSpec{Data: []byte(f.data)}
+		}
+		r.Meta.Entries = append(r.Meta.Entries, reassemble.Entry{Input: len(r.Inputs), Path: f.path, Kind: f.kind, Empty: f.empty})
+		r.Inputs = append(r.Inputs, in)
+	}
+	return r
+}
+
+// TestListings lists awkward paths alike from rows, from recipes, before the store's rows are
+// made, and across changes by this build and by one that knows nothing of listings.
+func TestListings(t *testing.T) {
+	var deep []file
+	for i := range 100 { // more than skipAfter in one subdirectory
+		deep = append(deep, file{path: fmt.Sprintf("d/e/%03d", i)}, file{path: fmt.Sprintf("d/%03d/x", i)})
+	}
+	awkward := append([]file{
+		{path: "a"}, {path: "a-b"}, {path: "a/b"}, {path: "a/c/d", kind: "deflate"}, {path: "a0"}, {path: "a.x"},
+		{path: "/etc/x"}, {path: "/"}, {path: "s//t"}, {path: "s/u"}, {path: "é/ü"}, {path: "\U0010ffff/z"}, {path: "\U0010ffff"},
+		{path: "twice", data: "1"}, {path: "twice"}, {path: "twice", none: true}, {path: "zip/"}, {path: "zip/f", kind: "deflate", empty: true},
+		{path: ""}, {path: "%_"}, {path: "x/y/image#ext4-metadata", kind: "ext4-metadata"}, {path: "in/line", kind: "deflate", data: "z"}, {path: "e/m/pty", none: true},
+	}, deep...)
+	containers := []*reassemble.Recipe{
+		containerOf(1, `{}`, awkward),
+		containerOf(2, `{}`, []file{{path: "all/inline", data: "x"}}),
+		containerOf(3, `{}`, []file{{path: "only/empty", none: true}}),
+		containerOf(4, `{}`, nil),
+	}
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	reopen := func(open func(string) (*Store, error)) {
+		t.Helper()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if s, err = open(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := func() (n int) {
+		t.Helper()
+		if err := s.db.row(`SELECT count(*) FROM listings WHERE stale <> 0`, nil, &n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	exec := func(qs ...string) {
+		t.Helper()
+		for _, q := range qs {
+			if _, err := s.db.Exec(q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+	}
+	filled := func() {
+		t.Helper()
+		for end := time.Now().Add(20 * time.Second); stale() > 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%d listings still stale", stale())
+			}
+		}
+	}
+	check := func(when string, want int) {
+		t.Helper()
+		if n, _ := listtest.Check(t, s); n != want || t.Failed() {
+			t.Fatalf("%s: %d containers, want %d", when, n, want)
+		}
+	}
+	for _, r := range containers {
+		if _, err := s.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := stale(); n != 0 {
+		t.Fatalf("%d listings stale once put", n)
+	}
+	check("put", 3)
+	var searched int
+	s.MembersMatching(reassemble.MemberQuery{MaxSize: -1}, func(m reassemble.Membership) bool { searched++; return true })
+	if want := len(awkward) - 2 + 1; searched != want { // not those inline
+		t.Errorf("search finds %d members, want %d", searched, want)
+	}
+	exec(`UPDATE listings SET stale = 1`)
+	check("from recipes", 3)
+	reopen(OpenReadOnly)
+	check("from recipes, read-only", 3)
+	reopen(Open)
+	filled()
+	check("filled", 3)
+
+	// Changed by a build before listings, whose rows say less.
+	other := containerOf(1, `{"a":1}`, []file{{path: "new", kind: "deflate"}, {path: "in", data: "x"}})
+	exec(`DELETE FROM members`, `UPDATE recipes SET body = body`, `INSERT INTO members (container, path, member, size) SELECT target, 'new', x'', 0 FROM recipes`)
+	if n := stale(); n != len(containers) {
+		t.Errorf("%d listings stale after another build's writes, want %d", n, len(containers))
+	}
+	check("changed by another build", 3)
+	reopen(Open)
+	filled()
+	check("filled after another build", 3)
+
+	exec(beforeListings...)
+	reopen(Open)
+	check("migrated or being", 3)
+	filled()
+	check("migrated", 3)
+	if ok, err := indexed(t.Context(), s.db.rd); !ok || err != nil {
+		t.Errorf("no index: %v", err)
+	}
+
+	// In a batch, seen by it alone; the meta replaced; the recipe that lists deleted.
+	back := errors.New("back")
+	if err := s.BatchScope(func(v reassemble.Store) error {
+		if _, err := v.PutRecipe(other); err != nil {
+			return err
+		}
+		listtest.Check(t, v.(*Store))
+		return back
+	}); err != back {
+		t.Fatal(err)
+	}
+	check("rolled back", 3)
+	id, _ := containers[0].ID()
+	if err := s.ReplaceMeta(containers[0].Target.ID, id, containerOf(1, `{}`, append(awkward[1:12:12], awkward[12:]...)).Meta); err != nil {
+		t.Fatal(err)
+	}
+	check("meta replaced", 3)
+	for i, r := range containers {
+		id, _ := r.ID()
+		if err := s.DeleteRecipe(r.Target.ID, id); err != nil {
+			t.Fatal(err)
+		}
+		check("deleted", max(0, 2-i))
+	}
+	var left int
+	if err := s.db.row(`SELECT (SELECT count(*) FROM listings) + (SELECT count(*) FROM members)`, nil, &left); err != nil || left != 0 {
+		t.Errorf("%d rows left (%v)", left, err)
+	}
+}
+
+// TestFillListingsResumes stops the fill part way: what it did stays, and the next goes on.
+func TestFillListingsResumes(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	const n = 700 // some groups
+	if err := s.Batch(func() error {
+		for i := range n {
+			r := containerOf(1, fmt.Sprintf(`{"n":%d}`, i), []file{{path: "f"}})
+			r.Target.ID = reassemble.Hash{byte(i >> 8), byte(i)}
+			if _, err := s.PutRecipe(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.db.stopBackground()
+	if _, err := s.db.Exec(`UPDATE listings SET stale = 1`); err != nil {
+		t.Fatal(err)
+	}
+	stale := func() (n int) { s.db.row(`SELECT count(*) FROM listings WHERE stale <> 0`, nil, &n); return n }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fillHook = func() { cancel() }
+	defer func() { fillHook = nil }()
+	if err := s.fillListings(ctx); !errors.Is(err, context.Canceled) && (err == nil || !strings.Contains(err.Error(), "interrupt")) {
+		t.Fatalf("stopped: %v", err)
+	}
+	if got := stale(); got != n-256 {
+		t.Errorf("stopped after a group: %d stale, want %d", got, n-256)
+	}
+	fillHook = nil
+	if err := s.fillListings(t.Context()); err != nil || stale() != 0 {
+		t.Errorf("gone on: %v, %d stale", err, stale())
+	}
+	listtest.Check(t, s)
+}
+
+// BenchmarkListing lists a container of 130,000 files as an ext4 image has them: warm, and
+// cold, from a store just opened (the system's cache of its file stays).
+func BenchmarkListing(b *testing.B) {
+	dir := b.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var files []file
+	for i := range 130000 { // 26 at the top, 52 directories in each, 96 or 97 files in those
+		files = append(files, file{path: fmt.Sprintf("top%c/some directory %02d/file with a name %06d.bin", 'a'+i%26, i/26%52, i)})
+	}
+	r := containerOf(1, `{}`, files)
+	start := time.Now()
+	if err := s.Batch(func() error { _, err := s.PutRecipe(r); return err }); err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("put in %v", time.Since(start))
+	for _, bb := range []struct {
+		name string
+		do   func() (int, error)
+		want int
+	}{
+		{"top", func() (int, error) { l, err := s.MembersIn(b.Context(), r.Target.ID, ""); return len(l.Entries), err }, 26},
+		{"directories", func() (int, error) {
+			l, err := s.MembersIn(b.Context(), r.Target.ID, "topc")
+			return len(l.Entries), err
+		}, 52},
+		{"files", func() (int, error) {
+			l, err := s.MembersIn(b.Context(), r.Target.ID, "topc/some directory 07")
+			return len(l.Entries), err
+		}, 97},
+		{"path", func() (int, error) {
+			m, _, err := s.MemberAt(b.Context(), r.Target.ID, files[77777].path)
+			return int(m.Size), err
+		}, 77777},
+		{"info", func() (int, error) {
+			m, err := s.ObjectInfos(b.Context(), []reassemble.Hash{r.Target.ID})
+			return len(m), err
+		}, 1},
+	} {
+		run := func(b *testing.B, before func()) {
+			for b.Loop() {
+				before()
+				if n, err := bb.do(); err != nil || n != bb.want {
+					b.Fatalf("%d, want %d: %v", n, bb.want, err)
+				}
+			}
+		}
+		b.Run(bb.name+"/warm", func(b *testing.B) { run(b, func() {}) })
+		b.Run(bb.name+"/cold", func(b *testing.B) {
+			run(b, func() {
+				b.StopTimer()
+				defer b.StartTimer()
+				if err := s.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if s, err = Open(dir); err != nil {
+					b.Fatal(err)
+				}
+			})
+		})
+	}
+	s.Close()
+}

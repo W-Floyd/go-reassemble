@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/listtest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -277,6 +278,7 @@ func TestContainersListEveryFile(t *testing.T) {
 				if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), tt.data) {
 					t.Errorf("%s: rebuilt otherwise (%v)", way, err)
 				}
+				listtest.Check(t, st)
 				m := *r.Meta
 				m.Created = ""
 				metas = append(metas, &m)
@@ -296,6 +298,7 @@ func TestContainersListEveryFile(t *testing.T) {
 				if now := recipeOf(t, st, d.ID); !reflect.DeepEqual(now.Meta, r.Meta) {
 					t.Errorf("%s: relisted by RescanOf as\n%+v, want\n%+v", way, now.Meta, r.Meta)
 				}
+				listtest.Check(t, st)
 				if err := st.ReplaceMeta(d.ID, id, earlier(t, r)); err != nil {
 					t.Fatal(err)
 				}
@@ -340,6 +343,7 @@ func TestContainersListEveryFile(t *testing.T) {
 						}
 					}
 				}
+				listtest.Check(t, mem)
 				lr, err := ma.Relist(ctx)
 				if err != nil || lr.Listed != 1 || lr.Failed != 0 {
 					t.Fatalf("%s: Relist: %+v, %v", way, lr, err)

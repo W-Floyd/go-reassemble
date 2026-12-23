@@ -25,6 +25,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/listtest"
 )
 
 func stream(seed byte, n int) []byte {
@@ -944,10 +945,22 @@ func TestMembers(t *testing.T) {
 		}, listed(first)},
 		// As made before the index: filled from the recipes on opening.
 		{"from before the index", func() error {
-			for _, q := range []string{`DROP TRIGGER members_insert`, `DROP TRIGGER members_delete`, `DROP TABLE member_paths`, `DROP TABLE members`,
+			for _, q := range []string{`DROP TABLE listings`, `DROP TRIGGER listings_recipe_insert`, `DROP TRIGGER listings_recipe_delete`, `DROP TRIGGER listings_recipe_update`, `DROP TRIGGER members_insert`, `DROP TRIGGER members_delete`, `DROP TABLE member_paths`, `DROP TABLE members`,
 				`DROP TRIGGER refs_name_insert`, `DROP TRIGGER refs_name_delete`, `DROP TRIGGER ref_names_insert`, `DROP TRIGGER ref_names_delete`, `DROP TABLE ref_name_trigrams`, `DROP TABLE ref_names`} {
 				if _, err := s.db.Exec(q); err != nil {
 					return err
+				}
+			}
+			if err := s.Close(); err != nil {
+				return err
+			}
+			s, err = Open(dir)
+			return err
+		}, listed(first)},
+		{"from before listings", func() error {
+			for _, q := range beforeListings {
+				if _, err := s.db.Exec(q); err != nil {
+					return fmt.Errorf("%s: %w", q, err)
 				}
 			}
 			if err := s.Close(); err != nil {
@@ -983,6 +996,7 @@ func TestMembers(t *testing.T) {
 		if !slices.Equal(got, tt.want) {
 			t.Fatalf("%s: listed %q, want %q", tt.name, got, tt.want)
 		}
+		listtest.Check(t, s)
 	}
 
 	// Queries, on what the last step left: rA's or rB's members, and refs: one from before the

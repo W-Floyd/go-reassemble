@@ -221,25 +221,21 @@ func PrefixRange(prefix string) (lo, hi Hash, err error) {
 // FirstMembers is the entries and empty files of the first of rs that has any: what
 // MemberIndex lists of their target.
 func FirstMembers(rs []*Recipe) []Membership {
-	for _, r := range rs {
-		if r.Meta == nil {
-			continue
-		}
-		var out []Membership
-		for _, e := range r.Meta.Entries {
-			if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
-				in := r.Inputs[e.Input].Ref
-				out = append(out, Membership{r.Target.ID, e.Path, in.ID, in.Size})
-			}
-		}
-		for _, e := range r.Meta.Empty {
-			out = append(out, Membership{Container: r.Target.ID, Path: e.Path})
-		}
-		if len(out) > 0 {
-			return out
+	r := listed(rs)
+	if r == nil {
+		return nil
+	}
+	var out []Membership
+	for _, e := range r.Meta.Entries {
+		if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
+			in := r.Inputs[e.Input].Ref
+			out = append(out, Membership{r.Target.ID, e.Path, in.ID, in.Size})
 		}
 	}
-	return nil
+	for _, e := range r.Meta.Empty {
+		out = append(out, Membership{Container: r.Target.ID, Path: e.Path})
+	}
+	return out
 }
 
 // Generation identifies a state of a store's blobs and recipes: equal generations, equal

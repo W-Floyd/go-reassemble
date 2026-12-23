@@ -26,7 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,6 +166,10 @@ func open(dir string, create *Settings, ro bool) (s *Store, err error) {
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
+	}
+	if !ro {
+		db.bg.Add(1)
+		go s.fillInBackground()
 	}
 	return s, nil
 }
@@ -761,7 +764,7 @@ var (
 )
 
 func (s *Store) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
-	return s.recipesOf([]reassemble.Hash{h}, `SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`, h[:])
+	return s.recipesOf([]reassemble.Hash{h}, recipesOfTarget, h[:])
 }
 
 func (s *Store) Generation() (reassemble.Generation, error) { return s.db.generation() }
@@ -935,10 +938,17 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	if err != nil {
 		return id, err
 	}
-	if n, _ := res.RowsAffected(); n > 0 && len(reassemble.FirstMembers([]*reassemble.Recipe{r})) > 0 {
-		err = s.syncMembers(r.Target.ID)
+	if n, _ := res.RowsAffected(); n == 0 {
+		return id, nil
 	}
-	return id, err
+	if reassemble.ListMembers([]*reassemble.Recipe{r}) == nil {
+		// It changes no list: the listing is up to date if this recipe was all it lacked.
+		n, err := s.db.execCount(`UPDATE listings SET size = ?, stale = 0 WHERE target = ? AND stale = 1`, r.Target.Size, r.Target.ID[:])
+		if err != nil || n > 0 {
+			return id, err
+		}
+	}
+	return id, s.syncMembers(r.Target.ID)
 }
 
 // ReplaceMeta rewrites the recipe's row. Its ID and inputs do not depend on m.
@@ -947,12 +957,7 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 	if err != nil {
 		return err
 	}
-	was := map[reassemble.Membership]int{}
-	for _, m := range reassemble.FirstMembers(rs) {
-		was[m]++
-	}
-	rs = slices.Clone(rs)
-	for i, r := range rs {
+	for _, r := range rs {
 		if rid, err := r.ID(); err != nil {
 			return err
 		} else if rid != id {
@@ -967,56 +972,17 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 		if _, err := s.db.write([]reassemble.Hash{target}, `UPDATE recipes SET body = ? WHERE target = ? AND id = ?`, zenc.EncodeAll(b, nil), target[:], id[:]); err != nil {
 			return err
 		}
-		// Rows added where that is all, as a list that grew needs: each costs its path's index.
-		rs[i] = &c
-		var added []reassemble.Membership
-		for _, m := range reassemble.FirstMembers(rs) {
-			if was[m] > 0 {
-				was[m]--
-			} else {
-				added = append(added, m)
-			}
-		}
-		for _, n := range was {
-			if n > 0 {
-				return s.syncMembers(target)
-			}
-		}
-		return s.addMembers(target, added)
+		return s.syncMembers(target)
 	}
 	return fmt.Errorf("%w: recipe %s of %s", reassemble.ErrNotFound, id, target)
 }
 
-// memberID is what a member row holds of m's object: nothing for an empty file.
-func memberID(m reassemble.Membership) []byte {
-	if m.Member == (reassemble.Hash{}) {
+// memberID is what a member row holds of object h: nothing for an empty file, or one inline.
+func memberID(h reassemble.Hash) []byte {
+	if h == (reassemble.Hash{}) {
 		return []byte{}
 	}
-	return m.Member[:]
-}
-
-// syncMembers makes target's member rows its first recipe's, by ID, that has any:
-// a recipe added or removed may change which that is.
-func (s *Store) syncMembers(target reassemble.Hash) error {
-	rs, err := s.Recipes(target)
-	if err != nil {
-		return err
-	}
-	of := []reassemble.Hash{target}
-	if _, err := s.db.write(of, `DELETE FROM members WHERE container = ?`, target[:]); err != nil {
-		return err
-	}
-	return s.addMembers(target, reassemble.FirstMembers(rs))
-}
-
-func (s *Store) addMembers(target reassemble.Hash, ms []reassemble.Membership) error {
-	of := []reassemble.Hash{target}
-	for _, m := range ms {
-		if _, err := s.db.write(of, `INSERT INTO members (container, path, member, size) VALUES (?, ?, ?, ?)`, target[:], m.Path, memberID(m), m.Size); err != nil {
-			return err
-		}
-	}
-	return nil
+	return h[:]
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
@@ -1046,19 +1012,23 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	if err := s.exec(`DELETE FROM members WHERE container IN (SELECT id FROM gone)`); err != nil {
 		return err
 	}
+	// One whose recipes are still to be deleted has lost its rows.
+	if err := s.exec(`UPDATE listings SET stale = stale + 1 WHERE target IN (SELECT id FROM gone)`); err != nil {
+		return err
+	}
 	return s.exec(`DELETE FROM views WHERE of IN (SELECT id FROM gone)`)
 }
 
 func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
-	if _, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:]); err != nil {
+	res, err := s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+	if err != nil {
 		return err
 	}
 	if err := s.exec(`DELETE FROM recipe_inputs WHERE target = ? AND recipe = ?`, target[:], id[:]); err != nil {
 		return err
 	}
-	var listed int
-	if err := s.db.rowOf([]reassemble.Hash{target}, `SELECT count(*) FROM (SELECT 1 FROM members WHERE container = ? LIMIT 1)`, []any{target[:]}, &listed); err != nil || listed == 0 {
-		return err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
 	}
 	return s.syncMembers(target)
 }
@@ -1068,8 +1038,8 @@ var errStop = errors.New("fsstore: stop")
 
 func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
 	// The trigram index answers a phrase of three or more characters, case ignored; a shorter
-	// one is a scan; none, the size index, largest first.
-	sized, sizes := ` AND m.size >= ?`, []any{mq.MinSize}
+	// one is a scan; none, the size index, largest first. Rows inline (flagInline) are not theirs.
+	sized, sizes := ` AND m.size >= ? AND m.flags & 2 = 0`, []any{mq.MinSize}
 	if mq.MaxSize >= 0 {
 		sized, sizes = sized+` AND m.size <= ?`, append(sizes, mq.MaxSize)
 	}

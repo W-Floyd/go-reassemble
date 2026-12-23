@@ -127,16 +127,15 @@ func migrateTotals(tx *sql.Tx) error {
 	return err
 }
 
-// membersTable and membersIndexes are each container's members (reassemble.FirstMembers),
-// for search: rows a container, not a path from every ref, so a container many refs share
+// membersTable and membersIndexes are each container's members (reassemble.ListMembers), for
+// lists (listing.go) and, but for those kept inline (reassemble.FirstMembers), search: rows a container, not a path from every ref, so a container many refs share
 // costs its members once. seq keeps rowids stable for member_paths, a trigram index of the
 // paths, which triggers keep in step.
 const membersTable = `
-CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 0);
 `
 
 const membersIndexes = `
-CREATE INDEX IF NOT EXISTS members_container ON members (container);
 CREATE INDEX IF NOT EXISTS members_member ON members (member);
 CREATE INDEX IF NOT EXISTS members_size ON members (size);
 CREATE VIRTUAL TABLE IF NOT EXISTS member_paths USING fts5(path, content='members', content_rowid='seq', tokenize='trigram');
@@ -272,7 +271,7 @@ func fillMembers(tx *sql.Tx) error {
 				j++
 			}
 			for _, m := range reassemble.FirstMembers(page[i:j]) {
-				if _, err := ins.Exec(m.Container[:], m.Path, memberID(m), m.Size); err != nil {
+				if _, err := ins.Exec(m.Container[:], m.Path, memberID(m.Member), m.Size); err != nil {
 					return err
 				}
 			}
@@ -290,6 +289,7 @@ type querier interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+	PrepareContext(context.Context, string) (*sql.Stmt, error)
 }
 
 // db is a handle on the store's file: the shared connections (base) and the batch its writes
@@ -364,6 +364,8 @@ type batch struct {
 	dirty   map[reassemble.Hash]bool
 	// changed is how many of those rows its transaction has written: plan_gen's triggers' count.
 	changed int64
+
+	syncMu sync.Mutex // one syncMembers at a time
 
 	pendingMu sync.Mutex
 	toSync    []string
@@ -682,7 +684,7 @@ func (d *db) check() error {
 	if version != Format {
 		return fmt.Errorf("format %d, not %d: open it writable once to migrate it", version, Format)
 	}
-	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+refNamesTable+refNamesIndexes, -1) {
+	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+listingsSchema+refNamesTable+refNamesIndexes, -1) {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = ?`, m[1]).Scan(&n); err != nil {
 			return err
@@ -813,6 +815,9 @@ func (d *db) init(create *Settings) error {
 		if err := migrateMembers(tx); err != nil {
 			return err
 		}
+		if err := migrateListings(tx); err != nil {
+			return err
+		}
 		if err := migrateRefNames(tx); err != nil {
 			return err
 		}
@@ -842,6 +847,9 @@ func (d *db) init(create *Settings) error {
 		return err
 	}
 	if err := migrateMembers(tx); err != nil {
+		return err
+	}
+	if err := migrateListings(tx); err != nil {
 		return err
 	}
 	if err := migrateRefNames(tx); err != nil {

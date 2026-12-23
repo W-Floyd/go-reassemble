@@ -31,6 +31,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
+	"github.com/W-Floyd/go-reassemble/internal/listtest"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
@@ -816,8 +817,12 @@ func TestHistoricalStores(t *testing.T) {
 				}
 			}
 			// Old stores stay writable, not just readable.
+			listtest.Check(t, st)
 			if _, err := a.Rescan(context.Background()); err != nil {
 				t.Errorf("rescan: %v", err)
+			}
+			if containers, members := listtest.Check(t, st); containers == 0 || members == 0 {
+				t.Errorf("lists %d containers, %d members", containers, members)
 			}
 		})
 	}

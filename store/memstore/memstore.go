@@ -4,6 +4,7 @@ package memstore
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -837,14 +838,66 @@ func (s *Store) firstMembers() []reassemble.Membership {
 	targets := slices.SortedFunc(maps.Keys(s.recipes), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
 	var out []reassemble.Membership
 	for _, t := range targets {
-		ids := slices.SortedFunc(maps.Keys(s.recipes[t]), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
-		rs := make([]*reassemble.Recipe, len(ids))
-		for i, id := range ids {
-			rs[i] = s.recipes[t][id]
-		}
-		out = append(out, reassemble.FirstMembers(rs)...)
+		out = append(out, reassemble.FirstMembers(s.byID(t))...)
 	}
 	return out
+}
+
+// byID is t's recipes in Recipes' order; s.mu is held.
+func (s *Store) byID(t reassemble.Hash) []*reassemble.Recipe {
+	ids := slices.SortedFunc(maps.Keys(s.recipes[t]), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
+	rs := make([]*reassemble.Recipe, len(ids))
+	for i, id := range ids {
+		rs[i] = s.recipes[t][id]
+	}
+	return rs
+}
+
+func (s *Store) list(c reassemble.Hash) (*reassemble.MemberList, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l := reassemble.ListMembers(s.byID(c)); l != nil {
+		return l, nil
+	}
+	return nil, fmt.Errorf("%w: %s", reassemble.ErrNotContainer, c)
+}
+
+func (s *Store) MembersIn(_ context.Context, c reassemble.Hash, dir string) (reassemble.Listing, error) {
+	l, err := s.list(c)
+	if err != nil {
+		return reassemble.Listing{}, err
+	}
+	return l.In(dir)
+}
+
+func (s *Store) MemberAt(_ context.Context, c reassemble.Hash, path string) (reassemble.ListedMember, string, error) {
+	l, err := s.list(c)
+	if err != nil {
+		return reassemble.ListedMember{}, "", err
+	}
+	return l.At(path)
+}
+
+func (s *Store) ObjectInfos(_ context.Context, hs []reassemble.Hash) (map[reassemble.Hash]reassemble.ObjectInfo, error) {
+	out := make(map[reassemble.Hash]reassemble.ObjectInfo, len(hs))
+	for _, h := range hs {
+		size, err := s.BlobSize(h)
+		s.mu.Lock()
+		rs := s.byID(h)
+		s.mu.Unlock()
+		if err != nil && len(rs) == 0 {
+			continue
+		}
+		o := reassemble.ObjectInfo{Size: size}
+		if err != nil {
+			o.Size = rs[0].Target.Size
+		}
+		if l := reassemble.ListMembers(rs); l != nil {
+			o.Lists, o.Analyzer = true, l.Analyzer
+		}
+		out[h] = o
+	}
+	return out, nil
 }
 
 func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {

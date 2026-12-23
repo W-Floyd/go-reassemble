@@ -28,6 +28,8 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) Encodes() {}
+
 func (Op) Unbuild(_ json.RawMessage, size int64) (int, reassemble.OpID, any, bool) {
 	return 0, inflate.ID, inflate.Params{Length: size}, true
 }

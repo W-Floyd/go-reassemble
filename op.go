@@ -92,6 +92,12 @@ type Decoder interface {
 	Decode(ctx context.Context, env Env, params json.RawMessage, inputs []Input, w io.Writer) (aux []byte, err error)
 }
 
+// Encoding is an op whose output is its first input encoded, compressed or encrypted: browsing
+// (packages tree and browse) shows that input in the output's place.
+type Encoding interface {
+	Encodes()
+}
+
 // Parallel is an op, analyzer or differ that uses several cores on one object: Parallel says
 // what runs on them, for docs/capabilities.md.
 type Parallel interface {

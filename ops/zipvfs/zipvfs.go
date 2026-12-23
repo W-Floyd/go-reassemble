@@ -184,6 +184,8 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) Encodes() {}
+
 func (Op) RangeCost() string {
 	return "the page images in it, compressed from just their pages; plan cached"
 }

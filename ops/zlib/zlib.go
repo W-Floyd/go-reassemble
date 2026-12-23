@@ -23,6 +23,8 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+func (Op) Encodes() {}
+
 // Unbuild skips a zlib stream's 2-byte header and its Adler-32.
 func (Op) Unbuild(params json.RawMessage, size int64) (int, reassemble.OpID, any, bool) {
 	p, err := parse(params)

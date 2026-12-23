@@ -85,7 +85,7 @@ func (c *command) dryTree(st *fsstore.Store, names []string) error {
 		if !ok {
 			return fmt.Errorf("%w: ref %s", reassemble.ErrNotFound, name)
 		}
-		fs, _, n, err := tree.Walk(st, name, h, c.stderr)
+		fs, _, n, err := tree.Walk(c.reg, st, name, h, c.stderr)
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}

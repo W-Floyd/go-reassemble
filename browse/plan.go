@@ -84,7 +84,7 @@ const maxPathCount = 1000
 // pathsOf is up to maxPaths of where refs hold h, and how many there are, up to
 // maxPathCount.
 func (s *server) pathsOf(h reassemble.Hash) ([]string, int) {
-	w, err := newWalker(s.a.Store())
+	w, err := newWalker(s.a.Registry(), s.a.Store())
 	if err != nil {
 		return nil, 0
 	}

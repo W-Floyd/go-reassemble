@@ -22,7 +22,6 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/tree"
 )
 
 //go:embed page.html
@@ -198,7 +197,7 @@ func (s *server) object(_ context.Context, in *idInput) (*objectOutput, error) {
 		}
 		o.Recipes = append(o.Recipes, rec)
 	}
-	content, members, err := membersOf(st, h, rs)
+	content, members, err := membersOf(s.a.Registry(), st, h, rs)
 	if err != nil {
 		return nil, err
 	}
@@ -234,10 +233,10 @@ func idOf(h reassemble.Hash) string {
 
 // membersOf is what h, of recipes rs, holds, as tree lays it out: the members of the content
 // it decodes to (through any number of decoders), and that content.
-func membersOf(st reassemble.Store, h reassemble.Hash, rs []*reassemble.Recipe) (reassemble.Hash, []member, error) {
+func membersOf(reg *reassemble.Registry, st reassemble.Store, h reassemble.Hash, rs []*reassemble.Recipe) (reassemble.Hash, []member, error) {
 	content, seen := h, map[reassemble.Hash]bool{h: true}
 	for {
-		next, ok := decoded(rs)
+		next, ok := decoded(reg, rs)
 		if !ok || seen[next] {
 			break
 		}
@@ -256,11 +255,10 @@ func membersOf(st reassemble.Store, h reassemble.Hash, rs []*reassemble.Recipe) 
 }
 
 // decoded is the content one of rs decodes its object to, if any.
-func decoded(rs []*reassemble.Recipe) (reassemble.Hash, bool) {
+func decoded(reg *reassemble.Registry, rs []*reassemble.Recipe) (reassemble.Hash, bool) {
 	for _, r := range rs {
-		id, err := r.OpID()
-		if err == nil && tree.Decodes(id.Name) && len(r.Inputs) > 0 && r.Inputs[0].Ref != nil {
-			return r.Inputs[0].Ref.ID, true
+		if h, ok := reg.Encoded(r); ok {
+			return h, true
 		}
 	}
 	return reassemble.Hash{}, false

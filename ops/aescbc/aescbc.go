@@ -75,7 +75,9 @@ func (p Params) OutputSize(n int64) int64 {
 
 type Op struct{}
 
-func (Op) ID() reassemble.OpID        { return ID }
+func (Op) ID() reassemble.OpID { return ID }
+
+func (Op) Encodes()                   {}
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 500e6} }
 
 // Keyed: params hold the key.

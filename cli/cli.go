@@ -3,8 +3,10 @@
 //
 //	func main() {
 //		reg := builtin.Registry()
-//		reg.RegisterOp(vendorpkg.OpV1{})
-//		cli.Main(reg)
+//		if err := reg.RegisterOp(vendorpkg.OpV1{}); err != nil {
+//			log.Fatal(err)
+//		}
+//		cli.Main(reg, cli.WithName("mytool"))
 //	}
 package cli
 
@@ -40,12 +42,14 @@ import (
 	"github.com/W-Floyd/go-reassemble/tree"
 )
 
-var rootLong = `reassemble stores files as the content they hold, once, and rebuilds each byte-exact
+// rootLong is the root command's help, {name} and {ENV} standing for the command's name and
+// its variables' prefix.
+var rootLong = `{name} stores files as the content they hold, once, and rebuilds each byte-exact
 on demand.
 
-Every global flag may instead be set in the environment as REASSEMBLE_ and its name, upper
-case, dashes as underscores (REASSEMBLE_STORE, REASSEMBLE_JOBS, REASSEMBLE_SEARCH_MAXLEN);
-a flag given wins over its variable. --tune is applied after $REASSEMBLE_TUNE: a later
+Every global flag may instead be set in the environment as {ENV}_ and its name, upper
+case, dashes as underscores ({ENV}_STORE, {ENV}_JOBS, {ENV}_SEARCH_MAXLEN);
+a flag given wins over its variable. --tune is applied after ${ENV}_TUNE: a later
 setting of a name wins.
 
 The store is --store. -j is how many objects to work on at once (default: one per CPU); a
@@ -83,19 +87,19 @@ dates fail: digits to --search-numeric-maxlen (10), then alphanumeric to --searc
 const aesPriority = 10
 
 // Main runs the command line and exits.
-func Main(reg *reassemble.Registry) {
-	cmd, err := run(context.Background(), reg, os.Args[1:], os.Stdout, os.Stderr)
+func Main(reg *reassemble.Registry, opts ...Option) {
+	cmd, err := run(context.Background(), reg, os.Args[1:], os.Stdout, os.Stderr, opts)
 	if err != nil {
 		var u usageError
 		if errors.As(err, &u) {
 			cmd.SetOut(os.Stderr)
 			cmd.Help()
 			if u.msg != "" {
-				fmt.Fprintln(os.Stderr, "\nreassemble:", u.msg)
+				fmt.Fprintf(os.Stderr, "\n%s: %s\n", cmd.Root().Name(), u.msg)
 			}
 			os.Exit(2)
 		}
-		fmt.Fprintln(os.Stderr, "reassemble:", err)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", cmd.Root().Name(), err)
 		os.Exit(1)
 	}
 }
@@ -105,18 +109,21 @@ type usageError struct{ msg string }
 func (u usageError) Error() string { return "usage: " + u.msg }
 
 // Run is Main without exiting, for tests.
-func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer) error {
-	_, err := run(ctx, reg, args, stdout, stderr)
+func Run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer, opts ...Option) error {
+	_, err := run(ctx, reg, args, stdout, stderr, opts)
 	return err
 }
 
 // run also returns the command that ran, whose help a usage error prints.
-func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer) (*cobra.Command, error) {
-	c := &command{ctx: ctx, reg: reg, stdout: stdout, stderr: stderr}
+func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, stderr io.Writer, opts []Option) (*cobra.Command, error) {
+	c := &command{ctx: ctx, reg: reg, name: defaultName, stdout: stdout, stderr: stderr}
+	for _, o := range opts {
+		o(c)
+	}
 	root := &cobra.Command{
-		Use:     "reassemble",
+		Use:     c.name,
 		Short:   "store files as the content they hold, and rebuild them byte-exact",
-		Long:    rootLong,
+		Long:    strings.NewReplacer("{name}", c.name, "{ENV}_", c.env("")).Replace(rootLong),
 		Version: version(),
 		// Without a validator, cobra would answer an unknown command itself.
 		Args: cobra.ArbitraryArgs,
@@ -155,6 +162,14 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.export(), c.importCmd(), c.unbundle(), c.verify(), c.rescan(),
 		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.serve(), c.ops(), c.opBuild(), c.debug(), c.benchmark())
+	for _, fn := range c.extra {
+		for _, cmd := range fn(&App{c}) {
+			if slices.ContainsFunc(root.Commands(), func(o *cobra.Command) bool { return o.Name() == cmd.Name() }) {
+				return root, fmt.Errorf("command %s is added twice", cmd.Name())
+			}
+			root.AddCommand(cmd)
+		}
+	}
 	if args == nil {
 		args = []string{} // nil is cobra's cue to read os.Args
 	}
@@ -165,6 +180,8 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 type command struct {
 	ctx    context.Context
 	reg    *reassemble.Registry
+	name   string                        // WithName
+	extra  []func(*App) []*cobra.Command // WithCommands
 	global struct {
 		store, secrets, tune, cpuProfile, debugAddr, effort, log, logFormat *string
 		jobs, searchMaxLen, searchNumericMaxLen                             *int
@@ -199,7 +216,7 @@ func (c *command) run(fn func(args []string) error) func(*cobra.Command, []strin
 // what it started.
 func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 	env := viper.New()
-	env.SetEnvPrefix("REASSEMBLE")
+	env.SetEnvPrefix(strings.TrimSuffix(c.env(""), "_"))
 	env.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
 	env.AutomaticEnv()
 	cmd.Root().PersistentFlags().VisitAll(func(f *pflag.Flag) {
@@ -208,7 +225,7 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 			return
 		}
 		if serr := f.Value.Set(env.GetString(f.Name)); serr != nil {
-			err = usageError{fmt.Sprintf("$REASSEMBLE_%s: %v", strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_")), serr)}
+			err = usageError{fmt.Sprintf("$%s: %v", c.env(f.Name), serr)}
 		}
 	})
 	if err != nil {
@@ -262,12 +279,18 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 		}
 		if len(secrets) > 0 {
 			reg = reg.Clone()
-			if err := reg.RegisterAnalyzer(aes.New(reg, secrets), aesPriority); err != nil {
+			// A consumer's own is replaced by one with its keys too.
+			for _, an := range reg.Analyzers() {
+				if own, ok := an.(aes.Analyzer); ok {
+					secrets = append(secrets, own.Secrets...)
+				}
+			}
+			if err := setAnalyzer(reg, aes.New(reg, secrets)); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if c.keylessAES && *g.secrets == "" {
+	if c.keylessAES && *g.secrets == "" && !slices.ContainsFunc(reg.Analyzers(), func(a reassemble.Analyzer) bool { return a.ID() == aes.ID }) {
 		// A recheck reads each recipe's own key: the analyzer needs no secrets.
 		reg = reg.Clone()
 		if err := reg.RegisterAnalyzer(aes.New(reg, nil), aesPriority); err != nil {
@@ -284,10 +307,8 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 		reg = reg.Clone()
 		za := zipcrypto.New(reg, passwords)
 		za.Search = sr
-		if err := reg.ReplaceAnalyzer(za); err != nil {
-			if err := reg.RegisterAnalyzer(za, aesPriority); err != nil {
-				return nil, err
-			}
+		if err := setAnalyzer(reg, za); err != nil {
+			return nil, err
 		}
 	}
 	tuned, err := parseTune(env.GetString("tune"), *g.tune)
@@ -317,6 +338,14 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 	return end, nil
 }
 
+// setAnalyzer puts a in place of reg's analyzer with its ID, or, if it has none, last.
+func setAnalyzer(reg *reassemble.Registry, a reassemble.Analyzer) error {
+	if reg.ReplaceAnalyzer(a) == nil {
+		return nil
+	}
+	return reg.RegisterAnalyzer(a, aesPriority)
+}
+
 // addLogger adds the command's logger (logger) to opts.
 func (c *command) addLogger(opts *[]reassemble.Option, verbose bool) error {
 	l, err := c.logger(verbose)
@@ -329,7 +358,7 @@ func (c *command) addLogger(opts *[]reassemble.Option, verbose bool) error {
 
 func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.Archive, error) {
 	if c.storeDir == "" {
-		return nil, nil, usageError{"no store: pass --store DIR or set REASSEMBLE_STORE"}
+		return nil, nil, usageError{"no store: pass --store DIR or set " + c.env("store")}
 	}
 	open := fsstore.Open
 	if *c.global.readOnly {
@@ -340,7 +369,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 		return nil, nil, err
 	}
 	c.st = st
-	opts = append([]reassemble.Option{reassemble.WithTool("reassemble"), reassemble.WithEffort(c.effort)}, opts...)
+	opts = append([]reassemble.Option{reassemble.WithTool(c.name), reassemble.WithEffort(c.effort)}, opts...)
 	if c.jobs > 0 {
 		opts = append(opts, reassemble.WithConcurrency(c.jobs))
 	}
@@ -355,7 +384,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 		if !*c.global.allowUnbuildable {
 			return nil, nil, fmt.Errorf("%w; objects built only through them cannot be read (--allow-unbuildable opens it anyway)", err)
 		}
-		fmt.Fprintf(c.stderr, "reassemble: warning: %v\n", err)
+		fmt.Fprintf(c.stderr, "%s: warning: %v\n", c.name, err)
 	}
 	debugArchive.Store(a)
 	c.archives = append(c.archives, a)
@@ -367,7 +396,7 @@ func (c *command) open(opts ...reassemble.Option) (*fsstore.Store, *reassemble.A
 func (c *command) closeStore() {
 	for _, a := range c.archives {
 		if err := errors.Join(a.ReleasePins(), a.Close()); err != nil {
-			fmt.Fprintf(c.stderr, "reassemble: %v\n", err)
+			fmt.Fprintf(c.stderr, "%s: %v\n", c.name, err)
 		}
 	}
 	c.archives = nil
@@ -427,7 +456,7 @@ func (c *command) init(args []string, hash, kinds, optional string) error {
 		return usageError{"init takes no arguments"}
 	}
 	if c.storeDir == "" {
-		return usageError{"no store: pass --store DIR or set REASSEMBLE_STORE"}
+		return usageError{"no store: pass --store DIR or set " + c.env("store")}
 	}
 	h, err := reassemble.ParseHashAlgo(hash)
 	if err != nil {

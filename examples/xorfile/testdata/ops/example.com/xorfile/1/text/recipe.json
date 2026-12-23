@@ -1,0 +1,15 @@
+{
+  "inputs": [
+    {
+      "id": "d121b1fcf0a819a13b05d09c6bd938f274a1b31c5a0766fedfc5b4a7a152225b",
+      "size": 105000
+    }
+  ],
+  "op": "example.com/xorfile@1",
+  "params": {},
+  "reassemble": 1,
+  "target": {
+    "id": "bfe0d5971b82e1718eeafec71cf8079f23a5f1f76171659edbaa33fbc7c776ff",
+    "size": 105004
+  }
+}

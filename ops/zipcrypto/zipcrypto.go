@@ -76,7 +76,9 @@ func (k *Keys) Encrypt(b []byte) {
 
 type Op struct{}
 
-func (Op) ID() reassemble.OpID        { return ID }
+func (Op) ID() reassemble.OpID { return ID }
+
+func (Op) Encodes()                   {}
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 300e6} }
 
 // Keyed: params hold the password.

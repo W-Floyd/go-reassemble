@@ -53,6 +53,18 @@ func (r *Registry) Op(id OpID) (Op, bool) {
 	return op, ok
 }
 
+// Encoded is the object rec's op encodes (Encoding), if it does.
+func (r *Registry) Encoded(rec *Recipe) (Hash, bool) {
+	id, err := rec.OpID()
+	if err != nil || len(rec.Inputs) == 0 || rec.Inputs[0].Ref == nil {
+		return Hash{}, false
+	}
+	if _, ok := r.ops[id].(Encoding); !ok {
+		return Hash{}, false
+	}
+	return rec.Inputs[0].Ref.ID, true
+}
+
 // Ops returns every registered op, ordered by name and version.
 func (r *Registry) Ops() []Op {
 	ops := make([]Op, 0, len(r.ops))

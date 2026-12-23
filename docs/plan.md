@@ -1037,12 +1037,16 @@ A consumer's own CLI binary is:
 
 ```go
 func main() {
-	reg := reassemble.DefaultRegistry()
-	reg.RegisterOp(vendorpkg.OpV1{})
-	reg.RegisterAnalyzer(vendorpkg.Analyzer{}, 100)
-	cli.Main(reg)
+	reg := builtin.Registry()
+	if err := vendorpkg.Register(reg); err != nil {
+		log.Fatal(err)
+	}
+	cli.Main(reg, cli.WithName("mytool"))
 }
 ```
+
+`scripts/build-cli.sh` writes that main for packages that export `Register`, and builds it: the
+native libraries are in no commit, so `go install` cannot.
 
 An exec-plugin protocol (ops as separate processes) is left out: it would make
 determinism depend on whatever binary is on the path.

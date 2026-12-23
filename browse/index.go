@@ -26,17 +26,18 @@ const maxCandidates = 20000
 // each container's members, and the objects that decode to a container, whose members its
 // members are (membersOf).
 type walker struct {
+	reg     *reassemble.Registry
 	st      reassemble.Store
 	mi      reassemble.MemberIndex
 	holders map[reassemble.Hash][]reassemble.Hash
 }
 
-func newWalker(st reassemble.Store) (*walker, error) {
+func newWalker(reg *reassemble.Registry, st reassemble.Store) (*walker, error) {
 	mi, ok := st.(reassemble.MemberIndex)
 	if !ok {
 		return nil, huma.Error501NotImplemented("this store keeps no member index")
 	}
-	return &walker{st: st, mi: mi, holders: map[reassemble.Hash][]reassemble.Hash{}}, nil
+	return &walker{reg: reg, st: st, mi: mi, holders: map[reassemble.Hash][]reassemble.Hash{}}, nil
 }
 
 // holdersOf is c and the objects that decode to it, at any remove: each lists c's members.
@@ -52,7 +53,7 @@ func (w *walker) holdersOf(c reassemble.Hash) []reassemble.Hash {
 				continue
 			}
 			if rs, _ := w.st.Recipes(p); len(rs) > 0 {
-				if d, ok := decoded(rs); ok && d == out[i] {
+				if d, ok := decoded(w.reg, rs); ok && d == out[i] {
 					seen[p] = true
 					out = append(out, p)
 				}
@@ -335,7 +336,7 @@ func bytesOf(s string) (int64, error) {
 }
 
 func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, error) {
-	w, err := newWalker(s.a.Store())
+	w, err := newWalker(s.a.Registry(), s.a.Store())
 	if err != nil {
 		return nil, err
 	}

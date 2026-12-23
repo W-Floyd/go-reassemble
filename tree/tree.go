@@ -39,13 +39,6 @@ CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, ref TEXT NOT NULL, id B
 DROP INDEX IF EXISTS files_ref; -- never read
 `
 
-// decoders are ops whose first input is the object's content decoded, which is what
-// browsing wants under the object's name.
-var decoders = map[string]bool{"preflate": true, "rankflate": true, "zlib": true, "zipcrypto": true, "aes-cbc": true, "zipvfs": true}
-
-// Decodes is whether op (a name, without version) is one of decoders.
-func Decodes(op string) bool { return decoders[op] }
-
 // Mode is how much of the store a sync looks at again.
 type Mode int
 
@@ -231,16 +224,17 @@ func query(db *sql.DB, q string, fn func(*sql.Rows) error) error {
 	return rows.Err()
 }
 
-// Walk lists what ref name, object h, puts in a tree: each file's path (relative, by its
+// Walk lists what ref name, object h, puts in a tree, an object an op of reg encodes
+// (reassemble.Encoding) as its content: each file's path (relative, by its
 // object, an empty file's being that of no bytes, which the store may not hold) and the
 // directories, some of them empty, that must exist. A member whose name
 // another already holds, as a file or a directory, is logged to log and counted, not listed.
-func Walk(st *fsstore.Store, name string, h reassemble.Hash, log io.Writer) (files map[string]reassemble.Hash, dirs map[string]bool, clashes int, err error) {
+func Walk(reg *reassemble.Registry, st *fsstore.Store, name string, h reassemble.Hash, log io.Writer) (files map[string]reassemble.Hash, dirs map[string]bool, clashes int, err error) {
 	if !safeRef(name) {
 		fmt.Fprintf(log, "clash: ref %s\n", name)
 		return nil, nil, 1, nil
 	}
-	w := &walker{st: st, log: log, files: map[string]reassemble.Hash{}, dirs: map[string]bool{}}
+	w := &walker{reg: reg, st: st, log: log, files: map[string]reassemble.Hash{}, dirs: map[string]bool{}}
 	err = w.place(h, filepath.FromSlash(name))
 	return w.files, w.dirs, w.clashes, err
 }
@@ -256,12 +250,13 @@ func safeRef(name string) bool {
 }
 
 func (s *syncer) walk(name string, h reassemble.Hash) (map[string]reassemble.Hash, map[string]bool, error) {
-	files, dirs, clashes, err := Walk(s.st, name, h, s.log)
+	files, dirs, clashes, err := Walk(s.a.Registry(), s.st, name, h, s.log)
 	s.rep.Clashes += clashes
 	return files, dirs, err
 }
 
 type walker struct {
+	reg     *reassemble.Registry
 	st      *fsstore.Store
 	log     io.Writer
 	files   map[string]reassemble.Hash
@@ -275,12 +270,8 @@ func (w *walker) place(h reassemble.Hash, path string) error {
 		return err
 	}
 	for _, r := range rs {
-		id, err := r.OpID()
-		if err != nil {
-			return err
-		}
-		if decoders[id.Name] && r.Inputs[0].Ref != nil {
-			return w.place(r.Inputs[0].Ref.ID, path)
+		if content, ok := w.reg.Encoded(r); ok {
+			return w.place(content, path)
 		}
 	}
 	container := reassemble.ListedRecipe(rs)

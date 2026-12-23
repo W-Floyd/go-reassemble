@@ -140,7 +140,7 @@ func TestSuperseded(t *testing.T) {
 							t.Errorf("%s: search finds %v, the member in %v, the other's in %v", when, found, in, notIn)
 						}
 						if fs, ok := st.(*fsstore.Store); ok {
-							if files, _, _, err := tree.Walk(fs, "c", h, io.Discard); err != nil || len(files) != 1 || files["c/d/f"] != want.ID {
+							if files, _, _, err := tree.Walk(reassemble.NewRegistry(), fs, "c", h, io.Discard); err != nil || len(files) != 1 || files["c/d/f"] != want.ID {
 								t.Errorf("%s: a tree has %v, %v", when, files, err)
 							}
 						}

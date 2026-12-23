@@ -351,7 +351,7 @@ func (c *command) benchIngestFile(args, tries []string, scratch string, runs int
 			run := func(args ...string) (*os.ProcessState, time.Duration, error) {
 				cmd := exec.CommandContext(c.ctx, self, append([]string{"--store", dir}, args...)...)
 				// The child's settings are only those passed; a profile is the parent's alone.
-				cmd.Env = append(os.Environ(), "REASSEMBLE_TUNE=", "REASSEMBLE_CPUPROFILE=")
+				cmd.Env = append(os.Environ(), c.env("tune")+"=", c.env("cpuprofile")+"=")
 				var errb bytes.Buffer
 				cmd.Stderr = &errb
 				t := time.Now()

@@ -9,9 +9,15 @@ import (
 // -ldflags -X (git describe, or $VERSION where there is no .git, as in the Dockerfile).
 var stamped string
 
+// library is the go-reassemble version a consumer's binary was built with, set as stamped is by
+// a build from a checkout, which go.mod names no version of.
+var library string
+
+const modulePath = "github.com/W-Floyd/go-reassemble"
+
 // version names this build: stamped if set; else the module version go install recorded;
 // else the commit it was built from (+dirty with uncommitted changes) and that commit's
-// time. The Go version follows.
+// time. The Go version follows, and in a consumer's binary, go-reassemble's.
 func version() string {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -44,7 +50,17 @@ func version() string {
 			}
 		}
 	}
-	return orUnknown(v) + " (" + strings.TrimPrefix(bi.GoVersion, "go") + ")"
+	with := strings.TrimPrefix(bi.GoVersion, "go")
+	if bi.Main.Path != modulePath {
+		lib := library
+		for _, d := range bi.Deps {
+			if d.Path == modulePath && d.Replace == nil && lib == "" {
+				lib = d.Version
+			}
+		}
+		with += "; go-reassemble " + orUnknown(lib)
+	}
+	return orUnknown(v) + " (" + with + ")"
 }
 
 func orUnknown(v string) string {

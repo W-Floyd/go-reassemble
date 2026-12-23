@@ -174,16 +174,43 @@ objects, and takes `@SIZE` to narrow them.
 ## Extending
 
 Consumers register their own ops (which build bytes) and analyzers (which find how a file
-is built) and ship their own binary:
+is built) and ship their own command. A package of them exports one function
+([examples/xorfile](examples/xorfile/xorfile.go) is a whole one):
+
+```go
+func Register(r *reassemble.Registry) error {
+	return errors.Join(r.RegisterOp(Op{}), r.RegisterAnalyzer(Analyzer{}, 100))
+}
+```
+
+and `scripts/build-cli.sh`, from a checkout of this repository, builds the command:
+
+```
+scripts/build-cli.sh --with example.com/ops@v1.2.0 -o mytool    # or =DIR for a checkout; repeatable
+scripts/build-cli.sh --main ../mytool -o mytool                 # your own main package
+```
+
+`go install` cannot: cgo links Rust and C libraries that no commit holds, which the script
+builds first, as `scripts/dist.sh` does and with the same tools (rustup, cmake, ninja,
+python3; clang on macOS, zig for Linux). `--ref v0.3.0` builds with that release of
+go-reassemble instead of the checkout, `--target linux/amd64` a static binary for elsewhere.
+
+A main package of your own may also rename the command and add to it:
 
 ```go
 func main() {
 	reg := builtin.Registry()
-	reg.RegisterOp(vendorpkg.OpV1{})
-	reg.RegisterAnalyzer(vendorpkg.Analyzer{}, 100)
-	cli.Main(reg)
+	if err := ops.Register(reg); err != nil {
+		log.Fatal(err)
+	}
+	cli.Main(reg, cli.WithName("mytool"), cli.WithCommands(commands))
 }
 ```
+
+The name is also the prefix of its environment variables (`MYTOOL_STORE`) and what recipes
+record as their tool. Give op names a dot (`example.com/ops`), so they never meet a built-in
+one. A build without a store's ops refuses the store, naming them. An op whose output is its
+first input encoded implements `Encoding`, and browsing shows that input in its place.
 
 An analyzer passes values back for later analysis with `emit.Remember(ns, values...)`, which
 the store keeps and `emit.Recall(ns)` returns across every file. It is how a consumer that

@@ -22,6 +22,7 @@ putting the container back together lets that content be shared. The design is i
 | Layer | Rebuilt by | Status |
 | --- | --- | --- |
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
+| QCDT device-tree tables (a `dt` partition, or a boot image's) | `splice@1`: each device tree once, however many boards share it, and the table | working |
 | boot images (`ANDROID!`, v0–v4), ARM zImage | `splice@1`: the sections, and the zImage's stub around its gzip stream | working |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |

@@ -132,7 +132,7 @@ func migrateTotals(tx *sql.Tx) error {
 // costs its members once. seq keeps rowids stable for member_paths, a trigram index of the
 // paths, which triggers keep in step.
 const membersTable = `
-CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 0, data BLOB); -- data: an inline row's bytes
 `
 
 const membersIndexes = `
@@ -699,6 +699,12 @@ func (d *db) check() error {
 	}
 	if n == 0 {
 		return errors.New("its listings predate analyzer versions: open it writable once to migrate it")
+	}
+	if err := d.QueryRow(dataColumn).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("its listings predate inline members' bytes: open it writable once to migrate it")
 	}
 	return nil
 }

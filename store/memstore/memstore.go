@@ -932,6 +932,64 @@ func (s *Store) ObjectInfos(_ context.Context, hs []reassemble.Hash) (map[reasse
 	return out, nil
 }
 
+func (s *Store) MemberFiles(_ context.Context, ms []reassemble.ListedMember) ([]reassemble.MemberFile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return reassemble.FilesOf(ms, func(hs []reassemble.Hash, fn func(reassemble.Hash, []*reassemble.Recipe)) error {
+		for _, h := range hs {
+			if rs := s.byID(h); len(rs) > 0 {
+				fn(h, rs)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) AliasesOf(ctx context.Context, hs []reassemble.Hash, kinds ...reassemble.DigestKind) (map[reassemble.Hash]reassemble.KnownAliases, error) {
+	infos, err := s.ObjectInfos(ctx, hs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[reassemble.Hash]reassemble.KnownAliases, len(infos))
+	var files map[reassemble.Hash]bool
+	for h := range infos {
+		as, err := s.Aliases(h)
+		if err != nil {
+			return nil, err
+		}
+		k := reassemble.KnownAliases{Aliases: slices.DeleteFunc(slices.Clone(as), func(a reassemble.Alias) bool { return !slices.Contains(kinds, a.Kind) })}
+		s.mu.Lock()
+		syn := slices.Contains(s.notes[reassemble.SyntheticNote], h.String()) && !slices.Contains(s.notes[reassemble.RealNote], h.String())
+		if syn && files == nil {
+			files = s.files()
+		}
+		if !syn || files[h] {
+			k.Pending = reassemble.PendingAliases(s.id, slices.Concat(s.kinds, s.opt), kinds, k.Aliases)
+		}
+		s.mu.Unlock()
+		out[h] = k
+	}
+	return out, nil
+}
+
+// files is every object a ref names or a container lists as a file; s.mu is held.
+func (s *Store) files() map[reassemble.Hash]bool {
+	out := map[reassemble.Hash]bool{}
+	for _, h := range s.refs {
+		out[h] = true
+	}
+	for t := range s.recipes {
+		if l := reassemble.ListMembers(s.byID(t)); l != nil {
+			for _, m := range l.Members {
+				if (reassemble.Listed{Kind: m.Kind, Analyzer: l.Analyzer}).File() {
+					out[m.Member] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
 	s.mu.Lock()
 	ms := s.firstMembers()

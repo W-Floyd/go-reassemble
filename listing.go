@@ -26,6 +26,11 @@ type MemberLister interface {
 	MemberAt(ctx context.Context, c Hash, path string) (m ListedMember, rest string, err error)
 	// ObjectInfos returns the size and listing of each of hs the store has.
 	ObjectInfos(ctx context.Context, hs []Hash) (map[Hash]ObjectInfo, error)
+	// AliasesOf returns the aliases of kinds of each of hs the store has.
+	AliasesOf(ctx context.Context, hs []Hash, kinds ...DigestKind) (map[Hash]KnownAliases, error)
+	// MemberFiles returns the file each of ms, as a listing has it, is: what one compressed or
+	// encrypted decodes to, by the recipes there are now.
+	MemberFiles(ctx context.Context, ms []ListedMember) ([]MemberFile, error)
 }
 
 // Listing is one directory of a container.
@@ -46,6 +51,7 @@ type ListedMember struct {
 	Kind   string // Entry.Kind
 	Empty  bool   // Entry.Empty, or one of Meta.Empty
 	Inline bool   // bytes kept in the recipe: no object holds them
+	Data   []byte // those bytes, not to be changed; nil if not Inline
 }
 
 // Apart reports whether m is what a container has beside its files, an ext4 image's
@@ -78,7 +84,7 @@ func ListMembers(rs []*Recipe) *MemberList {
 			continue
 		}
 		in := r.Inputs[e.Input]
-		m := ListedMember{Name: e.Path, Size: in.Size(), Kind: e.Kind, Empty: e.Empty, Inline: in.Ref == nil}
+		m := ListedMember{Name: e.Path, Size: in.Size(), Kind: e.Kind, Empty: e.Empty, Inline: in.Ref == nil, Data: in.Data}
 		if in.Ref != nil {
 			m.Member = in.Ref.ID
 		}

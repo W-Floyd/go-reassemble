@@ -11,8 +11,8 @@ import (
 // find files by others' checksums, and for a 482 MB map database were 2 GB of hashing. The
 // store notes them, and any later found as a real file, which then gets its aliases.
 const (
-	syntheticNote = "reassemble:synthetic"
-	realNote      = "reassemble:real"
+	SyntheticNote = "reassemble:synthetic"
+	RealNote      = "reassemble:real"
 )
 
 // synthetics caches the store's synthetic objects not since found real.
@@ -26,11 +26,11 @@ func (a *Archive) loadSynthetic() error {
 	if a.synth.m != nil {
 		return nil
 	}
-	syn, err := a.store.Note(syntheticNote)
+	syn, err := a.store.Note(SyntheticNote)
 	if err != nil {
 		return err
 	}
-	real, err := a.store.Note(realNote)
+	real, err := a.store.Note(RealNote)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (a *Archive) isSynthetic(h Hash) (bool, error) {
 // storing that finds it real (realMembers); if it is another transaction's, findReal does.
 func (a *Archive) markSynthetic(h Hash) error {
 	a.synth.mu.Lock()
-	err := a.store.AddNote(syntheticNote, []string{h.String()})
+	err := a.store.AddNote(SyntheticNote, []string{h.String()})
 	if err == nil && a.synth.m != nil && !a.synth.real[h] {
 		a.synth.m[h] = true
 	}
@@ -140,7 +140,7 @@ func (a *Archive) findReal(ctx context.Context) error {
 	var found []Hash
 	note := func(h Hash) error { found = append(found, h); return nil }
 	if ki, ok := a.store.(KindIndex); ok {
-		if err := ki.SyntheticFiles(ctx, SyntheticQuery{Synthetic: syntheticNote, Real: realNote}, note); err != nil {
+		if err := ki.SyntheticFiles(ctx, SyntheticQuery{Synthetic: SyntheticNote, Real: RealNote}, note); err != nil {
 			return err
 		}
 	} else {
@@ -184,7 +184,7 @@ func (a *Archive) foundReal(h Hash) (bool, error) {
 	if !a.synth.m[h] {
 		return false, nil
 	}
-	if err := a.store.AddNote(realNote, []string{h.String()}); err != nil {
+	if err := a.store.AddNote(RealNote, []string{h.String()}); err != nil {
 		return false, err
 	}
 	delete(a.synth.m, h)

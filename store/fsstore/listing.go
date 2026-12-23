@@ -1,6 +1,7 @@
 package fsstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -38,6 +39,18 @@ CREATE INDEX IF NOT EXISTS members_apart ON members (container) WHERE flags >= 4
 DROP INDEX IF EXISTS members_container;
 `
 
+// inlineIndexes finds the rows inline, few if any, and forgets their data when a recipe of
+// their container changes: an older build, making the rows again, would leave it.
+const inlineIndexes = `
+CREATE INDEX IF NOT EXISTS members_inline ON members (container) WHERE flags & 2;
+CREATE TRIGGER IF NOT EXISTS members_data AFTER UPDATE OF stale ON listings WHEN NEW.stale > OLD.stale BEGIN
+  UPDATE members SET data = NULL WHERE container = NEW.target AND flags & 2;
+END;
+`
+
+// dataless are inline rows without their data, an older build's: listed from the recipe.
+const dataless = `SELECT m.container FROM members m JOIN listings l ON l.target = m.container WHERE m.flags & 2 AND m.data IS NULL AND m.size > 0 AND l.stale = 0`
+
 // members.flags. A row inline is not a membership: no object is it.
 const (
 	flagEmpty  = 1
@@ -61,6 +74,8 @@ func flagsOf(m reassemble.ListedMember) (f int) {
 // listedByQuery is 1 if listings are made by reassemble.ListedRecipe's rule.
 const listedByQuery = `SELECT count(*) FROM settings WHERE key = 'listed-by' AND value = 'version'`
 
+const dataColumn = `SELECT count(*) FROM pragma_table_info('members') WHERE name = 'data'`
+
 // migrateListings gives a store made before listings the table, every target stale, and
 // members its new columns: quick, whatever its size. The rest is fillListings'.
 func migrateListings(tx *sql.Tx) error {
@@ -70,6 +85,14 @@ func migrateListings(tx *sql.Tx) error {
 	}
 	if n == 0 {
 		if _, err := tx.Exec(`ALTER TABLE members ADD COLUMN kind TEXT NOT NULL DEFAULT ''; ALTER TABLE members ADD COLUMN flags INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if err := tx.QueryRow(dataColumn).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`ALTER TABLE members ADD COLUMN data BLOB`); err != nil {
 			return err
 		}
 	}
@@ -96,11 +119,21 @@ INSERT INTO settings VALUES ('listed-by', 'version')`); err != nil {
 		}
 	}
 	// With no rows, or no index they are found by already, they are made here.
-	if err := tx.QueryRow(`SELECT (SELECT count(*) FROM (SELECT 1 FROM members LIMIT 1)) AND (SELECT count(*) FROM sqlite_master WHERE name = 'members_container')`).Scan(&n); err != nil || n != 0 {
+	var rows int
+	if err := tx.QueryRow(`SELECT (SELECT count(*) FROM (SELECT 1 FROM members LIMIT 1)), (SELECT count(*) FROM sqlite_master WHERE name = 'members_container')`).Scan(&rows, &n); err != nil {
 		return err
 	}
-	_, err := tx.Exec(listingIndexes)
-	return err
+	if rows == 0 || n == 0 {
+		if _, err := tx.Exec(listingIndexes); err != nil {
+			return err
+		}
+	}
+	if rows == 0 {
+		if _, err := tx.Exec(inlineIndexes); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // fillHook, for tests, is called after each group fillListings commits.
@@ -166,11 +199,21 @@ func (s *Store) fillListings(ctx context.Context) error {
 	}
 }
 
-// indexListings makes listingIndexes. It holds the write lock throughout: 1 s a million
+// indexListings makes the indexes of listings, and stale those with dataless rows. It holds the write lock throughout: 1 s a million
 // members on an M4 Max.
 func (s *Store) indexListings(ctx context.Context) error {
-	if ok, err := indexed(ctx, s.db.rd); ok || err != nil {
+	ok, err := indexed(ctx, s.db.rd)
+	if err != nil {
 		return err
+	}
+	var inline, n int
+	if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name = 'members_inline'`).Scan(&inline); err != nil {
+		return err
+	}
+	if ok && inline > 0 {
+		if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM (`+dataless+` LIMIT 1)`).Scan(&n); err != nil || n == 0 {
+			return err
+		}
 	}
 	s.db.wlock.Lock()
 	defer s.db.wlock.Unlock()
@@ -179,7 +222,7 @@ func (s *Store) indexListings(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, listingIndexes); err != nil {
+	if _, err := tx.ExecContext(ctx, listingIndexes+inlineIndexes+`UPDATE listings SET stale = stale + 1 WHERE target IN (`+dataless+`)`); err != nil {
 		return err
 	}
 	s.db.writes.Add(1)
@@ -263,6 +306,7 @@ type memberRow struct {
 	size   int64
 	kind   string
 	flags  int
+	data   []byte
 }
 
 func (r *memberRow) is(m reassemble.ListedMember) bool {
@@ -290,8 +334,8 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		for i, r := range group {
 			if !same {
 				drop = append(drop, r.seq)
-			} else if m := ms[is[i]]; r.kind != m.Kind || r.flags != flagsOf(m) {
-				r.kind, r.flags = m.Kind, flagsOf(m)
+			} else if m := ms[is[i]]; r.kind != m.Kind || r.flags != flagsOf(m) || !bytes.Equal(r.data, m.Data) {
+				r.kind, r.flags, r.data = m.Kind, flagsOf(m), m.Data
 				change = append(change, r)
 			}
 		}
@@ -300,9 +344,9 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		}
 		group = group[:0]
 	}
-	err := s.db.rows(`SELECT seq, path, member, size, kind, flags FROM members WHERE container = ? ORDER BY path, seq`, []any{container[:]}, func(rows *sql.Rows) error {
+	err := s.db.rows(`SELECT seq, path, member, size, kind, flags, data FROM members WHERE container = ? ORDER BY path, seq`, []any{container[:]}, func(rows *sql.Rows) error {
 		var r memberRow
-		if err := rows.Scan(&r.seq, &r.path, &r.member, &r.size, &r.kind, &r.flags); err != nil {
+		if err := rows.Scan(&r.seq, &r.path, &r.member, &r.size, &r.kind, &r.flags, &r.data); err != nil {
 			return err
 		}
 		if len(group) > 0 && group[0].path != r.path {
@@ -321,7 +365,7 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		}
 	}
 	for _, r := range change {
-		if err := s.exec(`UPDATE members SET kind = ?, flags = ? WHERE seq = ?`, r.kind, r.flags, r.seq); err != nil {
+		if err := s.exec(`UPDATE members SET kind = ?, flags = ?, data = ? WHERE seq = ?`, r.kind, r.flags, r.data, r.seq); err != nil {
 			return err
 		}
 	}
@@ -329,7 +373,7 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		if _, ok := want[m.Name]; !ok {
 			continue
 		}
-		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags) VALUES (?, ?, ?, ?, ?, ?)`, container[:], m.Name, memberID(m.Member), m.Size, m.Kind, flagsOf(m)); err != nil {
+		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags, data) VALUES (?, ?, ?, ?, ?, ?, ?)`, container[:], m.Name, memberID(m.Member), m.Size, m.Kind, flagsOf(m), m.Data); err != nil {
 			return err
 		}
 	}
@@ -340,6 +384,9 @@ func (s *Store) MembersIn(ctx context.Context, c reassemble.Hash, dir string) (o
 	err = s.lister(ctx, c, func(on querier, l *reassemble.MemberList, whole bool) (err error) {
 		if !whole {
 			if l.Members, err = level(ctx, on, c, dir); err != nil {
+				return err
+			}
+			if err = withData(on, c, l); err != nil {
 				return err
 			}
 		}
@@ -353,6 +400,9 @@ func (s *Store) MemberAt(ctx context.Context, c reassemble.Hash, path string) (m
 	err = s.lister(ctx, c, func(on querier, l *reassemble.MemberList, whole bool) (err error) {
 		if !whole {
 			if l.Members, err = along(ctx, on, c, path); err != nil {
+				return err
+			}
+			if err = withData(on, c, l); err != nil {
 				return err
 			}
 		}
@@ -393,15 +443,33 @@ func (s *Store) lister(ctx context.Context, c reassemble.Hash, fn func(on querie
 	})
 }
 
-const listedCols = `SELECT path, member, size, kind, flags FROM members WHERE container = ?`
+// withData lists all of c from its recipes in l's place if a row of l is dataless.
+func withData(on querier, c reassemble.Hash, l *reassemble.MemberList) error {
+	if !slices.ContainsFunc(l.Members, func(m reassemble.ListedMember) bool { return m.Inline && m.Data == nil }) {
+		return nil
+	}
+	rs, err := scanRecipes(on, recipesOfTarget, []any{c[:]})
+	if err != nil {
+		return err
+	}
+	if whole := reassemble.ListMembers(rs); whole != nil {
+		*l = *whole
+	}
+	return nil
+}
+
+const listedCols = `SELECT path, member, size, kind, flags, data FROM members WHERE container = ?`
 
 func scanListed(rows *sql.Rows) (m reassemble.ListedMember, err error) {
 	var id []byte
 	var flags int
-	if err := rows.Scan(&m.Name, &id, &m.Size, &m.Kind, &flags); err != nil {
+	if err := rows.Scan(&m.Name, &id, &m.Size, &m.Kind, &flags, &m.Data); err != nil {
 		return m, err
 	}
 	m.Empty, m.Inline = flags&flagEmpty != 0, flags&flagInline != 0
+	if m.Inline && m.Size == 0 {
+		m.Data = []byte{} // scanned as nil
+	}
 	if len(id) > 0 {
 		m.Member, err = hashOf(id)
 	}
@@ -492,67 +560,3 @@ func along(ctx context.Context, on querier, c reassemble.Hash, path string) ([]r
 }
 
 const recipesOfTarget = `SELECT target, id, body FROM recipes WHERE target = ? ORDER BY id`
-
-func (s *Store) ObjectInfos(ctx context.Context, hs []reassemble.Hash) (map[reassemble.Hash]reassemble.ObjectInfo, error) {
-	out := make(map[reassemble.Hash]reassemble.ObjectInfo, len(hs))
-	for part := range slices.Chunk(hs, 1000) {
-		in, args := strings.Repeat("?,", len(part)-1)+"?", make([]any, len(part))
-		for i, h := range part {
-			args[i] = h[:]
-		}
-		if err := s.db.snapshot(nil, func(on querier) error {
-			if err := scanRowsCtx(ctx, on, `SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
-				var b []byte
-				var o reassemble.ObjectInfo
-				if err := rows.Scan(&b, &o.Size); err != nil {
-					return err
-				}
-				h, err := hashOf(b)
-				out[h] = o
-				return err
-			}); err != nil {
-				return err
-			}
-			var stale []reassemble.Hash
-			if err := scanRowsCtx(ctx, on, `SELECT target, size, analyzer, stale FROM listings WHERE target IN (`+in+`)`, args, func(rows *sql.Rows) error {
-				var b []byte
-				var size sql.NullInt64
-				var analyzer sql.NullString
-				var changes int64
-				if err := rows.Scan(&b, &size, &analyzer, &changes); err != nil {
-					return err
-				}
-				h, err := hashOf(b)
-				if err != nil {
-					return err
-				}
-				if changes != 0 {
-					stale = append(stale, h)
-					return nil
-				}
-				out[h] = reassemble.ObjectInfo{Size: size.Int64, Lists: analyzer.Valid, Analyzer: analyzer.String}
-				return nil
-			}); err != nil {
-				return err
-			}
-			for _, h := range stale {
-				rs, err := scanRecipes(on, recipesOfTarget, []any{h[:]})
-				if err != nil {
-					return err
-				}
-				if len(rs) == 0 {
-					continue
-				}
-				o := reassemble.ObjectInfo{Size: rs[0].Target.Size}
-				if l := reassemble.ListMembers(rs); l != nil {
-					o.Lists, o.Analyzer = true, l.Analyzer
-				}
-				out[h] = o
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}

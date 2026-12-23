@@ -15,9 +15,9 @@ import (
 // beforeListings makes a store what a build before listings left.
 var beforeListings = []string{
 	`DROP TRIGGER listings_recipe_insert`, `DROP TRIGGER listings_recipe_delete`, `DROP TRIGGER listings_recipe_update`, `DROP TABLE listings`,
-	`DROP INDEX members_path`, `DROP INDEX members_apart`, `CREATE INDEX members_container ON members (container)`,
+	`DROP INDEX members_inline`, `DROP INDEX members_path`, `DROP INDEX members_apart`, `CREATE INDEX members_container ON members (container)`,
 	`DELETE FROM members WHERE flags & 2`,
-	`ALTER TABLE members DROP COLUMN kind`, `ALTER TABLE members DROP COLUMN flags`,
+	`ALTER TABLE members DROP COLUMN data`, `ALTER TABLE members DROP COLUMN kind`, `ALTER TABLE members DROP COLUMN flags`,
 }
 
 type file struct {
@@ -147,6 +147,36 @@ func TestListings(t *testing.T) {
 	check("migrated", 3)
 	if ok, err := indexed(t.Context(), s.db.rd); !ok || err != nil {
 		t.Errorf("no index: %v", err)
+	}
+
+	// Bytes kept: by no build before their column, nor by one since that does not know it.
+	kept := func() (n int) {
+		t.Helper()
+		if err := s.db.row(`SELECT count(*) FROM members WHERE data IS NOT NULL`, nil, &n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, before := range [][]string{
+		{`DROP TRIGGER members_data`, `DROP INDEX members_inline`, `ALTER TABLE members DROP COLUMN data`},
+		{`UPDATE recipes SET body = body`, `UPDATE listings SET stale = 0`},
+	} {
+		if n := kept(); n != 3 {
+			t.Errorf("%d members' bytes kept, want 3", n)
+		}
+		exec(before...)
+		if len(before) == 2 {
+			if n := kept(); n != 0 {
+				t.Errorf("%d members' bytes kept of recipes that changed", n)
+			}
+			check("bytes not kept", 3)
+		}
+		reopen(Open)
+		check("bytes kept or being", 3)
+		for end := time.Now().Add(20 * time.Second); kept() < 3 && time.Now().Before(end); time.Sleep(time.Millisecond) {
+		}
+		filled()
+		check("bytes kept", 3)
 	}
 
 	// In a batch, seen by it alone; the meta replaced; the recipe that lists deleted.

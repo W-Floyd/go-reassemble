@@ -135,7 +135,7 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	if counted {
 		counts.Go(func() error {
 			c, err := counter.CountStats(wctx, StatsQuery{
-				Synthetic: syntheticNote, Real: realNote,
+				Synthetic: SyntheticNote, Real: RealNote,
 				TriedKind: triedDelta, MinSize: a.deltaMin, MaxSize: maxDeltaInput,
 			})
 			if err != nil {

@@ -56,7 +56,7 @@ func (a *Archive) Aliases(ctx context.Context) (AliasReport, error) {
 		return a.aliasesAmong(ctx, start, sizes, nil, kinds)
 	}
 	sizes := map[Hash]int64{}
-	err = l.Lacking(ctx, LackingQuery{Kinds: kinds, Synthetic: syntheticNote, Real: realNote}, func(h Hash, size int64) error {
+	err = l.Lacking(ctx, LackingQuery{Kinds: kinds, Synthetic: SyntheticNote, Real: RealNote}, func(h Hash, size int64) error {
 		sizes[h] = size
 		return nil
 	})

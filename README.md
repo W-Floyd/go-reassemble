@@ -107,6 +107,7 @@ reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-si
 reassemble --store DIR pack                    # delta blobs against other releases' files
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
 reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
+reassemble --store DIR gc --prune-superseded   # or those a newer analyzer version replaced
 reassemble --store DIR export -o x.bundle releases/v1 releases/v2
                                                # all that builds them, once, in one file
 reassemble unbundle -o OUT x.bundle            # rebuild them from it, with no store

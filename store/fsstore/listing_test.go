@@ -287,3 +287,45 @@ func BenchmarkListing(b *testing.B) {
 	}
 	s.Close()
 }
+
+// TestListedByVersion opens a store whose listing was made when the first recipe was listed.
+func TestListedByVersion(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	for _, v := range []int{1, 4} {
+		r := containerOf(1, fmt.Sprintf(`{"v":%d}`, v), []file{{path: fmt.Sprint("of ", v)}})
+		r.Meta.Analyzer = fmt.Sprint("a@", v)
+		if _, err := s.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{`UPDATE listings SET analyzer = 'a@1'`, `UPDATE members SET path = 'of 1'`, `DELETE FROM settings WHERE key = 'listed-by'`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ro, err := OpenReadOnly(dir); err == nil {
+		ro.Close()
+		t.Error("opened read-only, listing the older")
+	}
+	if s, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	listtest.Check(t, s)
+	for n := 1; n > 0; time.Sleep(time.Millisecond) {
+		if err := s.db.row(`SELECT count(*) FROM listings WHERE stale <> 0`, nil, &n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listtest.Check(t, s)
+	if l, err := s.MembersIn(t.Context(), reassemble.Hash{1}, ""); err != nil || l.Analyzer != "a@4" || len(l.Entries) != 1 || l.Entries[0].Name != "of 4" {
+		t.Errorf("lists %+v, %v", l, err)
+	}
+}

@@ -693,6 +693,13 @@ func (d *db) check() error {
 			return fmt.Errorf("it predates %s: open it writable once to migrate it", m[1])
 		}
 	}
+	var n int
+	if err := d.QueryRow(listedByQuery).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("its listings predate analyzer versions: open it writable once to migrate it")
+	}
 	return nil
 }
 

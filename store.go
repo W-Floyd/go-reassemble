@@ -167,8 +167,8 @@ type Store interface {
 	DropPins(now time.Time) error
 }
 
-// Membership is one entry of a container's member listing: the entries and empty files of its
-// first recipe, by ID, that has any, as Recipes orders them.
+// Membership is one entry of a container's member listing: the entries and empty files of the
+// ListedRecipe of its recipes, as Recipes orders them.
 type Membership struct {
 	Container Hash
 	Path      string
@@ -218,10 +218,10 @@ func PrefixRange(prefix string) (lo, hi Hash, err error) {
 	return lo, hi, err
 }
 
-// FirstMembers is the entries and empty files of the first of rs that has any: what
-// MemberIndex lists of their target.
+// FirstMembers is the entries and empty files of rs's ListedRecipe, but for those kept
+// inline: what MemberIndex lists of their target.
 func FirstMembers(rs []*Recipe) []Membership {
-	r := listed(rs)
+	r := ListedRecipe(rs)
 	if r == nil {
 		return nil
 	}

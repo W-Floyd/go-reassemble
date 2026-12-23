@@ -3,12 +3,14 @@ package reassemble
 import (
 	"bytes"
 	"context"
+	"slices"
 )
 
 // GCReport says what garbage collection changed, or with DryRun would change.
 type GCReport struct {
-	Thinned      int   // objects that lost a dominated recipe
+	Thinned      int   // objects that lost a recipe, dominated or superseded
 	Pruned       int   // dominated recipes dropped
+	Superseded   int   // superseded recipes dropped
 	Swept        int   // objects no ref reaches, removed
 	SweptRecipes int   // their recipes
 	Freed        int64 // bytes of their blobs
@@ -17,7 +19,10 @@ type GCReport struct {
 // GCOptions chooses what GC does.
 type GCOptions struct {
 	PruneRecipes bool // also drop dominated recipes, before sweeping
-	DryRun       bool // report, change nothing
+	// PruneSuperseded also drops, before sweeping, recipes an older version of an analyzer
+	// gave where a newer version's is proven, and what only they used.
+	PruneSuperseded bool
+	DryRun          bool // report, change nothing
 }
 
 // GC removes every object no ref reaches: its blob, its recipes, and what the store indexes
@@ -30,15 +35,15 @@ type GCOptions struct {
 // to check. A store with no refs is collected to empty: ingest without one is deliberate.
 //
 // With PruneRecipes, dominated recipes are dropped first, since an input only they used is
-// then unreached too.
+// then unreached too; with PruneSuperseded, superseded ones.
 func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 	var rep GCReport
 	// Its stages are its subtasks, each counted.
 	ctx, t := a.countTask(ctx, "gc", "store", "stages", 0)
 	defer t.End()
 	dropped := map[Hash]bool{}
-	if opts.PruneRecipes {
-		if err := a.pruneRecipes(ctx, opts.DryRun, dropped, &rep); err != nil {
+	if opts.PruneRecipes || opts.PruneSuperseded {
+		if err := a.pruneRecipes(ctx, opts, dropped, &rep); err != nil {
 			return rep, err
 		}
 	}
@@ -52,8 +57,11 @@ func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 // dropped one could and the object stays buildable; it was verified when stored and its op is
 // frozen, so nothing is rebuilt. A recipe whose op is not registered is never dropped and
 // never dominates: a consumer may register it again, and its cost is unknown until then.
+// Nor does one by an older version of the analyzer that gave the other: rescan would only
+// add that again. That is with opts.PruneRecipes; with PruneSuperseded, it drops what
+// superseded returns.
 // Dropped IDs go in dropped, so a dry run's sweep can leave them out too.
-func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
+func (a *Archive) pruneRecipes(ctx context.Context, opts GCOptions, dropped map[Hash]bool, rep *GCReport) error {
 	// The walk must not write, so gather the targets first: those with a recipe to spare.
 	var targets []Hash
 	recipes := map[Hash]int{}
@@ -81,16 +89,25 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 		if len(rs) < 2 {
 			continue
 		}
-		cand, err := a.costRecipes(rs)
-		if err != nil {
-			return err
-		}
 		var drop []Hash
-		for _, b := range cand {
-			for _, d := range cand {
-				if d.id != b.id && dominates(d, b) {
+		if opts.PruneSuperseded {
+			if drop, err = a.superseded(ctx, h, rs); err != nil {
+				return err
+			}
+			rep.Superseded += len(drop)
+		}
+		if opts.PruneRecipes {
+			cand, err := a.costRecipes(rs)
+			if err != nil {
+				return err
+			}
+			cand = slices.DeleteFunc(cand, func(c costedRecipe) bool { return slices.Contains(drop, c.id) })
+			for _, b := range cand {
+				if slices.ContainsFunc(cand, func(d costedRecipe) bool {
+					return d.id != b.id && !supersedes(b.r, d.r) && dominates(d, b)
+				}) {
 					drop = append(drop, b.id)
-					break
+					rep.Pruned++
 				}
 			}
 		}
@@ -98,11 +115,10 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 			continue
 		}
 		rep.Thinned++
-		rep.Pruned += len(drop)
 		for _, id := range drop {
 			dropped[id] = true
 		}
-		if dry {
+		if opts.DryRun {
 			continue
 		}
 		err = a.batch(func(a *Archive) error {
@@ -119,6 +135,50 @@ func (a *Archive) pruneRecipes(ctx context.Context, dry bool, dropped map[Hash]b
 	}
 	t.Set(int64(len(targets)), 0)
 	return nil
+}
+
+// superseded is the IDs of those of rs, h's recipes, that a later version of their analyzer
+// supersedes with a recipe that is proven, names files if they do, and builds h, whose bytes
+// some of its inputs may be ranges of, without them. The latest version's is what must: one
+// between is itself superseded. A provisional recipe, or one whose op is not registered, stays.
+func (a *Archive) superseded(ctx context.Context, h Hash, rs []*Recipe) ([]Hash, error) {
+	var out []Hash
+	builds := map[*Recipe]bool{}
+	for _, o := range rs {
+		if _, err := a.checkOp(o); err != nil || a.isProvisional(o) {
+			continue
+		}
+		names, _ := namesFiles(o)
+		for _, r := range rs {
+			if !supersedes(r, o) || slices.ContainsFunc(rs, func(x *Recipe) bool { return supersedes(x, r) }) || a.isProvisional(r) {
+				continue
+			}
+			if now, _ := namesFiles(r); names && !now {
+				continue
+			}
+			ok, tried := builds[r]
+			if !tried {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				p := a.plannerFor(ctx)
+				p.path[h] = true // no input of r's may be built from h
+				_, err := p.planRecipe(r)
+				ok = err == nil
+				builds[r] = ok
+			}
+			if !ok {
+				continue
+			}
+			id, err := o.ID()
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, id)
+			break
+		}
+	}
+	return out, nil
 }
 
 // recipeGraph is what a sweep reads of the recipes: each one's target, and its ID for a sweep
@@ -293,6 +353,7 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 // costedRecipe is a recipe reduced to what domination compares: its ID, its estimated build
 // cost (inputs included), and the set of objects it references.
 type costedRecipe struct {
+	r      *Recipe
 	id     Hash
 	cost   float64
 	inputs map[Hash]bool
@@ -318,7 +379,7 @@ func (a *Archive) costRecipes(rs []*Recipe) ([]costedRecipe, error) {
 				ins[in.Ref.ID] = true
 			}
 		}
-		out = append(out, costedRecipe{id, n.cost, ins})
+		out = append(out, costedRecipe{r, id, n.cost, ins})
 	}
 	return out, nil
 }

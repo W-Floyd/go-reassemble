@@ -58,6 +58,9 @@ func flagsOf(m reassemble.ListedMember) (f int) {
 	return f
 }
 
+// listedByQuery is 1 if listings are made by reassemble.ListedRecipe's rule.
+const listedByQuery = `SELECT count(*) FROM settings WHERE key = 'listed-by' AND value = 'version'`
+
 // migrateListings gives a store made before listings the table, every target stale, and
 // members its new columns: quick, whatever its size. The rest is fillListings'.
 func migrateListings(tx *sql.Tx) error {
@@ -78,6 +81,17 @@ func migrateListings(tx *sql.Tx) error {
 	}
 	if n == 0 {
 		if _, err := tx.Exec(`INSERT INTO listings (target, stale) SELECT DISTINCT target, 1 FROM recipes`); err != nil {
+			return err
+		}
+	}
+	// Listings made when the first recipe was listed, whatever its analyzer's version: stale
+	// where there is a choice.
+	if err := tx.QueryRow(listedByQuery).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`UPDATE listings SET stale = stale + 1 WHERE target IN (SELECT target FROM recipes GROUP BY target HAVING count(*) > 1);
+INSERT INTO settings VALUES ('listed-by', 'version')`); err != nil {
 			return err
 		}
 	}

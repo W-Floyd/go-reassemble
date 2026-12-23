@@ -1021,18 +1021,21 @@ func (c *command) proveRecipes(verbose bool) error {
 
 func (c *command) gc() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "gc [--prune-recipes] [--dry-run] [-v]",
+		Use:   "gc [--prune-recipes] [--prune-superseded] [--dry-run] [-v]",
 		Short: "remove objects no ref reaches",
-		Long:  "Remove objects no ref reaches; --prune-recipes first drops recipes a cheaper one makes\nredundant.",
+		Long:  "Remove objects no ref reaches; --prune-recipes first drops recipes a cheaper one makes\nredundant; --prune-superseded those of an older analyzer version, where a newer one's is\nproven, and with them files only the older found.",
 	}
 	prune := cmd.Flags().Bool("prune-recipes", false, "first drop recipes a cheaper one makes redundant")
+	old := cmd.Flags().Bool("prune-superseded", false, "first drop recipes a newer version of their analyzer has replaced")
 	dry := cmd.Flags().Bool("dry-run", false, "remove nothing, report what would be")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
-	cmd.RunE = c.run(func(args []string) error { return c.collect(args, *prune, *dry, *verbose) })
+	cmd.RunE = c.run(func(args []string) error {
+		return c.collect(args, reassemble.GCOptions{PruneRecipes: *prune, PruneSuperseded: *old, DryRun: *dry}, *verbose)
+	})
 	return cmd
 }
 
-func (c *command) collect(args []string, prune, dry, verbose bool) error {
+func (c *command) collect(args []string, gco reassemble.GCOptions, verbose bool) error {
 	if len(args) != 0 {
 		return usageError{"gc takes no arguments"}
 	}
@@ -1045,17 +1048,20 @@ func (c *command) collect(args []string, prune, dry, verbose bool) error {
 		return err
 	}
 	start := time.Now()
-	rep, err := a.GC(c.ctx, reassemble.GCOptions{PruneRecipes: prune, DryRun: dry})
+	rep, err := a.GC(c.ctx, gco)
 	verb := "removed"
-	if dry {
+	if gco.DryRun {
 		verb = "would be removed"
 	}
-	if prune {
+	if gco.PruneSuperseded {
+		fmt.Fprintf(c.stdout, "%d superseded recipes %s\n", rep.Superseded, verb)
+	}
+	if gco.PruneRecipes {
 		fmt.Fprintf(c.stdout, "%d dominated recipes of %d objects %s\n", rep.Pruned, rep.Thinned, verb)
 	}
 	fmt.Fprintf(c.stdout, "%d unreferenced objects (%d recipes, %d blob bytes) %s, %s\n",
 		rep.Swept, rep.SweptRecipes, rep.Freed, verb, time.Since(start).Round(time.Millisecond))
-	if err != nil || dry {
+	if err != nil || gco.DryRun {
 		return err
 	}
 	return c.syncTrees(st, a, tree.Storage)

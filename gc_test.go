@@ -56,6 +56,11 @@ func copyRecipe(t *testing.T, op string, body []byte, params string) *reassemble
 	}
 }
 
+func by(analyzer string, r *reassemble.Recipe) *reassemble.Recipe {
+	r.Meta = &reassemble.Meta{Analyzer: analyzer}
+	return r
+}
+
 func TestPruneRecipes(t *testing.T) {
 	body := []byte("the object these recipes all build, byte for byte")
 	dg := reassemble.NewDigester(reassemble.DefaultHash)
@@ -100,6 +105,16 @@ func TestPruneRecipes(t *testing.T) {
 			},
 			pruned: 0,
 			kept:   []string{"copy-fast@1", "ghost@1"},
+		},
+		{
+			// The newer version's is what is listed, and rescan would add it again.
+			name: "an older version's does not drop a newer's",
+			recipes: []*reassemble.Recipe{
+				by("a@1", copyRecipe(t, "copy-fast@1", body, "{}")),
+				by("a@2", copyRecipe(t, "copy-slow@1", body, "{}")),
+			},
+			pruned: 0,
+			kept:   []string{"copy-fast@1", "copy-slow@1"},
 		},
 	}
 

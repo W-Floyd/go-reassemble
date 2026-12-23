@@ -65,11 +65,10 @@ type MemberList struct {
 	Members  []ListedMember
 }
 
-// ListMembers is what a MemberLister lists of recipes rs's target, in its order: of the
-// recipe FirstMembers lists, or if it lists none, the first whose files are all kept inline.
-// It is nil if none names files.
+// ListMembers is what a MemberLister lists of recipes rs's target, in the order of its
+// ListedRecipe: nil if there is none.
 func ListMembers(rs []*Recipe) *MemberList {
-	r := listed(rs)
+	r := ListedRecipe(rs)
 	if r == nil {
 		return nil
 	}
@@ -91,29 +90,62 @@ func ListMembers(rs []*Recipe) *MemberList {
 	return l
 }
 
-// listed is the recipe of rs its target's members are listed from.
-func listed(rs []*Recipe) *Recipe {
-	var inline *Recipe
+// ListedRecipe is the recipe of rs its target's members are listed from, nil if none names
+// files: the first that names an object or an empty file, else the first that names any; but
+// for it the first by the highest version of its analyzer that names any. Rescan adds a
+// newer version's recipe beside the old, whose members may be wrong.
+func ListedRecipe(rs []*Recipe) *Recipe {
+	var first, inline *Recipe
 	for _, r := range rs {
-		if r.Meta == nil {
-			continue
+		switch names, objects := namesFiles(r); {
+		case objects:
+			first = r
+		case names && inline == nil:
+			inline = r
 		}
-		if len(r.Meta.Empty) > 0 {
-			return r
-		}
-		for _, e := range r.Meta.Entries {
-			if e.Input < 0 || e.Input >= len(r.Inputs) {
-				continue
-			}
-			if r.Inputs[e.Input].Ref != nil {
-				return r
-			}
-			if inline == nil {
-				inline = r
-			}
+		if first != nil {
+			break
 		}
 	}
-	return inline
+	best := cmp.Or(first, inline)
+	if best == nil {
+		return nil
+	}
+	for _, r := range rs {
+		if names, _ := namesFiles(r); names && supersedes(r, best) {
+			best = r
+		}
+	}
+	return best
+}
+
+// namesFiles reports whether r names any files, and whether one is an object or empty.
+func namesFiles(r *Recipe) (names, objects bool) {
+	if r.Meta == nil {
+		return false, false
+	}
+	if len(r.Meta.Empty) > 0 {
+		return true, true
+	}
+	for _, e := range r.Meta.Entries {
+		if e.Input < 0 || e.Input >= len(r.Inputs) {
+			continue
+		}
+		if names = true; r.Inputs[e.Input].Ref != nil {
+			return true, true
+		}
+	}
+	return names, false
+}
+
+// supersedes reports whether r is by a later version of the analyzer that o is by.
+func supersedes(r, o *Recipe) bool {
+	if r.Meta == nil || o.Meta == nil {
+		return false
+	}
+	now, err := ParseOpID(r.Meta.Analyzer)
+	was, werr := ParseOpID(o.Meta.Analyzer)
+	return err == nil && werr == nil && now.Name == was.Name && now.Version > was.Version
 }
 
 // In is MembersIn of l, which need hold only one member of each directory in dir.

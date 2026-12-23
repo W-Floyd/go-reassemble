@@ -271,7 +271,6 @@ func (w *walker) place(h reassemble.Hash, path string) error {
 	if err != nil {
 		return err
 	}
-	var container *reassemble.Recipe
 	for _, r := range rs {
 		id, err := r.OpID()
 		if err != nil {
@@ -280,10 +279,8 @@ func (w *walker) place(h reassemble.Hash, path string) error {
 		if decoders[id.Name] && r.Inputs[0].Ref != nil {
 			return w.place(r.Inputs[0].Ref.ID, path)
 		}
-		if container == nil && r.Meta != nil && (len(r.Meta.Entries) > 0 || len(r.Meta.Empty) > 0) {
-			container = r
-		}
 	}
+	container := reassemble.ListedRecipe(rs)
 	if container == nil {
 		if w.taken(path, false) {
 			return nil

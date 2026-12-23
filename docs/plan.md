@@ -664,7 +664,9 @@ made a store smaller or faster.
 fallback when an op is unregistered or a key is lost. `gc -prune-recipes` drops recipes
 that a cheaper recipe for the same object dominates: one that needs no input the cheaper
 one does not also need. Recipes whose op is not registered are never pruned: the
-consumer that wrote them may register it again.
+consumer that wrote them may register it again. `gc -prune-superseded` drops an older analyzer
+version's recipe where a newer version's is proven and builds the object without it: the
+members it alone had, perhaps misread, then go too. Until then listings use the newer's.
 
 ## Ingest and rescan
 

@@ -1157,10 +1157,13 @@ hold their own ops to the same rules.
    - go-ext4 refuses images without extents, so ext2/3 are not read yet. It read only
      flex_bg images until 3eb0cf4; Android's are built without.
    FAT, ISO 9660, squashfs (per-block compression: `splice` of
-   `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, UBI/UBIFS, JFFS2.
+   `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, UBIFS, JFFS2.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found: an analyzer sees
    one object, and joining the parts needs them all.
+   UBI images are built: a splice of the volumes. The UBIFS in them needs each file's 4 KiB
+   blocks compressed again to the same bytes, by LZO in the three images seen first (or
+   zlib, zstd): an op for that comes first.
 5. **Embedded image containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:

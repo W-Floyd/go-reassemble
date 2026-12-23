@@ -357,6 +357,39 @@ func makeSparse(fs []byte) []byte {
 	return append(h, body...)
 }
 
+// makeUBI is data as the one static volume of a UBI image.
+func makeUBI(data []byte) []byte {
+	const peb, vid, start = 64 << 10, 512, 1024
+	be := binary.BigEndian
+	sum := func(b []byte) []byte { return be.AppendUint32(b, ^crc32.ChecksumIEEE(b)) }
+	var out []byte
+	block := func(vol, lnum uint32, data []byte) {
+		b := bytes.Repeat([]byte{0xff}, peb)
+		h := append([]byte("UBI#\x01"), make([]byte, 55)...)
+		be.PutUint32(h[16:], vid)
+		be.PutUint32(h[20:], start)
+		copy(b, sum(h))
+		h = append([]byte("UBI!\x01\x02"), make([]byte, 54)...)
+		for i, v := range []uint32{vol, lnum, 0, uint32(len(data))} {
+			be.PutUint32(h[8+4*i:], v)
+		}
+		copy(b[vid:], sum(h))
+		copy(b[start:], data)
+		out = append(out, b...)
+	}
+	r := make([]byte, 168)
+	be.PutUint32(r, 1000)
+	be.PutUint16(r[14:], 4)
+	copy(r[16:], "root")
+	block(0x7fffefff, 0, sum(r))
+	n := uint32(0)
+	for part := range slices.Chunk(data, peb-start) {
+		block(0, n, part)
+		n++
+	}
+	return out
+}
+
 // makePartclone is fs as a partclone image, format 0001, of bs-byte blocks: each non-zero
 // block stored, and every fifth, with partclone's checksum run a byte at a time.
 func makePartclone(fs []byte, bs int) []byte {
@@ -521,6 +554,7 @@ func TestIngestRebuild(t *testing.T) {
 	} else {
 		t.Log("no zip: Info-ZIP rows skipped")
 	}
+	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
 	if mke2fs() != "" {
 		tests = append(tests,
 			ingestCase{name: "ext4", data: makeExt4(t, files, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},

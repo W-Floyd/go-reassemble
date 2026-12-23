@@ -187,7 +187,10 @@ func openManifest(ctx context.Context, dir string) (*sql.DB, error) {
 	m := filepath.Join(dir, Manifest)
 	if _, err := os.Stat(m); errors.Is(err, os.ErrNotExist) {
 		if ents, err := os.ReadDir(dir); err == nil && len(ents) > 0 {
-			return nil, fmt.Errorf("tree: %s holds files but no %s: not a tree", dir, Manifest)
+			// Another sync may have begun the tree since: its manifest comes before its files.
+			if _, err := os.Stat(m); errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("tree: %s holds files but no %s: not a tree", dir, Manifest)
+			}
 		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err

@@ -158,6 +158,13 @@ func (a *Archive) startUnitTask(parent uint64, kind, name, unit string, total in
 	return t
 }
 
+// setETA gives t, which Tasks may be reading, an estimator of its own.
+func (t *Task) setETA(eta func() (time.Duration, bool)) {
+	t.mu.Lock()
+	t.eta = eta
+	t.mu.Unlock()
+}
+
 // withTask is ctx carrying a new top task, or a subtask of the one it carries.
 func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) (context.Context, *Task) {
 	var parent uint64

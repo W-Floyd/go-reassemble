@@ -1546,7 +1546,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 	}
 	prog := newProgress(pk.a, "packing", blobs, sizes)
 	defer prog.stop()
-	prog.estimate = est.estimate
+	prog.estimateBy(est.estimate)
 	ctx = context.WithValue(ctx, taskKey{}, prog.task) // blobs' tasks under the pack's
 
 	var mu sync.Mutex

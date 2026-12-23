@@ -44,7 +44,7 @@ func (a *Archive) startStream(ctx context.Context, cmd, name string, total int64
 	}
 	p := &streamProgress{a: a, cmd: cmd, name: name, total: total, objects: objects, start: time.Now(), quit: make(chan struct{}), gone: make(chan struct{})}
 	ctx, p.task = a.withTask(ctx, cmd, name, total)
-	p.task.eta = func() (time.Duration, bool) { return p.eta(), true }
+	p.task.setETA(func() (time.Duration, bool) { return p.eta(), true })
 	a.observe(Phase{Op: cmd, Object: name, Total: total, Time: p.start})
 	go func() {
 		defer close(p.gone)

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,9 +15,9 @@ type progress struct {
 	a    *Archive
 	verb string
 	unit string // of sizes: "" bytes, or "blobs"; of a pass, "recipes"
-	// estimate, if set, gives the time left and fields saying why, in place of the
-	// estimate from bytes done
-	estimate  func() (time.Duration, []slog.Attr)
+	// estimate, if set (estimateBy), gives the time left and fields saying why, in place of
+	// the estimate from bytes done. Not under mu, which log holds as observers ask Tasks.
+	estimate  atomic.Pointer[estimator]
 	byTask    bool          // a blob's own task counts its bytes done; else its tree is weighed (workDone)
 	mix       *mixEstimator // a rescan's, which the pass reports outcomes to
 	task      *Task
@@ -83,13 +84,13 @@ func startProgress(a *Archive, verb, unit string, n, total int64, sizes map[Hash
 	} else {
 		p.task = a.startUnitTask(0, verb, "", unit, p.bytes)
 	}
-	p.task.eta = func() (time.Duration, bool) {
-		if p.estimate != nil {
-			d, _ := p.estimate()
+	p.task.setETA(func() (time.Duration, bool) {
+		if estimate := p.estimate.Load(); estimate != nil {
+			d, _ := (*estimate)()
 			return d, true
 		}
 		return 0, false
-	}
+	})
 	if unit == "" {
 		a.logf("%s %d blobs, %s", verb, p.n, mb(p.bytes))
 	} else {
@@ -113,6 +114,12 @@ func startProgress(a *Archive, verb, unit string, n, total int64, sizes map[Hash
 	}()
 	return p
 }
+
+// estimator gives the time left and fields saying why.
+type estimator func() (time.Duration, []slog.Attr)
+
+// estimateBy has f estimate the time left: the pass is reported on already.
+func (p *progress) estimateBy(f estimator) { p.estimate.Store(&f) }
 
 // stallAfter is how long nothing moves, builds waiting, before a pass logs which wait on
 // which, and again each time as long after.
@@ -277,10 +284,11 @@ func (p *progress) log() {
 		}
 	}
 	ev := Progress{Op: p.verb, Done: done, Total: p.bytes, Unit: p.unit, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
+	estimate := p.estimate.Load()
 	switch {
-	case p.estimate != nil && p.doneN < p.n:
-		ev.ETA, ev.Basis = p.estimate()
-	case p.estimate == nil && worked > 0 && done < p.bytes:
+	case estimate != nil && p.doneN < p.n:
+		ev.ETA, ev.Basis = (*estimate)()
+	case estimate == nil && worked > 0 && done < p.bytes:
 		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-done) / float64(worked))
 	}
 	ev.LargestDone = -1

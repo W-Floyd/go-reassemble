@@ -3,6 +3,8 @@ package reassemble
 import (
 	"bytes"
 	"context"
+	"log/slog"
+	"slices"
 	"testing"
 	"time"
 )
@@ -201,4 +203,36 @@ func TestWorkDone(t *testing.T) {
 			t.Errorf("%s: ended, the pass is %d bytes done", tc.name, d)
 		}
 	}
+}
+
+// TestTasksAsPassesStart asks for tasks, and for them from an observer, as passes start.
+func TestTasksAsPassesStart(t *testing.T) {
+	var a *Archive
+	a = &Archive{archive: &archive{progressEvery: time.Microsecond}}
+	WithLogger(discardLog)(a)
+	WithObserver(func(Event) { a.Tasks() })(a)
+	quit, gone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		for {
+			select {
+			case <-quit:
+				return
+			default:
+				a.Tasks()
+			}
+		}
+	}()
+	for range 200 {
+		prog := newProgress(a, "packing", []Hash{{1}}, map[Hash]int64{{1}: 100})
+		prog.estimateBy(func() (time.Duration, []slog.Attr) { return time.Hour, nil })
+		sp, _ := a.startStream(t.Context(), "ingest", "x", 100, nil)
+		if ts := a.Tasks(); !slices.ContainsFunc(ts, func(s TaskStatus) bool { return s.Kind == "packing" && s.ETA == time.Hour }) {
+			t.Fatalf("no estimate in %+v", ts)
+		}
+		sp.stop()
+		prog.stop()
+	}
+	close(quit)
+	<-gone
 }

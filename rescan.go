@@ -587,7 +587,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 	}
 	prog := newProgress(a, verb, ids, sizes)
 	prog.mix = newMixEstimator(ids, a.jobs, sizes)
-	prog.estimate = prog.mix.estimate
+	prog.estimateBy(prog.mix.estimate)
 	defer prog.stop()
 	for len(items) > 0 {
 		group := items[:min(a.jobs, len(items))]

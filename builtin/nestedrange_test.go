@@ -3,11 +3,16 @@ package builtin
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"sync/atomic"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
 // Ranges of containers in containers, each planned from nothing, are what a full build gives.
@@ -57,6 +62,92 @@ func TestNestedRanges(t *testing.T) {
 					t.Fatal(err)
 				}
 				optest.RandomRanges(t, newArchive(t, st, Registry()), h, whole.Bytes(), 1, 6)
+			}
+		})
+	}
+}
+
+// bytesOp builds b, counting how.
+type bytesOp struct {
+	b             []byte
+	whole, ranges atomic.Int64
+}
+
+func (*bytesOp) ID() reassemble.OpID                         { return ID("bytes", 1) }
+func (*bytesOp) Estimate() reassemble.Speed                  { return reassemble.Speed{Throughput: 1 << 30} }
+func (*bytesOp) Check(json.RawMessage, []int64, int64) error { return nil }
+
+func (o *bytesOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _ int64, w io.Writer) error {
+	o.whole.Add(1)
+	_, err := w.Write(o.b)
+	return err
+}
+
+func (o *bytesOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMessage, _ []reassemble.Input, _, off, n int64, w io.Writer) error {
+	o.ranges.Add(1)
+	_, err := w.Write(o.b[off : off+n])
+	return err
+}
+
+// A whole build under rankflate@1, which reads its plain text by OpenRange, builds that whole
+// too, on every core its op uses; a range of it, by range.
+func TestRankflateBuildsPlainWhole(t *testing.T) {
+	defer func(from int64) { deflate.RankflateFrom = from }(deflate.RankflateFrom)
+	deflate.RankflateFrom = 1
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name  string
+		part  bool
+		whole bool
+	}{
+		{"whole", false, true},
+		{"part", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			op := &bytesOp{b: text(1, 6<<20)}
+			gz := zlibGzipped(t, op.b)
+			st := memstore.New()
+			d, err := newArchive(t, st, Registry()).Ingest(ctx, bytes.NewReader(gz), reassemble.Hint{Path: "x.gz"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r *reassemble.Recipe
+			st.AllRecipes(func(x *reassemble.Recipe) error {
+				if x.Op == "rankflate@1" {
+					r = x
+				}
+				return nil
+			})
+			if r == nil {
+				t.Fatal("no rankflate@1 recipe")
+			}
+			plain := r.Inputs[0].Ref
+			made := recipe(op.ID(), struct{}{})
+			made.Target = reassemble.Target{ID: plain.ID, Size: int64(len(op.b))}
+			if _, err := st.PutRecipe(made); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.DeleteBlob(plain.ID); err != nil {
+				t.Fatal(err)
+			}
+			reg := Registry()
+			reg.RegisterOp(op)
+			a := newArchive(t, st, reg)
+			if tt.part {
+				rc, err := a.OpenRange(ctx, d.ID, 100, 1000)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(rc)
+				rc.Close()
+				if err != nil || !bytes.Equal(got, gz[100:1100]) {
+					t.Fatalf("wrong bytes, %v", err)
+				}
+			} else if _, err := a.Verify(ctx, d.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			if whole, ranges := op.whole.Load(), op.ranges.Load(); (whole > 0) != tt.whole || (ranges > 0) == tt.whole {
+				t.Errorf("plain text built %d times whole, %d by range", whole, ranges)
 			}
 		})
 	}

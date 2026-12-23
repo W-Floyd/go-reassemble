@@ -1549,9 +1549,16 @@ func (in *nodeInput) Open() (io.ReadCloser, error) {
 	return in.a.pipe(in.ctx, in.n), nil
 }
 
+// wholeInput is the size from which an input read whole by OpenRange is built whole: a
+// BuildRange may use one core and hold the range in memory.
+const wholeInput = 1 << 20
+
 func (in *nodeInput) OpenRange(off, n int64) (io.ReadCloser, error) {
 	if _, err := in.node(); err != nil {
 		return nil, err
+	}
+	if off == 0 && n >= in.n.size && n >= wholeInput {
+		return in.Open()
 	}
 	if off >= 0 && n >= 0 && !in.Stored() && !in.n.provisional {
 		// A Ranged op builds a range without what comes before it: a build in progress is

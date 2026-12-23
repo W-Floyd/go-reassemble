@@ -122,7 +122,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 			err = cerr
 		}
 		if err == nil {
-			err = a.retryOpaque(ctx, s)
+			err = a.retry(ctx, s)
 		}
 		return err
 	})
@@ -149,60 +149,116 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 	}, err
 }
 
-// retryOpaque gives what this ingest left opaque another try once anything was remembered
-// during it (Emitter.Remember): members are ingested concurrently, so the one that holds a
-// key may finish after the one it opens. Analyzers are refreshed, so only a Refresher whose
-// fingerprint moved retries anything; it repeats while each round still remembers more.
-func (a *Archive) retryOpaque(ctx context.Context, s *session) error {
-	for round := 0; round < 8 && a.notes.Load() != s.notes; round++ {
-		s.notes = a.notes.Load()
-		ans := a.analyzers()
+// retry tries again what this ingest could not settle as it went. What it met stored as a
+// file, now a member of some kind, is tried as that: the same bytes may be a file in one
+// place and a compressed stream in another, met in either order. What it left opaque is tried
+// once anything was remembered during it (Emitter.Remember): members are ingested
+// concurrently, so the one that holds a key may finish after the one it opens. Analyzers are
+// refreshed, so only a Refresher whose fingerprint moved retries anything; it repeats while
+// each round still remembers more.
+func (a *Archive) retry(ctx context.Context, s *session) error {
+	for range 8 {
 		s.mu.Lock()
-		opaque := s.opaque
-		s.opaque = nil
+		todo := s.untried
+		s.untried = nil
+		if n := a.notes.Load(); n != s.notes {
+			s.notes = n
+			todo = append(todo, s.opaque...)
+			s.opaque = nil
+		}
 		s.mu.Unlock()
-		for _, o := range opaque {
-			if rs, err := a.store.Recipes(o.h); err != nil {
+		if len(todo) == 0 {
+			return nil
+		}
+		ans := a.analyzers()
+		for _, o := range todo {
+			if err := a.retryObject(ctx, s, ans, o); err != nil {
 				return err
-			} else if len(rs) > 0 {
-				continue // opened meanwhile
-			}
-			if _, err := a.store.BlobSize(o.h); errors.Is(err, ErrNotFound) {
-				continue
-			} else if err != nil {
-				return err
-			}
-			tried, err := a.store.Tried(o.h, o.hint.Kind)
-			if err != nil {
-				return err
-			}
-			if !ans.open(tried, o.hint.Kind) {
-				s.mu.Lock()
-				s.opaque = append(s.opaque, o) // nothing new to try yet; a later round may
-				s.mu.Unlock()
-				continue
-			}
-			sub := a.newSession(ans)
-			sub.idle = s.idle
-			ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
-			if err != nil {
-				return err
-			}
-			s.mu.Lock()
-			s.opaque = append(s.opaque, sub.opaque...)
-			if !ok {
-				s.opaque = append(s.opaque, o)
-			}
-			s.mu.Unlock()
-			if ok && !a.keepBlobs {
-				a.logf("%s %s: opened with what this ingest remembered", o.h, o.hint.Path)
-				if err := a.store.DeleteBlob(o.h); err != nil {
-					return err
-				}
 			}
 		}
 	}
 	return nil
+}
+
+// retryObject does not claim o, as a rescan would: waiting for one at work on it, this batch
+// open, could be for good. Both do the work then, for the same recipe.
+func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o opaqueObject) error {
+	if open, err := a.isOpaque(o.h); err != nil || !open { // opened meanwhile
+		return err
+	}
+	tried, err := a.store.Tried(o.h, o.hint.Kind)
+	if err != nil {
+		return err
+	}
+	if !ans.open(tried, o.hint.Kind) {
+		s.mu.Lock()
+		s.opaque = append(s.opaque, o) // nothing new to try yet; a later round may
+		s.mu.Unlock()
+		return nil
+	}
+	sub := a.newSession(ans)
+	sub.idle = s.idle
+	ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
+	if errors.Is(err, ErrNotFound) {
+		if open, oerr := a.isOpaque(o.h); oerr == nil && !open { // its blob deleted by a rescan
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.opaque = append(s.opaque, sub.opaque...)
+	s.untried = append(s.untried, sub.untried...)
+	if !ok {
+		s.opaque = append(s.opaque, o)
+	}
+	s.mu.Unlock()
+	if !ok || a.keepBlobs {
+		return nil
+	}
+	a.logf("%s %s: opened on a second try", o.h, o.hint.Path)
+	return a.store.DeleteBlob(o.h)
+}
+
+// isOpaque reports whether h is stored as its bytes alone.
+func (a *Archive) isOpaque(h Hash) (bool, error) {
+	if _, err := a.store.BlobSize(h); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			err = nil
+		}
+		return false, err
+	}
+	rs, err := a.store.Recipes(h)
+	return err == nil && len(rs) == 0, err
+}
+
+// onlyTriedAsFile reports whether h, stored as its bytes alone, was analyzed as a file, and
+// under kind not at all.
+func (a *Archive) onlyTriedAsFile(h Hash, kind string) (bool, error) {
+	if tried, err := a.store.Tried(h, ""); err != nil || len(tried) == 0 {
+		return false, err
+	}
+	if tried, err := a.store.Tried(h, kind); err != nil || len(tried) > 0 {
+		return false, err
+	}
+	return a.isOpaque(h)
+}
+
+// recordStored is record of an object that was stored already, at depth, below anc. One
+// analyzed as a file and now met as a member of some kind is left for retry to try as that;
+// one never analyzed is a rescan's.
+func (a *Archive) recordStored(s *session, hint Hint, d Digests, depth int, anc *ancestors) error {
+	if hint.Kind != "" && !hint.Data && depth < a.maxDepth {
+		untried, err := a.onlyTriedAsFile(d.ID, hint.Kind)
+		if err != nil {
+			return err
+		}
+		if untried && s.open(nil, hint.Kind) && !anc.has(d) {
+			s.leaveUntried(opaqueObject{d.ID, hint})
+		}
+	}
+	return a.record(s, hint, d.ID)
 }
 
 // session is one top-level ingest's state, shared by the goroutines ingesting its children.
@@ -210,8 +266,10 @@ type session struct {
 	analyzers       // read only
 	notes     int64 // Archive.notes when it began, or last retried what it left opaque
 
-	mu     sync.Mutex
-	opaque []opaqueObject // what analysis left as blobs, for retryOpaque
+	mu      sync.Mutex
+	opaque  []opaqueObject    // what analysis left as blobs, for retry
+	untried []opaqueObject    // blobs tried only as files, met under a kind, for retry
+	noted   map[triedKey]bool // those that have been in untried
 
 	idle *idlePool // nil without WithIngestAliases
 
@@ -227,6 +285,20 @@ type opaqueObject struct {
 
 func (a *Archive) newSession(an analyzers) *session {
 	return &session{analyzers: an, notes: a.notes.Load()}
+}
+
+func (s *session) leaveUntried(o opaqueObject) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := triedKey{o.h, o.hint.Kind}
+	if s.noted[k] {
+		return
+	}
+	if s.noted == nil {
+		s.noted = map[triedKey]bool{}
+	}
+	s.noted[k] = true
+	s.untried = append(s.untried, o)
 }
 
 // ancestors are the objects being decomposed above one: an object nested in itself is
@@ -402,7 +474,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 			}
 		}
 		if err == nil {
-			err = a.record(s, hint, d.ID)
+			err = a.recordStored(s, hint, d, depth, anc)
 		}
 		return d, src, err
 	}

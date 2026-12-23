@@ -565,7 +565,7 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 			continue
 		}
 		if m.stored {
-			err := a.record(s, hint, m.h)
+			err := a.recordStored(s, hint, Digests{m.h, m.len}, em.depth, em.anc)
 			in := RefTo(m.h, m.len)
 			waits = append(waits, func() (InputSpec, error) { return in, err })
 			continue

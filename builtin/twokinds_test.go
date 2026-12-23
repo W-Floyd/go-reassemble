@@ -16,7 +16,7 @@ import (
 )
 
 // TestTwoKinds stores bytes that are a file in one place and a member's deflate stream in
-// another: in either order, or at once, the stream is unpacked and the file has its aliases.
+// another: in either order, or at once, ingest unpacks the stream and the file has its aliases.
 func TestTwoKinds(t *testing.T) {
 	text := bytes.Repeat([]byte("one line of the text\n"), 500)
 	var inner bytes.Buffer
@@ -86,6 +86,9 @@ func TestTwoKinds(t *testing.T) {
 						}
 					}
 					ar := newArchive(t, st, Registry())
+					if ok, _ := ar.Exists(ref(text).Ref.ID); ok != (effort == reassemble.EffortFull) {
+						t.Errorf("run %d: unpacked by ingest: %v", run, ok)
+					}
 					for n := 0; ; n++ {
 						rep, err := ar.Rescan(ctx)
 						if err != nil || n > 5 {

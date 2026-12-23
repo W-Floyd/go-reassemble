@@ -321,6 +321,13 @@ func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
 	return b
 }
 
+// makeZImage is a kernel's decompressor stub, its magic at 0x24, and gz, its payload.
+func makeZImage(gz []byte) []byte {
+	b := bytes.Repeat([]byte{0x00, 0x00, 0xa0, 0xe1}, 512)
+	copy(b[0x24:], []byte{0x18, 0x28, 0x6f, 0x01})
+	return append(b, gz...)
+}
+
 // makeSparse is fs as an Android sparse image, its runs of zero blocks left out.
 func makeSparse(fs []byte) []byte {
 	const bs = 4096
@@ -474,6 +481,7 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1"},
 		{name: "zipvfs database of a sqlite database, slots last page first", data: zvSQLBack, wantOp: "zipvfs@1"},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
+		{name: "zImage of a gzipped tar", data: makeZImage(makeGzip(makeTar(files))), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
 		{name: "zlib stream of a tar", data: makeZlib(makeTar(files), zlib.DefaultCompression), wantOp: "splice@1", members: 3, passes: 1},
 		// A package's parts compressed a block at a time: streams back to back, to the end.

@@ -38,7 +38,11 @@ func (a *Archive) putRecipe(r *Recipe) (Hash, error) {
 		}
 		a.opsNoted.Store(r.Op, true)
 	}
-	return a.store.PutRecipe(r)
+	id, err := a.store.PutRecipe(r)
+	if err != nil {
+		return id, err
+	}
+	return id, a.realMembers(r)
 }
 
 // missing returns those of hs the store has neither a blob nor a recipe for.

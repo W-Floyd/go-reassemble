@@ -41,6 +41,9 @@ func (a *Archive) Aliases(ctx context.Context) (AliasReport, error) {
 	if err != nil {
 		return AliasReport{}, err
 	}
+	if err := a.findReal(ctx); err != nil {
+		return AliasReport{}, err
+	}
 	l, ok := a.store.(AliasLacker)
 	if !ok {
 		sizes := map[Hash]int64{}
@@ -141,20 +144,19 @@ func (a *Archive) AliasesOf(ctx context.Context, hs []Hash, kinds []DigestKind, 
 		}
 	}
 	kinds = aliasKindsFor(a.id, slices.Compact(slices.Sorted(slices.Values(kinds))))
-	syn, err := a.syntheticSet()
-	if err != nil {
-		return AliasReport{}, err
-	}
 	var skipped int
 	sizes := map[Hash]int64{}
 	for _, h := range hs {
 		if _, ok := sizes[h]; ok {
 			continue
 		}
-		if syn[h] {
+		if syn, err := a.madeUp(h); err != nil {
+			return AliasReport{}, err
+		} else if syn {
 			skipped++
 			continue
 		}
+		var err error
 		if sizes[h], err = a.Size(h); err != nil {
 			return AliasReport{}, err
 		}
@@ -202,16 +204,16 @@ func (a *Archive) wantedKinds(optional bool) ([]DigestKind, error) {
 // aliasesAmong is aliases for those of sizes, any objects, that need it: the provisional
 // ones, and those not synthetic that lack some of kinds.
 func (a *Archive) aliasesAmong(ctx context.Context, start time.Time, sizes map[Hash]int64, known map[Hash]io.ReaderAt, kinds []DigestKind) (AliasReport, error) {
-	syn, err := a.syntheticSet()
-	if err != nil {
-		return AliasReport{}, err
-	}
 	prov, err := a.provisionalIn(sizes)
 	if err != nil {
 		return AliasReport{}, err
 	}
-	for h := range syn {
-		delete(sizes, h)
+	for h := range sizes {
+		if syn, err := a.madeUp(h); err != nil {
+			return AliasReport{}, err
+		} else if syn {
+			delete(sizes, h)
+		}
 	}
 	if err := a.dropComplete(ctx, sizes, kinds); err != nil {
 		return AliasReport{}, err

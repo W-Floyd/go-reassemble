@@ -1,6 +1,10 @@
 package reassemble
 
-import "sync"
+import (
+	"context"
+	"slices"
+	"sync"
+)
 
 // Synthetic objects are made up by decomposing (a database's pages decompressed, its rows'
 // plain text, a stream's corrections), not files anything holds: they get no aliases, which
@@ -13,8 +17,9 @@ const (
 
 // synthetics caches the store's synthetic objects not since found real.
 type synthetics struct {
-	mu sync.Mutex
-	m  map[Hash]bool // nil until loaded
+	mu   sync.Mutex
+	m    map[Hash]bool // nil until loaded
+	real map[Hash]bool // found real: never synthetic again
 }
 
 func (a *Archive) loadSynthetic() error {
@@ -35,9 +40,11 @@ func (a *Archive) loadSynthetic() error {
 			m[h] = true
 		}
 	}
+	a.synth.real = make(map[Hash]bool, len(real))
 	for _, s := range real {
 		if h, err := ParseHash(s); err == nil {
 			delete(m, h)
+			a.synth.real[h] = true
 		}
 	}
 	a.synth.m = m
@@ -58,7 +65,6 @@ func (a *Archive) syntheticSet() (map[Hash]bool, error) {
 	return m, nil
 }
 
-// markSynthetic notes h, just stored, as synthetic.
 // isSynthetic says whether h was made up by decomposing.
 func (a *Archive) isSynthetic(h Hash) (bool, error) {
 	a.synth.mu.Lock()
@@ -69,16 +75,102 @@ func (a *Archive) isSynthetic(h Hash) (bool, error) {
 	return a.synth.m[h], nil
 }
 
+// markSynthetic notes h, just stored, as synthetic, unless it is a file too: one stored
+// meanwhile, by work that did not find h stored either. If its container is not stored yet,
+// storing that finds it real (realMembers); if it is another transaction's, findReal does.
 func (a *Archive) markSynthetic(h Hash) error {
 	a.synth.mu.Lock()
-	defer a.synth.mu.Unlock()
-	if err := a.store.AddNote(syntheticNote, []string{h.String()}); err != nil {
-		return err
-	}
-	if a.synth.m != nil {
+	err := a.store.AddNote(syntheticNote, []string{h.String()})
+	if err == nil && a.synth.m != nil && !a.synth.real[h] {
 		a.synth.m[h] = true
 	}
+	a.synth.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	real, err := a.isFile(h)
+	if err == nil && real {
+		_, err = a.foundReal(h)
+	}
+	return err
+}
+
+// isFile reports whether a ref names h, or a container lists it as a file.
+func (a *Archive) isFile(h Hash) (bool, error) {
+	ls, err := a.listedAs(h)
+	if err != nil || slices.ContainsFunc(ls, Listed.File) {
+		return err == nil, err
+	}
+	names, err := a.store.RefsOf(h)
+	return len(names) > 0, err
+}
+
+// madeUp is isSynthetic, but for one that is a file all the same, which it finds real.
+func (a *Archive) madeUp(h Hash) (bool, error) {
+	syn, err := a.isSynthetic(h)
+	if err != nil || !syn {
+		return false, err
+	}
+	real, err := a.isFile(h)
+	if err != nil || !real {
+		return err == nil, err
+	}
+	_, err = a.foundReal(h)
+	return false, err
+}
+
+// realMembers finds real what r, just stored, lists as files.
+func (a *Archive) realMembers(r *Recipe) error {
+	if r.Meta == nil || listsMadeUp(r.Meta.Analyzer) {
+		return nil
+	}
+	for _, e := range r.Meta.Entries {
+		if in := r.Inputs[e.Input]; e.Kind == "" && in.Ref != nil {
+			if _, err := a.foundReal(in.Ref.ID); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// findReal finds real every synthetic object that is a file too: those marked by builds that
+// did not look, or beside another process's ingest.
+func (a *Archive) findReal(ctx context.Context) error {
+	var found []Hash
+	note := func(h Hash) error { found = append(found, h); return nil }
+	if ki, ok := a.store.(KindIndex); ok {
+		if err := ki.SyntheticFiles(ctx, SyntheticQuery{Synthetic: syntheticNote, Real: realNote}, note); err != nil {
+			return err
+		}
+	} else {
+		syn, err := a.syntheticSet()
+		if err != nil {
+			return err
+		}
+		for h := range syn {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if real, err := a.isFile(h); err != nil {
+				return err
+			} else if real {
+				found = append(found, h)
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	a.logf("%d objects marked synthetic are files", len(found))
+	return a.batch(func(a *Archive) error {
+		for _, h := range found {
+			if _, err := a.foundReal(h); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // foundReal notes h, already stored, as found as a real file, and reports whether it was
@@ -96,5 +188,6 @@ func (a *Archive) foundReal(h Hash) (bool, error) {
 		return false, err
 	}
 	delete(a.synth.m, h)
+	a.synth.real[h] = true
 	return true, nil
 }

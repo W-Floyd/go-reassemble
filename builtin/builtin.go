@@ -14,6 +14,7 @@ import (
 	sqliteblobana "github.com/W-Floyd/go-reassemble/analyze/sqliteblob"
 	"github.com/W-Floyd/go-reassemble/analyze/tar"
 	"github.com/W-Floyd/go-reassemble/analyze/ubi"
+	"github.com/W-Floyd/go-reassemble/analyze/ubifs"
 	"github.com/W-Floyd/go-reassemble/analyze/zimage"
 	"github.com/W-Floyd/go-reassemble/analyze/zip"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
@@ -24,6 +25,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/rankflate"
@@ -36,7 +38,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}, partclone.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer
@@ -52,7 +54,7 @@ func Registry() *reassemble.Registry {
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int
-	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {sparse.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {bootimg.Analyzer{}, 140}, {qcdt.Analyzer{}, 135}, {zimage.Analyzer{}, 130}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}} {
+	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {bootimg.Analyzer{}, 140}, {qcdt.Analyzer{}, 135}, {zimage.Analyzer{}, 130}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}} {
 		if err := r.RegisterAnalyzer(a.a, a.p); err != nil {
 			panic(err)
 		}

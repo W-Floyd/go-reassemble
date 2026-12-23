@@ -41,6 +41,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
+	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/optest"
@@ -392,6 +393,15 @@ func makeUBI(data []byte) []byte {
 	return out
 }
 
+func makeUBIFS(files []file) []byte {
+	var m ubifstest.Image
+	m.Inode(1, 0o040755, 0)
+	for i, f := range files {
+		m.File(1, strings.ReplaceAll(f.name, "/", "_"), uint32(100+i), f.data, ubifstest.LZO(8))
+	}
+	return m.Bytes()
+}
+
 // makePartclone is fs as a partclone image, format 0001, of bs-byte blocks: each non-zero
 // block stored, and every fifth, with partclone's checksum run a byte at a time.
 func makePartclone(fs []byte, bs int) []byte {
@@ -557,6 +567,7 @@ func TestIngestRebuild(t *testing.T) {
 		t.Log("no zip: Info-ZIP rows skipped")
 	}
 	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
+	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@1", members: 3})
 	if mke2fs() != "" {
 		tests = append(tests,
 			ingestCase{name: "ext4", data: makeExt4(t, files, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},

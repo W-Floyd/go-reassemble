@@ -1,0 +1,29 @@
+{
+  "inputs": [
+    {
+      "id": "4fdf02ea247f031e9ee129ce837bd59cf64ed7ee8b69eb9dd608052fc0f0674b",
+      "size": 500
+    },
+    {
+      "id": "5f6d15c32d9cc584e1034dca565d255a136ace37ede95b81c794c260f20f7d2e",
+      "size": 476
+    },
+    {
+      "id": "95bfd8b67965a26e61e87334d785e3656e1ad868772c4df2f497d8d7f39a5461",
+      "size": 60000
+    },
+    {
+      "id": "7a9b1a069982594699fb5508d7c0f7965e2c8a292081e7c63b76d9c1d0dbb885",
+      "size": 9000
+    }
+  ],
+  "op": "lzoblocks@1",
+  "params": {
+    "level": 6
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "8b4a4ffb661d57a724c5297e590693cb2553fb535b790dbcb82750a7366ca2eb",
+    "size": 39576
+  }
+}

@@ -28,6 +28,8 @@ import (
 
 	rankflate "github.com/W-Floyd/go-rankflate"
 
+	"github.com/W-Floyd/go-lzo/lzo1x"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
@@ -37,6 +39,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
@@ -114,6 +117,10 @@ func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
 	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
+	for level := 1; level <= 9; level++ {
+		_, inputs := lzoFixture(level)
+		gens = append(gens, inputs...)
+	}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -363,6 +370,14 @@ func fixtures(t *testing.T) []fixture {
 	)
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
+	for level := 1; level <= 9; level++ {
+		file, inputs := lzoFixture(level)
+		specs := make([]reassemble.InputSpec, len(inputs))
+		for i, b := range inputs {
+			specs[i] = ref(b)
+		}
+		fs = append(fs, fixture{fmt.Sprintf("level-%d", level), recipe(ID("lzoblocks", 1), lzoblocks.Params{Level: level}, specs...), inputs, file, false})
+	}
 	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
 	sp := sqliteParams
 	sp.Raw = sqlRaw
@@ -669,6 +684,34 @@ func makeZipvfs(pages [][]byte, order []int64, other map[int64]izlib.Params) (fi
 func zipvfsFixture() (file, plain, residue []byte) {
 	pages := [][]byte{text(40, zvPage)[:zvPage], text(41, zvPage)[:zvPage], rnd(42, zvPage), text(43, zvPage)[:zvPage]}
 	return makeZipvfs(pages, []int64{3, 1, 4, 2}, map[int64]izlib.Params{2: {Level: 1, WindowBits: 15, MemLevel: 8}})
+}
+
+// lzoFixture is a file of blocks at level, 4 KiB each and one of 60,000 bytes, one of noise as
+// it is, and a residue between them. What they hold, half text and half noise of two symbols,
+// every level packs otherwise.
+func lzoFixture(level int) (file []byte, inputs [][]byte) {
+	plain, noise, residue := text(60, 30_000), rnd(61, 9000), rnd(62, 500)
+	for _, b := range rnd(60, 30_000) {
+		plain = append(plain, b%2)
+	}
+	var runs []lzoblocks.Run
+	left := residue
+	between := func(n int) { file, left = append(file, left[:n]...), left[n:] }
+	between(48)
+	pack := func(off, n int) {
+		at := len(file)
+		file = lzo1x.Compress(file, plain[off:off+n], level)
+		runs = append(runs, lzoblocks.Run{Off: int64(at), InputOff: int64(off), Input: 2, Len: uint32(n), Packed: uint32(len(file) - at)})
+	}
+	for off := 0; off < len(plain); off += 4096 {
+		pack(off, min(4096, len(plain)-off))
+		between(off / 4096)
+	}
+	runs = append(runs, lzoblocks.Run{Off: int64(len(file)), InputOff: 1, Input: 3, Len: 8999})
+	file = append(file, noise[1:]...)
+	pack(0, len(plain))
+	between(len(left))
+	return file, [][]byte{residue, lzoblocks.EncodeRuns(runs), plain, noise}
 }
 
 func TestGenerateFixtures(t *testing.T) {

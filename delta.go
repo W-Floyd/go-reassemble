@@ -1739,11 +1739,12 @@ func (a *Archive) standsApart(h Hash, f *deltaFound) error {
 	if err := a.store.DropPins(a.now()); err != nil {
 		return err
 	}
-	p := a.planner()
-	p.path[h] = true
+	c := &buildCheck{barred: setOf(h)}
 	for _, x := range append([]Hash{f.base}, f.had...) {
-		if _, err := p.plan(x); err != nil {
+		if ok, err := c.builds(a, x); err != nil {
 			return err
+		} else if !ok {
+			return &UnbuildableError{x, []string{"not without " + h.String()}}
 		}
 	}
 	return nil

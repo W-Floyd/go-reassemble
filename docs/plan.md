@@ -1027,7 +1027,7 @@ func (a *Archive) Rescan(ctx context.Context, opts RescanOptions) (RescanReport,
 func (a *Archive) Lookup(ctx context.Context, d Digest) ([]Hash, error) // by any alias kind or the identity hash
 func (a *Archive) Aliases(ctx context.Context) (AliasReport, error)     // take the alias kinds objects lack
 func (a *Archive) Verify(ctx context.Context, h Hash) error
-func (a *Archive) Unbuildable(ctx context.Context) ([]Missing, error) // recipes needing unregistered ops
+func (a *Archive) Unbuildable(ctx context.Context) (UnbuildableReport, error) // objects nothing stored builds, and the refs that reach one
 func (a *Archive) Pack(ctx context.Context, opts PackOptions) (PackReport, error)
 func (a *Archive) GC(ctx context.Context) (GCReport, error)
 ```

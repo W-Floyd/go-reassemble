@@ -9,6 +9,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	gz "github.com/W-Floyd/go-reassemble/analyze/gzip"
+	"github.com/W-Floyd/go-reassemble/internal/buildtest"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -92,5 +93,6 @@ func TestGuessedStream(t *testing.T) {
 func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) *reassemble.Archive {
 	a := reassemble.New(st, reg, opts...)
 	tb.Cleanup(func() { a.Close() })
+	buildtest.AtEnd(tb, a)
 	return a
 }

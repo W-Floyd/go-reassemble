@@ -1,0 +1,439 @@
+package reassemble
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// buildCheck finds what builds from what is stored: an object does if it is a blob, or a
+// recipe's every input does. It works up from the blobs, so what needs itself, however long
+// the way round, is not found to; and in time linear in the recipes read, where planning
+// tries every path through a cycle. Bytes only held in memory do not count.
+type buildCheck struct {
+	ctx     context.Context
+	gone    map[Hash]bool // objects whose blobs are taken as deleted
+	given   map[Hash]bool // objects taken as stored
+	barred  map[Hash]bool // objects taken as not to be had at all
+	dropped map[Hash]bool // recipes, by ID, taken as deleted
+	proven  bool          // gone's provisional recipes count: they are about to be settled
+
+	ok    map[Hash]bool
+	seen  map[Hash]bool // looked up, or in todo
+	todo  []Hash
+	waits map[Hash][]*waitingRecipe
+}
+
+// waitingRecipe is a recipe with inputs not yet found to build.
+type waitingRecipe struct {
+	target Hash
+	left   int
+}
+
+func setOf(hs ...Hash) map[Hash]bool {
+	m := make(map[Hash]bool, len(hs))
+	for _, h := range hs {
+		m[h] = true
+	}
+	return m
+}
+
+// builds reports whether h builds, by what a's store says now of what c has not read yet.
+func (c *buildCheck) builds(a *Archive, h Hash) (bool, error) {
+	if c.ok == nil {
+		c.ok, c.seen, c.waits = map[Hash]bool{}, map[Hash]bool{}, map[Hash][]*waitingRecipe{}
+	}
+	c.want(h)
+	for !c.ok[h] && len(c.todo) > 0 {
+		if c.ctx != nil {
+			if err := context.Cause(c.ctx); err != nil {
+				return false, err
+			}
+		}
+		n := min(len(c.todo), lookAheadBatch)
+		ask := slices.Clone(c.todo[:n])
+		c.todo = c.todo[n:]
+		if err := c.read(a, ask); err != nil {
+			return false, err
+		}
+	}
+	return c.ok[h], nil
+}
+
+func (c *buildCheck) want(h Hash) {
+	if !c.seen[h] {
+		c.seen[h] = true
+		c.todo = append(c.todo, h)
+	}
+}
+
+func (c *buildCheck) read(a *Archive, hs []Hash) error {
+	var blobs map[Hash]bool
+	recipes := map[Hash][]*Recipe{}
+	if pl, ok := a.store.(PlanLookup); ok {
+		sizes, rs, err := pl.LookupForPlan(hs)
+		if err != nil {
+			return err
+		}
+		blobs, recipes = make(map[Hash]bool, len(sizes)), rs
+		for h := range sizes {
+			blobs[h] = true
+		}
+	} else {
+		blobs = map[Hash]bool{}
+		for _, h := range hs {
+			if _, err := a.store.BlobSize(h); err == nil {
+				blobs[h] = true
+			} else if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			rs, err := a.store.Recipes(h)
+			if err != nil {
+				return err
+			}
+			recipes[h] = rs
+		}
+	}
+	for _, h := range hs {
+		switch {
+		case c.barred[h]:
+			continue
+		case c.given[h] || blobs[h] && !c.gone[h]:
+			c.found(h)
+			continue
+		}
+		for _, r := range recipes[h] {
+			if len(c.dropped) > 0 {
+				id, err := r.ID()
+				if err != nil {
+					return err
+				}
+				if c.dropped[id] {
+					continue
+				}
+			}
+			if a.isProvisional(r) && !(c.proven && c.gone[h]) {
+				continue
+			}
+			if _, err := a.checkOp(r); err != nil {
+				continue
+			}
+			w := &waitingRecipe{target: h}
+			for _, in := range r.Inputs {
+				if in.Ref != nil && !c.ok[in.Ref.ID] {
+					w.left++
+					c.waits[in.Ref.ID] = append(c.waits[in.Ref.ID], w)
+				}
+			}
+			if w.left == 0 {
+				c.found(h)
+				break
+			}
+			for _, in := range r.Inputs {
+				if in.Ref != nil {
+					c.want(in.Ref.ID)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// found records that h builds, and what that completes.
+func (c *buildCheck) found(h Hash) {
+	stack := []Hash{h}
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if c.ok[h] {
+			continue
+		}
+		c.ok[h] = true
+		for _, w := range c.waits[h] {
+			if w.left--; w.left == 0 {
+				stack = append(stack, w.target)
+			}
+		}
+		delete(c.waits, h)
+	}
+}
+
+// deletion is what free is to delete of an object.
+type deletion struct {
+	blob    bool
+	recipes []Hash
+	proven  bool // the object's provisional recipe is proven
+	// also is another object whose blob is about to go, and stored one about to be stored.
+	also, stored *Hash
+}
+
+// free deletes what d says of h, if h builds without it, and otherwise keeps it all. Any
+// other object that needed h's bytes then has them still. Called in a batch, it writes
+// first, which takes the write lock, and holds off the batch's checkpoints, which let it go:
+// nothing takes away between the check and the deletion what the check stood on.
+func (a *Archive) free(ctx context.Context, h Hash, d deletion) (bool, error) {
+	defer a.lockFrees()()
+	if err := a.store.DropPins(a.now()); err != nil {
+		return false, err
+	}
+	c := &buildCheck{ctx: ctx, gone: map[Hash]bool{}, dropped: setOf(d.recipes...), proven: d.proven}
+	if d.blob {
+		c.gone[h] = true
+	}
+	if d.also != nil {
+		c.gone[*d.also] = true
+	}
+	if d.stored != nil {
+		c.given = setOf(*d.stored)
+	}
+	if ok, err := c.builds(a, h); err != nil || !ok {
+		return false, err
+	}
+	for _, id := range d.recipes {
+		if err := a.store.DeleteRecipe(h, id); err != nil {
+			return false, err
+		}
+	}
+	if d.blob {
+		return true, a.store.DeleteBlob(h)
+	}
+	return true, nil
+}
+
+// lockFrees holds off other frees of the batch, and its checkpoints, until unlock. Batches
+// have a lock each: one waiting for the store's write lock must not hold up the commit of
+// the one that has it.
+func (a *Archive) lockFrees() (unlock func()) {
+	mu := &a.freeMu
+	if a.work != nil {
+		mu = &a.work.freeMu
+	}
+	mu.Lock()
+	return mu.Unlock
+}
+
+// buildsNow reports whether h builds from what is stored now.
+func (a *Archive) buildsNow(ctx context.Context, h Hash) (bool, error) {
+	return (&buildCheck{ctx: ctx}).builds(a, h)
+}
+
+// sessionBuilds is a session's buildCheck. What was found to build still does: whatever is
+// deleted since was checked not to be needed (free).
+type sessionBuilds struct {
+	mu sync.Mutex
+	c  *buildCheck
+}
+
+// builds reports whether h builds from what is stored, without the object s decomposes if
+// that is stored: its blob is to go.
+func (s *session) builds(ctx context.Context, a *Archive, h Hash) (bool, error) {
+	if !s.barred[h] { // most members are blobs: no need to wait for the others' checks
+		if _, err := a.store.BlobSize(h); !errors.Is(err, ErrNotFound) {
+			return err == nil, err
+		}
+	}
+	b := &s.checked
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fresh := b.c == nil
+	if fresh {
+		b.c = &buildCheck{barred: s.barred}
+	}
+	b.c.ctx = ctx
+	ok, err := b.c.builds(a, h)
+	if ok || err != nil || fresh {
+		return ok, err
+	}
+	// What it read may have been stored since.
+	b.c = &buildCheck{ctx: ctx, barred: s.barred, ok: b.c.ok, seen: map[Hash]bool{}, waits: map[Hash][]*waitingRecipe{}}
+	return b.c.builds(a, h)
+}
+
+// UnbuildableReport is what Unbuildable found.
+type UnbuildableReport struct {
+	Objects []Target
+	Refs    []UnbuildableRef // by name
+}
+
+// UnbuildableRef is a ref that reaches an object that does not build.
+type UnbuildableRef struct {
+	Name   string
+	ID     Hash
+	Builds bool // the ref's own object builds, another way
+}
+
+// Unbuildable finds every object with recipes but no way to be built from what is stored, by
+// the ops registered, and the refs that reach one, through the inputs of any recipe and
+// through views, or whose own object is not stored. It reads the store's index and builds
+// nothing: blobs damaged at rest are Verify's to find. To repair one, ingest a file that
+// holds it again.
+func (a *Archive) Unbuildable(ctx context.Context) (UnbuildableReport, error) {
+	var rep UnbuildableReport
+	ctx, t := a.countTask(ctx, "unbuildable", "store", "recipes", 0)
+	defer t.End()
+	if err := a.loadProvisional(); err != nil {
+		return rep, err
+	}
+	// Objects are numbered: a store may have millions, in many recipes each.
+	num := map[Hash]int32{}
+	var hs []Hash
+	idx := func(h Hash) int32 {
+		i, ok := num[h]
+		if !ok {
+			i = int32(len(hs))
+			num[h] = i
+			hs = append(hs, h)
+		}
+		return i
+	}
+	if err := a.eachBlob(ctx, func(h Hash, _ int64) error { idx(h); return nil }); err != nil {
+		return rep, err
+	}
+	blobs := int32(len(hs)) // those numbered below it
+	type edge struct{ in, recipe int32 }
+	var edges []edge
+	var targets, left []int32 // each recipe's; left -1 if its op cannot build it
+	sizes := map[int32]int64{}
+	ops := map[string]bool{}
+	if err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
+		t.Add(1)
+		usable, known := ops[r.Op]
+		if !known {
+			if id, err := ParseOpID(r.Op); err == nil {
+				_, usable = a.reg.Op(id)
+			}
+			ops[r.Op] = usable
+		}
+		n, target := int32(len(targets)), idx(r.Target.ID)
+		k := int32(0)
+		for _, ref := range r.Refs {
+			if ref != nil {
+				edges = append(edges, edge{idx(ref.ID), n})
+				k++
+			}
+		}
+		if target >= blobs {
+			sizes[target] = r.Target.Size
+			a.provMu.Lock()
+			id, prov := a.prov[r.Target.ID]
+			a.provMu.Unlock()
+			usable = usable && !(prov && id == r.ID)
+		}
+		if !usable {
+			k = -1
+		}
+		targets, left = append(targets, target), append(left, k)
+		return nil
+	}); err != nil {
+		return rep, err
+	}
+	slices.SortFunc(edges, func(x, y edge) int { return int(x.in) - int(y.in) })
+	// users calls fn with each recipe that takes i, once for each time it does.
+	users := func(i int32, fn func(recipe int32)) {
+		k, _ := slices.BinarySearchFunc(edges, i, func(e edge, i int32) int { return int(e.in) - int(i) })
+		for ; k < len(edges) && edges[k].in == i; k++ {
+			fn(edges[k].recipe)
+		}
+	}
+	ok := make([]bool, len(hs))
+	var stack []int32
+	found := func(i int32) {
+		if !ok[i] {
+			ok[i] = true
+			stack = append(stack, i)
+		}
+	}
+	for i := range blobs {
+		found(i)
+	}
+	for r, k := range left {
+		if k == 0 {
+			found(targets[r])
+		}
+	}
+	for len(stack) > 0 {
+		i := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		users(i, func(r int32) {
+			if left[r] > 0 {
+				if left[r]--; left[r] == 0 {
+					found(targets[r])
+				}
+			}
+		})
+	}
+	// The blobs and the recipes were not read at one moment, and what was stored or deleted
+	// between them may look lost: what does is looked up again.
+	again := &buildCheck{ctx: ctx}
+	reaches := make([]bool, len(hs))
+	mark := func(i int32) {
+		if !reaches[i] {
+			reaches[i] = true
+			stack = append(stack, i)
+		}
+	}
+	for i, size := range sizes {
+		if ok[i] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		if b, err := again.builds(a, hs[i]); err != nil {
+			return rep, err
+		} else if b {
+			ok[i] = true
+			continue
+		}
+		if there, err := a.Exists(hs[i]); err != nil {
+			return rep, err
+		} else if !there { // removed since
+			continue
+		}
+		rep.Objects = append(rep.Objects, Target{ID: hs[i], Size: size})
+		mark(i)
+	}
+	slices.SortFunc(rep.Objects, func(x, y Target) int { return slices.Compare(x.ID[:], y.ID[:]) })
+	refs, err := a.store.Refs()
+	if err != nil {
+		return rep, err
+	}
+	viewed := map[int32][]int32{}
+	if len(rep.Objects) > 0 {
+		if err := a.store.ViewRows(func(v View) error {
+			if i, known := num[v.ID]; known {
+				if of, known := num[v.Of]; known {
+					viewed[i] = append(viewed[i], of)
+				}
+			}
+			return nil
+		}); err != nil {
+			return rep, err
+		}
+	}
+	for len(stack) > 0 {
+		i := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		users(i, func(r int32) { mark(targets[r]) })
+		for _, of := range viewed[i] {
+			mark(of)
+		}
+	}
+	for name, h := range refs {
+		i, known := num[h]
+		if known && !reaches[i] {
+			continue
+		}
+		b, err := again.builds(a, h)
+		if err != nil {
+			return rep, err
+		}
+		if known || !b {
+			rep.Refs = append(rep.Refs, UnbuildableRef{name, h, b})
+		}
+	}
+	slices.SortFunc(rep.Refs, func(x, y UnbuildableRef) int { return strings.Compare(x.Name, y.Name) })
+	return rep, nil
+}

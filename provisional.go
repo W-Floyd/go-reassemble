@@ -253,12 +253,16 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 				return nil
 			}
 			// Since the proof was planned, what it read may have become a delta of h.
-			if err := a.buildsWithout(h, true); err != nil {
-				a.logf("%s: %s proven, keeping the blob: %v", h, rec.Op, err)
+			freed, err := a.free(context.Background(), h, deletion{blob: true, proven: true})
+			if err != nil {
+				return err
+			}
+			if !freed {
+				a.logf("%s: %s proven, but keeping the blob: it does not build without it", h, rec.Op)
 				return nil
 			}
 			p.Released = size
-			return a.store.DeleteBlob(h)
+			return nil
 		}); err != nil {
 			return err
 		}

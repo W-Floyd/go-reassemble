@@ -12,6 +12,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/internal/buildtest"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
@@ -104,6 +105,7 @@ func benchmarkRangeReads(b *testing.B, gz []byte, op string) {
 func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) *reassemble.Archive {
 	a := reassemble.New(st, reg, opts...)
 	tb.Cleanup(func() { a.Close() })
+	buildtest.AtEnd(tb, a)
 	return a
 }
 

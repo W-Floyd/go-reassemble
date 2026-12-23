@@ -24,6 +24,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/cli"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
 
 func TestCLI(t *testing.T) {
@@ -44,6 +45,27 @@ func TestCLI(t *testing.T) {
 	archive := filepath.Join(dir, "x.tar")
 	if err := os.WriteFile(archive, tb.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	lose := func() { // a member's bytes, and any delta they are built from
+		st, err := fsstore.Open(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		h := st.Identity().Sum(members["noise"])
+		rs, err := st.Recipes(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rs {
+			id, _ := r.ID()
+			if err := st.DeleteRecipe(h, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.DeleteBlob(h); err != nil {
+			t.Fatal(err)
+		}
 	}
 	sum := md5.Sum(tb.Bytes())
 	out := filepath.Join(dir, "out.tar")
@@ -119,6 +141,7 @@ func TestCLI(t *testing.T) {
 		}
 	}
 	steps := []struct {
+		pre     func()
 		args    []string
 		env     map[string]string // set for this step
 		want    string            // in stdout
@@ -219,6 +242,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "rescan", "--redo", "deflate", "--redo-min-side", "1"}, wantErr: "goes with --redo-op"},
 		{args: []string{"--store", store, "compact"}, want: "blobs tried"},
 		{args: []string{"--store", store, "verify", "locked"}, want: "ok "},
+		{args: []string{"--store", store, "doctor"}, want: "0 objects cannot be built, 0 refs"},
 		{args: []string{"--store", store, "tree", filepath.Join(dir, "tree")},
 			want: "3 refs walked, 0 unchanged; 10 linked, 2 copied (6000 bytes), 0 rebuilt (0 bytes), 0 removed, 0 name clashes", tree: "tree"},
 		// Walked again, it finds nothing to change.
@@ -305,8 +329,15 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "export", "-o", bundle, "locked"}, log: "sent encrypted"},
 		{args: []string{"unbundle", "-o", unbundled, bundle}, has: map[string][]byte{"unbundled/locked": zb.Bytes()}},
 		{args: []string{"--store", store, "frobnicate"}, wantErr: "unknown command"},
+		{args: []string{"--store", store, "doctor"}, pre: lose, want: "rel/1  does not build", wantErr: "the store is damaged"},
+		{args: []string{"--store", store, "ingest", "--ref", "rel/1", archive}},
+		{args: []string{"--store", store, "doctor"}, want: "0 objects cannot be built, 0 refs"},
+		{args: []string{"--store", store, "verify", "rel/1"}, want: "ok "},
 	}
 	for _, s := range steps {
+		if s.pre != nil {
+			s.pre()
+		}
 		for k, v := range s.env {
 			t.Setenv(k, v)
 		}

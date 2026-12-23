@@ -320,7 +320,7 @@ func TestHeldChildOutlivesItsReaders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			t.Cleanup(func() { st.Close() }) // after the archives
 			reg := reassemble.NewRegistry()
 			if err := reg.RegisterOp(catOp{}); err != nil {
 				t.Fatal(err)
@@ -487,7 +487,7 @@ func TestSharedMemberOutlivesItsParent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			t.Cleanup(func() { st.Close() }) // after the archives
 			member := noise(20, twinMember)
 			putBlob(t, st, member) // stored already: a new one becomes a blob, and is not held
 			contents := contentsOp{
@@ -664,7 +664,7 @@ func TestPinLapsesAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { st.Close() }) // after the archives
 	other, err := fsstore.Open(dir)
 	if err != nil {
 		t.Fatal(err)

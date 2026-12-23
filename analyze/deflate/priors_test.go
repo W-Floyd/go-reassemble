@@ -17,6 +17,7 @@ import (
 	rankflate "github.com/W-Floyd/go-rankflate"
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/internal/buildtest"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -24,6 +25,7 @@ import (
 func newArchive(tb testing.TB, st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) *reassemble.Archive {
 	a := reassemble.New(st, reg, opts...)
 	tb.Cleanup(func() { a.Close() })
+	buildtest.AtEnd(tb, a)
 	return a
 }
 

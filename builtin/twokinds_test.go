@@ -70,7 +70,7 @@ func TestTwoKinds(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						defer fst.Close()
+						t.Cleanup(func() { fst.Close() }) // after the archives
 						st = fst
 					}
 					ctx := context.Background()

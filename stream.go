@@ -90,7 +90,7 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 			return Digests{}, nil, err
 		}
 		if ok {
-			return a.streamed(src, d, hint, depth, s, anc)
+			return a.streamed(ctx, src, d, hint, depth, s, anc)
 		}
 	} else if depth == 0 && s.topRaw != nil && !hint.Data {
 		hd := a.newHeadDigester()
@@ -136,8 +136,18 @@ func (a *Archive) hashPass(br io.Reader, src *source) (Digests, error) {
 
 // streamed records src, stored by a recipe from one pass as d, as ingestSource records an
 // object it decomposed, and returns it as ingest does.
-func (a *Archive) streamed(src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
-	if a.keepBlobs {
+func (a *Archive) streamed(ctx context.Context, src *source, d Digests, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
+	keep := a.keepBlobs
+	if !keep {
+		ok, err := s.builds(ctx, a, d.ID)
+		if err != nil {
+			return d, nil, err
+		}
+		if keep = !ok; keep {
+			a.logf("%s %s: decomposed, but keeping its bytes: it does not build without them", d.ID, hint.Path)
+		}
+	}
+	if keep {
 		if err := a.adopt(src, d); err != nil {
 			return d, nil, err
 		}
@@ -150,14 +160,14 @@ func (a *Archive) streamed(src *source, d Digests, hint Hint, depth int, s *sess
 			return d, nil, err
 		}
 	} else if depth > 0 && s.idle != nil { // Ingest takes the top object's last
-		if a.keepBlobs {
+		if keep {
 			s.idle.add(d, nil, nil)
 		} else {
 			known, pin := a.lasting(src, anc)
 			s.idle.add(d, known, pin)
 		}
 	}
-	if a.keepBlobs && src.tmp != nil {
+	if keep && src.tmp != nil {
 		return d, nil, a.record(s, hint, d.ID) // adopted: no longer to be read
 	}
 	return d, src, a.record(s, hint, d.ID)
@@ -480,7 +490,7 @@ func (p *pass) finish() error {
 	p.cur = nil
 	p.members = append(p.members, m)
 	m.h = p.mh.Sum().ID
-	ok, err := p.a.Exists(m.h)
+	ok, err := p.em.stored(m.h)
 	if err != nil {
 		return err
 	}

@@ -90,11 +90,12 @@ func (a *Archive) pruneRecipes(ctx context.Context, opts GCOptions, dropped map[
 			continue
 		}
 		var drop []Hash
+		superseded := 0
 		if opts.PruneSuperseded {
 			if drop, err = a.superseded(ctx, h, rs); err != nil {
 				return err
 			}
-			rep.Superseded += len(drop)
+			superseded = len(drop)
 		}
 		if opts.PruneRecipes {
 			cand, err := a.costRecipes(rs)
@@ -107,30 +108,30 @@ func (a *Archive) pruneRecipes(ctx context.Context, opts GCOptions, dropped map[
 					return d.id != b.id && !supersedes(b.r, d.r) && dominates(d, b)
 				}) {
 					drop = append(drop, b.id)
-					rep.Pruned++
 				}
 			}
 		}
 		if len(drop) == 0 {
 			continue
 		}
+		if !opts.DryRun {
+			freed := false
+			if err := a.batch(func(a *Archive) (err error) {
+				freed, err = a.free(ctx, h, deletion{recipes: drop})
+				return err
+			}); err != nil {
+				return err
+			}
+			if !freed { // what the rest build from has changed since they were compared
+				a.logf("%s: keeping its recipes: it does not build without them", h)
+				continue
+			}
+		}
 		rep.Thinned++
+		rep.Superseded += superseded
+		rep.Pruned += len(drop) - superseded
 		for _, id := range drop {
 			dropped[id] = true
-		}
-		if opts.DryRun {
-			continue
-		}
-		err = a.batch(func(a *Archive) error {
-			for _, id := range drop {
-				if err := a.store.DeleteRecipe(h, id); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
 	}
 	t.Set(int64(len(targets)), 0)

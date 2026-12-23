@@ -1940,7 +1940,7 @@ func TestDeltas(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer fst.Close()
+				t.Cleanup(func() { fst.Close() }) // after the archives
 				st = fst
 			}
 			var mu sync.Mutex
@@ -2342,7 +2342,7 @@ func TestDecrypt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			t.Cleanup(func() { st.Close() }) // after the archives
 			reg := Registry()
 			withKeys := reg.Clone()
 			if err := withKeys.RegisterAnalyzer(aesana.New(withKeys, secrets), 10); err != nil {
@@ -2889,7 +2889,7 @@ func TestViews(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer fst.Close()
+				t.Cleanup(func() { fst.Close() }) // after the archives
 				st = fst
 			}
 			orig, view, name, by := lossy, lossyView, "decoded", "lossy@1"

@@ -1,0 +1,317 @@
+package builtin
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"slices"
+	"testing"
+
+	"golang.org/x/sync/errgroup"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	antar "github.com/W-Floyd/go-reassemble/analyze/tar"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+// ring is images, tars stored whole as if by a build without tar's analyzer, each holding a
+// root whose bytes the one before it holds too, inside another file; and each root stored as
+// a delta of that image, as pack leaves it. The images opened, each needs the next, round to
+// itself.
+type ring struct {
+	st    reassemble.Store
+	image []file
+	root  []file
+}
+
+func tarred(t *testing.T, fs ...file) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := tar.NewWriter(&b)
+	for _, f := range fs {
+		if err := w.WriteHeader(&tar.Header{Name: f.name, Mode: 0o644, Size: int64(len(f.data))}); err != nil {
+			t.Fatal(err)
+		}
+		w.Write(f.data)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func newRing(t *testing.T, st reassemble.Store, n int) ring {
+	t.Helper()
+	ctx := context.Background()
+	const size = 200 << 10
+	r := ring{st: st}
+	rnd := rand.New(rand.NewSource(1))
+	for i := range n {
+		b := make([]byte, size)
+		rnd.Read(b)
+		r.root = append(r.root, file{fmt.Sprint("root", i), b})
+	}
+	reg := reassemble.NewRegistry() // no analyzers
+	for _, op := range Ops() {
+		if err := reg.RegisterOp(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newArchive(t, st, reg)
+	for i := range n {
+		next := r.root[(i+1)%n].data
+		r.image = append(r.image, file{fmt.Sprint("image", i), tarred(t, file{"root", r.root[i].data}, file{"other", append([]byte{byte(i)}, next...)})})
+		for _, f := range []file{r.image[i], r.root[i]} {
+			d, err := a.Ingest(ctx, bytes.NewReader(f.data), reassemble.Hint{Path: f.name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetRef(f.name, d.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i := range n {
+		root, im := r.root[(i+1)%n].data, r.image[i].data
+		at := bytes.LastIndex(im, root)
+		params := json.RawMessage(fmt.Sprintf(`{"segments":[[0,%d,%d]]}`, at, size))
+		if _, err := st.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.Target{ID: ref(root).Ref.ID, Size: size}, Op: "splice@1",
+			Params: params, Inputs: []reassemble.InputSpec{ref(im)}, Meta: &reassemble.Meta{Analyzer: "delta"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteBlob(ref(root).Ref.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.builds(t, "as packed")
+	return r
+}
+
+// builds checks every ref builds, and that Unbuildable agrees.
+func (r ring) builds(t *testing.T, after string) {
+	t.Helper()
+	a := newArchive(t, r.st, Registry())
+	for _, f := range slices.Concat(r.image, r.root) {
+		var b bytes.Buffer
+		if err := a.Build(context.Background(), ref(f.data).Ref.ID, &b); err != nil || !bytes.Equal(b.Bytes(), f.data) {
+			t.Fatalf("after %s: %s: built wrong, %v", after, f.name, err)
+		}
+	}
+	if rep, err := a.Unbuildable(context.Background()); err != nil || len(rep.Objects)+len(rep.Refs) > 0 {
+		t.Fatalf("after %s: unbuildable: %+v, %v", after, rep, err)
+	}
+}
+
+func eachStore(t *testing.T, fn func(*testing.T, reassemble.Store)) {
+	t.Run("memstore", func(t *testing.T) { fn(t, memstore.New()) })
+	t.Run("fsstore", func(t *testing.T) {
+		st, err := fsstore.Init(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		fn(t, st)
+	})
+}
+
+// TestPassesKeepAllBuilding runs every pass over rings of images: a rescan opens them, and
+// frees what it can, but not the last thing one is built from, however far round.
+func TestPassesKeepAllBuilding(t *testing.T) {
+	ctx := context.Background()
+	for _, n := range []int{1, 2, 3, 5} {
+		for _, jobs := range []int{1, 8} {
+			t.Run(fmt.Sprintf("%d images, %d at once", n, jobs), func(t *testing.T) {
+				eachStore(t, func(t *testing.T, st reassemble.Store) {
+					r := newRing(t, st, n)
+					a := newArchive(t, st, Registry(), reassemble.WithConcurrency(jobs))
+					rep, err := a.Rescan(ctx)
+					var size int64
+					for _, f := range r.image {
+						size += int64(len(f.data))
+					}
+					// One at a time, each finds the roots built through it, and keeps those.
+					if err != nil || rep.Decomposed != n || rep.Freed == 0 || jobs == 1 && rep.Freed != size {
+						t.Fatalf("rescan: %+v, %v", rep, err)
+					}
+					r.builds(t, "rescan")
+					for _, step := range []struct {
+						name string
+						run  func() error
+					}{
+						{"prove", func() error { _, err := a.Prove(ctx); return err }},
+						{"pack", func() error { _, err := a.Pack(ctx); return err }},
+						{"gc", func() error {
+							_, err := a.GC(ctx, reassemble.GCOptions{PruneRecipes: true, PruneSuperseded: true})
+							return err
+						}},
+						{"redo", func() error { _, err := a.Redo(ctx, "tar"); return err }},
+						{"rescan again", func() error { _, err := a.Rescan(ctx); return err }},
+					} {
+						if err := step.run(); err != nil {
+							t.Fatalf("%s: %v", step.name, err)
+						}
+						r.builds(t, step.name)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestRescansAtOnceKeepAllBuilding has an archive each, as processes have, rescan the images
+// of a ring at once: neither sees what the other is about to delete until it has committed.
+func TestRescansAtOnceKeepAllBuilding(t *testing.T) {
+	const n = 3
+	for run := range 5 {
+		t.Run(fmt.Sprint(run), func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			r := newRing(t, st, n)
+			var g errgroup.Group
+			for i := range n {
+				own, err := fsstore.Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { own.Close() })
+				a := newArchive(t, own, Registry())
+				g.Go(func() error {
+					_, err := a.RescanOf(context.Background(), []reassemble.Hash{ref(r.image[i].data).Ref.ID})
+					return err
+				})
+			}
+			if err := g.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			r.builds(t, "rescans at once")
+		})
+	}
+}
+
+// newerTar is tar's analyzer at a later version, which a rescan offers every tar again.
+type newerTar struct{ antar.Analyzer }
+
+func (newerTar) ID() reassemble.OpID { return reassemble.OpID{Name: "tar", Version: 99} }
+
+// TestRepair loses the bytes a ring of images is built from, as a rescan once did: what is
+// lost is found, a rescan passes over it, and ingesting a file that holds an image, some
+// containers deep, brings back all of it.
+func TestRepair(t *testing.T) {
+	ctx := context.Background()
+	deep := func(r ring) []byte {
+		return tarred(t, file{"b.tar", tarred(t, file{"x", []byte("x")}, r.image[0])}, file{"y", []byte("y")})
+	}
+	for _, tt := range []struct {
+		name string
+		file func(r ring) []byte
+		pipe bool // read once
+		new  bool // the file was not stored before
+	}{
+		{name: "the image", file: func(r ring) []byte { return r.image[0].data }},
+		{name: "two containers deep", file: deep},
+		{name: "a root", file: func(r ring) []byte { return r.root[1].data }},
+		{name: "through a pipe", file: deep, pipe: true},
+		{name: "a new file", file: deep, new: true},
+		{name: "a new file, through a pipe", file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eachStore(t, func(t *testing.T, st reassemble.Store) {
+				r := newRing(t, st, 2)
+				pkg := tt.file(r)
+				old := pkg
+				if tt.new {
+					old = tarred(t, r.image[0], file{"z", []byte("z")})
+				}
+				a := reassemble.New(st, Registry())
+				defer a.Close()
+				pd, err := a.Ingest(ctx, bytes.NewReader(old), reassemble.Hint{Path: "pkg"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetRef("pkg", pd.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetRef("apart", mustIngest(t, a, []byte("apart"))); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+				r.builds(t, "rescan")
+				lost := map[reassemble.Hash]bool{}
+				for _, f := range slices.Concat(r.image, r.root) {
+					h := ref(f.data).Ref.ID
+					lost[h] = true
+					if err := st.DeleteBlob(h); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rep, err := a.Unbuildable(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for h := range lost {
+					if !slices.ContainsFunc(rep.Objects, func(x reassemble.Target) bool { return x.ID == h }) {
+						t.Errorf("%s not found lost", h)
+					}
+				}
+				var names []string
+				for _, f := range rep.Refs {
+					names = append(names, f.Name)
+					if f.Builds {
+						t.Errorf("%s said to build", f.Name)
+					}
+				}
+				if want := []string{"image0", "image1", "pkg", "root0", "root1"}; !slices.Equal(names, want) {
+					t.Errorf("refs %q, want %q", names, want)
+				}
+
+				reg := Registry()
+				if err := reg.RegisterAnalyzer(newerTar{}, 1000); err != nil {
+					t.Fatal(err)
+				}
+				b := reassemble.New(st, reg)
+				defer b.Close()
+				whole := tarred(t, file{"w", []byte("w")})
+				if err := st.SetRef("whole", mustIngest(t, a, whole)); err != nil {
+					t.Fatal(err)
+				}
+				if rep, err := b.Rescan(ctx); err != nil || rep.Revised == 0 || !slices.Contains(rep.Unbuildable, ref(r.image[1].data).Ref.ID) {
+					t.Errorf("rescan over what is lost: %+v, %v", rep, err)
+				}
+
+				var in io.Reader = bytes.NewReader(pkg)
+				if tt.pipe {
+					in = bytes.NewBuffer(pkg)
+				}
+				d, err := a.Ingest(ctx, in, reassemble.Hint{Path: "pkg"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.BlobSize(d.ID); tt.name != "a root" && !errors.Is(err, reassemble.ErrNotFound) {
+					t.Errorf("the file itself is kept whole: %v", err)
+				}
+				r.builds(t, "repair")
+			})
+		})
+	}
+}
+
+func mustIngest(t *testing.T, a *reassemble.Archive, b []byte) reassemble.Hash {
+	t.Helper()
+	d, err := a.Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d.ID
+}

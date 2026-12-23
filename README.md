@@ -103,6 +103,8 @@ reassemble --store DIR get md5:7e1a…          # any object, by its hash or an 
 reassemble --store DIR lookup crc32:cbf43926@9 # every object with a digest (and size)
 reassemble --store DIR aliases                 # take the alias kinds objects lack
 reassemble --store DIR verify --all
+reassemble --store DIR doctor                  # objects nothing stored builds, from the index alone;
+                                               # ingest a file that holds one again to restore it
 reassemble --store DIR rescan                  # decompose what older versions stored whole
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
 reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1

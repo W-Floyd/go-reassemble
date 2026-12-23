@@ -258,7 +258,7 @@ func TestContainersListEveryFile(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer st.Close()
+				t.Cleanup(func() { st.Close() }) // after the archives
 				var logged []string
 				a := newArchive(t, st, reg, reassemble.WithRebuildAll(true), reassemble.WithLog(func(f string, args ...any) { logged = append(logged, fmt.Sprintf(f, args...)) }))
 				d, err := a.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "c"})
@@ -319,7 +319,8 @@ func TestContainersListEveryFile(t *testing.T) {
 				}
 
 				mem := memstore.New()
-				ma := newArchive(t, mem, reg)
+				ma := reassemble.New(mem, reg) // not newArchive: objects are deleted under it
+				t.Cleanup(func() { ma.Close() })
 				if _, err := ma.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "c"}); err != nil {
 					t.Fatal(err)
 				}

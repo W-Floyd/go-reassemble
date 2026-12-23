@@ -83,6 +83,7 @@ type archive struct {
 	provRuns  map[Hash][][2]int64 // groups proven by ranges, loaded as they are added to
 	provHeld  atomic.Int64
 	proofHold int64
+	freeMu    sync.Mutex // lockFrees
 	heldMu    sync.Mutex
 	held      map[Hash]*holding
 	heldGen   atomic.Uint64 // changes with held: plans made with held bytes are cached under it
@@ -212,16 +213,6 @@ func (e *UnbuildableError) Error() string {
 	return fmt.Sprintf("reassemble: %s cannot be built: %s", e.Hash, strings.Join(e.Reasons, "; "))
 }
 
-// buildsWithout checks h can be built without its blob: before the blob is deleted, in the
-// batch that deletes it, after its first write (which takes the write lock), so that no other
-// batch takes away in between what the plan stands on.
-func (a *Archive) buildsWithout(h Hash, proven bool) error {
-	p := a.planner()
-	p.without, p.proven = &h, proven
-	_, err := p.plan(h)
-	return err
-}
-
 type planner struct {
 	a    *Archive
 	memo map[Hash]*node
@@ -232,8 +223,6 @@ type planner struct {
 	// noHeld plans without bytes an ingest holds, which it may discard while a build reads
 	// them: for alias workers, which outlive the proposals they are held for.
 	noHeld bool
-	// proven plans without's provisional recipe as any other: it is about to be settled.
-	proven bool
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked  map[Hash]looked
 	task    *Task // counts objects looked up, if set
@@ -719,7 +708,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
 	}
 	for _, r := range recipes {
-		if p.a.isProvisional(r) && !(p.proven && *p.without == h) {
+		if p.a.isProvisional(r) {
 			reasons = append(reasons, r.Op+": provisional")
 			continue
 		}

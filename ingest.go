@@ -68,7 +68,9 @@ func (a *Archive) checkpoints() (stop func() error) {
 				if a.work != nil {
 					cl = a.work.takeClaims() // before the commit: their writes are in it
 				}
+				unlock := a.lockFrees()
 				err := c.Checkpoint()
+				unlock()
 				releaseClaims(cl)
 				if err != nil {
 					errc <- err
@@ -197,7 +199,7 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 		return nil
 	}
 	sub := a.newSession(ans)
-	sub.idle = s.idle
+	sub.idle, sub.barred = s.idle, setOf(o.h)
 	ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
 	if errors.Is(err, ErrNotFound) {
 		if open, oerr := a.isOpaque(o.h); oerr == nil && !open { // its blob deleted by a rescan
@@ -218,7 +220,20 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 		return nil
 	}
 	a.logf("%s %s: opened on a second try", o.h, o.hint.Path)
-	return a.store.DeleteBlob(o.h)
+	return a.freeOpened(ctx, o.h, nil)
+}
+
+// freeOpened deletes h's blob, now that it has a recipe, unless something it is built from
+// needs it. freed, if set, is told whether it did.
+func (a *Archive) freeOpened(ctx context.Context, h Hash, freed *bool) error {
+	ok, err := a.free(ctx, h, deletion{blob: true})
+	if err == nil && !ok {
+		a.logf("%s: decomposed, but keeping the blob: it does not build without it", h)
+	}
+	if freed != nil {
+		*freed = ok
+	}
+	return err
 }
 
 // isOpaque reports whether h is stored as its bytes alone.
@@ -263,8 +278,10 @@ func (a *Archive) recordStored(s *session, hint Hint, d Digests, depth int, anc 
 
 // session is one top-level ingest's state, shared by the goroutines ingesting its children.
 type session struct {
-	analyzers       // read only
-	notes     int64 // Archive.notes when it began, or last retried what it left opaque
+	analyzers               // read only
+	notes     int64         // Archive.notes when it began, or last retried what it left opaque
+	barred    map[Hash]bool // the stored object it decomposes, whose blob is to go
+	checked   sessionBuilds
 
 	mu      sync.Mutex
 	opaque  []opaqueObject    // what analysis left as blobs, for retry
@@ -481,6 +498,19 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		if circular, err = a.builtThrough(d.ID, anc); err == nil && circular {
 			return a.adoptSource(src, d, hint, depth, s)
 		}
+		if err == nil {
+			ok, err = s.builds(ctx, a, d.ID)
+		}
+		if err == nil && !ok {
+			if len(s.barred) > 0 { // it may build from the object being decomposed, some way round
+				if circular, err = a.buildsNow(ctx, d.ID); err != nil {
+					return d, nil, err
+				} else if circular {
+					return a.adoptSource(src, d, hint, depth, s)
+				}
+			}
+			a.logf("%s %s: stored, but does not build: ingested again", d.ID, hint.Path)
+		}
 	}
 	if err != nil || ok {
 		if err == nil {
@@ -570,6 +600,14 @@ func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src 
 		s.mu.Lock()
 		s.opaque = append(s.opaque, opaqueObject{d.ID, hint})
 		s.mu.Unlock()
+	}
+	if ok && !a.keepBlobs {
+		var err error
+		if ok, err = s.builds(ctx, a, d.ID); err != nil {
+			return d, nil, err
+		} else if !ok {
+			a.logf("%s %s: decomposed, but keeping its bytes: it does not build without them", d.ID, hint.Path)
+		}
 	}
 	if !ok || a.keepBlobs {
 		return a.adoptSource(src, d, hint, depth, s)
@@ -1166,7 +1204,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 		return InputSpec{}, err
 	}
 	defer src.Discard()
-	if ok, err := e.a.Exists(d.ID); err != nil || ok {
+	if ok, err := e.stored(d.ID); err != nil || ok {
 		return RefTo(d.ID, d.Size), err
 	}
 	if err = e.a.adopt(src, d); err != nil {
@@ -1179,6 +1217,22 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 		return InputSpec{}, err
 	}
 	return RefTo(d.ID, d.Size), e.a.store.AddTried(d.ID, "", []string{rawKey})
+}
+
+// stored reports whether h is stored, and builds.
+func (e *emitter) stored(h Hash) (bool, error) {
+	if e.s == nil || !e.s.barred[h] { // a blob, most often: one query, as Exists
+		if _, err := e.a.store.BlobSize(h); !errors.Is(err, ErrNotFound) {
+			return err == nil, err
+		}
+	}
+	if rs, err := e.a.store.Recipes(h); err != nil || len(rs) == 0 {
+		return false, err
+	}
+	if e.s == nil {
+		return e.a.buildsNow(e.ctx, h)
+	}
+	return e.s.builds(e.ctx, e.a, h)
 }
 
 // rawKey marks an object Raw stored, such as an op's encoding of its own parameters, as
@@ -1305,13 +1359,27 @@ func (a *Archive) views(ctx context.Context, an Analyzer, v Viewer, obj Object, 
 }
 
 // dropDecoded deletes the blobs of views given a recipe from their object, but not of one
-// rec, the object's own recipe if it has one, takes as an input: each would need the other.
+// rec, the object's own recipe if it has one, needs: each would need the other.
 func (e *emitter) dropDecoded(rec *Recipe) error {
+	d := deletion{blob: true}
+	if len(e.decoded) > 0 {
+		id := e.obj.Digests().ID
+		if fo, ok := e.obj.(*fileObject); ok && (rec == nil || fo.provisional == rec) {
+			d.stored = &id // as a blob, once its analysis ends
+		} else if rec != nil && !e.a.keepBlobs {
+			d.also = &id
+		}
+	}
 	for _, h := range e.decoded {
 		if rec != nil && slices.ContainsFunc(rec.Inputs, func(in InputSpec) bool { return in.Ref != nil && in.Ref.ID == h }) {
 			continue
 		}
-		if err := e.a.store.DeleteBlob(h); err != nil && !errors.Is(err, ErrNotFound) {
+		if _, err := e.a.store.BlobSize(h); errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if _, err := e.a.free(context.Background(), h, d); err != nil {
 			return err
 		}
 	}

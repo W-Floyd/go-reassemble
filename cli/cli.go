@@ -160,7 +160,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.readOnly = g.Bool("read-only", false, "open the store without writing to it; reads pin nothing, so a GC elsewhere can fail them")
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
-	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.export(), c.importCmd(), c.unbundle(), c.verify(), c.rescan(),
+	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.export(), c.importCmd(), c.unbundle(), c.verify(), c.doctor(), c.rescan(),
 		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.serve(), c.ops(), c.opBuild(), c.debug(), c.benchmark())
 	for _, fn := range c.extra {
 		for _, cmd := range fn(&App{c}) {
@@ -827,6 +827,46 @@ func (c *command) verifyObjects(args []string, all, aliases bool) error {
 	return nil
 }
 
+func (c *command) doctor() *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "find objects with no way left to be built",
+		Long: `Find objects with no way left to be built from what is stored, and the refs that reach one,
+from the index alone: nothing is built, so damaged blobs are verify's to find. Ingesting a
+file that holds one of them again restores it.`,
+		RunE: c.run(c.findUnbuildable),
+	}
+}
+
+func (c *command) findUnbuildable(args []string) error {
+	if len(args) != 0 {
+		return usageError{"doctor takes no arguments"}
+	}
+	_, a, err := c.open()
+	if err != nil {
+		return err
+	}
+	rep, err := a.Unbuildable(c.ctx)
+	if err != nil {
+		return err
+	}
+	for _, o := range rep.Objects {
+		fmt.Fprintf(c.stdout, "object  %s  %d\n", o.ID, o.Size)
+	}
+	for _, r := range rep.Refs {
+		how := "does not build"
+		if r.Builds {
+			how = "builds, but holds one that does not"
+		}
+		fmt.Fprintf(c.stdout, "ref     %s  %s  %s\n", r.ID, r.Name, how)
+	}
+	fmt.Fprintf(c.stdout, "%d objects cannot be built, %d refs reach one\n", len(rep.Objects), len(rep.Refs))
+	if n := len(rep.Objects) + len(rep.Refs); n > 0 {
+		return errors.New("the store is damaged")
+	}
+	return nil
+}
+
 func (c *command) pack() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pack [-v] [--mem SIZE]",
@@ -970,6 +1010,7 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 	start := time.Now()
 	if redo != "" {
 		rep, err := a.RedoWith(c.ctx, redo, o)
+		c.passedOver(rep)
 		if o.Drop {
 			if err != nil {
 				return err
@@ -1004,6 +1045,7 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 		return c.syncTrees(st, a, tree.Full)
 	}
 	rep, err := a.Rescan(c.ctx)
+	c.passedOver(rep)
 	if rep.Relisted > 0 {
 		fmt.Fprintf(c.stdout, "%d containers' files listed again\n", rep.Relisted)
 	}
@@ -1013,6 +1055,13 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 		return err
 	}
 	return c.syncTrees(st, a, tree.Full)
+}
+
+// passedOver says which objects a rescan left because they do not build.
+func (c *command) passedOver(rep reassemble.RescanReport) {
+	for _, h := range rep.Unbuildable {
+		fmt.Fprintf(c.stdout, "%s does not build: passed over (see doctor)\n", h)
+	}
 }
 
 func (c *command) compact() *cobra.Command {

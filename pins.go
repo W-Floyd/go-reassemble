@@ -329,6 +329,8 @@ type work struct {
 	mine  map[Hash]bool
 	looks lookCache // planning's lookups while its batch holds writes no one else sees
 
+	freeMu sync.Mutex // Archive.lockFrees
+
 	claimsMu sync.Mutex
 	claims   []func() // rescan claims let go of, released at the next commit (claimObject)
 }

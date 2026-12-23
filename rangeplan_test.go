@@ -259,7 +259,8 @@ func TestRangeFallsBack(t *testing.T) {
 			st := memstore.New()
 			reg := planRegistry(t)
 			// Its range table, recorded as if it had been read whole before.
-			tmp := newArchive(t, st, reg)
+			tmp := reassemble.New(st, reg) // not newArchive: objects are deleted under it
+			t.Cleanup(func() { tmp.Close() })
 			d, err := tmp.Ingest(context.Background(), bytes.NewReader(x), reassemble.Hint{})
 			if err != nil {
 				t.Fatal(err)
@@ -274,7 +275,8 @@ func TestRangeFallsBack(t *testing.T) {
 			}
 			for _, rg := range [][2]int64{{0, 10}, {cut - 10, 20}, {n - 10, 10}, {0, n}} {
 				// Each by an archive that has planned nothing, then by one that has.
-				a := newArchive(t, st, reg)
+				a := reassemble.New(st, reg) // not newArchive: objects are deleted under it
+				t.Cleanup(func() { a.Close() })
 				for range 2 {
 					got, err := readAt(a, d.ID, rg[0], rg[1])
 					if tt.fails && rg[0]+rg[1] > cut {

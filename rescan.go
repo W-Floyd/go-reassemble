@@ -37,6 +37,24 @@ type RescanReport struct {
 	Guessed []Hash
 	// Better are the objects Better selected.
 	Better []Hash
+	// Unbuildable are the objects passed over because they do not build (Archive.Unbuildable).
+	Unbuildable []Hash
+}
+
+// passOver records in rep, under mu, that h does not build, if that is what err says: one
+// object lost is no reason to leave the rest.
+func (a *Archive) passOver(rep *RescanReport, mu *sync.Mutex, h Hash, err error) bool {
+	var u *UnbuildableError
+	if !errors.As(err, &u) {
+		return false
+	}
+	a.logf("%s: passed over: %v", h, err)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(rep.Unbuildable, h) {
+		rep.Unbuildable = append(rep.Unbuildable, h)
+	}
+	return true
 }
 
 // Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
@@ -365,7 +383,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 		ok := false
 		for _, hint := range b.hints {
 			s := a.newSession(ans)
-			s.idle = pool
+			s.idle, s.barred = pool, setOf(b.h)
 			var err error
 			if ok, err = a.rescanBlob(octx, b.h, hint, s, prog); err != nil {
 				return err
@@ -382,10 +400,13 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 		}
 		rep.Decomposed++
 		if !a.keepBlobs {
-			if err := a.store.DeleteBlob(b.h); err != nil {
+			freed := false
+			if err := a.freeOpened(ctx, b.h, &freed); err != nil {
 				return err
 			}
-			rep.Freed += b.size
+			if freed {
+				rep.Freed += b.size
+			}
 		}
 		return nil
 	})
@@ -491,7 +512,9 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 			}
 			tried = true
 			did, err := a.reanalyze(octx, j.h, tgt[j.h], try.hint, sub, prog, pool)
-			if err != nil {
+			if a.passOver(rep, &mu, j.h, err) {
+				return nil
+			} else if err != nil {
 				return err
 			}
 			ok = ok || did
@@ -640,8 +663,16 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 	obj := &builtObject{a: a, ctx: ctx, h: h, d: target.Digests(), hint: hint, prog: prog}
 	defer obj.discard()
 	s := a.newSession(sub)
-	s.idle = pool
-	return a.decompose(ctx, obj, 0, s, &ancestors{h: h})
+	s.idle, s.barred = pool, setOf(h)
+	ok, err := a.decompose(ctx, obj, 0, s, &ancestors{h: h})
+	if err == nil && !ok && obj.readFailures() > 0 { // its head may build where the rest does not
+		if b, berr := a.buildsNow(ctx, h); berr != nil {
+			return false, berr
+		} else if !b {
+			return false, &UnbuildableError{h, []string{"nothing stored builds it"}}
+		}
+	}
+	return ok, err
 }
 
 // builtObject is h, built only as far as it is read: its head by a range build, for
@@ -969,7 +1000,9 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		}
 		ok := false
 		for _, hint := range hints.all(h) {
-			if ok, err = a.reanalyze(octx, h, tgt[h], hint, sub, prog, pool); err != nil {
+			if ok, err = a.reanalyze(octx, h, tgt[h], hint, sub, prog, pool); a.passOver(&rep, &mu, h, err) {
+				return nil
+			} else if err != nil {
 				return err
 			} else if ok {
 				break
@@ -993,7 +1026,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 				switch {
 				case before[id] != nil:
 				case slices.Contains(o.Avoid, r.Op), inputBytes(r.Inputs) >= least: // the old stays
-					if err := a.store.DeleteRecipe(h, id); err != nil {
+					if _, err := a.free(ctx, h, deletion{recipes: []Hash{id}}); err != nil {
 						return err
 					}
 				default:
@@ -1007,10 +1040,14 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 			}
 			for id, r := range before {
 				if fresh && selected(r) && (worse == nil || worse[id]) { // a new one beside it: the old goes
-					if err := a.store.DeleteRecipe(h, id); err != nil {
+					freed, err := a.free(ctx, h, deletion{recipes: []Hash{id}})
+					if err != nil {
 						return err
 					}
-					replaced = true
+					if !freed {
+						a.logf("%s: redone, but keeping its old recipe: it does not build without it", h)
+					}
+					replaced = replaced || freed
 				}
 			}
 		}
@@ -1094,7 +1131,10 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 		g.Go(func() error {
 			for _, r := range recs[h] {
 				ok, settled, err := a.recheck(gctx, rc, r, false, nil)
-				if err != nil {
+				if a.passOver(rep, &mu, h, err) {
+					ht.Add(1)
+					continue
+				} else if err != nil {
 					return fmt.Errorf("reassemble: rechecking %s: %w", h, err)
 				}
 				ht.Add(1)
@@ -1160,7 +1200,9 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 			// Reads outside t, which counts them by offset: a build under it would be
 			// counted twice.
 			ok, _, err := a.recheck(ctx, rc, r, true, t)
-			if err != nil {
+			if a.passOver(rep, &mu, h, err) {
+				return nil
+			} else if err != nil {
 				return fmt.Errorf("reassemble: rechecking %s: %w", h, err)
 			}
 			mu.Lock()
@@ -1174,7 +1216,9 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 			return nil
 		}
 		if !o.DryRun {
-			if err := a.keepAsBlob(octx, h, tgt[h]); err != nil {
+			if err := a.keepAsBlob(octx, h, tgt[h]); a.passOver(rep, &mu, h, err) {
+				return nil
+			} else if err != nil {
 				return err
 			}
 			for _, r := range c.refused {
@@ -1182,7 +1226,7 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 				if err != nil {
 					return err
 				}
-				if err := a.store.DeleteRecipe(h, id); err != nil {
+				if _, err := a.free(ctx, h, deletion{recipes: []Hash{id}}); err != nil {
 					return err
 				}
 			}

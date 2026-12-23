@@ -50,7 +50,7 @@ func TestNestedRanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			t.Cleanup(func() { st.Close() }) // after the archives
 			d, err := newArchive(t, st, Registry()).Ingest(context.Background(), bytes.NewReader(data), reassemble.Hint{Path: "x"})
 			if err != nil {
 				t.Fatal(err)
@@ -117,7 +117,9 @@ func TestRankflateBuildsPlainWhole(t *testing.T) {
 			op := &bytesOp{b: text(1, 6<<20)}
 			gz := zlibGzipped(t, op.b)
 			st := memstore.New()
-			d, err := newArchive(t, st, Registry()).Ingest(ctx, bytes.NewReader(gz), reassemble.Hint{Path: "x.gz"})
+			first := reassemble.New(st, Registry()) // not newArchive: the plain text is deleted under it
+			t.Cleanup(func() { first.Close() })
+			d, err := first.Ingest(ctx, bytes.NewReader(gz), reassemble.Hint{Path: "x.gz"})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -45,7 +45,7 @@ func TestTwoProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { st.Close() }) // after the archives
 	a := newArchive(t, st, Registry())
 	want := map[string][]byte{}
 	for i := range 2 {
@@ -160,7 +160,7 @@ func ingestProcess(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { st.Close() }) // after the archives
 	a := newArchive(t, st, Registry())
 	for i := range helperRefs {
 		d, err := a.Ingest(ctx, bytes.NewReader(processFile(t, i)), reassemble.Hint{Path: "f.gz"})

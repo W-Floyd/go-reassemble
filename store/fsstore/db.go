@@ -306,7 +306,7 @@ type base struct {
 	// rd serves reads, several at once, outside any batch's transaction: they see what is
 	// committed. Each batch's transaction is on a connection of DB's of its own, so that a
 	// batch's reads see its writes and no other's.
-	rd *sql.DB
+	rd *readDB
 	// ver is a connection of rd's kept for PRAGMA data_version, which counts commits by
 	// other connections, this process's writers included, as seen from that one connection.
 	ver   *sql.Conn
@@ -490,15 +490,20 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
 	}
 	// WAL lets readers run beside the writer; a smaller page cache each, there being several.
-	if d.rd, err = sql.Open("sqlite", file+rdPragmas); err != nil {
+	rd, err := sql.Open("sqlite", file+rdPragmas)
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	d.rd.SetMaxOpenConns(readConns + 1)
-	d.rd.SetMaxIdleConns(readConns + 1)
-	if d.ver, err = d.rd.Conn(ctx); err != nil {
+	rd.SetMaxOpenConns(readConns + 1)
+	rd.SetMaxIdleConns(readConns + 1)
+	d.rd = &readDB{DB: rd}
+	if err = d.rd.keep(); err == nil {
+		d.ver, err = d.rd.Conn(ctx)
+	}
+	if err != nil {
 		d.Close()
-		return nil, err
+		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
 	}
 	d.stop = make(chan struct{})
 	if !ro {
@@ -712,6 +717,49 @@ func (d *db) check() error {
 // readConns bounds rd's reads, ver aside: enough for build-ahead's concurrent blob reads.
 var readConns = min(8, runtime.GOMAXPROCS(0))
 
+// keptQueries are asked so often of so few objects that preparing them was much of their cost.
+var keptQueries = []string{recipesOfTarget, recipesIn, blobsIn, listingsIn, aliasSettings, storedIn, aliasesIn, syntheticIn}
+
+// readDB is a DB whose keptQueries stay prepared on each connection. They are prepared as it
+// opens: to do so within a transaction would take a second connection, which readers that
+// each hold one could all wait for.
+type readDB struct {
+	*sql.DB
+	kept map[string]*sql.Stmt
+}
+
+func (d *readDB) keep() error {
+	d.kept = map[string]*sql.Stmt{}
+	for _, q := range keptQueries {
+		st, err := d.DB.PrepareContext(ctx, q)
+		if err != nil {
+			return err
+		}
+		d.kept[q] = st
+	}
+	return nil
+}
+
+func (d *readDB) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if st := d.kept[q]; st != nil {
+		return st.QueryContext(ctx, args...)
+	}
+	return d.DB.QueryContext(ctx, q, args...)
+}
+
+// readTx is a transaction of a readDB's.
+type readTx struct {
+	*sql.Tx
+	kept map[string]*sql.Stmt
+}
+
+func (t readTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if st := t.kept[q]; st != nil {
+		return t.Tx.StmtContext(ctx, st).QueryContext(ctx, args...)
+	}
+	return t.Tx.QueryContext(ctx, q, args...)
+}
+
 // Readers is how many reads the store serves at once.
 func (s *Store) Readers() int { return readConns }
 
@@ -719,6 +767,9 @@ func (d *db) Close() error {
 	d.stopBackground()
 	if d.ver != nil {
 		d.ver.Close()
+	}
+	for _, st := range d.rd.kept {
+		st.Close()
 	}
 	err := d.rd.Close()
 	if cerr := d.DB.Close(); err == nil {
@@ -761,7 +812,7 @@ func (d *db) snapshot(hs []reassemble.Hash, f func(querier) error) error {
 			return err
 		}
 		defer tx.Rollback()
-		return f(tx)
+		return f(readTx{tx, d.rd.kept})
 	})
 }
 

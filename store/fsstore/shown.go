@@ -4,14 +4,27 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"maps"
-	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
 // idsIn selects the IDs idList lists in its parameter: any number in one query.
 const idsIn = `(SELECT unhex(value) FROM json_each(?1))`
+
+const (
+	recipesIn     = `SELECT target, id, body FROM recipes WHERE target IN ` + idsIn + ` ORDER BY target, id`
+	blobsIn       = `SELECT id, size FROM blobs WHERE id IN ` + idsIn
+	listingsIn    = `SELECT target, size, analyzer, stale FROM listings WHERE target IN ` + idsIn
+	aliasSettings = `SELECT value FROM settings WHERE key IN ('aliases', 'aliases-optional')`
+	// storedIn looks in recipes only for what is no blob.
+	storedIn = `SELECT unhex(value) FROM json_each(?1) WHERE EXISTS (SELECT 1 FROM blobs WHERE id = unhex(value)) OR EXISTS (SELECT 1 FROM recipes WHERE target = unhex(value))`
+	// aliasesIn seeks each object once, not once a kind: + keeps kind out of the seek.
+	aliasesIn   = `SELECT id, kind, digest FROM aliases WHERE id IN ` + idsIn + ` AND +kind IN (SELECT value FROM json_each(?2))`
+	syntheticIn = `SELECT unhex(val) FROM notes WHERE ns = ?2 AND val IN (SELECT value FROM json_each(?1))
+EXCEPT SELECT unhex(val) FROM notes WHERE ns = ?3 AND val IN (SELECT value FROM json_each(?1))`
+)
 
 func idList(hs []reassemble.Hash) string {
 	b := make([]byte, 0, 2+len(hs)*(2*len(reassemble.Hash{})+3))
@@ -30,7 +43,7 @@ func idList(hs []reassemble.Hash) string {
 // recipesOf calls fn with the recipes of each of the targets ids lists, by ID.
 func recipesOf(ctx context.Context, on querier, ids string, fn func(reassemble.Hash, []*reassemble.Recipe)) error {
 	var rs []*reassemble.Recipe
-	err := scanRowsCtx(ctx, on, `SELECT target, id, body FROM recipes WHERE target IN `+idsIn+` ORDER BY target, id`, []any{ids}, func(rows *sql.Rows) error {
+	err := scanRowsCtx(ctx, on, recipesIn, []any{ids}, func(rows *sql.Rows) error {
 		var target, id, z []byte // the cache keeps z
 		if err := rows.Scan(&target, &id, &z); err != nil {
 			return err
@@ -55,7 +68,7 @@ func recipesOf(ctx context.Context, on querier, ids string, fn func(reassemble.H
 func (s *Store) ObjectInfos(ctx context.Context, hs []reassemble.Hash) (map[reassemble.Hash]reassemble.ObjectInfo, error) {
 	out, ids := make(map[reassemble.Hash]reassemble.ObjectInfo, len(hs)), []any{idList(hs)}
 	err := s.db.snapshot(nil, func(on querier) error {
-		if err := scanRowsCtx(ctx, on, `SELECT id, size FROM blobs WHERE id IN `+idsIn, ids, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, blobsIn, ids, func(rows *sql.Rows) error {
 			var b sql.RawBytes
 			var o reassemble.ObjectInfo
 			if err := rows.Scan(&b, &o.Size); err != nil {
@@ -68,7 +81,7 @@ func (s *Store) ObjectInfos(ctx context.Context, hs []reassemble.Hash) (map[reas
 			return err
 		}
 		var stale []reassemble.Hash
-		if err := scanRowsCtx(ctx, on, `SELECT target, size, analyzer, stale FROM listings WHERE target IN `+idsIn, ids, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, listingsIn, ids, func(rows *sql.Rows) error {
 			var b sql.RawBytes
 			var size sql.NullInt64
 			var analyzer sql.NullString
@@ -117,7 +130,7 @@ func (s *Store) AliasesOf(ctx context.Context, hs []reassemble.Hash, kinds ...re
 	out, ids := make(map[reassemble.Hash]reassemble.KnownAliases, len(hs)), idList(hs)
 	err := s.db.snapshot(nil, func(on querier) error {
 		var taken []reassemble.DigestKind
-		if err := scanRowsCtx(ctx, on, `SELECT value FROM settings WHERE key IN ('aliases', 'aliases-optional')`, nil, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, aliasSettings, nil, func(rows *sql.Rows) error {
 			var v string
 			if err := rows.Scan(&v); err != nil {
 				return err
@@ -128,7 +141,7 @@ func (s *Store) AliasesOf(ctx context.Context, hs []reassemble.Hash, kinds ...re
 		}); err != nil {
 			return err
 		}
-		if err := scanRowsCtx(ctx, on, `SELECT id FROM blobs WHERE id IN `+idsIn+` UNION ALL SELECT target FROM recipes WHERE target IN `+idsIn, []any{ids}, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, storedIn, []any{ids}, func(rows *sql.Rows) error {
 			var b sql.RawBytes
 			if err := rows.Scan(&b); err != nil {
 				return err
@@ -139,11 +152,11 @@ func (s *Store) AliasesOf(ctx context.Context, hs []reassemble.Hash, kinds ...re
 		}); err != nil || len(kinds) == 0 {
 			return err
 		}
-		args := []any{ids}
-		for _, k := range kinds {
-			args = append(args, string(k))
+		names, err := json.Marshal(kinds)
+		if err != nil {
+			return err
 		}
-		if err := scanRowsCtx(ctx, on, `SELECT id, kind, digest FROM aliases WHERE id IN `+idsIn+` AND kind IN (`+strings.Repeat("?,", len(kinds)-1)+`?)`, args, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, aliasesIn, []any{ids, string(names)}, func(rows *sql.Rows) error {
 			var b sql.RawBytes
 			var kind string
 			var a reassemble.Alias
@@ -199,8 +212,7 @@ func syntheticAmong[V any](ctx context.Context, on querier, hs map[reassemble.Ha
 		list = append(list, h)
 	}
 	syn := map[reassemble.Hash]bool{}
-	if err := scanRowsCtx(ctx, on, `SELECT unhex(val) FROM notes WHERE ns = ?2 AND val IN (SELECT value FROM json_each(?1))
-EXCEPT SELECT unhex(val) FROM notes WHERE ns = ?3 AND val IN (SELECT value FROM json_each(?1))`, []any{idList(list), reassemble.SyntheticNote, reassemble.RealNote}, func(rows *sql.Rows) error {
+	if err := scanRowsCtx(ctx, on, syntheticIn, []any{idList(list), reassemble.SyntheticNote, reassemble.RealNote}, func(rows *sql.Rows) error {
 		var b sql.RawBytes
 		if err := rows.Scan(&b); err != nil {
 			return err

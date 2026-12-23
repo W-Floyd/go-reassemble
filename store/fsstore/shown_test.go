@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -133,7 +135,7 @@ func shown(tb testing.TB, s *Store, ms []reassemble.ListedMember) (digests int) 
 
 func BenchmarkShown(b *testing.B) {
 	const n = 10_000
-	for _, per := range []int{100, n} {
+	for _, per := range []int{4, 100, n} {
 		s, c := shownStore(b, n, per)
 		for _, way := range []struct {
 			name string
@@ -212,7 +214,10 @@ func TestShownQueries(t *testing.T) {
 		s, c := shownStore(t, entries, entries)
 		var n atomic.Int64
 		rd := s.db.rd
-		s.db.rd = sql.OpenDB(counted{rd.Driver(), sqliteuri.File(filepath.Join(s.dir, "store.db")) + readPragmas, &n})
+		s.db.rd = &readDB{DB: sql.OpenDB(counted{rd.Driver(), sqliteuri.File(filepath.Join(s.dir, "store.db")) + readPragmas, &n})}
+		if err := s.db.rd.keep(); err != nil {
+			t.Fatal(err)
+		}
 		l, err := s.MembersIn(t.Context(), c, "dir0000")
 		if err != nil || len(l.Entries) != entries {
 			t.Fatalf("%d entries, want %d: %v", len(l.Entries), entries, err)
@@ -229,4 +234,56 @@ func TestShownQueries(t *testing.T) {
 	if ns[0] == 0 || ns[0] != ns[1] {
 		t.Errorf("%d queries for 10 entries, %d for 1,000", ns[0], ns[1])
 	}
+}
+
+// TestAliasesOfGone leaves out an object deleted as its aliases were made, whose rows stay.
+func TestAliasesOfGone(t *testing.T) {
+	s, c := shownStore(t, 9, 9)
+	gone := reassemble.Hash{0xee}
+	if err := s.AddAliases(gone, 1, []reassemble.Alias{{Kind: reassemble.KindMD5, Digest: []byte{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	as, err := s.AliasesOf(t.Context(), []reassemble.Hash{gone, c}, reassemble.KindMD5)
+	if _, ok := as[gone]; ok || err != nil || len(as) != 1 || len(as[c].Pending) != 1 {
+		t.Errorf("%+v, %v, want the container's alone, pending", as, err)
+	}
+	var plan string
+	if err := s.db.rows(`EXPLAIN QUERY PLAN `+aliasesIn, []any{idList([]reassemble.Hash{c}), `["md5"]`}, func(rows *sql.Rows) error {
+		var a, b, x int
+		var step string
+		err := rows.Scan(&a, &b, &x, &step)
+		plan += step + "\n"
+		return err
+	}); err != nil || !strings.Contains(plan, "aliases_id (id=?)") {
+		t.Errorf("seeks an object more than once: %v\n%s", err, plan)
+	}
+}
+
+// TestShownAtOnce has more readers than connections, as the store is written to.
+func TestShownAtOnce(t *testing.T) {
+	const n = 300
+	s, c := shownStore(t, n, n)
+	l, err := s.MembersIn(t.Context(), c, "dir0000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 * readConns {
+		wg.Go(func() {
+			for range 10 {
+				if got := shown(t, s, l.Entries); got != 3*n {
+					t.Errorf("%d digests, want %d", got, 3*n)
+				}
+				if rs, err := s.Recipes(c); err != nil || len(rs) != 1 {
+					t.Errorf("%d recipes, %v", len(rs), err)
+				}
+			}
+		})
+	}
+	for i := range 50 {
+		if err := s.AddNote("x", []string{fmt.Sprint(i)}); err != nil {
+			t.Error(err)
+		}
+	}
+	wg.Wait()
 }

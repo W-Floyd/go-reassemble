@@ -1,10 +1,14 @@
 package reassemble_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -62,6 +66,113 @@ func TestVerifyNamesBroken(t *testing.T) {
 				case want != "" && (err == nil || !strings.Contains(err.Error(), want)):
 					t.Errorf("aliases %v: error %v, want it to name %s", aliases, err, want)
 				}
+			}
+		})
+	}
+}
+
+// TestVerifyAllProgress holds a large object's build partway, the small ones verified: the
+// pass counts what it has built, when asked and when it reports, and no more than all.
+func TestVerifyAllProgress(t *testing.T) {
+	const half, size = 600_000, 1_000_000
+	large := bytes.Repeat([]byte("x"), size)
+	for _, tt := range []struct {
+		name  string
+		min   int64 // WithProgressMin
+		wrong bool  // the large one builds as other bytes
+		rows  int   // "verify" tasks shown while it is held
+	}{
+		{"a row for the large one", size, false, 1},
+		{"no rows", size + 1, false, 0},
+		{"the large one fails", size, true, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := memstore.New()
+			op := &heldOp{content: slices.Clone(large), at: half, gate: make(chan struct{})}
+			if tt.wrong {
+				op.content[size-1] = 'y'
+			}
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(op); err != nil {
+				t.Fatal(err)
+			}
+			target := reassemble.TargetOf(st.Identity().Digests(large))
+			if _, err := st.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: target, Op: "held@1", Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{}}); err != nil {
+				t.Fatal(err)
+			}
+			hs, total, small := []reassemble.Hash{target.ID}, int64(size), int64(0)
+			for i := range 5 {
+				d := st.PutBlob(bytes.Repeat([]byte{byte(i)}, 1000+i))
+				hs, total, small = append(hs, d.ID), total+d.Size, small+d.Size
+			}
+			var mu sync.Mutex
+			var reports []reassemble.Progress
+			a := reassemble.New(st, reg, reassemble.WithProgressMin(tt.min), reassemble.WithProgressEvery(100*time.Millisecond), reassemble.WithObserver(func(e reassemble.Event) {
+				if p, ok := e.(reassemble.Progress); ok && p.Op == "verifying" {
+					mu.Lock()
+					reports = append(reports, p)
+					mu.Unlock()
+				}
+			}))
+			t.Cleanup(func() { a.Close() })
+			reported := func(done int64) (reassemble.Progress, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				i := slices.IndexFunc(reports, func(p reassemble.Progress) bool { return p.Done == done })
+				if i < 0 {
+					return reassemble.Progress{}, false
+				}
+				return reports[i], true
+			}
+			failed := 0
+			ended := make(chan error, 1)
+			go func() {
+				ended <- a.VerifyAll(context.Background(), hs, false, 2, func(_ reassemble.Hash, err error) {
+					if err != nil {
+						failed++
+					}
+				})
+			}()
+			want := small + half
+			var last reassemble.TaskStatus
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				rows := 0
+				last = reassemble.TaskStatus{}
+				for _, s := range a.Tasks() {
+					switch {
+					case s.Kind == "verifying":
+						last = s
+					case s.Kind == "verify" && s.Parent == 0:
+						rows++
+					}
+				}
+				ev, ok := reported(want)
+				if last.Done == want && ok {
+					if last.ETA <= 0 || ev.ETA <= 0 || rows != tt.rows {
+						t.Errorf("held: %+v, reported %+v, %d rows, want %d", last, ev, rows, tt.rows)
+					}
+					break
+				}
+				if last.Done > want || time.Now().After(deadline) {
+					t.Errorf("held: %+v, want %d done, and reported (%v)", last, want, ok)
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(op.gate)
+			if err := <-ended; err != nil || (failed == 1) != tt.wrong {
+				t.Errorf("%v, %d failed", err, failed)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, p := range reports {
+				if p.Done > total || p.Total != total {
+					t.Errorf("reported %d of %d, total %d", p.Done, p.Total, total)
+				}
+			}
+			if p := reports[len(reports)-1]; p.Done != total {
+				t.Errorf("ended at %d of %d", p.Done, total)
 			}
 		})
 	}

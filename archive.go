@@ -1182,6 +1182,11 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 // that is wrong.
 // Like every full build, it proves the provisional recipes it builds through.
 func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
+	return a.verify(ctx, h, aliases, nil)
+}
+
+// verify is Verify, counting the bytes built on count, if set.
+func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task) (Digests, error) {
 	release, err := a.pinRead(h)
 	if err != nil {
 		return Digests{}, err
@@ -1204,7 +1209,7 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 	ah := newAliasHasher(a.id, kinds, n.size, 0, nil)
 	p, vctx := a.startStream(ctx, "verify", h.String(), n.size, nil)
 	p.arm()
-	_, err = a.exec(vctx, n, &progressWriter{w: ah, p: p}, digestNone)
+	_, err = a.exec(vctx, n, &taskWriter{&progressWriter{w: ah, p: p}, count}, digestNone)
 	p.stop()
 	d, got := ah.Sum()
 	if err == nil {
@@ -1680,6 +1685,7 @@ func (a *Archive) VerifyAll(ctx context.Context, hs []Hash, aliases bool, jobs i
 	}
 	slices.SortStableFunc(todo, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
 	prog := newProgress(a, "verifying", todo, sizes)
+	prog.countByTask()
 	defer prog.stop()
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
@@ -1690,7 +1696,10 @@ func (a *Archive) VerifyAll(ctx context.Context, hs []Hash, aliases bool, jobs i
 				return err
 			}
 			prog.begin(h)
-			_, err := a.Verify(gctx, h, aliases)
+			// Not among Tasks, which show an object only from WithProgressMin's size: a count.
+			count := &Task{a: a}
+			prog.track(h, count)
+			_, err := a.verify(gctx, h, aliases, count)
 			prog.end(h)
 			mu.Lock()
 			defer mu.Unlock()

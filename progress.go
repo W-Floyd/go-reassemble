@@ -121,6 +121,34 @@ type estimator func() (time.Duration, []slog.Attr)
 // estimateBy has f estimate the time left: the pass is reported on already.
 func (p *progress) estimateBy(f estimator) { p.estimate.Store(&f) }
 
+// countByTask has each blob's own task (track) count its bytes done, and the pass's task,
+// whenever it is asked for, count what they have.
+func (p *progress) countByTask() {
+	p.mu.Lock()
+	p.byTask = true
+	p.mu.Unlock()
+	p.task.setRefresh(func() {
+		if p.mu.TryLock() { // held by log, whose observers ask Tasks: it has just refreshed it
+			p.refresh()
+			p.mu.Unlock()
+		}
+	})
+}
+
+// refresh brings the pass's task up to date, and returns the bytes done and, of them, those
+// an earlier pass had. mu is held.
+func (p *progress) refresh() (done, before int64) {
+	p.creditInFlight()
+	done, before = p.done(), p.resumed
+	if p.byTask {
+		for _, t := range p.tasks {
+			before += t.startedAt()
+		}
+	}
+	p.task.setFrom(done, before)
+	return done, before
+}
+
 // stallAfter is how long nothing moves, builds waiting, before a pass logs which wait on
 // which, and again each time as long after.
 var stallAfter = 5 * time.Minute
@@ -192,9 +220,8 @@ func (p *progress) end(h Hash) {
 	delete(p.credit, h)
 	p.doneN++
 	p.doneBytes += p.sizes[h]
-	done := p.done()
+	p.task.Set(p.done(), 0) // under mu: a refresh meanwhile may count more
 	p.mu.Unlock()
-	p.task.Set(done, 0)
 }
 
 // done is the bytes done: of blobs ended, and credited of those in flight. mu is held.
@@ -273,16 +300,9 @@ func (p *progress) stop() {
 func (p *progress) log() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.creditInFlight()
-	done := p.done()
-	p.task.Set(done, 0)
+	done, before := p.refresh()
 	elapsed := time.Since(p.start)
-	worked := done - p.resumed // by this pass: its rate
-	if p.byTask {
-		for _, t := range p.tasks {
-			worked -= t.startedAt()
-		}
-	}
+	worked := done - before // by this pass: its rate
 	ev := Progress{Op: p.verb, Done: done, Total: p.bytes, Unit: p.unit, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
 	estimate := p.estimate.Load()
 	switch {

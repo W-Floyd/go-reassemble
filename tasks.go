@@ -29,6 +29,7 @@ type Task struct {
 	total    int64
 	expected time.Duration                // how long it should take, if known (an opaque diff)
 	eta      func() (time.Duration, bool) // set by passes with an estimator of their own
+	refresh  func()                       // brings done up to date, for a pass that sums others'
 	ended    bool
 	behind   bool // done counts work its reads ran ahead of (ReportBehind)
 	children int  // subtasks started: what is known so far of its shape
@@ -165,6 +166,13 @@ func (t *Task) setETA(eta func() (time.Duration, bool)) {
 	t.mu.Unlock()
 }
 
+// setRefresh has refresh bring t up to date before each status.
+func (t *Task) setRefresh(refresh func()) {
+	t.mu.Lock()
+	t.refresh = refresh
+	t.mu.Unlock()
+}
+
 // withTask is ctx carrying a new top task, or a subtask of the one it carries.
 func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) (context.Context, *Task) {
 	var parent uint64
@@ -207,11 +215,16 @@ func (t *Task) Set(done, total int64) {
 
 // startAt sets done to n, which an earlier run had done: not counted in the task's rate.
 func (t *Task) startAt(n int64) {
+	t.setFrom(n, n)
+}
+
+// setFrom sets done, from of which an earlier run had done.
+func (t *Task) setFrom(done, from int64) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.done, t.from = n, n
+	t.done, t.from = done, from
 	t.mu.Unlock()
 }
 
@@ -315,13 +328,23 @@ func (t *Task) End() {
 
 func (t *Task) status(now time.Time) TaskStatus {
 	t.mu.Lock()
+	refresh := t.refresh
+	t.mu.Unlock()
+	if refresh != nil {
+		refresh()
+	}
+	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
 		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished}
 	eta, from := t.eta, t.from
 	t.mu.Unlock()
+	if eta != nil {
+		if left, ok := eta(); ok {
+			s.ETA = left
+			return s
+		}
+	}
 	switch {
-	case eta != nil:
-		s.ETA, _ = eta()
 	case s.Total > 0 && s.Done > from && s.Done < s.Total:
 		s.ETA = time.Duration(float64(s.Elapsed) * float64(s.Total-s.Done) / float64(s.Done-from))
 	case s.Expected > s.Elapsed:

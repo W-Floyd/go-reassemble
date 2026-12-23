@@ -297,9 +297,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 			ids = append(ids, h)
 		}
 		prog = newProgress(a, verb, ids, sizes)
-		prog.mu.Lock() // it is reported on already
-		prog.byTask = true
-		prog.mu.Unlock()
+		prog.countByTask()
 		defer prog.stop()
 		ctx = context.WithValue(ctx, taskKey{}, prog.task)
 	}

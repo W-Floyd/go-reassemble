@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -508,19 +509,14 @@ func TestWALCheckpoints(t *testing.T) {
 	}
 }
 
-// TestSmallBlobsScale reads and stores many small compressed blobs (an ext4 image's files)
-// from several goroutines at once: the process's zstd coders must not take them in turn.
+// TestSmallBlobsScale reads and compresses many small blobs (an ext4 image's files) from
+// several goroutines at once: the process's zstd coders must not take them in turn.
 func TestSmallBlobsScale(t *testing.T) {
 	procs := runtime.GOMAXPROCS(0)
 	if testing.Short() || procs < 4 {
 		t.Skip("needs 4 CPUs")
 	}
-	s, err := Init(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	const n = 1024
+	const n = 512
 	blobs := make([][]byte, n)
 	ds := make([]reassemble.Digests, n)
 	for i := range blobs {
@@ -533,12 +529,11 @@ func TestSmallBlobsScale(t *testing.T) {
 		dg.Write(b)
 		ds[i] = dg.Sum()
 	}
-	// timed runs each on blobs [from, from+n/2), from workers goroutines.
-	timed := func(workers, from int, each func(i int) error) time.Duration {
+	timed := func(each func(i int) error) time.Duration {
 		start := time.Now()
 		var g errgroup.Group
-		g.SetLimit(workers)
-		for i := from; i < from+n/2; i++ {
+		g.SetLimit(procs)
+		for i := range n {
 			g.Go(func() error { return each(i) })
 		}
 		if err := g.Wait(); err != nil {
@@ -546,34 +541,67 @@ func TestSmallBlobsScale(t *testing.T) {
 		}
 		return time.Since(start)
 	}
-	for _, tt := range []struct {
-		name string
-		min  float64 // speedup; storing also waits on SQLite's write lock
-		each func(i int) error
-	}{
-		{"store", 1.8, func(i int) error {
-			tf, _ := s.CreateTemp()
-			tf.Write(blobs[i])
-			return s.AdoptBlob(tf, ds[i])
-		}},
-		{"read", 2.5, func(i int) error {
-			b, err := s.OpenBlob(ds[i].ID)
-			if err != nil {
-				return err
-			}
-			defer b.Close()
-			got, err := io.ReadAll(b)
-			if err == nil && !bytes.Equal(got, blobs[i]) {
-				err = fmt.Errorf("blob %d: wrong bytes", i)
-			}
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	timed(func(i int) error {
+		tf, _ := s.CreateTemp()
+		tf.Write(blobs[i])
+		return s.AdoptBlob(tf, ds[i])
+	})
+	// The encoder alone: storing is mostly SQLite and file writes, as slow with one encoder.
+	encode := func(i int) error {
+		zenc.EncodeAll(blobs[i], nil)
+		return nil
+	}
+	read := func(i int) error {
+		b, err := s.OpenBlob(ds[i].ID)
+		if err != nil {
 			return err
-		}},
-	} {
-		serial, parallel := timed(1, 0, tt.each), timed(procs, n/2, tt.each)
-		speedup := float64(serial) / float64(parallel)
-		t.Logf("%s: %.1fx with %d goroutines", tt.name, speedup, procs)
-		if speedup < tt.min {
-			t.Errorf("%s: %d goroutines go %.1fx as fast as one", tt.name, procs, speedup)
+		}
+		defer b.Close()
+		got, err := io.ReadAll(b)
+		if err == nil && !bytes.Equal(got, blobs[i]) {
+			err = fmt.Errorf("blob %d: wrong bytes", i)
+		}
+		return err
+	}
+
+	// Against one coder at the same number of goroutines, not against one goroutine: other
+	// programs' load then slows both sides.
+	enc, dec := zenc, zdec
+	defer func() { zenc, zdec = enc, dec }()
+	enc1, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithWindowSize(1<<20), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec1, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec1.Close()
+	var one, own [2]time.Duration // encode, read; the fastest of the rounds
+	for round := range 5 {
+		for _, r := range []struct {
+			enc  *zstd.Encoder
+			dec  *zstd.Decoder
+			best *[2]time.Duration
+		}{{enc1, dec1, &one}, {enc, dec, &own}} {
+			zenc, zdec = r.enc, r.dec
+			for i, each := range []func(int) error{encode, read} {
+				if d := timed(each); round == 0 || d < r.best[i] {
+					r.best[i] = d
+				}
+			}
+		}
+	}
+	for i, name := range []string{"encode", "read"} {
+		speedup := float64(one[i]) / float64(own[i])
+		t.Logf("%s: %.1fx as fast as with one coder", name, speedup)
+		if speedup < 1.5 {
+			t.Errorf("%s: %d goroutines go %.1fx as fast as with one coder", name, procs, speedup)
 		}
 	}
 }

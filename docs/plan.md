@@ -627,7 +627,9 @@ faster op version, a newly cached input or better measurements apply at the next
 **Analyzers: rescan.** A recipe records the analyzer that found it (`meta.analyzer`), and
 the `analyzed` table in `store.db` records every analyzer version that left each object
 opaque, under the kind of hint it had: `aes@1#<fingerprint>` for one whose results also
-depend on a keyring, and `raw` for an op's own encoding (`Emitter.Raw`), which is never
+depend on a keyring, with `+<hash>` for the analyzers it consulted to prove a key (a
+`Consulter`; the note `reassemble.consulted` lists each set), so that one registered since
+re-tries only what it can change, and `raw` for an op's own encoding (`Emitter.Raw`), which is never
 analyzed. `rescan` targets:
 - blobs that the current version of some analyzer accepting them has not tried, which
   includes the opaque leaves earlier analysis left behind (a zip's deflate streams, before

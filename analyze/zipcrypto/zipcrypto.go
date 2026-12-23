@@ -65,8 +65,10 @@ type Analyzer struct {
 	// (reassemble.NoiseSniffer). A wrong date's output passes too, about 1 in 128 dates, so
 	// those a stored member's head leaves only Noise for are checked together, in one read.
 	Noise func(head []byte, size int64) bool
-	// KnownBy is what Known and Noise consult, for Fingerprint.
+	// KnownBy is what Known and Noise consult, for Consulted.
 	KnownBy func() []reassemble.Analyzer
+
+	since *since // set by Since
 }
 
 // New is an Analyzer with passwords that asks reg's other analyzers what they recognize.
@@ -102,34 +104,17 @@ func (a Analyzer) Refresh(nr reassemble.NoteReader) reassemble.Analyzer {
 	return a
 }
 
-// Fingerprint changes with the passwords, the reach of the search, and what the analyzers
-// that confirm a stored member's date recognize (reassemble.SniffKey): any of them can open
-// a member that stayed opaque before, so a change re-tries it on rescan. Their versions are
-// left out: a fix to how one decomposes opens nothing new.
-func (a Analyzer) Fingerprint() string {
-	var known []string
-	if a.KnownBy != nil {
-		for _, an := range a.KnownBy() {
-			known = append(known, reassemble.SniffKey(an))
-		}
-	}
-	return a.fingerprint(known)
+// Fingerprint changes with the passwords and the reach of the search: either can open a
+// member that stayed opaque before, so a change re-tries it on rescan.
+func (a Analyzer) Fingerprint() string { return a.fingerprint(nil) }
+
+// FormerFingerprint is Fingerprint with the analyzers consulted folded in, of members of
+// every method.
+func (a Analyzer) FormerFingerprint(names []string) string {
+	return a.fingerprint([]string{strings.Join(names, " ")})
 }
 
-// FormerFingerprints are those of the passwords and search with KnownBy's IDs, versions and
-// all, as fingerprints were before reassemble.SniffKey.
-func (a Analyzer) FormerFingerprints() []string {
-	if a.KnownBy == nil {
-		return nil
-	}
-	var out []string
-	for _, ids := range reassemble.FormerIDLists(a.KnownBy()) {
-		out = append(out, a.fingerprint(ids))
-	}
-	return out
-}
-
-func (a Analyzer) fingerprint(known []string) string {
+func (a Analyzer) fingerprint(more []string) string {
 	h := sha256.New()
 	for _, p := range a.Passwords {
 		fmt.Fprintf(h, "%q\n", p)
@@ -140,11 +125,55 @@ func (a Analyzer) fingerprint(known []string) string {
 		fmt.Fprintf(h, "found %q\n", p)
 	}
 	fmt.Fprintf(h, "search %+v\n", a.Search)
-	if a.KnownBy != nil {
-		known = slices.Sorted(slices.Values(known))
-		fmt.Fprintln(h, strings.Join(known, " "))
+	for _, l := range more {
+		fmt.Fprintln(h, l)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (a Analyzer) Consulted() []reassemble.Analyzer {
+	if a.KnownBy == nil {
+		return nil
+	}
+	return a.KnownBy()
+}
+
+// Consults is of stored members alone: a deflated one's date is proven by inflating.
+func (a Analyzer) Consults(kind string) bool {
+	if a.KnownBy == nil || !strings.HasPrefix(kind, "zipcrypto-0-") {
+		return false
+	}
+	_, ok := zipana.ParseEncrypted(kind)
+	return ok
+}
+
+// Since looks again only at the heads the dates give, for what an analyzer registered since
+// knows: those others took were read whole, for a CRC that did not match. One that sniffs
+// noise takes heads of any date, so all are due again.
+func (a Analyzer) Since(before []string) (reassemble.Analyzer, bool) {
+	var had, added []reassemble.Analyzer
+	for _, an := range a.Consulted() {
+		if slices.Contains(before, reassemble.SniffKey(an)) {
+			had = append(had, an)
+		} else if _, noise := an.(reassemble.NoiseSniffer); noise {
+			return nil, false
+		} else {
+			added = append(added, an)
+		}
+	}
+	a.since = &since{had: sniffedBy(had), added: sniffedBy(added)}
+	return a, true
+}
+
+// since is what a member left opaque before was and was not held to.
+type since struct {
+	had, added func(head []byte, size int64) bool
+}
+
+func sniffedBy(ans []reassemble.Analyzer) func([]byte, int64) bool {
+	return func(head []byte, size int64) bool {
+		return slices.ContainsFunc(ans, func(an reassemble.Analyzer) bool { return an.Sniff(head, size, reassemble.Hint{}) })
+	}
 }
 
 func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
@@ -201,8 +230,12 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 	if err != nil {
 		return nil, err
 	}
-	candidates := slices.Concat(recalled, a.Passwords, dates)
-	gated := len(recalled) + len(a.Passwords)
+	passwords := slices.Concat(recalled, a.Passwords)
+	if a.since != nil { // only what was remembered since the run began is new
+		passwords = slices.DeleteFunc(passwords, func(pw string) bool { return slices.Contains(a.Recalled, pw) || slices.Contains(a.Passwords, pw) })
+	}
+	candidates := slices.Concat(passwords, dates)
+	gated := len(passwords)
 	if a.Search != nil {
 		candidates = append(candidates, numericSequences(a.Search.NumericMaxLen)...)
 		candidates = append(candidates, nameCandidates(hint.Path)...)
@@ -225,6 +258,9 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 			head := make([]byte, min(e.Size, headSize))
 			n, _ := io.ReadFull(data(k), head)
 			switch head, size := head[:n], int64(e.Size); {
+			case a.since != nil && (a.since.had(head, size) || !a.since.added(head, size)):
+				continue
+			case a.since != nil:
 			case a.Known != nil && a.Known(head, size):
 			case a.Noise != nil && a.Noise(head, size):
 				noisy, noisyKeys = append(noisy, pw), append(noisyKeys, k)
@@ -251,7 +287,7 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		}
 	}
 
-	if a.Search != nil && (a.Search.MaxSize == 0 || obj.Size() <= a.Search.MaxSize) {
+	if a.since == nil && a.Search != nil && (a.Search.MaxSize == 0 || obj.Size() <= a.Search.MaxSize) {
 		body := make([]byte, obj.Size())
 		if _, err := obj.ReadAt(body, 0); err != nil && err != io.EOF {
 			return nil, err

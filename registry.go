@@ -105,7 +105,7 @@ type HintOnly interface{ SniffsHintOnly() }
 type NoiseSniffer interface{ SniffsNoise() }
 
 // ByteAnalyzers is Analyzers less those HintOnly: what may recognize a format from its bytes,
-// which aes and zipcrypto ask to prove a key, and fold into their fingerprints.
+// which aes and zipcrypto ask to prove a key, and are recorded as having consulted (Consulter).
 func (r *Registry) ByteAnalyzers() []Analyzer {
 	return slices.DeleteFunc(r.Analyzers(), func(a Analyzer) bool {
 		_, ok := a.(HintOnly)

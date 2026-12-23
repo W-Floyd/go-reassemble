@@ -774,15 +774,18 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 	return nil
 }
 
-func (s *Store) RenameTried(from, to string) (int64, error) {
+func (s *Store) RewriteTried(key func(kind, key string) string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int64
-	for k, t := range s.tried {
-		if i := slices.Index(t, from); i >= 0 {
-			t[i] = to
-			slices.Sort(t)
-			s.tried[k] = slices.Compact(t)
+	for k, was := range s.tried {
+		t := make([]string, len(was))
+		for i, x := range was {
+			t[i] = key(k.kind, x)
+		}
+		slices.Sort(t)
+		if t = slices.Compact(t); !slices.Equal(t, was) {
+			s.tried[k] = t
 			n++
 		}
 	}

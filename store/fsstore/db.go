@@ -1506,43 +1506,43 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 	}
 }
 
-func (s *Store) RenameTried(from, to string) (int64, error) {
+func (s *Store) RewriteTried(key func(kind, key string) string) (int64, error) {
 	type row struct {
-		id    []byte
-		kind  string
-		old   string
-		tried []string
+		id             []byte
+		kind, old, new string
 	}
-	var renamed int64
+	var rewritten int64
 	for {
 		var rows []row
-		// instr narrows the scan; the split decides, a key being a whole line.
-		err := s.db.rows(`SELECT id, kind, tried FROM analyzed WHERE instr(tried, ?) > 0`, []any{from}, func(rs *sql.Rows) error {
+		err := s.db.rows(`SELECT id, kind, tried FROM analyzed`, nil, func(rs *sql.Rows) error {
 			var r row
 			if err := rs.Scan(&r.id, &r.kind, &r.old); err != nil {
 				return err
 			}
-			if r.tried = strings.Split(r.old, "\n"); slices.Contains(r.tried, from) {
+			tried := strings.Split(r.old, "\n")
+			for i, k := range tried {
+				tried[i] = key(r.kind, k)
+			}
+			slices.Sort(tried)
+			if r.new = strings.Join(slices.Compact(tried), "\n"); r.new != r.old {
 				rows = append(rows, r)
 			}
 			return nil
 		})
 		if err != nil {
-			return renamed, err
+			return rewritten, err
 		}
 		missed := false // a row another writer changed since the read
 		for _, r := range rows {
-			r.tried[slices.Index(r.tried, from)] = to
-			slices.Sort(r.tried)
-			n, err := s.execCount(`UPDATE analyzed SET tried = ? WHERE id = ? AND kind = ? AND tried = ?`, strings.Join(slices.Compact(r.tried), "\n"), r.id, r.kind, r.old)
+			n, err := s.execCount(`UPDATE analyzed SET tried = ? WHERE id = ? AND kind = ? AND tried = ?`, r.new, r.id, r.kind, r.old)
 			if err != nil {
-				return renamed, err
+				return rewritten, err
 			}
-			renamed += n
+			rewritten += n
 			missed = missed || n == 0
 		}
 		if !missed {
-			return renamed, nil
+			return rewritten, nil
 		}
 	}
 }

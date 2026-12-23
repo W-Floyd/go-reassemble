@@ -356,8 +356,8 @@ type Fingerprinter interface {
 }
 
 // SniffVersioner is an Analyzer that numbers what its Sniff accepts apart from its version,
-// raising SniffVersion only when that changes: aes and zipcrypto prove keys by what other
-// analyzers recognize, so they re-try what they left opaque only then. Without it, 1.
+// raising SniffVersion only when that changes: a Consulter then re-tries what it left opaque
+// for what this one knows. Without it, 1.
 type SniffVersioner interface {
 	SniffVersion() int
 }
@@ -371,18 +371,10 @@ func SniffKey(an Analyzer) string {
 	return fmt.Sprintf("%s~sniff%d", an.ID().Name, v)
 }
 
-// FingerprintMigrator is a Fingerprinter whose fingerprint was once computed otherwise:
-// FormerFingerprints are those earlier code recorded for what its fingerprint now means.
-// An archive rewrites what they are recorded as having tried to the current one, once, so
-// the change of formula re-tries nothing.
-type FingerprintMigrator interface {
-	FormerFingerprints() []string
-}
-
-// FormerIDLists is ans's IDs, sorted, at every combination of their versions to date: what
+// formerIDLists is ans's IDs, sorted, at every combination of their versions to date: what
 // a fingerprint that folded in IDs, before SniffKey, may have folded in for ans, all sniffing
 // as they do now. Past maxFormerLists combinations, only the current IDs.
-func FormerIDLists(ans []Analyzer) [][]string {
+func formerIDLists(ans []Analyzer) [][]string {
 	lists := [][]string{nil}
 	for _, an := range ans {
 		id := an.ID()

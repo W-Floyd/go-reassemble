@@ -8,6 +8,8 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -3260,8 +3262,8 @@ func (c *tempCounter) CreateTemp() (reassemble.TempFile, error) {
 func (hintOnlyStub) SniffsHintOnly() {}
 
 // TestKnownByBytes: aes and zipcrypto prove a key by what other analyzers recognize in the
-// bytes, and fold what those recognize into their fingerprints. One that sniffs the hint
-// alone is neither asked nor folded in, and an analyzer's version is not folded in: neither
+// bytes, and name those they consulted by what they recognize. One that sniffs the hint
+// alone is neither asked nor named, and an analyzer's version is not: neither
 // registering the one nor bumping the other re-tries anything.
 func TestKnownByBytes(t *testing.T) {
 	for _, tt := range []struct {
@@ -3289,13 +3291,13 @@ func TestKnownByBytes(t *testing.T) {
 					}
 				}
 				a, z := aesana.New(reg, nil), zipcryptoana.New(reg, nil)
-				return []string{a.Fingerprint(), z.Fingerprint()}, a, z
+				return []string{fmt.Sprint(reassemble.SniffKeys(a.Consulted())), fmt.Sprint(reassemble.SniffKeys(z.Consulted()))}, a, z
 			}
 			before, _, _ := fps(tt.before)
 			after, a, z := fps(tt.after)
 			for i, name := range []string{"aes", "zipcrypto"} {
 				if (before[i] != after[i]) != tt.changes {
-					t.Errorf("%s's fingerprint %s, then %s", name, before[i], after[i])
+					t.Errorf("%s consulted %s, then %s", name, before[i], after[i])
 				}
 			}
 			a.Known(make([]byte, 512), 512)
@@ -3307,28 +3309,41 @@ func TestKnownByBytes(t *testing.T) {
 	}
 }
 
+// consultedHash names a set of analyzers in a tried key.
+func consultedHash(sniffKeys []string) string {
+	h := sha256.Sum256([]byte(strings.Join(sniffKeys, " ")))
+	return hex.EncodeToString(h[:8])
+}
+
 // TestFingerprintMigration: an archive's first rescan rewrites what aes and zipcrypto are
-// recorded as having tried under the fingerprints they had before SniffKey, at any version
-// of the analyzers they fold in, to their current ones, once; other keys stay.
+// recorded as having tried under fingerprints that folded in the analyzers they consult, by
+// ID at any version or by SniffKey, a few registered since left out, to keys that name those,
+// once; other keys stay.
 func TestFingerprintMigration(t *testing.T) {
-	// formerly is a fingerprint as the code before SniffKey made it: lines for the keyring,
-	// then the other byte analyzers' IDs, ext4's at version ext4.
-	formerly := func(reg *reassemble.Registry, self, lines string, ext4 int) string {
-		var ids []string
+	// formerly is a fingerprint as earlier code made it: lines for the keyring, then the
+	// other byte analyzers, by SniffKey, less those named, or by ID, ext4's at version ext4.
+	formerly := func(reg *reassemble.Registry, self, lines string, ext4 int, less ...string) (fp string, sniffKeys []string) {
+		var names []string
 		for _, an := range reg.ByteAnalyzers() {
-			switch id := an.ID(); {
-			case id.Name == self:
-			case id.Name == "ext4":
-				ids = append(ids, reassemble.OpID{Name: "ext4", Version: ext4}.String())
-			default:
-				ids = append(ids, id.String())
+			id := an.ID()
+			if id.Name == self || slices.Contains(less, id.Name) {
+				continue
 			}
+			sniffKeys = append(sniffKeys, reassemble.SniffKey(an))
+			if id.Name == "ext4" {
+				id.Version = ext4
+			}
+			names = append(names, id.String())
 		}
-		slices.Sort(ids)
+		slices.Sort(names)
+		slices.Sort(sniffKeys)
+		if ext4 == 0 {
+			names = sniffKeys
+		}
 		h := sha256.New()
 		fmt.Fprint(h, lines)
-		fmt.Fprintln(h, strings.Join(ids, " "))
-		return hex.EncodeToString(h.Sum(nil)[:8])
+		fmt.Fprintln(h, strings.Join(names, " "))
+		return hex.EncodeToString(h.Sum(nil)[:8]), sniffKeys
 	}
 	for _, store := range []string{"mem", "fs"} {
 		t.Run(store, func(t *testing.T) {
@@ -3346,18 +3361,46 @@ func TestFingerprintMigration(t *testing.T) {
 			if err := reg.RegisterAnalyzer(a, 10); err != nil {
 				t.Fatal(err)
 			}
-			aesNow, zipNow := "aes@1#"+a.Fingerprint(), "zipcrypto@1#"+z.Fingerprint()
-			rows := []struct {
-				name, tried, want string
-			}{
-				{"zipcrypto, ext4@1", "zipcrypto@1#" + formerly(reg, "zipcrypto", "search <nil>\n", 1), zipNow},
-				{"zipcrypto, ext4@2", "zipcrypto@1#" + formerly(reg, "zipcrypto", "search <nil>\n", 2), zipNow},
-				{"aes, ext4@1", "aes@1#" + formerly(reg, "aes", "", 1), aesNow},
-				{"aes, another keyring", "aes@1#0123456789abcdef", "aes@1#0123456789abcdef"},
-				{"no fingerprint", "deflate@1", "deflate@1"},
+			const stored, deflated = "zipcrypto-0-01234567-100-0000", "zipcrypto-8-01234567-100-0000"
+			lines := map[string]string{"zipcrypto": "search <nil>\n"}
+			now := map[string]string{"zipcrypto": "zipcrypto@1#" + z.Fingerprint(), "aes": "aes@1#" + a.Fingerprint()}
+			type row struct {
+				name, kind, tried, want string
+				set                     []string // that want names
 			}
+			var rows []row
+			for _, r := range []struct {
+				self, kind string
+				ext4       int
+				less       []string
+				names      bool // the set consulted
+				stays      bool
+			}{
+				{"zipcrypto", stored, 1, nil, true, false},
+				{"zipcrypto", stored, 2, nil, true, false},
+				{"zipcrypto", stored, 0, nil, true, false},
+				{"zipcrypto", stored, 0, []string{"ubi"}, true, false},
+				{"zipcrypto", stored, 0, []string{"ubi", "aes", "zimage"}, true, false},
+				{"zipcrypto", stored, 0, []string{"ubi", "aes", "zimage", "tar"}, true, true},
+				{"zipcrypto", deflated, 0, []string{"ubi"}, false, false},
+				{"zipcrypto", "", 0, []string{"ubi"}, false, false},
+				{"aes", "", 1, nil, true, false},
+				{"aes", stored, 0, []string{"ubi"}, true, false},
+			} {
+				fp, set := formerly(reg, r.self, lines[r.self], r.ext4, r.less...)
+				w := row{fmt.Sprintf("%s, %q, ext4 %d, less %v", r.self, r.kind, r.ext4, r.less), r.kind, r.self + "@1#" + fp, now[r.self], nil}
+				if r.names {
+					w.want, w.set = w.want+"+"+consultedHash(set), set
+				}
+				if r.stays {
+					w.want, w.set = w.tried, nil
+				}
+				rows = append(rows, w)
+			}
+			rows = append(rows, row{"another keyring", "k", "aes@1#0123456789abcdef", "aes@1#0123456789abcdef", nil},
+				row{"no fingerprint", "k", "deflate@1", "deflate@1", nil})
 			for i, r := range rows {
-				if err := st.AddTried(reassemble.Hash{byte(i)}, "k", []string{r.tried}); err != nil {
+				if err := st.AddTried(reassemble.Hash{byte(i)}, r.kind, []string{r.tried}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -3365,9 +3408,13 @@ func TestFingerprintMigration(t *testing.T) {
 			if _, err := newArchive(t, st, reg).Rescan(ctx); err != nil {
 				t.Fatal(err)
 			}
+			sets, _ := st.Note("reassemble.consulted")
 			for i, r := range rows {
-				if got, _ := st.Tried(reassemble.Hash{byte(i)}, "k"); !slices.Equal(got, []string{r.want}) {
+				if got, _ := st.Tried(reassemble.Hash{byte(i)}, r.kind); !slices.Equal(got, []string{r.want}) {
 					t.Errorf("%s: tried %q, want %q", r.name, got, r.want)
+				}
+				if r.set != nil && !slices.Contains(sets, consultedHash(r.set)+" "+strings.Join(r.set, " ")) {
+					t.Errorf("%s: the store does not list %v", r.name, r.set)
 				}
 			}
 			// Once only: a later archive leaves a former key recorded since.
@@ -3384,6 +3431,144 @@ func TestFingerprintMigration(t *testing.T) {
 		})
 	}
 }
+
+// markAna takes objects its mark begins, and counts what it is offered of their kind.
+type markAna struct{ mark string }
+
+func (markAna) ID() reassemble.OpID { return reassemble.OpID{Name: "mark", Version: 1} }
+func (m markAna) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte(m.mark))
+}
+func (markAna) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, errors.New("only marks")
+}
+
+// TestAnalyzerRegisteredSince: registering an analyzer opens what aes and zipcrypto left
+// opaque that it proves a key of.
+func TestAnalyzerRegisteredSince(t *testing.T) {
+	plain := func(mark string, seed uint64) []byte { return append([]byte(mark), rnd(seed, 256<<10-len(mark))...) }
+	key := bytes.Repeat([]byte{7}, 16)
+	secrets := []aesana.Secret{{Name: "k", Key: key, IV: make([]byte, 16), Mode: "cbc"}}
+	aesOf := func(b []byte) []byte {
+		blk, _ := aes.NewCipher(key)
+		out := make([]byte, len(b))
+		cipher.NewCBCEncrypter(blk, make([]byte, 16)).CryptBlocks(out, b)
+		return out
+	}
+	var z bytes.Buffer
+	zw := zip.NewWriter(&z)
+	add := func(name string, method uint16, data []byte) {
+		if method == zip.Deflate {
+			var c bytes.Buffer
+			w, _ := flate.NewWriter(&c, 6)
+			w.Write(data)
+			w.Close()
+			data, method = c.Bytes(), zip.Deflate
+		}
+		h := &zip.FileHeader{Name: name, Method: method, CRC32: 0x01020304, UncompressedSize64: uint64(len(data)), Flags: 1}
+		if method == zip.Store {
+			h.CRC32 = crc32.ChecksumIEEE(data)
+		}
+		data = encryptZip("260107", append([]byte("random head"), byte(h.CRC32>>24)), data)
+		h.CompressedSize64 = uint64(len(data))
+		w, err := zw.CreateRaw(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(data)
+	}
+	marked, other := plain("MARKED FORMAT", 1), plain("some other thing", 2)
+	add("marked", zip.Store, marked)
+	add("other", zip.Store, other)
+	add("deflated, of another CRC", zip.Deflate, []byte("text"))
+	zw.Close()
+	lockedAES := plain("MARKED FORMAT", 3)
+
+	st := memstore.New()
+	ctx := context.Background()
+	var narrowed, full atomic.Int64
+	archive := func(with bool) *reassemble.Archive {
+		reg := Registry()
+		if err := reg.RegisterAnalyzer(askAna{reg, &narrowed, &full}, 5); err != nil {
+			t.Fatal(err)
+		}
+		// No aes beside zipcrypto's own search: it takes noise, so any date.
+		if err := reg.RegisterAnalyzer(quietAES{aesana.New(reg, secrets)}, 10); err != nil {
+			t.Fatal(err)
+		}
+		if with {
+			if err := reg.RegisterAnalyzer(markAna{"MARKED FORMAT"}, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return newArchive(t, st, reg)
+	}
+	a := archive(false)
+	for name, b := range map[string][]byte{"z.zip": z.Bytes(), "a.enc": aesOf(lockedAES)} {
+		if _, err := a.Ingest(ctx, bytes.NewReader(b), reassemble.Hint{Path: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		name                       string
+		with, tries, marked, other bool
+	}{
+		{"before", false, false, false, false},
+		{"registered", true, true, true, false},
+		{"its password remembered", true, true, true, true}, // so all was tried in full
+		{"settled", true, false, true, true},
+	} {
+		a := archive(step.with)
+		narrowed.Store(0)
+		rep, err := a.Rescan(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (narrowed.Load() > 0) != (step.name == "registered") {
+			t.Errorf("%s: narrowed to what is new for %d", step.name, narrowed.Load())
+		}
+		if (rep.Tried > 0) != step.tries {
+			t.Errorf("%s: tried %d", step.name, rep.Tried)
+		}
+		for _, x := range []struct {
+			name string
+			b    []byte
+			want bool
+		}{{"zip member", marked, step.marked}, {"aes", lockedAES, step.marked}, {"member of no known format", other, step.other}} {
+			if ok, _ := a.Exists(ref(x.b).Ref.ID); ok != x.want {
+				t.Errorf("%s: %s opened: %v, want %v", step.name, x.name, ok, x.want)
+			}
+		}
+	}
+}
+
+// askAna consults reg's others and opens nothing, counting what it is narrowed to try and
+// what it tries in full.
+type askAna struct {
+	reg            *reassemble.Registry
+	narrowed, full *atomic.Int64
+}
+
+func (askAna) ID() reassemble.OpID                       { return reassemble.OpID{Name: "ask", Version: 1} }
+func (askAna) SniffsHintOnly()                           {}
+func (askAna) Sniff([]byte, int64, reassemble.Hint) bool { return true }
+func (askAna) Fingerprint() string                       { return "f" }
+func (askAna) FormerFingerprint([]string) string         { return "" }
+func (askAna) Consults(string) bool                      { return true }
+func (a askAna) Consulted() []reassemble.Analyzer        { return a.reg.ByteAnalyzers() }
+func (a askAna) Since([]string) (reassemble.Analyzer, bool) {
+	a.full = a.narrowed
+	return a, true
+}
+func (a askAna) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	a.full.Add(1)
+	return nil, errors.New("only asks")
+}
+
+// quietAES is aes, saying nothing of its taking noise nor sniffing any for others.
+type quietAES struct{ aesana.Analyzer }
+
+func (q quietAES) SniffsHintOnly() {}
 
 // TestPackWindowInBase packs a target against a base X whose first chunk is itself a patch
 // against the very bytes X's first window holds, W: the delta reads W as it is had already,

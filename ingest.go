@@ -334,10 +334,29 @@ func (c *ancestors) has(d Digests) bool {
 type analyzers struct {
 	list []Analyzer
 	keys []string
+	asks []string            // a Consulter's, the hash of the set it consults
+	sets map[string][]string // those the store lists, by hash
+}
+
+// add adds from's analyzer i.
+func (ans *analyzers) add(from analyzers, i int) {
+	ans.list = append(ans.list, from.list[i])
+	ans.keys = append(ans.keys, from.keys[i])
+	ans.asks = append(ans.asks, from.asks[i])
+	ans.sets = from.sets
 }
 
 // key is analyzer i's tried key for an object of kind.
 func (ans analyzers) key(i int, kind string) string {
+	k := ans.plainKey(i, kind)
+	if c, ok := ans.list[i].(Consulter); ok && c.Consults(kind) {
+		k += consultedSep + ans.asks[i]
+	}
+	return k
+}
+
+// plainKey is key without the set a Consulter consults.
+func (ans analyzers) plainKey(i int, kind string) string {
 	if f, ok := ans.list[i].(KindFingerprinter); ok {
 		if fp := f.KindFingerprint(kind); fp != "" {
 			return ans.keys[i] + "#" + fp
@@ -361,6 +380,7 @@ func (ans analyzers) open(tried []string, kind string) bool {
 func (a *Archive) analyzers() analyzers {
 	a.migrated.Do(a.migrateFingerprints)
 	var out analyzers
+	var asked [][]string
 	for _, an := range a.reg.Analyzers() {
 		if a.effort == EffortStore || a.effort == EffortExpose && RoleOf(an) != Expose {
 			continue
@@ -370,6 +390,23 @@ func (a *Archive) analyzers() analyzers {
 		}
 		out.list = append(out.list, an)
 		out.keys = append(out.keys, analyzerKey(an))
+		ask := ""
+		if c, ok := an.(Consulter); ok {
+			keys := SniffKeys(c.Consulted())
+			ask, asked = consultedHash(keys), append(asked, keys)
+		}
+		out.asks = append(out.asks, ask)
+	}
+	if len(asked) == 0 {
+		return out
+	}
+	// Unlisted, a set is unknown to later runs, which then re-try in full.
+	err := a.noteConsulted(asked)
+	if err == nil {
+		out.sets, err = a.consultedSets()
+	}
+	if err != nil {
+		a.logf("listing the analyzers consulted: %v", err)
 	}
 	return out
 }
@@ -378,41 +415,23 @@ func (a *Archive) analyzers() analyzers {
 // migrateFingerprints has rewritten.
 const fingerprintsMigrated = "reassemble.migrated"
 
-// migrateFingerprints rewrites, once per store, what FingerprintMigrators are recorded as
-// having tried under a former fingerprint to their current one. A failure is logged and the
-// migration tried again by the next process: until then those objects are only re-tried.
+// migrateFingerprints rewrites, once per store, what Consulters are recorded as having tried
+// under a former fingerprint. A failure is logged and the migration tried again by the next
+// process: until then those objects are only re-tried.
 func (a *Archive) migrateFingerprints() {
-	const name = "sniff-keys"
+	const name = "consulted"
 	done, err := a.root.Note(fingerprintsMigrated)
 	if err != nil || slices.Contains(done, name) {
 		return
 	}
-	for _, an := range a.reg.Analyzers() {
-		if r, ok := an.(Refresher); ok {
-			an = r.Refresh(a.root)
-		}
-		m, ok := an.(FingerprintMigrator)
-		if !ok {
-			continue
-		}
-		to := analyzerKey(an)
-		for _, f := range m.FormerFingerprints() {
-			from := an.ID().String() + "#" + f
-			if from == to {
-				continue
-			}
-			n, err := a.root.RenameTried(from, to)
-			if err != nil {
-				a.logf("migrating %s's fingerprints: %v", an.ID(), err)
-				return
-			}
-			if n > 0 {
-				a.logf("%d objects tried by %s now by %s", n, from, to)
-			}
-		}
+	n, err := a.migrateConsulted()
+	if err == nil {
+		err = a.root.AddNote(fingerprintsMigrated, []string{name})
 	}
-	if err := a.root.AddNote(fingerprintsMigrated, []string{name}); err != nil {
+	if err != nil {
 		a.logf("migrating fingerprints: %v", err)
+	} else if n > 0 {
+		a.logf("%d tried records now name the analyzers consulted", n)
 	}
 }
 
@@ -653,6 +672,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		if slices.Contains(tried, key) {
 			continue
 		}
+		an = s.since(i, hint.Kind, tried)
 		if !an.Sniff(head, size, hint) {
 			keys = append(keys, key)
 			continue

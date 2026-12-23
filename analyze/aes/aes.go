@@ -162,11 +162,13 @@ type Analyzer struct {
 	Recalled []Secret
 	// Known reports whether bytes are a format some analyzer reads: evidence a key is right.
 	Known func(head []byte, size int64) bool
-	// KnownBy is what Known consults, for Fingerprint.
+	// KnownBy is what Known consults, for Consulted.
 	KnownBy func() []reassemble.Analyzer
 	// Confirm reports whether a plaintext whose head only Known proves (it is not structured)
 	// is the format that sniffed it, through to its end: nil trusts the sniff.
 	Confirm func(plain io.ReaderAt, size int64, head []byte) bool
+
+	since *since // set by Since
 }
 
 // errUnconfirmed is a key Known took that Confirm then turned down.
@@ -208,43 +210,66 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) SniffsNoise() {}
 
-// Fingerprint changes with the keyring (loaded and recalled), and with what the analyzers
-// whose formats prove a key recognize (reassemble.SniffKey): any can open a blob that was
-// left opaque. Secrets' names and analyzers' versions are left out, so renaming a secret or
-// fixing a decomposition retries nothing.
-func (a Analyzer) Fingerprint() string {
-	var known []string
-	if a.KnownBy != nil {
-		for _, an := range a.KnownBy() {
-			known = append(known, reassemble.SniffKey(an))
-		}
-	}
-	return a.fingerprint(known)
+// Fingerprint changes with the keyring, loaded and recalled. Secrets' names are left out, so
+// renaming one retries nothing.
+func (a Analyzer) Fingerprint() string { return a.fingerprint(nil) }
+
+// FormerFingerprint is Fingerprint with the analyzers consulted folded in.
+func (a Analyzer) FormerFingerprint(names []string) string {
+	return a.fingerprint([]string{strings.Join(names, " ")})
 }
 
-// FormerFingerprints are those of the keyring with KnownBy's IDs, versions and all, as
-// fingerprints were before reassemble.SniffKey.
-func (a Analyzer) FormerFingerprints() []string {
+func (a Analyzer) fingerprint(more []string) string {
+	h := sha256.New()
+	for _, s := range slices.Concat(a.Secrets, a.Recalled) {
+		fmt.Fprintln(h, s.framing())
+	}
+	for _, l := range more {
+		fmt.Fprintln(h, l)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (s Secret) framing() string { return fmt.Sprintf("%x %x %s %t", s.Key, s.IV, s.Mode, s.IVPrefix) }
+
+func (a Analyzer) Consulted() []reassemble.Analyzer {
 	if a.KnownBy == nil {
 		return nil
 	}
-	var out []string
-	for _, ids := range reassemble.FormerIDLists(a.KnownBy()) {
-		out = append(out, a.fingerprint(ids))
-	}
-	return out
+	return a.KnownBy()
 }
 
-func (a Analyzer) fingerprint(known []string) string {
-	h := sha256.New()
+func (a Analyzer) Consults(string) bool { return a.KnownBy != nil }
+
+// Since holds the keys tried before only to what analyzers registered since know. One no
+// longer registered may have kept Sniff from accepting the object: all is due again.
+func (a Analyzer) Since(before []string) (reassemble.Analyzer, bool) {
+	left := slices.Clone(before)
+	var added []reassemble.Analyzer
+	for _, an := range a.Consulted() {
+		if i := slices.Index(left, reassemble.SniffKey(an)); i >= 0 {
+			left = slices.Delete(left, i, i+1)
+		} else {
+			added = append(added, an)
+		}
+	}
+	if len(left) > 0 {
+		return nil, false
+	}
+	a.since = &since{map[string]bool{}, func(head []byte, size int64) bool {
+		return slices.ContainsFunc(added, func(an reassemble.Analyzer) bool { return an.Sniff(head, size, reassemble.Hint{}) })
+	}}
 	for _, s := range slices.Concat(a.Secrets, a.Recalled) {
-		fmt.Fprintf(h, "%x %x %s %t\n", s.Key, s.IV, s.Mode, s.IVPrefix)
+		a.since.tried[s.framing()] = true
 	}
-	if a.KnownBy != nil {
-		known = slices.Sorted(slices.Values(known))
-		fmt.Fprintln(h, strings.Join(known, " "))
-	}
-	return hex.EncodeToString(h.Sum(nil)[:8])
+	return a, true
+}
+
+// since is what an object left opaque before was tried with, and what knows formats now that
+// did not then.
+type since struct {
+	tried map[string]bool // framings
+	added func(head []byte, size int64) bool
 }
 
 // Sniff accepts whole AES blocks whose distinct blocks look like noise: ciphertext. ECB
@@ -393,22 +418,31 @@ func newKeyTrial(key, ct []byte) *keyTrial {
 // opens reports whether framing s of t's key proves right, as proven judges its plaintext
 // head.
 func (t *keyTrial) opens(a Analyzer, s Secret, size int64) bool {
+	if a.since != nil && a.since.tried[s.framing()] {
+		return t.known(a.since.added, s, size)
+	}
 	if !t.decided {
 		t.ecbOK = structured(t.head(t.ecb, size))
 		t.cbcOK = structured(t.head(t.cbc, size-aes.BlockSize))
 		t.decided = true
 	}
+	shaped := t.cbcOK && (!s.IVPrefix || size > aes.BlockSize)
+	if s.Mode == "ecb" {
+		shaped = t.ecbOK
+	}
+	return shaped || t.known(a.known, s, size)
+}
+
+// known reports whether by knows the plaintext head framing s gives.
+func (t *keyTrial) known(by func([]byte, int64) bool, s Secret, size int64) bool {
 	switch {
 	case s.Mode == "ecb":
-		return t.ecbOK || a.known(t.head(t.ecb, size), size)
+		return by(t.head(t.ecb, size), size)
 	case s.IVPrefix:
-		return size > aes.BlockSize && (t.cbcOK || a.known(t.head(t.cbc, size-aes.BlockSize), size-aes.BlockSize))
-	}
-	if t.cbcOK {
-		return true
+		return size > aes.BlockSize && by(t.head(t.cbc, size-aes.BlockSize), size-aes.BlockSize)
 	}
 	subtle.XORBytes(t.withIV[:aes.BlockSize], t.ecb[:aes.BlockSize], s.IV)
-	return a.known(t.head(t.withIV, size), size)
+	return by(t.head(t.withIV, size), size)
 }
 
 // head is up to headSize bytes of plaintext b, of size in all.

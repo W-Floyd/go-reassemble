@@ -439,8 +439,7 @@ func (a *Archive) builtJobs(ans analyzers, prov map[Hash]map[string]int, tgt map
 				id := an.ID()
 				v, ok := have[id.Name]
 				if (have == nil || ok && id.Version > v) && !slices.Contains(tried, ans.key(i, hint.Kind)) {
-					sub.list = append(sub.list, an)
-					sub.keys = append(sub.keys, ans.keys[i])
+					sub.add(ans, i)
 				}
 			}
 			switch {
@@ -545,8 +544,7 @@ func (a *Archive) untried(h Hash, try rescanTry, packed bool) (analyzers, error)
 	for i, an := range try.sub.list {
 		id := an.ID()
 		if v, ok := have[h][id.Name]; (!ok || id.Version > v) && !slices.Contains(tried, try.sub.key(i, try.hint.Kind)) {
-			sub.list = append(sub.list, an)
-			sub.keys = append(sub.keys, try.sub.keys[i])
+			sub.add(try.sub, i)
 		}
 	}
 	return sub, nil
@@ -891,8 +889,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 	ans := a.analyzers()
 	for i, an := range ans.list {
 		if an.ID().Name == name {
-			sub.list = append(sub.list, an)
-			sub.keys = append(sub.keys, ans.keys[i])
+			sub.add(ans, i)
 		}
 	}
 	if len(sub.list) == 0 {
@@ -1393,7 +1390,7 @@ func settledKeys(ans analyzers, kinds []string) string {
 			b.WriteString(ans.key(i, k))
 			b.WriteByte('\n')
 		}
-		b.WriteString(ans.keys[i])
+		b.WriteString(ans.keys[i] + consultedSep + ans.asks[i])
 		b.WriteByte('\n')
 	}
 	return b.String()

@@ -211,7 +211,12 @@ func (s countedStmt) QueryContext(ctx context.Context, args []driver.NamedValue)
 func TestShownQueries(t *testing.T) {
 	var ns []int64
 	for _, entries := range []int{10, 1000} {
-		s, c := shownStore(t, entries, entries)
+		w, c := shownStore(t, entries, entries)
+		s, err := OpenReadOnly(w.dir) // which reads nothing in the background, to be counted
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
 		var n atomic.Int64
 		rd := s.db.rd
 		s.db.rd = &readDB{DB: sql.OpenDB(counted{rd.Driver(), sqliteuri.File(filepath.Join(s.dir, "store.db")) + readPragmas, &n})}

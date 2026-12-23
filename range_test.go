@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1312,27 +1313,31 @@ func TestBuildAheadScales(t *testing.T) {
 		ins = append(ins, &countInput{b: fill(byte(i), size)})
 		segs = append(segs, reassemble.Segment{Input: int64(i), Len: size})
 	}
-	rate := func(copies int) float64 {
+	// 400 copies in all, however many at once, so that both take as long: on a busy machine the
+	// best of short samples fell where it was idle, and of long ones could not.
+	rate := func(atOnce int) float64 {
 		st := memstore.New()
 		start := time.Now()
-		var g errgroup.Group
-		for range copies {
-			g.Go(func() error { return reassemble.CopySegments(context.Background(), st, ins, segs, io.Discard) })
+		for range 400 / atOnce {
+			var g errgroup.Group
+			for range atOnce {
+				g.Go(func() error { return reassemble.CopySegments(context.Background(), st, ins, segs, io.Discard) })
+			}
+			if err := g.Wait(); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := g.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		return float64(copies) / time.Since(start).Seconds()
+		return 400 / time.Since(start).Seconds()
 	}
-	// The first 400 grow the heap to 2 GiB, mostly the kernel's time; 8 take a millisecond, one
-	// sample of which may be off severalfold.
-	rate(400)
-	var few, many float64
+	rate(400) // the first grows the heap to 2 GiB, mostly the kernel's time
+	var ratios []float64
 	for range 5 {
-		few, many = max(few, rate(8), rate(8), rate(8)), max(many, rate(400))
+		few, many := rate(8), rate(400)
+		t.Logf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)
+		ratios = append(ratios, many/few)
 	}
-	t.Logf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)
-	if many < few/3 { // 1/6 with one lock
-		t.Errorf("400 copies at once ran %.0f/s, 8 ran %.0f/s", many, few)
+	slices.Sort(ratios)
+	if m := ratios[len(ratios)/2]; m < 0.5 { // 0.2 with one lock, over 1 without
+		t.Errorf("400 copies at once ran at %.2f of the rate of 8", m)
 	}
 }

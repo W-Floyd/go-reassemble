@@ -986,6 +986,15 @@ func TestMembers(t *testing.T) {
 			return err
 		}, listed(first)},
 		{"from before listings", func() error {
+			// Reopened above, it makes this index in the background.
+			for n, end := 0, time.Now().Add(20*time.Second); n == 0; time.Sleep(time.Millisecond) {
+				if err := s.db.row(`SELECT count(*) FROM sqlite_master WHERE name = 'members_inline'`, nil, &n); err != nil {
+					return err
+				}
+				if n == 0 && time.Now().After(end) {
+					return errors.New("members_inline is not made")
+				}
+			}
 			for _, q := range beforeListings {
 				if _, err := s.db.Exec(q); err != nil {
 					return fmt.Errorf("%s: %w", q, err)

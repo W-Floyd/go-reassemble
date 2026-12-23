@@ -17,6 +17,7 @@ type progress struct {
 	// estimate, if set, gives the time left and fields saying why, in place of the
 	// estimate from bytes done
 	estimate  func() (time.Duration, []slog.Attr)
+	byTask    bool          // a blob's own task counts its bytes done; else its tree is weighed (workDone)
 	mix       *mixEstimator // a rescan's, which the pass reports outcomes to
 	task      *Task
 	sizes     map[Hash]int64
@@ -25,6 +26,7 @@ type progress struct {
 	mu        sync.Mutex
 	doneN     int64
 	doneBytes int64
+	resumed   int64 // of doneBytes, what an earlier pass had done
 	inFlight  map[Hash]time.Time
 	// reached is how far each in flight has been read from its start without a gap, if
 	// reported: a zip's directory, read first from its end, does not count.
@@ -176,6 +178,9 @@ func (p *progress) end(h Hash) {
 	p.mu.Lock()
 	delete(p.inFlight, h)
 	delete(p.reached, h)
+	if p.byTask {
+		p.resumed += p.tasks[h].startedAt()
+	}
 	delete(p.tasks, h)
 	delete(p.credit, h)
 	p.doneN++
@@ -198,6 +203,12 @@ func (p *progress) done() int64 {
 // (Archive.workDone), never less than before nor all of it before it ends, and shows that
 // on its task. mu is held.
 func (p *progress) creditInFlight() {
+	if p.byTask {
+		for h, t := range p.tasks {
+			p.credit[h] = min(t.doneNow(), p.sizes[h])
+		}
+		return
+	}
 	tops := make([]*Task, 0, len(p.tasks))
 	for _, t := range p.tasks {
 		tops = append(tops, t)
@@ -259,12 +270,18 @@ func (p *progress) log() {
 	done := p.done()
 	p.task.Set(done, 0)
 	elapsed := time.Since(p.start)
+	worked := done - p.resumed // by this pass: its rate
+	if p.byTask {
+		for _, t := range p.tasks {
+			worked -= t.startedAt()
+		}
+	}
 	ev := Progress{Op: p.verb, Done: done, Total: p.bytes, Unit: p.unit, BlobsDone: p.doneN, Blobs: p.n, InFlight: len(p.inFlight), PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(), Elapsed: elapsed, Time: time.Now()}
 	switch {
 	case p.estimate != nil && p.doneN < p.n:
 		ev.ETA, ev.Basis = p.estimate()
-	case p.estimate == nil && done > 0 && done < p.bytes:
-		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-done) / float64(done))
+	case p.estimate == nil && worked > 0 && done < p.bytes:
+		ev.ETA = time.Duration(float64(elapsed) * float64(p.bytes-done) / float64(worked))
 	}
 	ev.LargestDone = -1
 	if len(p.inFlight) > 0 {

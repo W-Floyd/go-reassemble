@@ -233,20 +233,20 @@ func (p *idlePool) take(it aliasItem) aliasResult {
 		if it.synthetic {
 			kinds = nil
 		}
-		return p.a.aliasOne(p.ctx, it.h, it.size, kinds, nil, p.gate, p.drop)
+		return p.a.aliasOne(p.ctx, it.h, it.size, kinds, nil, p.gate, p.drop, nil)
 	}
 	if it.pin == nil {
-		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
+		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop, nil)
 	}
 	defer func() {
 		it.pin.unpin()
 		p.a.aliasPinned.Add(-it.size)
 	}()
 	if !it.pin.begin() {
-		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, nil, p.gate, p.drop)
+		return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, nil, p.gate, p.drop, nil)
 	}
 	defer it.pin.end()
-	return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop)
+	return p.a.aliasOne(p.ctx, it.h, it.size, p.kinds, it.known, p.gate, p.drop, nil)
 }
 
 func (p *idlePool) record(r aliasResult) {

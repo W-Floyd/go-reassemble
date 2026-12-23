@@ -128,6 +128,7 @@ type recipeGraph struct {
 	targets []Hash
 	recipes []Hash // IDs, if ids
 	inputs  map[Hash][]Hash
+	large   []Hash // targets that may have alias journals, if ids
 }
 
 func newRecipeGraph(ids bool) *recipeGraph {
@@ -141,6 +142,9 @@ func (g *recipeGraph) add(r *RecipeSummary, dropped map[Hash]bool) {
 	}
 	if g.ids {
 		g.recipes = append(g.recipes, r.ID)
+		if r.Target.Size >= aliasCheckpointFrom {
+			g.large = append(g.large, r.Target.ID)
+		}
 	}
 	h := r.Target.ID
 	g.targets = append(g.targets, h)
@@ -184,6 +188,7 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	gone := map[Hash]bool{}
 	collect := func(a *Archive) error {
 		now := a.now()
 		if !dry {
@@ -219,7 +224,6 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 			live[h] = true
 			stack = append(stack, inputs[h]...)
 		}
-		gone := map[Hash]bool{}
 		var deadRecipes []int // into g's
 		for i, h := range g.targets {
 			if !live[h] {
@@ -238,6 +242,9 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 			if !live[h] {
 				deadBlobs = append(deadBlobs, h)
 				gone[h] = true
+				if size >= aliasCheckpointFrom {
+					g.large = append(g.large, h)
+				}
 				rep.Freed += size
 			}
 			return nil
@@ -272,7 +279,15 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 	if dry {
 		return collect(a)
 	}
-	return a.batch(collect)
+	if err := a.batch(collect); err != nil {
+		return err
+	}
+	for _, h := range g.large {
+		if gone[h] {
+			a.removeAliasJournals(h)
+		}
+	}
+	return nil
 }
 
 // costedRecipe is a recipe reduced to what domination compares: its ID, its estimated build

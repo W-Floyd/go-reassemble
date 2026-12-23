@@ -25,6 +25,7 @@ type Task struct {
 
 	mu       sync.Mutex
 	done     int64
+	from     int64 // of done, what an earlier run had done
 	total    int64
 	expected time.Duration                // how long it should take, if known (an opaque diff)
 	eta      func() (time.Duration, bool) // set by passes with an estimator of their own
@@ -197,6 +198,31 @@ func (t *Task) Set(done, total int64) {
 	t.mu.Unlock()
 }
 
+// startAt sets done to n, which an earlier run had done: not counted in the task's rate.
+func (t *Task) startAt(n int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.done, t.from = n, n
+	t.mu.Unlock()
+}
+
+func (t *Task) startedAt() int64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.from
+}
+
+func (t *Task) doneNow() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.done
+}
+
 // raise sets done to n if that is more.
 func (t *Task) raise(n int64) {
 	if t == nil {
@@ -284,13 +310,13 @@ func (t *Task) status(now time.Time) TaskStatus {
 	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
 		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished}
-	eta := t.eta
+	eta, from := t.eta, t.from
 	t.mu.Unlock()
 	switch {
 	case eta != nil:
 		s.ETA, _ = eta()
-	case s.Total > 0 && s.Done > 0 && s.Done < s.Total:
-		s.ETA = time.Duration(float64(s.Elapsed) * float64(s.Total-s.Done) / float64(s.Done))
+	case s.Total > 0 && s.Done > from && s.Done < s.Total:
+		s.ETA = time.Duration(float64(s.Elapsed) * float64(s.Total-s.Done) / float64(s.Done-from))
 	case s.Expected > s.Elapsed:
 		s.ETA = s.Expected - s.Elapsed
 	}

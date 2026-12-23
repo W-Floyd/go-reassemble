@@ -100,6 +100,13 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 	if total != n {
 		return fmt.Errorf("reassemble: segments cover %d of the %d bytes in [%d, +%d)", total, n, off, n)
 	}
+	if a := sequential(ctx); a != nil {
+		cut := make([]Segment, len(pieces))
+		for i, p := range pieces {
+			cut[i] = Segment{Input: int64(p.input), Off: p.off, Len: p.n}
+		}
+		return CopySegments(ctx, a, inputs, cut, w)
+	}
 	defer func() {
 		for i := range pieces {
 			if pieces[i].r != nil {
@@ -336,7 +343,14 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 // is read whole, which ops build on more cores than a range.
 func (s *segInput) part() bool {
 	ni, ok := s.in.(*nodeInput)
-	if !ok || innerChecks(ni.ctx) || 2*(s.want.end-s.want.start) > ni.Size() {
+	if !ok || innerChecks(ni.ctx) {
+		return false
+	}
+	if sequential(ni.ctx) != nil { // whose long ranges use every core too
+		if s.want.start == 0 {
+			return false
+		}
+	} else if 2*(s.want.end-s.want.start) > ni.Size() {
 		return false
 	}
 	n, err := ni.node()

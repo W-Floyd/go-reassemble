@@ -1060,7 +1060,8 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		defer t.End()
 		w = &taskWriter{w: w, t: t}
 	}
-	if rg, ok := node.op.(Ranged); ok {
+	whole := wholeForRange(ctx, node, off, n)
+	if rg, ok := node.op.(Ranged); ok && !whole {
 		// limitWriter refuses to forward past the range's n bytes: an op that
 		// over-writes cannot deliver a byte outside the range to the caller, and
 		// verified behind it still catches an op that swallows the refusal or a
@@ -1086,10 +1087,11 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		}
 		return nil
 	}
-	// The op is not Ranged. A range past the start, or of an object already building, is
-	// read from a build of the object shared with every other read of it, and kept: a browse
-	// reading an object's blocks otherwise built it from the start for each.
-	if !innerChecks(ctx) && !node.provisional {
+	// The op is not Ranged, or is better built whole. If not, a range past the start, or of an
+	// object already building, is read from a build of the object shared with every other read
+	// of it, and kept: a browse reading an object's blocks otherwise built it from the start
+	// for each.
+	if !whole && !innerChecks(ctx) && !node.provisional {
 		g, release, err := a.attachGated(ctx, node, off > 0, true)
 		if err != nil {
 			return err

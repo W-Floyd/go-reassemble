@@ -7,6 +7,7 @@ package chunktree
 
 import (
 	"crypto/sha256"
+	"encoding"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -190,6 +191,64 @@ func (h *Hasher) Table() []byte {
 		b = append(b, l[:]...)
 	}
 	return b
+}
+
+// MarshalBinary is the state of h, for UnmarshalBinary of a hasher of the same hash to go on
+// from: BLAKE3 or not, the bytes taken, SHA-256's own state, the leaves, the last group.
+func (h *Hasher) MarshalBinary() ([]byte, error) {
+	h.wg.Wait()
+	b := []byte{0}
+	if h.blake3 {
+		b[0] = 1
+	}
+	b = binary.LittleEndian.AppendUint64(b, uint64(h.n))
+	var id []byte
+	if h.id != nil {
+		var err error
+		if id, err = h.id.(encoding.BinaryMarshaler).MarshalBinary(); err != nil {
+			return nil, err
+		}
+	}
+	b = append(binary.LittleEndian.AppendUint32(b, uint32(len(id))), id...)
+	b = binary.LittleEndian.AppendUint64(b, uint64(h.nleaf))
+	for i := range h.nleaf {
+		b = append(b, h.blocks[i/blockLeaves][i%blockLeaves][:]...)
+	}
+	return append(b, h.buf...), nil
+}
+
+// UnmarshalBinary sets h, New's, to a state MarshalBinary gave.
+func (h *Hasher) UnmarshalBinary(b []byte) error {
+	bad := errors.New("chunktree: malformed hasher state")
+	if len(b) < 13 || (b[0] == 1) != h.blake3 {
+		return bad
+	}
+	n, k := binary.LittleEndian.Uint64(b[1:]), int(binary.LittleEndian.Uint32(b[9:]))
+	b = b[13:]
+	if k > len(b)-8 {
+		return bad
+	}
+	id := b[:k]
+	leaves := binary.LittleEndian.Uint64(b[k:])
+	b = b[k+8:]
+	if leaves > uint64(len(b)/32) || uint64(len(b))-32*leaves > GroupSize || n != leaves*GroupSize+uint64(len(b))-32*leaves {
+		return bad
+	}
+	h.Reset()
+	if h.id != nil {
+		if err := h.id.(encoding.BinaryUnmarshaler).UnmarshalBinary(id); err != nil {
+			return err
+		}
+	}
+	h.n, h.nleaf = int64(n), int(leaves)
+	for i := range h.nleaf {
+		if i%blockLeaves == 0 {
+			h.blocks = append(h.blocks, new([blockLeaves][32]byte))
+		}
+		copy(h.blocks[i/blockLeaves][i%blockLeaves][:], b[32*i:])
+	}
+	h.buf = append(make([]byte, 0, GroupSize), b[32*h.nleaf:]...)
+	return nil
 }
 
 func (h *Hasher) Reset() {

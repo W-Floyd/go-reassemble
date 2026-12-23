@@ -6,8 +6,10 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/adler32"
@@ -318,6 +320,32 @@ func (b *blockHash) Reset()         { b.cur.Reset(); b.n = 0; b.sums = nil }
 func (b *blockHash) Size() int      { return b.cur.Size() }
 func (b *blockHash) BlockSize() int { return b.cur.BlockSize() }
 
+func (b *blockHash) MarshalBinary() ([]byte, error) {
+	cur, err := marshalHash(b.cur)
+	if err != nil {
+		return nil, err
+	}
+	out := binary.LittleEndian.AppendUint64(nil, uint64(b.n))
+	out = binary.LittleEndian.AppendUint64(out, uint64(len(b.sums)))
+	return append(append(out, b.sums...), cur...), nil
+}
+
+func (b *blockHash) UnmarshalBinary(p []byte) error {
+	if len(p) < 16 {
+		return errHashState
+	}
+	n, k := binary.LittleEndian.Uint64(p), binary.LittleEndian.Uint64(p[8:])
+	p = p[16:]
+	u, ok := b.cur.(encoding.BinaryUnmarshaler)
+	if !ok || n > uint64(b.block) || k > uint64(len(p)) || k%uint64(b.cur.Size()) != 0 {
+		return errHashState
+	}
+	b.n, b.sums = int64(n), slices.Clone(p[:k])
+	return u.UnmarshalBinary(p[k:])
+}
+
+var errHashState = errors.New("reassemble: malformed hash state")
+
 // crc32BZIP2 is CRC-32/BZIP2: CRC-32's polynomial, not reflected.
 type crc32BZIP2 struct{ crc uint32 }
 
@@ -363,6 +391,18 @@ func (c *crc32BZIP2) Sum(in []byte) []byte { return binary.BigEndian.AppendUint3
 func (c *crc32BZIP2) Reset()               { c.crc = ^uint32(0) }
 func (c *crc32BZIP2) Size() int            { return 4 }
 func (c *crc32BZIP2) BlockSize() int       { return 1 }
+
+func (c *crc32BZIP2) MarshalBinary() ([]byte, error) {
+	return binary.LittleEndian.AppendUint32(nil, c.crc), nil
+}
+
+func (c *crc32BZIP2) UnmarshalBinary(p []byte) error {
+	if len(p) != 4 {
+		return errHashState
+	}
+	c.crc = binary.LittleEndian.Uint32(p)
+	return nil
+}
 
 // xxh32 is XXH32 with seed 0, as LZ4 frames record it. No maintained Go package offers it
 // alone; it is small enough to keep here, checked against the reference vectors.
@@ -441,3 +481,23 @@ func (x *xxh32) Sum(in []byte) []byte {
 
 func (x *xxh32) Size() int      { return 4 }
 func (x *xxh32) BlockSize() int { return 16 }
+
+func (x *xxh32) MarshalBinary() ([]byte, error) {
+	b := binary.LittleEndian.AppendUint64(nil, x.total)
+	for _, v := range x.v {
+		b = binary.LittleEndian.AppendUint32(b, v)
+	}
+	return append(b, x.buf[:x.nbuf]...), nil
+}
+
+func (x *xxh32) UnmarshalBinary(p []byte) error {
+	if len(p) < 24 || uint64(len(p)-24) != binary.LittleEndian.Uint64(p)%16 {
+		return errHashState
+	}
+	x.total = binary.LittleEndian.Uint64(p)
+	for i := range x.v {
+		x.v[i] = binary.LittleEndian.Uint32(p[8+4*i:])
+	}
+	x.nbuf = copy(x.buf[:], p[24:])
+	return nil
+}

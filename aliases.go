@@ -33,6 +33,8 @@ const aliasBatch = 256
 // recorded only if it matches: what was read is the object. An AliasLacker store picks the
 // objects lacking a kind in one query: 1.6 s for a million objects, none lacking, against 8 s
 // for a lookup an object; only those count towards Progress.
+// An object of 1 GiB or more is hashed on from where a pass stopped before left it, if the
+// store keeps Journals: canceled, it loses nothing hashed; killed, a minute at most.
 func (a *Archive) Aliases(ctx context.Context) (AliasReport, error) {
 	start := time.Now()
 	kinds, err := a.wantedKinds(true)
@@ -172,6 +174,7 @@ type aliasResult struct {
 	read              bool
 	proven, disproven bool // a provisional recipe for h, by this build
 	err               error
+	ckpt              *aliasCheckpoint // removed once as are committed
 }
 
 // aliasKinds is the store's kinds, and the optional ones not among them, less the identity.
@@ -292,6 +295,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 			ids = append(ids, h)
 		}
 		prog = newProgress(a, verb, ids, sizes)
+		prog.byTask = true
 		defer prog.stop()
 		ctx = context.WithValue(ctx, taskKey{}, prog.task)
 	}
@@ -304,7 +308,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 		wg.Go(func() {
 			for h := range work {
 				prog.begin(h)
-				results <- a.aliasOne(ctx, h, sizes[h], kindsOf(h), known[h], nil, nil)
+				results <- a.aliasOne(ctx, h, sizes[h], kindsOf(h), known[h], nil, nil, prog)
 				prog.end(h)
 			}
 		})
@@ -338,6 +342,9 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 			}
 			return nil
 		})
+		for _, r := range pending {
+			r.ckpt.end(err != nil)
+		}
 		pending = pending[:0]
 		return err
 	}
@@ -357,7 +364,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 			rep.Bytes += r.size
 			rep.Added += len(r.as)
 			pending = append(pending, r)
-			if len(pending) == aliasBatch {
+			if len(pending) == aliasBatch || r.ckpt != nil { // too long hashed to risk waiting
 				if err := flush(); err != nil && firstErr == nil {
 					firstErr = err
 					cancel()
@@ -380,9 +387,11 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 
 // aliasOne computes the kinds h lacks, reading it from known if that still holds h. With a
 // gate, hashing waits for cores it leaves free, and the build is paced by it; with drop,
-// some kinds are optional.
-func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt, gate *idleGate, drop *aliasDrop) aliasResult {
-	r := aliasResult{h: h, size: size}
+// some kinds are optional. prog, if not nil, is told how far it is. Without a gate, a large
+// object is hashed from where a pass stopped before left it (aliasCheckpoint), but for one
+// with a provisional recipe, which only a whole build proves.
+func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []DigestKind, known io.ReaderAt, gate *idleGate, drop *aliasDrop, prog *progress) (r aliasResult) {
+	r = aliasResult{h: h, size: size}
 	have, err := a.store.Aliases(h)
 	if err != nil {
 		r.err = err
@@ -405,27 +414,56 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	if size >= a.progressMin { // its bytes hashed, under the alias run or pool
 		ctx, t = a.withTask(ctx, "alias", h.String(), size)
 		defer t.End()
+		prog.track(h, t)
 	}
-	hasher := func() (*aliasHasher, io.Writer, func(), error) {
-		t.Set(0, 0)
+	var ckpt *aliasCheckpoint
+	if prov == nil && gate == nil {
+		ckpt = a.openAliasCheckpoint(ctx, want, missing)
+	}
+	hashed := false
+	defer func() {
+		switch {
+		case ckpt == nil:
+		case r.read && r.err == nil:
+			r.ckpt = ckpt
+		default: // failed for good, its state is of no use
+			ckpt.end(ctx.Err() != nil || !hashed)
+		}
+	}()
+	// hash hashes what read writes, h's bytes from off, after what a checkpoint has.
+	hash := func(read func(w io.Writer, off int64) error) (d Digests, as []Alias, off int64, err error) {
 		ah, w, done, err := a.newHasher(ctx, missing, size, gate, drop)
-		if t != nil && err == nil {
+		if err != nil {
+			return d, nil, 0, err
+		}
+		hashed = true
+		off = ckpt.resume(ah)
+		t.startAt(off)
+		if t != nil {
 			w = &taskWriter{w: w, t: t}
 		}
-		return ah, w, done, err
+		err = read(ckpt.writer(w, ah), off)
+		done()
+		if err != nil && ctx.Err() != nil {
+			ckpt.save(ah)
+		}
+		d, as = ah.Sum()
+		return d, as, off, err
 	}
 	if known != nil && prov == nil {
-		ah, w, done, err := hasher()
-		if err != nil {
-			r.err = err
-			return r
-		}
-		_, err = io.CopyBuffer(w, io.NewSectionReader(known, 0, size), make([]byte, min(size, passBuffer)+1))
-		done()
-		if d, as := ah.Sum(); err == nil && d == want {
+		d, as, _, err := hash(func(w io.Writer, off int64) error {
+			_, err := io.CopyBuffer(w, io.NewSectionReader(known, off, size-off), make([]byte, min(size, passBuffer)+1))
+			return err
+		})
+		if err == nil && d == want {
 			r.as, r.read = as, true
 			return r
 		}
+		if cerr := ctx.Err(); cerr != nil {
+			r.err = cerr
+			return r
+		}
+		ckpt.restart() // known is not h, or the checkpoint was not of it
 	}
 	p := a.planner()
 	p.noHeld = gate != nil
@@ -435,23 +473,26 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	} else {
 		n, err = p.plan(h)
 	}
-	if err == nil {
-		var ah *aliasHasher
-		var w io.Writer
-		var done func()
-		if ah, w, done, err = hasher(); err != nil {
-			r.err = err
-			return r
-		}
-		_, err = a.exec(ctx, n, w, digestNone)
-		done()
+	for again := err == nil; again; {
 		var d Digests
-		d, r.as = ah.Sum()
+		var off int64
+		d, r.as, off, err = hash(func(w io.Writer, off int64) error {
+			if off > 0 {
+				return a.writeFrom(ctx, n, off, w)
+			}
+			_, err := a.exec(ctx, n, w, digestNone)
+			return err
+		})
 		if err == nil {
 			err = built(n, d)
 		}
 		if err == nil && d != want {
 			err = fmt.Errorf("built %d bytes, want %d", d.Size, size)
+		}
+		// Resumed, the checkpoint may be at fault, not the object.
+		if again = err != nil && off > 0 && ctx.Err() == nil; again {
+			a.logf("%s: aliases: hashing resumed at %d of %d bytes failed, starting over: %v", h, off, size, err)
+			ckpt.restart()
 		}
 	}
 	if prov != nil && ctx.Err() == nil {
@@ -463,7 +504,7 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		}
 		r.proven, r.disproven = proven, !proven
 		if !proven {
-			rr := a.aliasOne(ctx, h, size, kinds, known, gate, drop)
+			rr := a.aliasOne(ctx, h, size, kinds, known, gate, drop, prog)
 			rr.disproven = true
 			return rr
 		}

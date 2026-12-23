@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -58,8 +59,14 @@ func Generated(bs ...[]byte) Source {
 // same bytes. src supplies the inputs not committed; nil for none.
 func Golden(t *testing.T, reg *reassemble.Registry, dir string, src Source) {
 	t.Helper()
-	cases, err := filepath.Glob(filepath.Join(dir, "*", "*", "*", "recipe.json"))
-	if err != nil {
+	var cases []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == "recipe.json" {
+			cases = append(cases, p)
+		}
+		return err
+	})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
 	if len(cases) == 0 {
@@ -309,14 +316,9 @@ func Lock(t *testing.T, reg *reassemble.Registry, dir, lockPath string, update b
 
 	lockedOps := map[reassemble.OpID]bool{}
 	for p := range locked {
-		parts := strings.SplitN(p, "/", 3)
-		if len(parts) < 3 {
+		id, ok := opOf(p)
+		if !ok {
 			t.Errorf("%s: not under <op>/<version>/", p)
-			continue
-		}
-		id, err := reassemble.ParseOpID(parts[0] + "@" + parts[1])
-		if err != nil {
-			t.Errorf("%s: %v", p, err)
 			continue
 		}
 		lockedOps[id] = true
@@ -331,6 +333,18 @@ func Lock(t *testing.T, reg *reassemble.Registry, dir, lockPath string, update b
 			t.Errorf("op %s has no locked fixtures", op.ID())
 		}
 	}
+}
+
+// opOf is the op of the fixture file p, <op>/<version>/<case>/...: a consumer's op name has
+// slashes itself (example.com/name), so its version is the first element that is a number.
+func opOf(p string) (reassemble.OpID, bool) {
+	parts := strings.Split(p, "/")
+	for i := 1; i < len(parts)-1; i++ {
+		if id, err := reassemble.ParseOpID(strings.Join(parts[:i], "/") + "@" + parts[i]); err == nil {
+			return id, true
+		}
+	}
+	return reassemble.OpID{}, false
 }
 
 func readLock(path string) (map[string]string, error) {

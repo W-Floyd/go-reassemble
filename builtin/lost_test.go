@@ -315,3 +315,86 @@ func mustIngest(t *testing.T, a *reassemble.Archive, b []byte) reassemble.Hash {
 	}
 	return d.ID
 }
+
+// TestReadsBesidePasses reads and verifies a ring over and over while every pass runs over it,
+// in an archive of its own: whatever they replace under a read, it goes on.
+func TestReadsBesidePasses(t *testing.T) {
+	ctx := context.Background()
+	for run := range 4 {
+		t.Run(fmt.Sprint(run), func(t *testing.T) {
+			eachStore(t, func(t *testing.T, st reassemble.Store) {
+				r := newRing(t, st, 4)
+				a, reader := newArchive(t, st, Registry()), newArchive(t, st, Registry())
+				var g errgroup.Group
+				over := make(chan struct{})
+				g.Go(func() error {
+					defer close(over)
+					for name, pass := range map[string]func() error{
+						"rescan": func() error { _, err := a.Rescan(ctx); return err },
+						"prove":  func() error { _, err := a.Prove(ctx); return err },
+						"pack":   func() error { _, err := a.Pack(ctx); return err },
+						"redo":   func() error { _, err := a.Redo(ctx, "tar"); return err },
+						"gc": func() error {
+							_, err := a.GC(ctx, reassemble.GCOptions{PruneRecipes: true, PruneSuperseded: true})
+							return err
+						},
+					} { // in any order
+						if err := pass(); err != nil {
+							return fmt.Errorf("%s: %w", name, err)
+						}
+					}
+					return nil
+				})
+				files := slices.Concat(r.image, r.root)
+				var hs []reassemble.Hash
+				for _, f := range files {
+					hs = append(hs, ref(f.data).Ref.ID)
+				}
+				ended := func() bool {
+					select {
+					case <-over:
+						return true
+					default:
+						return false
+					}
+				}
+				g.Go(func() error {
+					for !ended() {
+						if err := reader.VerifyAll(ctx, hs, false, 4, func(h reassemble.Hash, err error) {
+							if err != nil {
+								t.Errorf("verify %s: %v", h, err)
+							}
+						}); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				for i, f := range files {
+					g.Go(func() error {
+						for !ended() {
+							var b bytes.Buffer
+							err := reader.Build(ctx, hs[i], &b)
+							if err != nil || !bytes.Equal(b.Bytes(), f.data) {
+								return fmt.Errorf("build %s: %w", f.name, err)
+							}
+							rc, err := reader.OpenRange(ctx, hs[i], 1000, 100<<10)
+							if err != nil {
+								return fmt.Errorf("range of %s: %w", f.name, err)
+							}
+							got, err := io.ReadAll(rc)
+							rc.Close()
+							if err != nil || !bytes.Equal(got, f.data[1000:1000+(100<<10)]) {
+								return fmt.Errorf("range of %s: %w", f.name, err)
+							}
+						}
+						return nil
+					})
+				}
+				if err := g.Wait(); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}

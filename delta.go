@@ -267,7 +267,7 @@ const (
 
 type searchResult struct {
 	found *deltaFound
-	// conclusive is false if a base could not be built, so that another search might find
+	// conclusive is false if a base could not be built, or found, so that another search might find
 	// more.
 	conclusive bool
 	tier       tier
@@ -689,7 +689,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		bctx, bt := a.withTask(ctx, "read", n.hash.String(), n.size)
 		defer bt.End()
 		w := &sliceWriter{b: base}
-		_, err := a.run(bctx, n, &taskWriter{w, bt})
+		_, err := a.runPlanned(bctx, n, &taskWriter{w, bt})
 		if err == nil && w.n != len(base) {
 			err = fmt.Errorf("built %d bytes, want %d", w.n, len(base))
 		}
@@ -869,6 +869,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	// Checked with the patches in memory, before anything is stored.
 	if err := a.checkFound(ctx, p, f); err != nil {
 		a.logf("%s: delta against %s does not rebuild it: %v", d.ID, f.base, err)
+		r.conclusive = !errors.Is(err, ErrNotFound)
 		return r, nil
 	}
 	a.logf("%s %s: delta of %d bytes against %s (%s; alone %d) %s", d.ID, obj.Hint().Path, f.size, f.base, sims[f.base], alone, took())
@@ -1337,6 +1338,9 @@ func (pk *packer) sign(ctx context.Context, blobs []Hash, sizes map[Hash]int64) 
 			defer workers.Done()
 			for h := range in {
 				bl, err := a.store.OpenBlob(h)
+				if errors.Is(err, ErrNotFound) { // no longer a blob
+					continue
+				}
 				if err != nil {
 					return err
 				}
@@ -1663,6 +1667,9 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		return nil
 	}
 	bl, err := a.store.OpenBlob(h)
+	if errors.Is(err, ErrNotFound) { // no longer a blob
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -201,6 +201,7 @@ type node struct {
 	provisional bool
 	lazy        *lazyNode // chosen by a lazyPlan: inputs are had by input
 	fixed       bool      // built only by this recipe, which the build is to prove
+	replans     int       // planner.replans
 }
 
 // UnbuildableError says why no option for an object could be used.
@@ -223,6 +224,10 @@ type planner struct {
 	// noHeld plans without bytes an ingest holds, which it may discard while a build reads
 	// them: for alias workers, which outlive the proposals they are held for.
 	noHeld bool
+	// gone are blobs to plan as if deleted, and replans how many a build had found gone by
+	// then (Archive.replan).
+	gone    map[Hash]bool
+	replans int
 	// looked holds what a PlanLookup store returned, for every object planning will visit.
 	looked  map[Hash]looked
 	task    *Task // counts objects looked up, if set
@@ -280,7 +285,9 @@ func (p *planner) ask(pl PlanLookup, hs []Hash) ([]looked, error) {
 
 // plansCached is whether whole plans are kept and reused: not for a plan as if a blob were
 // deleted, or without held bytes, which answer other questions.
-func (p *planner) plansCached() bool { return p.cached && p.without == nil && !p.noHeld }
+func (p *planner) plansCached() bool {
+	return p.cached && p.without == nil && !p.noHeld && p.gone == nil
+}
 
 // looked is an object's blob size (-1 if not a blob) and recipes.
 type looked struct {
@@ -685,6 +692,9 @@ func (p *planner) plan(h Hash) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.gone[h] {
+		size = -1
+	}
 	// Read through its provisional recipe, which a full read proves, while its bytes are kept.
 	if size >= 0 && (p.without == nil || *p.without != h) {
 		for _, r := range recipes {
@@ -705,7 +715,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 	} else if hd := p.a.heldBytes(h); hd != nil && !p.noHeld {
 		best = &node{hash: h, size: hd.size, holding: hd, cost: float64(hd.size) / diskSpeed}
 	} else if size >= 0 {
-		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed}
+		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed, replans: p.replans}
 	}
 	for _, r := range recipes {
 		if p.a.isProvisional(r) {
@@ -761,7 +771,7 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	}
 	id := r.Op
 	n := &node{hash: r.Target.ID, size: r.Target.Size, recipe: r, rid: &recipeID{}, op: op, inputs: make([]*node, len(r.Inputs)),
-		cost: op.Estimate().Seconds(r.Target.Size)}
+		cost: op.Estimate().Seconds(r.Target.Size), replans: p.replans}
 	for i, in := range r.Inputs {
 		if in.Ref == nil {
 			continue
@@ -847,7 +857,7 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 	p, ctx := a.startStream(ctx, "build", h.String(), n.size, nil)
 	p.arm()
 	defer p.stop()
-	_, err = a.run(ctx, n, &progressWriter{w: w, p: p})
+	_, err = a.runPlanned(ctx, n, &progressWriter{w: w, p: p})
 	return err
 }
 
@@ -901,6 +911,7 @@ type resuming struct {
 	r        io.ReadCloser
 	off, end int64
 	resumed  int
+	gone     error // the first read that found a planned blob gone: why, if nothing builds without it
 }
 
 // maxResumes bounds the reopenings of one reader: a store missing what it says it has fails
@@ -914,10 +925,16 @@ func (r *resuming) Read(p []byte) (int, error) {
 		if err == nil || err == io.EOF || !errors.Is(err, ErrNotFound) && !isLazy(err) || r.off >= r.end || r.resumed >= maxResumes {
 			return n, err
 		}
+		if g := (*goneError)(nil); r.gone == nil && errors.As(err, &g) {
+			r.gone = err
+		}
 		r.resumed++
 		r.r.Close()
 		next, oerr := r.open(r.off, err)
 		if oerr != nil {
+			if r.gone != nil {
+				oerr = r.gone
+			}
 			r.r = io.NopCloser(&failing{oerr})
 			return n, oerr
 		}
@@ -1017,6 +1034,9 @@ func (a *Archive) openRange(ctx context.Context, node *node, off, n int64) (io.R
 	if node.blob || node.isHeld() || node.provisional {
 		b, err := a.openStored(ctx, node)
 		if err != nil {
+			if m := a.replan(ctx, node, err); m != nil {
+				return a.openRange(ctx, m, off, n)
+			}
 			return nil, err
 		}
 		return &sectionCloser{io.NewSectionReader(b, off, n), b.Close}, nil
@@ -1030,7 +1050,7 @@ func (a *Archive) pipeRange(ctx context.Context, node *node, off, n int64) *pipe
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pw.CloseWithError(a.retrying(ctx, node, off, n, pw, false, func(w io.Writer) error { return a.buildRange(ctx, node, off, n, w) }))
+		pw.CloseWithError(a.retrying(ctx, node, off, n, pw, false, func(ctx context.Context, w io.Writer) error { return a.buildRange(ctx, node, off, n, w) }))
 	}()
 	return &pipeReader{pr, done}
 }
@@ -1209,7 +1229,7 @@ func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task)
 	ah := newAliasHasher(a.id, kinds, n.size, 0, nil)
 	p, vctx := a.startStream(ctx, "verify", h.String(), n.size, nil)
 	p.arm()
-	_, err = a.exec(vctx, n, &taskWriter{&progressWriter{w: ah, p: p}, count}, digestNone)
+	_, err = a.execPlanned(vctx, n, &taskWriter{&progressWriter{w: ah, p: p}, count}, digestNone)
 	p.stop()
 	d, got := ah.Sum()
 	if err == nil {
@@ -1219,7 +1239,7 @@ func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task)
 		a.keepTable(d, tableOf(ah.hs[0]))
 	}
 	if err != nil {
-		if _, ierr := a.exec(withInnerChecks(ctx), n, io.Discard, digestID); ierr != nil {
+		if _, ierr := a.execPlanned(withInnerChecks(ctx), n, io.Discard, digestID); ierr != nil {
 			err = ierr
 		}
 		return d, err
@@ -1250,6 +1270,31 @@ func (a *Archive) run(ctx context.Context, n *node, w io.Writer) (Digests, error
 		return d, err
 	}
 	return d, built(n, d)
+}
+
+// runPlanned is run of a node planned for its object, whatever recipe builds it.
+func (a *Archive) runPlanned(ctx context.Context, n *node, w io.Writer) (Digests, error) {
+	d, err := a.execPlanned(ctx, n, w, digestID)
+	if err != nil {
+		return d, err
+	}
+	return d, built(n, d)
+}
+
+// execPlanned is exec of a node planned for its object: if what it reads goes missing, the
+// rest is built by another plan (retrying).
+func (a *Archive) execPlanned(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
+	var dg digestWriter = &sizeWriter{}
+	if mode == digestID {
+		dg = a.newDigester(-1)
+	}
+	if err := a.retrying(ctx, n, 0, n.size, io.MultiWriter(w, dg), true, func(ctx context.Context, w io.Writer) error {
+		_, err := a.exec(ctx, n, w, digestNone)
+		return err
+	}); err != nil {
+		return Digests{}, err
+	}
+	return dg.Sum(), nil
 }
 
 // runInner builds n as an input of what is being built, checking its size: its hash is
@@ -1402,6 +1447,7 @@ func (a *Archive) exec(ctx context.Context, n *node, w io.Writer, mode digestMod
 
 // inputsOf are the inputs n's op builds from.
 func (a *Archive) inputsOf(ctx context.Context, n *node) []Input {
+	ctx = under(ctx, n.hash)
 	inputs := make([]Input, len(n.inputs))
 	for i, c := range n.inputs {
 		if n.recipe.Inputs[i].Ref == nil {
@@ -1514,13 +1560,36 @@ func (a *Archive) openStored(ctx context.Context, n *node) (Blob, error) {
 		}
 		return b, nil
 	}
-	return a.store.OpenBlob(n.hash)
+	return a.openBlob(n.hash)
+}
+
+// openBlob opens the blob h of a plan.
+func (a *Archive) openBlob(h Hash) (Blob, error) {
+	b, err := a.store.OpenBlob(h)
+	if errors.Is(err, ErrNotFound) {
+		err = &goneError{h, err}
+	}
+	return b, err
+}
+
+// again plans the input again after n, its node, failed with err, if that may help.
+func (in *nodeInput) again(n *node, err error) bool {
+	m := in.a.replan(in.ctx, n, err)
+	if m == nil {
+		return false
+	}
+	in.mu.Lock()
+	in.n = m
+	in.mu.Unlock()
+	return true
 }
 
 func (in *nodeInput) Size() int64 {
 	if in.of != nil {
 		return in.of.recipe.Inputs[in.i].Size()
 	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
 	return in.n.size
 }
 
@@ -1531,16 +1600,24 @@ func (in *nodeInput) Stored() bool {
 }
 
 func (in *nodeInput) Open() (io.ReadCloser, error) {
-	if _, err := in.node(); err != nil {
+	n, err := in.node()
+	if err != nil {
 		return nil, err
 	}
-	if in.Stored() {
-		return in.a.openStored(in.ctx, in.n)
+	if n.blob || n.isHeld() {
+		b, err := in.a.openStored(in.ctx, n)
+		if err == nil {
+			return b, nil
+		}
+		if in.again(n, err) {
+			return in.Open()
+		}
+		return nil, err
 	}
-	if r := in.shared(0, in.n.size, false); r != nil {
+	if r := in.shared(n, 0, n.size, false); r != nil {
 		return r, nil
 	}
-	return in.a.pipe(in.ctx, in.n), nil
+	return in.a.pipe(in.ctx, n), nil
 }
 
 // wholeInput is the size from which an input read whole by OpenRange is built whole: a
@@ -1548,30 +1625,31 @@ func (in *nodeInput) Open() (io.ReadCloser, error) {
 const wholeInput = 1 << 20
 
 func (in *nodeInput) OpenRange(off, n int64) (io.ReadCloser, error) {
-	if _, err := in.node(); err != nil {
+	nd, err := in.node()
+	if err != nil {
 		return nil, err
 	}
-	if off == 0 && n >= in.n.size && n >= wholeInput {
+	if off == 0 && n >= nd.size && n >= wholeInput {
 		return in.Open()
 	}
-	if off >= 0 && n >= 0 && !in.Stored() && !in.n.provisional {
+	if off >= 0 && n >= 0 && !nd.blob && !nd.isHeld() && !nd.provisional {
 		// A Ranged op builds a range without what comes before it: a build in progress is
 		// no help unless it has reached the range.
-		_, ranged := in.n.op.(Ranged)
-		if r := in.shared(off, min(n, max(in.n.size-off, 0)), ranged); r != nil {
+		_, ranged := nd.op.(Ranged)
+		if r := in.shared(nd, off, min(n, max(nd.size-off, 0)), ranged); r != nil {
 			return r, nil
 		}
 	}
-	return in.a.openRange(in.ctx, in.n, off, n)
+	return in.a.openRange(in.ctx, nd, off, n)
 }
 
-// shared reads [off, off+n) of a build of the input already running or kept, if there is
-// one, and with reached only if it has written that far.
-func (in *nodeInput) shared(off, n int64, reached bool) io.ReadCloser {
+// shared reads [off, off+n) of a build of the input, planned as nd, already running or
+// kept, if there is one, and with reached only if it has written that far.
+func (in *nodeInput) shared(nd *node, off, n int64, reached bool) io.ReadCloser {
 	if innerChecks(in.ctx) { // which checks each build, and a shared one is not
 		return nil
 	}
-	g, release, _ := in.a.attach(in.ctx, in.n, false)
+	g, release, _ := in.a.attach(in.ctx, nd, false)
 	if g == nil {
 		return nil
 	}
@@ -1588,7 +1666,7 @@ func (a *Archive) pipe(ctx context.Context, n *node) *pipeReader {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pw.CloseWithError(a.retrying(ctx, n, 0, n.size, pw, false, func(w io.Writer) error { return a.runInner(ctx, n, w) }))
+		pw.CloseWithError(a.retrying(ctx, n, 0, n.size, pw, false, func(ctx context.Context, w io.Writer) error { return a.runInner(ctx, n, w) }))
 	}()
 	return &pipeReader{pr, done}
 }
@@ -1612,29 +1690,37 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 	if in.ra != nil {
 		return in.ra, nil
 	}
-	if _, err := in.node(); err != nil {
+	n, err := in.node()
+	if err != nil {
 		return nil, err
 	}
-	if in.Stored() || in.n.provisional {
-		b, err := in.a.openStored(in.ctx, in.n)
+	if n.blob || n.isHeld() || n.provisional {
+		b, err := in.a.openStored(in.ctx, n)
 		if err != nil {
+			if in.again(n, err) {
+				return in.ReaderAt()
+			}
 			return nil, err
 		}
 		in.ra, in.closers = b, append(in.closers, b.Close)
 		return b, nil
 	}
-	if r, ok := in.n.op.(Random); ok && !innerChecks(in.ctx) {
-		inputs := in.a.inputsOf(in.ctx, in.n)
+	if r, ok := n.op.(Random); ok && !innerChecks(in.ctx) {
+		inputs := in.a.inputsOf(in.ctx, n)
 		in.closers = append(in.closers, func() error { return closeInputs(inputs) })
-		ra, release, err := r.ReaderAt(in.ctx, in.a, in.n.recipe.Params, inputs, in.n.size)
+		ra, release, err := r.ReaderAt(in.ctx, in.a, n.recipe.Params, inputs, n.size)
 		if err != nil {
+			if in.again(n, err) {
+				return in.ReaderAt()
+			}
 			return nil, err
 		}
-		in.ra, in.closers = ra, append(in.closers, release)
-		return ra, nil
+		re := &replanning{a: in.a, ctx: in.ctx, n: n, r: ra}
+		in.ra, in.closers = re, append(in.closers, release, re.close)
+		return re, nil
 	}
 	if !innerChecks(in.ctx) { // which checks the input whole before it is read
-		g, release, err := in.a.attach(in.ctx, in.n, true)
+		g, release, err := in.a.attach(in.ctx, n, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1646,7 +1732,7 @@ func (in *nodeInput) ReaderAt() (io.ReaderAt, error) {
 		return nil, err
 	}
 	in.closers = append(in.closers, f.Discard)
-	if err := in.a.runInner(in.ctx, in.n, f); err != nil {
+	if err := in.a.retrying(in.ctx, n, 0, n.size, f, false, func(ctx context.Context, w io.Writer) error { return in.a.runInner(ctx, n, w) }); err != nil {
 		return nil, err
 	}
 	in.ra = f

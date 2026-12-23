@@ -41,7 +41,7 @@ func (a *Archive) startGrowing(ctx context.Context, n *node, f TempFile, gated b
 	go func() {
 		defer close(g.ended)
 		// Shared by object: readers with plans of their own must not fail by this one's choices.
-		err := a.retrying(ctx, n, 0, n.size, (*growingWriter)(g), true, func(w io.Writer) error { return a.runInner(ctx, n, w) })
+		err := a.retrying(ctx, n, 0, n.size, (*growingWriter)(g), true, func(ctx context.Context, w io.Writer) error { return a.runInner(ctx, n, w) })
 		g.mu.Lock()
 		g.done, g.err = true, err
 		g.cond.Broadcast()

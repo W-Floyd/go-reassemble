@@ -38,6 +38,7 @@ type checkedRange struct {
 
 // checkRange is OpenRange past its clamps, for a non-empty range of node.
 func (a *Archive) checkRange(ctx context.Context, node *node, off, n int64) (io.ReadCloser, error) {
+	ctx = withPath(ctx)
 	var leaves [][32]byte
 	if chunktree.Groups(node.size) > 1 {
 		var err error
@@ -50,7 +51,7 @@ func (a *Archive) checkRange(ctx context.Context, node *node, off, n int64) (io.
 	c := &checkedRange{a: a, ctx: ctx, node: node, leaves: leaves, group: first, skip: off - start, left: n}
 	build := node
 	if node.provisional {
-		kept, err := a.store.OpenBlob(node.hash)
+		kept, err := a.openBlob(node.hash)
 		switch {
 		case err == nil:
 			c.kept = kept
@@ -115,7 +116,7 @@ func (a *Archive) leaves(ctx context.Context, node *node) ([][32]byte, error) {
 				return nil, err
 			}
 		}
-		d, err := a.exec(ctx, node, io.Discard, digestID) // digestID's digester records the table
+		d, err := a.execPlanned(ctx, node, io.Discard, digestID) // digestID's digester records the table
 		if err == nil {
 			err = built(node, d)
 		}
@@ -171,7 +172,7 @@ func (c *checkedRange) next() error {
 			if err == nil {
 				err = fmt.Errorf("bytes [%d, %d) fail its range table", start, start+size)
 			}
-			if !isLazy(err) { // else the plan's
+			if !c.a.inconclusive(c.ctx, c.node.recipe, err) {
 				if serr := c.a.settle(c.node.recipe, false, err); serr != nil {
 					return serr
 				}

@@ -244,6 +244,11 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	size, _ := a.store.BlobSize(h)
 	if proven {
 		p := Proven{ID: h, Recipe: rec.Op}
+		// Before its bytes go: a plan made between would have neither them nor the recipe.
+		a.provMu.Lock()
+		was, noted := a.prov[h]
+		delete(a.prov, h)
+		a.provMu.Unlock()
 		if err := a.batch(func(a *Archive) error {
 			p.Released = 0
 			if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
@@ -264,6 +269,11 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 			p.Released = size
 			return nil
 		}); err != nil {
+			if noted {
+				a.provMu.Lock()
+				a.prov[h] = was
+				a.provMu.Unlock()
+			}
 			return err
 		}
 		*ev = p
@@ -494,7 +504,7 @@ func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mod
 	if _, cerr := io.Copy(kw.out, io.NewSectionReader(kept, kw.off, n.size-kw.off)); cerr != nil {
 		return Digests{}, cerr
 	}
-	if isLazy(err) { // the plan's failure, not the recipe's
+	if a.inconclusive(ctx, n.recipe, err) {
 		return dg.Sum(), nil
 	}
 	if serr := a.settle(n.recipe, false, err); serr != nil {

@@ -689,7 +689,7 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 	build := func(n *node) ([]byte, func(), error) {
 		b, free := a.alloc(n.size)
 		w := &sliceWriter{b: b}
-		_, err := a.run(ctx, n, w)
+		_, err := a.runPlanned(ctx, n, w)
 		if err == nil && w.n != len(b) {
 			err = fmt.Errorf("built %d bytes, want %d", w.n, len(b))
 		}

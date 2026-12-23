@@ -479,11 +479,17 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		var d Digests
 		var off int64
 		d, r.as, off, err = hash(func(w io.Writer, off int64) error {
-			if off > 0 {
-				return a.writeFrom(ctx, n, off, w)
+			from := func(ctx context.Context, w io.Writer) error {
+				if off > 0 {
+					return a.writeFrom(ctx, n, off, w)
+				}
+				_, err := a.exec(ctx, n, w, digestNone)
+				return err
 			}
-			_, err := a.exec(ctx, n, w, digestNone)
-			return err
+			if prov != nil { // to be proven, so by no other
+				return from(ctx, w)
+			}
+			return a.retrying(ctx, n, off, size-off, w, true, from)
 		})
 		if err == nil {
 			err = built(n, d)
@@ -497,7 +503,7 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 			ckpt.restart()
 		}
 	}
-	if prov != nil && ctx.Err() == nil {
+	if prov != nil && ctx.Err() == nil && (err == nil || !a.inconclusive(ctx, prov, err)) {
 		// Its aliases come from the bytes kept, if the build failed.
 		proven := err == nil
 		if serr := a.settle(prov, proven, err); serr != nil {

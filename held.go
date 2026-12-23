@@ -118,17 +118,7 @@ func (a *Archive) openHeld(ctx context.Context, n *node) (Blob, error) {
 // openUnheld reads n, whose held bytes were let go since it was planned: its blob, or if it
 // was decomposed, a build of it.
 func (a *Archive) openUnheld(ctx context.Context, n *node) (Blob, error) {
-	b, err := a.store.OpenBlob(n.hash)
-	if !errors.Is(err, ErrNotFound) {
-		return b, err
-	}
-	p := a.plannerFor(ctx)
-	p.noHeld = true
-	m, err := p.plan(n.hash)
-	if err != nil {
-		return nil, err
-	}
-	in := &nodeInput{a: a, ctx: ctx, n: m}
+	in := &nodeInput{a: a, ctx: withPath(ctx), n: &node{hash: n.hash, size: n.size, blob: true}}
 	ra, err := in.ReaderAt()
 	if err != nil {
 		in.close()

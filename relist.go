@@ -374,7 +374,7 @@ func (l *lazyInput) node() (*nodeInput, error) {
 		release()
 		return nil, err
 	}
-	l.in, l.release = &nodeInput{a: l.a, ctx: l.ctx, n: n}, release
+	l.in, l.release = &nodeInput{a: l.a, ctx: withPath(l.ctx), n: n}, release
 	return l.in, nil
 }
 

@@ -259,12 +259,29 @@ func (n *node) input(ctx context.Context, i int) (*node, error) {
 }
 
 // retrying writes size bytes of n from off to w by build, and what is left by n's object's
-// next option each time one chosen lazily turns out not to be buildable. With whole, a plan
-// of all beneath the object is the last.
-func (a *Archive) retrying(ctx context.Context, n *node, off, size int64, w io.Writer, whole bool, build func(w io.Writer) error) error {
+// next option each time one chosen lazily turns out not to be buildable, or by a new plan if
+// what n's reads has gone since (replan). With whole, a plan of all beneath the object is the
+// last of the lazy ones.
+func (a *Archive) retrying(ctx context.Context, n *node, off, size int64, w io.Writer, whole bool, build func(ctx context.Context, w io.Writer) error) error {
+	ctx = withPath(ctx)
 	cw := &countWriter{w: w}
-	err := build(cw)
-	for isLazy(err) && !n.provisional && !n.fixed && ctx.Err() == nil {
+	err := build(ctx, cw)
+	for err != nil && !n.fixed && ctx.Err() == nil {
+		if m := a.replan(ctx, n, err); m != nil {
+			n = m
+			if cw.n == size {
+				return nil
+			}
+			if off+size == n.size { // maybe most of a large object, which a range is not for
+				err = a.writeFrom(ctx, n, off+cw.n, cw)
+			} else {
+				err = a.writeRange(ctx, n, off+cw.n, size-cw.n, cw)
+			}
+			continue
+		}
+		if !isLazy(err) || n.provisional {
+			return err
+		}
 		var m *node
 		perr := err
 		if n.lazy != nil {

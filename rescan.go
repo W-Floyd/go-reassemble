@@ -385,7 +385,16 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 			s := a.newSession(ans)
 			s.idle, s.barred = pool, setOf(b.h)
 			var err error
-			if ok, err = a.rescanBlob(octx, b.h, hint, s, prog); err != nil {
+			ok, err = a.rescanBlob(octx, b.h, hint, s, prog)
+			if errors.Is(err, ErrNotFound) {
+				if _, berr := a.store.BlobSize(b.h); errors.Is(berr, ErrNotFound) { // no longer a blob
+					mu.Lock()
+					rep.Skipped++
+					mu.Unlock()
+					return nil
+				}
+			}
+			if err != nil {
 				return err
 			} else if ok {
 				break
@@ -775,7 +784,7 @@ func (o *builtObject) build() error {
 		release()
 		return err
 	}
-	o.in, o.release = &nodeInput{a: o.a, ctx: o.ctx, n: n}, release
+	o.in, o.release = &nodeInput{a: o.a, ctx: withPath(o.ctx), n: n}, release
 	ra, err := o.in.ReaderAt()
 	if err != nil {
 		return err

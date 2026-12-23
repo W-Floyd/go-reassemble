@@ -216,7 +216,7 @@ func (a *Archive) prove(ctx context.Context, rec *Recipe, op Op, obj Object, em 
 		if c == nil {
 			inputs[i] = inlineInput(rec.Inputs[i].Data)
 		} else {
-			ni := &nodeInput{a: a, ctx: ctx, n: c}
+			ni := &nodeInput{a: a, ctx: withPath(ctx), n: c}
 			defer ni.close()
 			inputs[i] = ni
 		}

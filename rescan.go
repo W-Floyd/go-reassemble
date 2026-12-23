@@ -348,7 +348,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 	for _, b := range todo {
 		sizes[b.h] = b.size
 	}
-	return concurrently(ctx, a, "rescanning", todo, func(b rescanItem) Hash { return b.h }, sizes, func(a *Archive, b rescanItem, prog *progress, pool *idlePool) error {
+	return concurrently(ctx, a, "rescanning", todo, func(b rescanItem) Hash { return b.h }, sizes, hints.kind, func(a *Archive, b rescanItem, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, b.h)
 		defer claimed.release()
 		if rs, err := a.store.Recipes(b.h); err != nil {
@@ -474,7 +474,7 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 	for _, j := range todo {
 		sizes[j.h] = tgt[j.h].Size
 	}
-	return concurrently(ctx, a, "revising", todo, func(j rescanJob) Hash { return j.h }, sizes, func(a *Archive, j rescanJob, prog *progress, pool *idlePool) error {
+	return concurrently(ctx, a, "revising", todo, func(j rescanJob) Hash { return j.h }, sizes, hints.kind, func(a *Archive, j rescanJob, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, j.h)
 		defer claimed.release()
 		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", hints.name(j.h), tgt[j.h].Size)
@@ -575,7 +575,7 @@ func claimObject(a *Archive, h Hash) objClaim {
 // group: a batch holds the store to itself, so separate ones would run one after another,
 // and a commit per group keeps an interrupted rescan's work. With WithIngestAliases, the
 // objects a group stores get their aliases as ingest's do, read while they are at hand.
-func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, fn func(*Archive, T, *progress, *idlePool) error) error {
+func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, kindOf func(Hash) string, fn func(*Archive, T, *progress, *idlePool) error) error {
 	if len(items) == 0 {
 		return ctx.Err()
 	}
@@ -584,7 +584,7 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 		ids[i] = id(it)
 	}
 	prog := newProgress(a, verb, ids, sizes)
-	prog.mix = newMixEstimator(ids, a.jobs, sizes)
+	prog.mix = newMixEstimator(ids, a.jobs, sizes, kindOf)
 	prog.estimateBy(prog.mix.estimate)
 	defer prog.stop()
 	for len(items) > 0 {
@@ -956,7 +956,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		return rep, nil
 	}
 	var mu sync.Mutex
-	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
+	err := concurrently(ctx, a, "redoing", todo, func(h Hash) Hash { return h }, sizes, hints.kind, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		octx, t := a.withTask(ctx, "object", hints.name(h), sizes[h])
 		defer t.End()
 		prog.track(h, t)
@@ -1148,7 +1148,7 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 			rep.Undone = append(rep.Undone, h)
 		}
 	}
-	err = concurrently(ctx, a, "redoing", work, func(h Hash) Hash { return h }, sizes, func(a *Archive, h Hash, prog *progress, _ *idlePool) error {
+	err = concurrently(ctx, a, "redoing", work, func(h Hash) Hash { return h }, sizes, hints.kind, func(a *Archive, h Hash, prog *progress, _ *idlePool) error {
 		octx, t := a.withTask(ctx, "object", hints.name(h), sizes[h])
 		defer t.End()
 		prog.track(h, t)

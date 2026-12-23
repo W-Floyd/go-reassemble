@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"container/heap"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -77,24 +78,57 @@ func TestPackSettle(t *testing.T) {
 	}
 }
 
-// A rescan's estimate: groups of -j run in turn, each as long as its slowest; the mix of
-// decomposed and rejected blobs is learned from those finished.
+// A rescan's estimate: groups of -j run in turn, each as long as its slowest; what blobs of
+// a kind cost is learned from those finished, or running longer than was expected.
 func TestRescanEstimate(t *testing.T) {
-	gb := func(n int64) int64 { return n * 1e9 }
-	a, b, c, d := Hash{1}, Hash{2}, Hash{3}, Hash{4}
-	sizes := map[Hash]int64{a: gb(2), b: gb(1), c: gb(1), d: 1}
-	e := newMixEstimator([]Hash{a, b, c, d}, 2, sizes)
-	// Learned: every byte so far decomposed, at 100 MB/s; rejections take nothing.
-	e.decompBytes, e.seenBytes, e.decompTook = 1e12, 1e12, 10000*time.Second
-	got, _ := e.estimate()
-	// groups {a, b}: a's 2 GB, ~20 s; {c, d}: c's 1 GB, ~10 s
-	if want := 30 * time.Second; got < want*98/100 || got > want*102/100 {
-		t.Errorf("all decomposed: %v, want %v", got, want)
+	const gb = 1e9
+	ids := []Hash{{1}, {2}, {3}, {4}}
+	refused := func(n int, bytes, seconds float64) (f fit) {
+		f.add(bytes, seconds, float64(n))
+		f.add(0, 0, float64(n))
+		return f
 	}
-	e = newMixEstimator([]Hash{a, b, c, d}, 4, sizes)
-	e.seenBytes, e.rejectN, e.rejectTook = 1e12, 1000, 1000*time.Millisecond // nothing decomposed, 1 ms each
-	if got, _ := e.estimate(); got > 50*time.Millisecond {
-		t.Errorf("nothing decomposed: %v, want about a millisecond", got)
+	slow, quick := "zipcrypto-0-0000000%d-1000000000-0000", ""
+	for _, tt := range []struct {
+		name    string
+		sizes   [4]int64
+		kinds   [4]string
+		group   int
+		mixes   map[string]mix
+		running time.Duration // the first, so far
+		want    time.Duration
+	}{
+		// {a, b}: a's 2 GB, ~20 s; {c, d}: c's 1 GB, ~10 s
+		{"all decomposed", [4]int64{2 * gb, gb, gb, 1}, [4]string{}, 2,
+			map[string]mix{quick: {decompBytes: 1e12, seenBytes: 1e12, decompTook: 10000 * time.Second, rejects: refused(1, 0, 0)}}, 0, 30 * time.Second},
+		{"all refused by their heads", [4]int64{2 * gb, gb, gb, 1}, [4]string{}, 4,
+			map[string]mix{quick: {seenBytes: 1e15, rejects: refused(1000, gb, 0.001)}}, 0, 2 * time.Millisecond},
+		{"one kind read whole to refuse it", [4]int64{gb, gb, gb, gb}, [4]string{slow, slow, quick, quick}, 1,
+			map[string]mix{"zipcrypto-0": {seenBytes: 1e15, rejects: refused(9, gb/2, 50)}, quick: {seenBytes: 1e15, rejects: refused(9000, gb, 0.001)}}, 0, 200 * time.Second},
+		// The first, 100 s in, will take a tenth more; the rest as long as it has.
+		{"none refused yet, the first slow", [4]int64{gb, gb, gb, gb}, [4]string{slow, slow, slow, slow}, 1,
+			map[string]mix{"zipcrypto-0": {seenBytes: 1e15, rejects: refused(1, 0, 0)}}, 100 * time.Second, 310 * time.Second},
+	} {
+		sizes, kinds := map[Hash]int64{}, map[Hash]string{}
+		for i, h := range ids {
+			sizes[h], kinds[h] = tt.sizes[i], tt.kinds[i]
+			if tt.kinds[i] == slow {
+				kinds[h] = fmt.Sprintf(slow, i)
+			}
+		}
+		e := newMixEstimator(ids, tt.group, sizes, func(h Hash) string { return kinds[h] })
+		for c, m := range tt.mixes {
+			if e.mixes[c] == nil {
+				t.Fatalf("%s: no kind %q", tt.name, c)
+			}
+			e.mixes[c] = &m
+		}
+		if tt.running > 0 {
+			e.started[ids[0]] = time.Now().Add(-tt.running)
+		}
+		if got, _ := e.estimate(); got < tt.want*97/100 || got > tt.want*103/100 {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 

@@ -51,6 +51,9 @@ func (s *hintSet) all(h Hash) []Hint {
 // name is what to call h in progress and logs.
 func (s *hintSet) name(h Hash) string { return taskName(h, s.first[h]) }
 
+// kind is the kind h is first tried under.
+func (s *hintSet) kind(h Hash) string { return s.all(h)[0].Kind }
+
 func (s *hintSet) kinds() []string {
 	seen := map[string]bool{}
 	for _, h := range s.first {

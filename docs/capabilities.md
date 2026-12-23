@@ -45,7 +45,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 | `splice@1` | Concatenated byte ranges of its inputs, and zeros. | the inputs' bytes in the range, nothing more |  |  | ✓ |  |  |  |  | 2000 |  |
 | `sqliteblob@1` | A SQLite database whose table rows carry zlib streams (https://www.sqlite.org/fileformat2.html), from the streams' plain text and the rest of the file. | the pages in it, each with every cell cut on it made whole; plan cached | ✓ |  |  |  |  |  |  | 300 | Build: pages written on every core |
 | `zipcrypto@1` | Its input encrypted with zip's traditional PKWARE cipher, as an encrypted zip member's data is. | from the start |  |  |  |  |  | ✓ |  | 300 |  |
-| `zipvfs@1` | A SQLite ZIPVFS database (each page compressed into a slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and everything else. | the page images in it, compressed from just their pages; plan cached |  |  |  |  |  |  |  | 300 | Build: pages compressed on every core |
+| `zipvfs@1` | A SQLite ZIPVFS database (each page compressed into a slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and everything else. | the page images in it, compressed from just their pages; plan cached |  |  |  |  |  |  |  | 300 | Build, and a range of over 64 pages: pages compressed on every core |
 | `zlib@1` | A deflate stream (raw, or zlib-wrapped) as the pinned zlib (internal/zlib) compresses its plain text with the settings in params. | from the start |  |  |  |  | ✓ |  |  | 60 |  |
 
 ## Analyzers

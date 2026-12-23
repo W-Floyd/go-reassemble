@@ -22,17 +22,27 @@ func TestNestedRanges(t *testing.T) {
 		fs = append(fs, file{string(rune('a'+i%26)) + string(rune('a'+i/26)), text(uint64(i+1), 20<<10)})
 	}
 	for _, tt := range []struct {
-		name string
-		data func(t *testing.T) []byte
+		name    string
+		recipes int // at least
+		data    func(t *testing.T) []byte
 	}{
-		{"a tar in a gzip", func(t *testing.T) []byte { return zlibGzipped(t, makeTar(fs)) }},
-		{"an ext4 image in a zip", func(t *testing.T) []byte {
+		{"a tar in a gzip", 3, func(t *testing.T) []byte { return zlibGzipped(t, makeTar(fs)) }},
+		{"an ext4 image in a zip", 3, func(t *testing.T) []byte {
 			if mke2fs() == "" {
 				t.Skip("no mke2fs")
 			}
 			return infoZip(t, []file{{"fs.img", makeExt4(t, fs, "8M", "-t", "ext4")}, {"b", text(99, 1000)}}, "", false, false)
 		}},
-		{"a tar in a tar", func(*testing.T) []byte { return makeTar([]file{{"in.tar", makeTar(fs)}, {"b", text(99, 1000)}}) }},
+		{"a tar in a tar", 1, func(*testing.T) []byte { return makeTar([]file{{"in.tar", makeTar(fs)}, {"b", text(99, 1000)}}) }},
+		{"a zipvfs database, slots out of order", 1, func(*testing.T) []byte { // ranges of over a batch of pages
+			const n = 5000
+			pages, order := make([][]byte, n), make([]int64, n)
+			for i := range pages {
+				pages[i], order[i] = text(uint64(i+1), zvPage), int64(i*7%n+1)
+			}
+			b, _, _ := makeZipvfs(pages, order, nil)
+			return b
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := tt.data(t)
@@ -52,7 +62,7 @@ func TestNestedRanges(t *testing.T) {
 			if err := st.AllRecipes(func(r *reassemble.Recipe) error {
 				members = append(members, r.Target.ID)
 				return nil
-			}); err != nil || len(members) < 3 && tt.name != "a tar in a tar" {
+			}); err != nil || len(members) < tt.recipes {
 				t.Fatalf("%d recipes, %v", len(members), err)
 			}
 			a := newArchive(t, st, Registry())

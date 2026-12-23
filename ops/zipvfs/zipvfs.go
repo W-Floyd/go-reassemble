@@ -188,7 +188,9 @@ func (Op) RangeCost() string {
 	return "the page images in it, compressed from just their pages; plan cached"
 }
 
-func (Op) Parallel() string { return "Build: pages compressed on every core" }
+func (Op) Parallel() string {
+	return "Build, and a range of over 64 pages: pages compressed on every core"
+}
 
 // Estimate: zlib -6 on every core of a small machine, pages of map data that barely compress.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 300e6} }
@@ -303,7 +305,6 @@ func held(ps []Piece) int64 {
 // Reading runs at most a window of pages past the furthest page a slot written so far
 // wanted, so what is held stays near held(ps).
 func stream(ctx context.Context, w io.Writer, ps []Piece, res []byte, r io.Reader, h Header, zp zlib.Params) error {
-	const batch = 64
 	workers := runtime.GOMAXPROCS(0)
 	window := int64(4 * batch * workers)
 	isImage := map[int64]bool{}
@@ -476,16 +477,17 @@ func Plan(p Params, res []byte, size int64) (Header, []Piece, error) {
 	return h, ps, nil
 }
 
-// write writes ps, compressing images on every core, a window of them ahead of the writer,
-// in batches: a 4 KiB page each, the handoffs between goroutines cost as much CPU as
-// compressing.
+// batch is the pages a goroutine compresses at a time: of 4 KiB each, the handoffs between
+// goroutines cost as much CPU as compressing.
+const batch = 64
+
+// write writes ps, compressing images on every core, a window of them ahead of the writer.
 func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.ReaderAt, pageSize int, zp zlib.Params) error {
-	const batch = 64
 	type job struct {
 		pages []int64
 		out   chan result
 	}
-	workers := runtime.GOMAXPROCS(0)
+	workers := min(runtime.GOMAXPROCS(0), len(ps)/batch+1)
 	window := make(chan *job, 4*workers) // images in order, compressed ahead
 	jobs := make(chan *job, 4*workers)
 	ctx, cancel := context.WithCancel(ctx)
@@ -656,7 +658,7 @@ func planOf(cache reassemble.Cache, p Params, residue reassemble.Input, size int
 
 // BuildRange writes the pieces overlapping [off, off+n): residue pieces from the residue,
 // page images compressed from just the pages they hold, read from the plain database a run
-// of adjacent pages at a time. With a Cache, the plan is made once.
+// of adjacent pages at a time, on every core past a batch. With a Cache, the plan is made once.
 func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
 	p, err := parse(params)
 	if err != nil {
@@ -704,6 +706,10 @@ func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMes
 		}
 		i = j
 	}
+	if len(want) > batch {
+		out := &clip{w: w, skip: off - pl.at[first], n: n}
+		return write(ctx, out, pieces, pl.res, pageMap{pages, ps}, pl.h.PageSize, p.Params)
+	}
 	var z *Compressor
 	if len(want) > 0 {
 		if z, err = NewCompressor(p.Params); err != nil {
@@ -730,6 +736,40 @@ func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMes
 		}
 	}
 	return nil
+}
+
+// pageMap reads the pages it holds, one at a time, where they are in the plain database.
+type pageMap struct {
+	pages map[int64][]byte
+	size  int64
+}
+
+func (m pageMap) ReadAt(b []byte, off int64) (int, error) {
+	n := copy(b, m.pages[off/m.size+1])
+	if n < len(b) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
+}
+
+// clip passes on n bytes of what is written to it after the first skip.
+type clip struct {
+	w       io.Writer
+	skip, n int64
+}
+
+func (v *clip) Write(p []byte) (int, error) {
+	total := len(p)
+	k := min(int64(len(p)), v.skip)
+	p, v.skip = p[k:], v.skip-k
+	p = p[:min(int64(len(p)), v.n)]
+	v.n -= int64(len(p))
+	if len(p) > 0 {
+		if _, err := v.w.Write(p); err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }
 
 func readRange(in reassemble.Input, off, n int64) ([]byte, error) {

@@ -24,7 +24,6 @@ import (
 	"sync/atomic"
 
 	"github.com/W-Floyd/go-lzo/lzo1x"
-	"github.com/anchore/go-lzo"
 	"github.com/klauspost/compress/flate"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
@@ -458,7 +457,10 @@ func (b *block) read(obj io.ReaderAt, buf, plain []byte) (payload []byte, err er
 		n = len(payload)
 		copy(plain, payload)
 	case lzoed:
-		n, err = lzo.Decompress(payload, plain)
+		// plain's spare capacity may be payload.
+		var out []byte
+		out, err = lzo1x.Decompress(plain[:0:len(plain)], payload, len(plain))
+		n = len(out)
 	case deflated:
 		n, err = io.ReadFull(flate.NewReader(bytes.NewReader(payload)), plain)
 		if err == io.EOF || err == io.ErrUnexpectedEOF {

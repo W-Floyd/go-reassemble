@@ -1046,8 +1046,11 @@ var errStop = errors.New("fsstore: stop")
 
 func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
 	// The trigram index answers a phrase of three or more characters, case ignored; a shorter
-	// one is a scan; none, the size index, largest first. Rows inline (flagInline) are not theirs.
-	sized, sizes := ` AND m.size >= ? AND m.flags & 2 = 0`, []any{mq.MinSize}
+	// one is a scan; none, the size index, largest first.
+	sized, sizes := ` AND m.size >= ?`, []any{mq.MinSize}
+	if !mq.Inline {
+		sized += ` AND m.flags & 2 = 0` // flagInline
+	}
 	if mq.MaxSize >= 0 {
 		sized, sizes = sized+` AND m.size <= ?`, append(sizes, mq.MaxSize)
 	}
@@ -1091,6 +1094,14 @@ func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Me
 		return nil
 	}
 	return err
+}
+
+// MembersComplete reads every row of listings, 30 ms a million: an index of those stale would
+// cost each write, and need a migration.
+func (s *Store) MembersComplete() (bool, error) {
+	var stale bool
+	err := s.db.row(`SELECT EXISTS (SELECT 1 FROM listings WHERE stale <> 0)`, nil, &stale)
+	return err == nil && !stale, err
 }
 
 func ascii(s string) bool {

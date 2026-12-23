@@ -878,6 +878,19 @@ func (s *Store) firstMembers() []reassemble.Membership {
 	return out
 }
 
+// allMembers is firstMembers with those kept inline; s.mu is held.
+func (s *Store) allMembers() []reassemble.Membership {
+	var out []reassemble.Membership
+	for t := range s.recipes {
+		if l := reassemble.ListMembers(s.byID(t)); l != nil {
+			for _, m := range l.Members {
+				out = append(out, reassemble.Membership{Container: t, Path: m.Name, Member: m.Member, Size: m.Size})
+			}
+		}
+	}
+	return out
+}
+
 // byID is t's recipes in Recipes' order; s.mu is held.
 func (s *Store) byID(t reassemble.Hash) []*reassemble.Recipe {
 	ids := slices.SortedFunc(maps.Keys(s.recipes[t]), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
@@ -994,8 +1007,12 @@ func (s *Store) files() map[reassemble.Hash]bool {
 }
 
 func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
+	members := s.firstMembers
+	if q.Inline {
+		members = s.allMembers
+	}
 	s.mu.Lock()
-	ms := s.firstMembers()
+	ms := members()
 	s.mu.Unlock()
 	if q.Sub == "" {
 		slices.SortStableFunc(ms, func(a, b reassemble.Membership) int { return cmp.Compare(b.Size, a.Size) })
@@ -1007,6 +1024,9 @@ func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Mem
 	}
 	return nil
 }
+
+// MembersComplete is always so: members are read from the recipes.
+func (s *Store) MembersComplete() (bool, error) { return true, nil }
 
 func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
 	s.mu.Lock()

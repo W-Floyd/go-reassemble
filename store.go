@@ -181,6 +181,8 @@ type Membership struct {
 type MemberQuery struct {
 	Sub              string
 	MinSize, MaxSize int64
+	// Inline has files whose bytes are kept in the recipe too, their Member zero.
+	Inline bool
 }
 
 // Holds reports whether m is one q selects.
@@ -192,8 +194,14 @@ func (q MemberQuery) Holds(m Membership) bool {
 // rather than having them walked from the refs.
 type MemberIndex interface {
 	// MembersMatching calls fn with each membership q selects until fn returns false: largest
-	// first when q.Sub is empty, else in no order.
+	// first when q.Sub is empty, else in no order. Files kept in the recipe are left out
+	// unless q.Inline.
 	MembersMatching(q MemberQuery, fn func(Membership) bool) error
+	// MembersComplete reports whether MembersMatching has every container's members as its
+	// recipes list them now. It may not while a store an older build wrote to is brought up to
+	// date, in the background once open for writing. Ask before searching: once complete, it
+	// stays so unless an older build writes to the store again.
+	MembersComplete() (bool, error)
 	// MembershipsOf returns where h is a member. Empty files are not looked for by it, being
 	// everywhere: none for the empty object, unless a container's input is it.
 	MembershipsOf(h Hash) ([]Membership, error)
@@ -219,7 +227,8 @@ func PrefixRange(prefix string) (lo, hi Hash, err error) {
 }
 
 // FirstMembers is the entries and empty files of rs's ListedRecipe, but for those kept
-// inline: what MemberIndex lists of their target.
+// inline: what MemberIndex lists of their target, unless asked for those too
+// (MemberQuery.Inline).
 func FirstMembers(rs []*Recipe) []Membership {
 	r := ListedRecipe(rs)
 	if r == nil {

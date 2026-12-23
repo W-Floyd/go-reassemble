@@ -51,7 +51,7 @@ END;
 // dataless are inline rows without their data, an older build's: listed from the recipe.
 const dataless = `SELECT m.container FROM members m JOIN listings l ON l.target = m.container WHERE m.flags & 2 AND m.data IS NULL AND m.size > 0 AND l.stale = 0`
 
-// members.flags. A row inline is not a membership: no object is it.
+// members.flags. No object is a row inline: search has it only if asked (MemberQuery.Inline).
 const (
 	flagEmpty  = 1
 	flagInline = 2

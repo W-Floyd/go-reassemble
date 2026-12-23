@@ -121,12 +121,23 @@ func TestListings(t *testing.T) {
 	if want := len(awkward) - 2 + 1; searched != want { // not those inline
 		t.Errorf("search finds %d members, want %d", searched, want)
 	}
+	complete := func(want bool) {
+		t.Helper()
+		if ok, err := s.MembersComplete(); ok != want || err != nil {
+			t.Errorf("members complete: %v, %v, want %v", ok, err, want)
+		}
+	}
+	complete(true)
+	exec(`UPDATE listings SET stale = 1 WHERE target = (SELECT max(target) FROM listings)`)
+	complete(false)
 	exec(`UPDATE listings SET stale = 1`)
 	check("from recipes", 3)
 	reopen(OpenReadOnly)
 	check("from recipes, read-only", 3)
+	complete(false)
 	reopen(Open)
 	filled()
+	complete(true)
 	check("filled", 3)
 
 	// Changed by a build before listings, whose rows say less.

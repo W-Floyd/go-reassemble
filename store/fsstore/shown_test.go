@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -435,4 +436,58 @@ func TestShownAtOnce(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+// BenchmarkReaders looks up many objects at a time from several goroutines at once.
+func BenchmarkReaders(b *testing.B) {
+	defer func(n int) { readConns = n }(readConns)
+	readConns = 16
+	const n, each = 60_000, 500
+	s, c := shownStore(b, n, n)
+	top, err := s.MembersIn(b.Context(), c, "dir0000")
+	if err != nil {
+		b.Fatal(err)
+	}
+	fs, err := s.MemberFiles(b.Context(), top.Entries)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, way := range []struct {
+		name string
+		look func(hs []reassemble.Hash) (int, error)
+	}{
+		{"ObjectInfos", func(hs []reassemble.Hash) (int, error) {
+			m, err := s.ObjectInfos(b.Context(), hs)
+			return len(m), err
+		}},
+		{"AliasesOf", func(hs []reassemble.Hash) (int, error) {
+			m, err := s.AliasesOf(b.Context(), hs, reassemble.KindSHA256, reassemble.KindMD5, reassemble.KindSHA1)
+			return len(m), err
+		}},
+	} {
+		for _, readers := range []int{1, 4, 8, 16} {
+			b.Run(fmt.Sprintf("%s/%d", way.name, readers), func(b *testing.B) {
+				var left atomic.Int64
+				left.Store(int64(b.N))
+				var wg sync.WaitGroup
+				for r := range readers {
+					wg.Go(func() {
+						rnd := rand.New(rand.NewPCG(1, uint64(r)))
+						hs := make([]reassemble.Hash, each)
+						for left.Add(-1) >= 0 {
+							for i := range hs {
+								hs[i] = fs[rnd.IntN(len(fs))].Member
+							}
+							if got, err := way.look(hs); err != nil || got == 0 {
+								b.Error(got, err)
+								return
+							}
+						}
+					})
+				}
+				wg.Wait()
+				b.ReportMetric(float64(b.N)*each/b.Elapsed().Seconds()/1000, "klookups/s")
+			})
+		}
+	}
 }

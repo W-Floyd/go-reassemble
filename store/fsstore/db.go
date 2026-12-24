@@ -20,6 +20,7 @@ import (
 	_ "modernc.org/sqlite" // pure Go: cgo stays confined to preflate
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	_ "github.com/W-Floyd/go-reassemble/internal/pagecache"
 	"github.com/W-Floyd/go-reassemble/internal/sqliteuri"
 )
 

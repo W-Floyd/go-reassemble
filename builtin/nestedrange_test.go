@@ -102,8 +102,7 @@ func (o *bytesOp) BuildRange(_ context.Context, _ reassemble.Env, _ json.RawMess
 // A whole build under rankflate@1, which reads its plain text by OpenRange, builds that whole
 // too, on every core its op uses; a range of it, by range.
 func TestRankflateBuildsPlainWhole(t *testing.T) {
-	defer func(from int64) { deflate.RankflateFrom = from }(deflate.RankflateFrom)
-	deflate.RankflateFrom = 1
+	defer deflate.SetRankflateFrom(deflate.SetRankflateFrom(1))
 	ctx := context.Background()
 	for _, tt := range []struct {
 		name  string

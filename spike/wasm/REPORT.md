@@ -33,7 +33,7 @@ archive. The blobs and recipe counts match native's. The module is 11.6 MB, 3.1 
 peaked near 370 MiB for 53 MB of input: `memstore` and its temporaries are on the heap, and wasm32
 stops at 4 GiB.
 
-Without preflate, streams under `deflate.RankflateFrom` stay whole. At 1 (every stream offered) an
+Without preflate, streams under `deflate.SetRankflateFrom` stay whole. At 1 (every stream offered) an
 0.8 MB zip of 158 members took 1.17 s to ingest, against 0.10 s native on 16 procs.
 
 ## The native parts

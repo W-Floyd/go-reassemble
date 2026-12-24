@@ -71,7 +71,10 @@ var spliceOp = OpID{Name: "splice", Version: 1}
 
 // WithDeltaChunks sets the size from which pack diffs a target in chunks (DefaultChunkMin); 0
 // diffs every target whole.
-func WithDeltaChunks(n int64) Option { return func(a *Archive) { a.chunkMin = n } }
+func WithDeltaChunks(n int64) Option { return func(a *Archive) { a.SetDeltaChunks(n) } }
+
+// SetDeltaChunks changes WithDeltaChunks's while the archive is in use, for packs begun after it.
+func (a *Archive) SetDeltaChunks(n int64) { a.setPack(func(s *packSettings) { s.chunkMin = n }) }
 
 // anchorPoints returns h's stored anchors, nil if none: beside its signature, or after the
 // minhashes in one written before they were apart.
@@ -98,19 +101,19 @@ func (a *Archive) anchorPoints(h Hash) ([]int, []uint64, error) {
 // or smaller if it is already a window's base, so that its own dependents' windows stay
 // cheap to read; and only against a base whose ranges build without building it whole,
 // which every window would otherwise do.
-func (a *Archive) chunkable(d Digests, base *node) bool {
-	return a.chunkSized(d, a.windowBase) && rangeCheap(base)
+func (a *Archive) chunkable(set packSettings, d Digests, base *node) bool {
+	return a.chunkSized(set, d, a.windowBase) && rangeCheap(base)
 }
 
 // chunkSized is chunkable whatever the base, windowBase telling what is already a window's.
-func (a *Archive) chunkSized(d Digests, windowBase func(Hash) bool) bool {
-	if a.chunkMin <= 0 || d.Size < 2*deltaChunk || d.Size < screenMin {
+func (a *Archive) chunkSized(set packSettings, d Digests, windowBase func(Hash) bool) bool {
+	if set.chunkMin <= 0 || d.Size < 2*deltaChunk || d.Size < screenMin {
 		return false
 	}
 	if _, ok := a.reg.Op(spliceOp); !ok {
 		return false
 	}
-	return d.Size >= a.chunkMin || windowBase(d.ID)
+	return d.Size >= set.chunkMin || windowBase(d.ID)
 }
 
 // rangeCheap is whether n's ranges are read without building it whole. A chunk of a chunked
@@ -547,7 +550,7 @@ const (
 // only its target's recipes: none changes another's base, so they run at once.
 func (pk *packer) rechunk(ctx context.Context) error {
 	a := pk.a
-	if a.chunkMin <= 0 {
+	if pk.set.chunkMin <= 0 {
 		return nil
 	}
 	type whole struct {
@@ -587,7 +590,7 @@ func (pk *packer) rechunk(ctx context.Context) error {
 		return err
 	}
 	ws = slices.DeleteFunc(ws, func(w whole) bool {
-		return !a.chunkSized(w.d, func(h Hash) bool { return windows[h] })
+		return !a.chunkSized(pk.set, w.d, func(h Hash) bool { return windows[h] })
 	})
 	if len(ws) == 0 {
 		return nil

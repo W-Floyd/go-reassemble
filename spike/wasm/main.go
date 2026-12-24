@@ -117,7 +117,7 @@ func summary(w io.Writer, a *reassemble.Archive) error {
 func main() {
 	from := flag.Int64("from", 1<<20, "smallest deflate stream rankflate is offered; smaller ones stay whole")
 	flag.Parse()
-	deflate.RankflateFrom = *from
+	deflate.SetRankflateFrom(*from)
 	a := reassemble.New(memstore.New(), registry())
 	if flag.NArg() == 0 {
 		web(a)

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,10 @@ func TestSettingsWhileInUse(t *testing.T) {
 	defer zipvfs.SetMaxHeld(zipvfs.SetMaxHeld(0))
 	defer preflate.SetSequentialUpTo(preflate.SetSequentialUpTo(0))
 	defer deflate.SetParallelWorkers(deflate.SetParallelWorkers(1))
+	defer deflate.SetRankflateFrom(deflate.SetRankflateFrom(0))
+	defer deflate.SetZlibUpTo(deflate.SetZlibUpTo(0))
+	defer deflate.SetParallelGroup(deflate.SetParallelGroup(1 << 20))
+	defer deflate.SetParallelLead(deflate.SetParallelLead(64 << 10))
 	a := reassemble.New(memstore.New(), Registry(), reassemble.WithIngestAliases(true))
 	defer a.Close()
 	quit, gone := make(chan struct{}), make(chan struct{})
@@ -41,6 +47,14 @@ func TestSettingsWhileInUse(t *testing.T) {
 			zipvfs.SetMaxHeld(on << 20)
 			preflate.SetSequentialUpTo(on << 10)
 			deflate.SetParallelWorkers(int(on))
+			deflate.SetRankflateFrom(on << 10)
+			deflate.SetZlibUpTo(on << 17)
+			deflate.SetParallelGroup((on + 1) << 18)
+			deflate.SetParallelLead((on + 1) << 16)
+			a.SetDeltaMin(on)
+			a.SetDeltaChunks(on << 20)
+			a.SetAnchorCut(float64(on) / 8)
+			a.SetAnchorMin(int(on))
 			a.SetWideHash(on << 10)
 			a.SetAliasPin(on << 20)
 			a.SetProofHold(on << 20)
@@ -50,14 +64,20 @@ func TestSettingsWhileInUse(t *testing.T) {
 			}
 		}
 	}()
-	for i := range 4 {
+	for i := range 2 {
 		var files []file
-		for j := range 6 {
-			files = append(files, file{fmt.Sprintf("f%d.gz", j), zlibGzipped(t, text(uint64(10*i+j), 300<<10))})
+		for j := range 4 {
+			files = append(files, file{fmt.Sprintf("f%d.gz", j), zlibGzipped(t, text(uint64(10*i+j), 150<<10))})
 		}
-		b := zlibGzipped(t, makeTar(files))
-		d, err := a.Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{Path: "x.tar.gz"})
+		b := makeTar(files)
+		d, err := a.Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{Path: "x.tar"})
 		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Pack(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Stats(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		var got bytes.Buffer
@@ -70,4 +90,45 @@ func TestSettingsWhileInUse(t *testing.T) {
 	}
 	close(quit)
 	<-gone
+}
+
+// TestPackKeepsItsSettings checks that settings changed during a pack, here by its observer to
+// ones that refuse the pair, are the next pack's.
+func TestPackKeepsItsSettings(t *testing.T) {
+	v1 := make([]byte, 4<<20)
+	rand.NewChaCha8([32]byte{1}).Read(v1)
+	v2 := bytes.Clone(v1)
+	for i := 0; i < len(v2); i += 64 << 10 {
+		v2[i] ^= 1
+	}
+	for _, tt := range []struct {
+		name   string
+		before bool // set before the pack, not during it
+		deltas int
+	}{{"during", false, 1}, {"before", true, 0}} {
+		t.Run(tt.name, func(t *testing.T) {
+			var a *reassemble.Archive
+			packing, changed := false, false
+			set := func() { a.SetDeltaMin(1 << 30); a.SetAnchorCut(2); a.SetAnchorMin(0); changed = true }
+			var once sync.Once
+			a = reassemble.New(memstore.New(), Registry(), reassemble.WithObserver(func(reassemble.Event) {
+				if packing {
+					once.Do(set)
+				}
+			}))
+			defer a.Close()
+			for _, b := range [][]byte{v1, v2} {
+				if _, err := a.Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{Path: "x"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if packing = !tt.before; tt.before {
+				set()
+			}
+			rep, err := a.Pack(context.Background())
+			if err != nil || rep.Deltas != tt.deltas || !changed {
+				t.Errorf("%d deltas (%v), settings changed: %v, want %d", rep.Deltas, err, changed, tt.deltas)
+			}
+		})
+	}
 }

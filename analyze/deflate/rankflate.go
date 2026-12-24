@@ -18,20 +18,27 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/rankflate"
 )
 
-// RankflateFrom is the smallest stream rankflate analyzes first (0: none). Its Detect costs
+// rankflateFrom is the smallest stream rankflate analyzes first (0: none). Its Detect costs
 // 50-340 ms a stream, many small streams' worth of preflate; past a few MiB rankflate is
 // 1.5-3x faster a core and scales across all of them. The CLI's -tune rankflate-from sets it.
-var RankflateFrom int64 = 64 << 20
+var rankflateFrom atomic.Int64
+
+func init() { rankflateFrom.Store(64 << 20) }
+
+// SetRankflateFrom sets the smallest stream rankflate analyzes first (64 MiB; 0: none), for
+// ingests and rescans begun after it, and returns what it was. A stream left opaque under
+// another setting is tried again by a rescan.
+func SetRankflateFrom(n int64) (old int64) { return rankflateFrom.Swap(n) }
 
 // rankflateRev is the go-rankflate commit go.mod pins: the next may take streams this refuses.
 const rankflateRev = "4861958d84eb"
 
-// rankflateOffer names the streams rankflate is offered, and which rankflate: "" if none are.
-func rankflateOffer() string {
-	if RankflateFrom <= 0 {
+// rankflateOffer names the streams rankflate is offered, those of from bytes and up, and which rankflate: "" if none are.
+func rankflateOffer(from int64) string {
+	if from <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("rankflate-%s-%d", rankflateRev, RankflateFrom)
+	return fmt.Sprintf("rankflate-%s-%d", rankflateRev, from)
 }
 
 // RankflateChunk is the plain text per rankflate chunk: a range read rebuilds at least one.

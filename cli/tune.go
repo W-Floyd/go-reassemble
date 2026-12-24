@@ -138,7 +138,9 @@ var tunables = []tunable{
 	{"preflate-group", "plain text a group spans, about: it ends at the first block boundary past this; streams smaller than this are analyzed in order", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := parseSize(v)
-			deflate.ParallelGroup = n
+			if err == nil {
+				deflate.SetParallelGroup(n)
+			}
 			return nil, err
 		}},
 	{"preflate-lead", "plain text a group's analysis parses before the group, warming up: at least 64K, past preflate's 33 KiB window", "4M",
@@ -147,13 +149,17 @@ var tunables = []tunable{
 			if err == nil && n < 64<<10 {
 				err = fmt.Errorf("preflate-lead %s: under 64K, short of preflate's window", v)
 			}
-			deflate.ParallelLead = n
+			if err == nil {
+				deflate.SetParallelLead(n)
+			}
 			return nil, err
 		}},
 	{"zlib-upto", "deflate streams up to this size are tried as zlib's own, larger ones go to preflate; 0: none", "256K",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
-			deflate.ZlibUpTo = n
+			if err == nil {
+				deflate.SetZlibUpTo(n)
+			}
 			return nil, err
 		}},
 	{"proof-hold", "objects ingest may keep, provisional recipes stored beside them, until the aliases step proves them by a build, so as not to prove them as it analyzes (preflate, rankflate); 0: proven as analyzed", "64G",
@@ -164,7 +170,9 @@ var tunables = []tunable{
 	{"rankflate-from", "deflate streams this size and larger go to rankflate first, preflate if it fails; 0: none, 1: every stream (zlib-upto's still tried as zlib first)", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
-			deflate.RankflateFrom = n
+			if err == nil {
+				deflate.SetRankflateFrom(n)
+			}
 			return nil, err
 		}},
 }

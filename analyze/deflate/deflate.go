@@ -2,7 +2,7 @@
 // Hint.Kind "deflate", into its plain content and preflate corrections.
 //
 // Built without cgo it has neither preflate nor zlib, only rankflate, which takes streams of
-// RankflateFrom and up: smaller ones stay opaque unless the caller lowers it. A store written
+// SetRankflateFrom's size and up: smaller ones stay opaque unless the caller lowers it. A store written
 // with cgo may hold preflate@1 and zlib@1 recipes such a build cannot read: check
 // Archive.CheckOps on opening one.
 package deflate
@@ -23,7 +23,24 @@ const Kind = "deflate"
 // every read would pay for a rebuild that saves little.
 const maxCorrections = 0.25
 
-type Analyzer struct{}
+// Analyzer's zero value takes rankflate-from as it is when asked; Refresh's keeps one value,
+// so that what it analyzes with and what it is recorded as having tried agree.
+type Analyzer struct {
+	fixed bool
+	from  int64
+}
+
+// Refresh is the analyzer for one ingest or rescan.
+func (a Analyzer) Refresh(reassemble.NoteReader) reassemble.Analyzer {
+	return Analyzer{true, rankflateFrom.Load()}
+}
+
+func (a Analyzer) rankflateFrom() int64 {
+	if a.fixed {
+		return a.from
+	}
+	return rankflateFrom.Load()
+}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
@@ -31,22 +48,22 @@ func (Analyzer) Parallel() string { return parallelDoc }
 
 // KindFingerprint says what this build analyzes a stream with: one left opaque is tried again
 // by a build with more.
-func (Analyzer) KindFingerprint(kind string) string {
+func (a Analyzer) KindFingerprint(kind string) string {
 	if kind != Kind {
 		return ""
 	}
-	return fingerprint()
+	return fingerprint(a.rankflateFrom())
 }
 
 func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 	return hint.Kind == Kind && size > 0
 }
 
-func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	if p, err := byZlib(obj, emit); p != nil || err != nil {
 		return p, err
 	}
-	if RankflateFrom > 0 && obj.Size() >= RankflateFrom {
+	if from := a.rankflateFrom(); from > 0 && obj.Size() >= from {
 		p, err := byRankflate(ctx, obj, emit)
 		if err == nil || ctx.Err() != nil || !preflates(ctx, obj) {
 			return p, err

@@ -54,7 +54,7 @@ several cores) is in [docs/capabilities.md](docs/capabilities.md), generated fro
 
 As a library, `analyze/deflate`, `analyze/gzip` and `analyze/zlibstream` do build with
 `CGO_ENABLED=0`, `builtin` not: register them, `ops/splice` and `ops/rankflate` yourself.
-Deflate streams under `deflate.RankflateFrom` (64 MiB) then stay opaque; lower it to take
+Deflate streams under 64 MiB (`deflate.SetRankflateFrom`) then stay opaque; lower it to take
 them, at 50-340 ms each. A store written with cgo may hold recipes such a build lacks the op
 for: call `Archive.CheckOps` on opening one.
 

@@ -28,15 +28,27 @@ var (
 	// Cores rather than hardware threads: on the trial server 40 workers ran no faster than
 	// 20, and each holds a group's work.
 	parallelWorkers atomic.Int64
-	// ParallelGroup is the plain text a group spans, about: groups end at the first
+	// parallelGroup is the plain text a group spans, about: groups end at the first
 	// boundary past it.
-	ParallelGroup int64 = 64 << 20
-	// ParallelLead is the least plain text a group's analysis parses first, to warm its
+	parallelGroup atomic.Int64
+	// parallelLead is the least plain text a group's analysis parses first, to warm its
 	// predictor: at least preflate's warm-up window (about 33 KiB).
-	ParallelLead int64 = 4 << 20
+	parallelLead atomic.Int64
 )
 
-func init() { parallelWorkers.Store(int64(max(1, runtime.NumCPU()/2))) }
+func init() {
+	parallelWorkers.Store(int64(max(1, runtime.NumCPU()/2)))
+	parallelGroup.Store(64 << 20)
+	parallelLead.Store(4 << 20)
+}
+
+// SetParallelGroup sets the plain text a group spans, about, and the least stream analyzed in
+// groups (64 MiB), for streams begun after it, and returns what it was.
+func SetParallelGroup(n int64) (old int64) { return parallelGroup.Swap(n) }
+
+// SetParallelLead sets the least plain text a group's analysis parses before the group (4 MiB;
+// at least 64 KiB, past preflate's window), for streams begun after it, and returns what it was.
+func SetParallelLead(n int64) (old int64) { return parallelLead.Swap(max(n, 64<<10)) }
 
 // SetParallelWorkers sets how many groups of a large stream are analyzed at once (half the
 // CPUs; 0: the stream in order), for streams begun after it, and returns what it was.
@@ -111,7 +123,7 @@ type firstParams struct {
 // analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
 // order; each group's plain text must hash as the child's does over the same range.
 // It also returns how many groups were analyzed and matched.
-func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, verify bool, workers int) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
+func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, verify bool, workers int, span, lead int64) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
 	size := obj.Size()
 	// Boundaries arrive during Read, on produce's goroutine, never past the plain text read.
 	var cps []checkpoint
@@ -139,7 +151,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 			if end, ok := r.StreamEnd(); ok {
 				reportEnd(obj, (end+7)/8)
 			}
-		}, pw, groups, sums)
+		}, pw, groups, sums, span, lead)
 		pw.CloseWithError(perr)
 	}()
 
@@ -270,7 +282,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 // window before the lead a group starting at the latest boundary would take, whichever is
 // earlier: enough to hash each group and to take the next one's dictionary. Each group goes to groups once its end is known, and to
 // sums, in order, with its plain text's hash.
-func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, ended func(), w io.Writer, groups, sums chan<- *group) error {
+func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, ended func(), w io.Writer, groups, sums chan<- *group, span, lead int64) error {
 	send := func(ch chan<- *group, g *group) error {
 		select {
 		case ch <- g:
@@ -308,7 +320,7 @@ func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, ended func(
 			}
 			h.Write(held[hashed-base : c.Plain-base])
 			hashed = c.Plain
-			if int64(c.Plain-cur.start.Plain) < ParallelGroup {
+			if int64(c.Plain-cur.start.Plain) < span {
 				continue
 			}
 			cur.end, cur.sum = c, h.Sum(nil)
@@ -319,7 +331,7 @@ func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, ended func(
 			if err := send(sums, cur); err != nil {
 				return err
 			}
-			nx := &group{i: cur.i + 1, start: c, lead: leadFor(cps[:next+1], c)}
+			nx := &group{i: cur.i + 1, start: c, lead: leadFor(cps[:next+1], c, lead)}
 			from := nx.lead.Plain - min(nx.lead.Plain, window)
 			if from < base {
 				return fmt.Errorf("deflate: group %d's dictionary at %d is no longer held (from %d)", nx.i, from, base)
@@ -338,7 +350,7 @@ func produce(ctx context.Context, r io.Reader, bounds *[]checkpoint, ended func(
 		}
 		keep := hashed
 		if next > 0 {
-			l := leadFor(cps[:next], cps[next-1])
+			l := leadFor(cps[:next], cps[next-1], lead)
 			keep = min(keep, l.Plain-min(l.Plain, window))
 		}
 		if keep > base+uint64(len(held))/2 && keep-base > 4<<20 {
@@ -390,14 +402,14 @@ func (r *groupReader) ReadAt(b []byte, off int64) (int, error) {
 	return n, err
 }
 
-// leadFor is the last of cps at least ParallelLead before c, or the first. cps are in stream
+// leadFor is the last of cps at least lead before c, or the first. cps are in stream
 // order: a scan from the start, made for every MiB produce read, held a 42 GB stream's groups
 // up.
-func leadFor(cps []checkpoint, c checkpoint) checkpoint {
-	if int64(c.Plain) < ParallelLead {
+func leadFor(cps []checkpoint, c checkpoint, lead int64) checkpoint {
+	if int64(c.Plain) < lead {
 		return cps[0]
 	}
-	limit := c.Plain - uint64(ParallelLead)
+	limit := c.Plain - uint64(lead)
 	k := sort.Search(len(cps), func(i int) bool { return cps[i].Plain > limit })
 	return cps[max(k-1, 0)]
 }

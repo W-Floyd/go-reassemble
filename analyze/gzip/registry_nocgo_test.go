@@ -7,6 +7,6 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/puretest"
 )
 
-func init() { deflate.RankflateFrom = 1 } // the tests' streams are small
+func init() { deflate.SetRankflateFrom(1) } // the tests' streams are small
 
 var registry = puretest.Registry

@@ -22,12 +22,12 @@ import (
 // stream that needs none, which would hold every stream under ~150 bytes past the share.
 const minCorrections = 64
 
-const parallelDoc = "a stream of ParallelGroup or more: groups analyzed at once (SetParallelWorkers)"
+const parallelDoc = "a stream of SetParallelGroup's size or more: groups analyzed at once (SetParallelWorkers)"
 
 // fingerprint is preflate's backend and what rankflate is offered: a stream left opaque is
 // tried again when either changes.
-func fingerprint() string {
-	if o := rankflateOffer(); o != "" {
+func fingerprint(from int64) string {
+	if o := rankflateOffer(from); o != "" {
 		return preflate.Backend + "+" + o
 	}
 	return preflate.Backend
@@ -56,10 +56,10 @@ func byPreflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emit
 	var x preflate.Index
 	var err error
 	frame := PreflateFrame
-	if workers := int(parallelWorkers.Load()); workers > 0 && obj.Size() >= ParallelGroup {
+	if workers, span := int(parallelWorkers.Load()), parallelGroup.Load(); workers > 0 && obj.Size() >= span {
 		// Any failure but too many corrections is analyzed again in order: at worst, as before.
 		var groups int
-		p, corr, x, groups, err = parallel(ctx, obj, emit, verify, workers)
+		p, corr, x, groups, err = parallel(ctx, obj, emit, verify, workers, span, parallelLead.Load())
 		log := reassemble.LogOf(ctx).With("object", obj.Hint().Path, "size", obj.Size(), "groups", groups)
 		if err != nil && !errors.Is(err, preflate.ErrCorrections) && ctx.Err() == nil {
 			log.Warn("deflate: resumed analysis failed, analyzing in order", "err", err)
@@ -161,18 +161,24 @@ func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter,
 	return p, corr, x, nil
 }
 
-// ZlibUpTo is the largest stream tried as zlib's own (0: none): zlib analyzes and rebuilds
+// zlibUpTo is the largest stream tried as zlib's own (0: none): zlib analyzes and rebuilds
 // on one core, preflate across all of them, and on an M4 preflate is faster from about 1 MB
 // of plain text (11.5 against 9.5 ms to rebuild 1 MB; 2.8 against 3.4 ms at 256 KB). The
 // crossover depends on the machine: the CLI's -tune zlib-upto sets it.
-var ZlibUpTo int64 = 256 << 10
+var zlibUpTo atomic.Int64
 
-// byZlib proposes zlib@1 for a stream, of ZlibUpTo or less, the pinned zlib reproduces exactly at one of the
+func init() { zlibUpTo.Store(256 << 10) }
+
+// SetZlibUpTo sets the largest stream tried as zlib's own (256 KiB; 0: none), for streams
+// begun after it, and returns what it was.
+func SetZlibUpTo(n int64) (old int64) { return zlibUpTo.Swap(n) }
+
+// byZlib proposes zlib@1 for a stream, of zlibUpTo or less, the pinned zlib reproduces exactly at one of the
 // settings it is mostly used at (internal/zlib.Likely), and nil for any other: no
 // corrections, and an eighth of preflate's time for a stream of a few KB.
 func byZlib(obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	size := obj.Size()
-	if size > ZlibUpTo {
+	if size > zlibUpTo.Load() {
 		return nil, nil
 	}
 	stream := make([]byte, size)

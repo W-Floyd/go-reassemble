@@ -12,9 +12,8 @@ func SetSplitAbove(n int64) func() {
 // SetParallel sets resumed analysis's workers, group and lead for a test, returning a func
 // that restores them.
 func SetParallel(workers int, group, lead int64) func() {
-	ow, og, ol := SetParallelWorkers(workers), ParallelGroup, ParallelLead
-	ParallelGroup, ParallelLead = group, lead
-	return func() { SetParallelWorkers(ow); ParallelGroup, ParallelLead = og, ol }
+	ow, og, ol := SetParallelWorkers(workers), parallelGroup.Swap(group), parallelLead.Swap(lead)
+	return func() { SetParallelWorkers(ow); parallelGroup.Store(og); parallelLead.Store(ol) }
 }
 
 // ParallelStats are the analyses that fell back to split, and the last one's groups.

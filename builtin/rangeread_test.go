@@ -42,8 +42,7 @@ func BenchmarkRangeReads(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			if rankflate {
-				defer func(from int64) { deflate.RankflateFrom = from }(deflate.RankflateFrom)
-				deflate.RankflateFrom = 1
+				defer deflate.SetRankflateFrom(deflate.SetRankflateFrom(1))
 			}
 			benchmarkRangeReads(b, gz, name+"@1")
 		})

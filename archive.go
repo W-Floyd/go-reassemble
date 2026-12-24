@@ -98,11 +98,9 @@ type archive struct {
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *memBudget
 	deltaBudget int64
-	probeMin    int64   // WithDeltaProbe's
-	chunkMin    int64   // WithDeltaChunks'
-	deltaMin    int64   // WithDeltaMin's
-	anchorCut   float64 // WithAnchorCut's
-	anchorMin   int
+	probeMin    int64 // WithDeltaProbe's
+	packMu      sync.Mutex
+	packSet     packSettings // under packMu
 	// gate admits alias work onto idle cores, shared by every ingest's alias pool alive.
 	gateMu               sync.Mutex
 	gate                 *idleGate

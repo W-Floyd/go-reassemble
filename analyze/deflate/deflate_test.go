@@ -349,7 +349,7 @@ func TestRedoOp(t *testing.T) {
 	worse := rankflate.Params{K: 1, NiceLength: 4, MaxDist: 32768 - 262}
 	for _, tt := range []struct {
 		name     string
-		from     int64 // RankflateFrom for the redo (0: off)
+		from     int64 // rankflate-from for the redo (0: off)
 		minSize  int64
 		ignore   bool // deflate proposes preflate's recipe though asked not to
 		selected int

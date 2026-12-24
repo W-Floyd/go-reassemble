@@ -18,7 +18,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
-// Without cgo, a stream under RankflateFrom stays opaque, its container still opened, and a
+// Without cgo, a stream under rankflate-from stays opaque, its container still opened, and a
 // rescan takes it once the threshold is lowered.
 func TestRankflateOnly(t *testing.T) {
 	var text bytes.Buffer
@@ -37,7 +37,7 @@ func TestRankflateOnly(t *testing.T) {
 		analyzer string
 	}{{"x.gz", gz.Bytes(), "gzip@1"}, {"x.z", z.Bytes(), "zlib-stream@1"}} {
 		t.Run(tt.name, func(t *testing.T) {
-			defer deflate.SetRankflate(deflate.RankflateFrom, 64<<10)()
+			defer deflate.SetRankflate(64<<20, 64<<10)()
 			ctx := context.Background()
 			st := memstore.New()
 			a := newArchive(t, st, registry())
@@ -62,7 +62,7 @@ func TestRankflateOnly(t *testing.T) {
 			if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 {
 				t.Errorf("rescan as it was: %+v, %v, want nothing tried", rep, err)
 			}
-			deflate.RankflateFrom = 1
+			deflate.SetRankflateFrom(1)
 			if _, err := a.Rescan(ctx); err != nil {
 				t.Fatal(err)
 			}

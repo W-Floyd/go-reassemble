@@ -500,7 +500,7 @@ func (e *exporter) reverse(x, y Ref) (*pick, error) {
 	// y as bytes: as the store builds it, it is made from x.
 	p := e.a.planner()
 	p.memo[y.ID] = &node{hash: y.ID, size: y.Size, held: io.NewSectionReader(base, 0, y.Size)}
-	s, err := e.a.searchDelta(e.ctx, &tempObject{target, Digests(x)}, []Hash{y.ID}, nil, nil, nil, p)
+	s, err := e.a.searchDelta(e.ctx, &tempObject{target, Digests(x)}, []Hash{y.ID}, nil, nil, nil, p, e.a.packing())
 	if err != nil {
 		if cerr := e.ctx.Err(); cerr != nil {
 			return nil, cerr

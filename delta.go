@@ -71,7 +71,10 @@ func WithDeltaMemory(n int64) Option {
 const DefaultDeltaMin = 16 << 10
 
 // WithDeltaMin sets the smallest blob pack makes a delta of (DefaultDeltaMin).
-func WithDeltaMin(n int64) Option { return func(a *Archive) { a.deltaMin = n } }
+func WithDeltaMin(n int64) Option { return func(a *Archive) { a.SetDeltaMin(n) } }
+
+// SetDeltaMin changes WithDeltaMin's while the archive is in use, for packs begun after it.
+func (a *Archive) SetDeltaMin(n int64) { a.setPack(func(s *packSettings) { s.deltaMin = n }) }
 
 // WithDeltaProbe sets the size from which a target is probed before its full diff
 // (default 256 MiB): probeSlices slices of an eighth of it, spread over the target, are
@@ -105,11 +108,41 @@ const (
 
 // WithAnchorCut sets the share of a target's anchors its base must hold to be diffed
 // (DefaultAnchorCut); 0 diffs every pair, as when measuring what the cut should be.
-func WithAnchorCut(share float64) Option { return func(a *Archive) { a.anchorCut = share } }
+func WithAnchorCut(share float64) Option { return func(a *Archive) { a.SetAnchorCut(share) } }
+
+// SetAnchorCut changes WithAnchorCut's while the archive is in use, for packs begun after it. Pairs
+// already recorded as making no delta are not searched again.
+func (a *Archive) SetAnchorCut(share float64) {
+	a.setPack(func(s *packSettings) { s.anchorCut = share })
+}
 
 // WithAnchorMin sets the anchors a target needs before WithAnchorCut applies to it
 // (DefaultAnchorMin): a smaller one is always diffed.
-func WithAnchorMin(n int) Option { return func(a *Archive) { a.anchorMin = n } }
+func WithAnchorMin(n int) Option { return func(a *Archive) { a.SetAnchorMin(n) } }
+
+// SetAnchorMin changes WithAnchorMin's while the archive is in use, for packs begun after it.
+func (a *Archive) SetAnchorMin(n int) { a.setPack(func(s *packSettings) { s.anchorMin = n }) }
+
+// packSettings are what a pack decides by: read once as it starts, so that one pass, its
+// estimates included, keeps to one policy.
+type packSettings struct {
+	chunkMin  int64   // WithDeltaChunks'
+	deltaMin  int64   // WithDeltaMin's
+	anchorCut float64 // WithAnchorCut's
+	anchorMin int
+}
+
+func (a *Archive) packing() packSettings {
+	a.packMu.Lock()
+	defer a.packMu.Unlock()
+	return a.packSet
+}
+
+func (a *Archive) setPack(set func(*packSettings)) {
+	a.packMu.Lock()
+	defer a.packMu.Unlock()
+	set(&a.packSet)
+}
 
 // DeltaMemory is a Differ that can say about how many bytes, beyond base and target, Diff
 // holds. Delta search budgets by it; without it, by a guess.
@@ -481,7 +514,7 @@ func (a *Archive) alloc(n int64) ([]byte, func()) {
 // tier 2 turned related pairs away: see docs/plan.md.)
 // via names the search that found each of found, and atPath tells objects at the target's
 // path, for the log.
-func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, atPath func(Hash) bool, p *planner) (r searchResult, err error) {
+func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Hash, via map[Hash]string, atPath func(Hash) bool, p *planner, set packSettings) (r searchResult, err error) {
 	differ := a.reg.Differ()
 	d := obj.Digests()
 	r.conclusive = true
@@ -554,7 +587,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 				// (spike/baserecall).
 				if bk, err := a.storedAnchors(cands[i].n.hash); err != nil {
 					return err
-				} else if bk != nil && len(tk) >= a.anchorMin {
+				} else if bk != nil && len(tk) >= set.anchorMin {
 					shared, total := anchors.Shared(bk, tk)
 					cands[i].share = float64(shared) / float64(total)
 				}
@@ -588,9 +621,9 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 		// The anchor cut, before building the base, where both sides' anchors are stored;
 		// otherwise it applies once the base is built.
-		if c.share >= 0 && c.share < a.anchorCut {
+		if c.share >= 0 && c.share < set.anchorCut {
 			anchoredOut++
-			a.logf("%s %s: no delta: base %s (sim %.3f, anchors %.3f) holds under %.2f of its anchors, by its signature", d.ID, obj.Hint().Path, c.n.hash, c.sim, c.share, a.anchorCut)
+			a.logf("%s %s: no delta: base %s (sim %.3f, anchors %.3f) holds under %.2f of its anchors, by its signature", d.ID, obj.Hint().Path, c.n.hash, c.sim, c.share, set.anchorCut)
 			return true
 		}
 		return false
@@ -646,7 +679,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		}
 	}
 	r.tier = tierEncoded
-	chunked := len(bases) == 1 && a.chunkable(d, bases[0])
+	chunked := len(bases) == 1 && a.chunkable(set, d, bases[0])
 	r.weight = min(a.searchMemory(d.Size, bases), a.deltaBudget)
 	if chunked {
 		r.weight = min(a.chunkedMemory(d.Size, bases[0].size, a.buildMemory(bases[0])), a.deltaBudget)
@@ -753,10 +786,10 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		shared, total := anchors.Shared(anchors.SetOf(bKeys), tAnchors)
 		sims[n.hash] += fmt.Sprintf(", anchors %d/%d", shared, total)
 		anchorTime += time.Since(t)
-		if total >= a.anchorMin && float64(shared) < a.anchorCut*float64(total) {
+		if total >= set.anchorMin && float64(shared) < set.anchorCut*float64(total) {
 			freeBase()
 			anchoredOut++
-			a.logf("%s %s: no delta: base %s (%s) holds under %.2f of its anchors %s", d.ID, obj.Hint().Path, n.hash, sims[n.hash], a.anchorCut, took())
+			a.logf("%s %s: no delta: base %s (%s) holds under %.2f of its anchors %s", d.ID, obj.Hint().Path, n.hash, sims[n.hash], set.anchorCut, took())
 			continue
 		}
 		if chunked {
@@ -1098,7 +1131,7 @@ const triedDelta = "#delta"
 func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 	defer a.writing()()
 	start := time.Now()
-	pk := &packer{a: a, age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}, via: map[Hash]map[Hash]string{}}
+	pk := &packer{a: a, set: a.packing(), age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}, via: map[Hash]map[Hash]string{}}
 	if a.reg.Differ() == nil {
 		return pk.rep, nil
 	}
@@ -1115,7 +1148,8 @@ func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 }
 
 type packer struct {
-	a *Archive
+	a   *Archive
+	set packSettings
 	// mu serializes commits, so each checks what the last stored, and guards the rest.
 	mu    sync.Mutex
 	rep   PackReport
@@ -1162,7 +1196,7 @@ func (pk *packer) run(ctx context.Context) error {
 	}
 	sizes := map[Hash]int64{}
 	if err := a.store.Blobs(func(h Hash, size int64) error {
-		if _, ok := pk.age[h]; ok && size > 0 && size >= a.deltaMin && size <= maxDeltaInput {
+		if _, ok := pk.age[h]; ok && size > 0 && size >= pk.set.deltaMin && size <= maxDeltaInput {
 			sizes[h] = size
 		}
 		return nil
@@ -1674,7 +1708,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		return err
 	}
 	start := time.Now()
-	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], pk.atPathOf(h), p)
+	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], pk.atPathOf(h), p, pk.set)
 	bl.Close()
 	if r.found != nil {
 		r.found.via, r.found.took = pk.via[h][r.found.base], time.Since(start)

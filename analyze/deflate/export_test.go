@@ -17,12 +17,12 @@ func SetAnalyze(f AnalyzeFunc) func() {
 	return func() { analyzeStream = of }
 }
 
-// SetRankflate sets RankflateFrom and RankflateChunk for a test, returning a func that
+// SetRankflate sets rankflateFrom and RankflateChunk for a test, returning a func that
 // restores them.
 func SetRankflate(from int64, chunk int) func() {
-	of, oc := RankflateFrom, RankflateChunk
-	RankflateFrom, RankflateChunk = from, chunk
-	return func() { RankflateFrom, RankflateChunk = of, oc }
+	of, oc := SetRankflateFrom(from), RankflateChunk
+	RankflateChunk = chunk
+	return func() { SetRankflateFrom(of); RankflateChunk = oc }
 }
 
 // RankflateFallbacks are the rankflate analyses that fell back to preflate.

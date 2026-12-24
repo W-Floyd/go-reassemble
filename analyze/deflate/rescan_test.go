@@ -3,17 +3,21 @@
 package deflate_test
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	rf "github.com/W-Floyd/go-rankflate"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
@@ -84,7 +88,7 @@ func TestRescanOfNoCgo(t *testing.T) {
 	}
 }
 
-// Lowering RankflateFrom offers rankflate, once, the streams preflate refused, and leaves alone
+// Lowering rankflate-from offers rankflate, once, the streams preflate refused, and leaves alone
 // those with a recipe.
 func TestRescanRankflateFrom(t *testing.T) {
 	defer deflate.SetRankflate(64<<20, 64<<10)()
@@ -102,7 +106,7 @@ func TestRescanRankflateFrom(t *testing.T) {
 		{"preflate takes", 6, []string{"preflate@1"}, []string{"preflate@1"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			deflate.RankflateFrom = 64 << 20
+			deflate.SetRankflateFrom(64 << 20)
 			var gz bytes.Buffer
 			w, _ := gzip.NewWriterLevel(&gz, tt.level)
 			w.Write(words.Bytes())
@@ -131,7 +135,7 @@ func TestRescanRankflateFrom(t *testing.T) {
 				}
 			}
 			check("as it was", tt.before, 0)
-			deflate.RankflateFrom = 1
+			deflate.SetRankflateFrom(1)
 			check("lowered", tt.after, len(tt.after)-len(tt.before))
 			check("again", tt.after, 0)
 			var got bytes.Buffer
@@ -139,5 +143,44 @@ func TestRescanRankflateFrom(t *testing.T) {
 				t.Errorf("rebuild: %v", err)
 			}
 		})
+	}
+}
+
+// TestRankflateFromSetWhileIngesting checks that every stream refused is recorded as tried
+// with the rankflate-from its ingest began with, whatever it is set to at the first.
+func TestRankflateFromSetWhileIngesting(t *testing.T) {
+	defer deflate.SetRankflate(1, 64<<10)()
+	defer deflate.SetAnalyze(func(context.Context, io.ReaderAt, int64, io.Writer, io.Writer, *rf.Options) (*rf.Result, error) {
+		deflate.SetRankflateFrom(2)
+		return nil, errors.New("refused")
+	})()
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	for i := range uint64(2) {
+		var words, gz bytes.Buffer
+		r := rand.New(rand.NewPCG(5, i))
+		for range 200000 {
+			fmt.Fprintf(&words, "w%d ", int(r.ExpFloat64()*200))
+		}
+		w, _ := gzip.NewWriterLevel(&gz, 1) // which preflate refuses
+		w.Write(words.Bytes())
+		w.Close()
+		tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("%d.gz", i), Mode: 0o644, Size: int64(gz.Len())})
+		tw.Write(gz.Bytes())
+	}
+	tw.Close()
+	ctx := context.Background()
+	a := newArchive(t, memstore.New(), builtin.Registry(), reassemble.WithConcurrency(1))
+	if _, err := a.Ingest(ctx, &out, reassemble.Hint{Path: "x.tar"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		from  int64
+		tried int
+	}{{1, 0}, {2, 2}} {
+		deflate.SetRankflateFrom(tt.from)
+		if rep, err := a.Rescan(ctx); err != nil || rep.Tried != tt.tried {
+			t.Errorf("rescan from %d: %d tried (%v), want %d", tt.from, rep.Tried, err, tt.tried)
+		}
 	}
 }

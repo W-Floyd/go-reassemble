@@ -106,8 +106,8 @@ func TestChunkable(t *testing.T) {
 		{"a window's base, one chunk", min, Digests{windowed, deltaChunk}, blob, false},
 		{"chunks off", 0, Digests{target, min}, blob, false},
 	} {
-		a := &Archive{store: st, archive: &archive{reg: reg, chunkMin: tt.chunkMin}}
-		if got := a.chunkable(tt.d, tt.base); got != tt.want {
+		a := &Archive{store: st, archive: &archive{reg: reg}}
+		if got := a.chunkable(packSettings{chunkMin: tt.chunkMin}, tt.d, tt.base); got != tt.want {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
 		}
 	}

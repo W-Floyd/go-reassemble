@@ -136,7 +136,7 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 		counts.Go(func() error {
 			c, err := counter.CountStats(wctx, StatsQuery{
 				Synthetic: SyntheticNote, Real: RealNote,
-				TriedKind: triedDelta, MinSize: a.deltaMin, MaxSize: maxDeltaInput,
+				TriedKind: triedDelta, MinSize: a.packing().deltaMin, MaxSize: maxDeltaInput,
 			})
 			if err != nil {
 				cancel()
@@ -289,12 +289,13 @@ func (a *Archive) statsByObject(ctx context.Context, st *Stats, objects, patches
 	if err := a.store.PathRows(func(_ string, h Hash) error { pathed[h] = true; return nil }); err != nil {
 		return err
 	}
+	deltaMin := a.packing().deltaMin
 	for h := range pathed {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		size, ok := blobs[h]
-		if !ok || size == 0 || size < a.deltaMin || size > maxDeltaInput {
+		if !ok || size == 0 || size < deltaMin || size > maxDeltaInput {
 			continue
 		}
 		if rs, err := a.store.Recipes(h); err != nil {

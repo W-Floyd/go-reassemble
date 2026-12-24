@@ -138,7 +138,7 @@ func (pk *packer) predict(h Hash, size int64) (packClass, int64, []Hash) {
 	}
 	// One base: in chunks as chunkable would, but for whether its base reads in ranges.
 	one := func(base Hash) (packClass, int64) {
-		if _, ok := a.reg.Op(spliceOp); ok && a.chunkMin > 0 && size >= 2*deltaChunk && size >= a.chunkMin {
+		if _, ok := a.reg.Op(spliceOp); ok && pk.set.chunkMin > 0 && size >= 2*deltaChunk && size >= pk.set.chunkMin {
 			return classChunk, size
 		}
 		return classDiff, size + sizeOf(base)

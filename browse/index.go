@@ -91,7 +91,7 @@ func (w *walker) up(x reassemble.Hash, below []Step, depth int, open map[reassem
 }
 
 // Step is one object on the way to a search result, as the page's trail names it. An empty
-// file, which is no object, has no ID.
+// file has no ID.
 type Step struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`

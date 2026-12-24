@@ -646,6 +646,9 @@ func (a *Archive) assemble(ctx context.Context, an Analyzer, p *pass, d Digests,
 		e.Input = inputOf[f.member]
 		entries = append(entries, e)
 	}
+	if err := em.empties(empty); err != nil {
+		return nil, err
+	}
 	rec := &Recipe{
 		Schema: SchemaVersion,
 		Target: TargetOf(d),

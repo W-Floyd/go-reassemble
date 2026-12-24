@@ -37,11 +37,16 @@ const (
 type MemberFile struct {
 	Member Hash // zero if no object holds it, and for a directory
 	Size   int64
-	Data   []byte // the file, not to be changed, if a recipe keeps it or it is empty; else nil
+	Data   []byte // the file, not to be changed, if it is empty or an older build's recipe keeps it; else nil
 	// Stopped is the layer no recipe opens, NoLayer if the file was reached: Member, Size
 	// and Data are then of what is still in that layer.
 	Stopped Layer
 }
+
+var (
+	deflatedBy = []string{"preflate", "rankflate", "zlib"}
+	decodedBy  = append([]string{"zipcrypto"}, deflatedBy...) // ops whose first input is a file
+)
 
 // layerOf is the outer layer of data of a kind, the ops that rebuild it from their first
 // input, and that input's kind. The kinds are analyze/zip's.
@@ -58,7 +63,7 @@ func layerOf(kind string) (l Layer, ops []string, in string) {
 	}
 	switch {
 	case kind == "deflate":
-		return Compressed, []string{"preflate", "rankflate", "zlib"}, ""
+		return Compressed, deflatedBy, ""
 	case strings.HasPrefix(kind, "zip-method-"):
 		return Compressed, nil, ""
 	case kind == "zip-encrypted":
@@ -90,7 +95,7 @@ func FilesOf(ms []ListedMember, recipes func(hs []Hash, fn func(Hash, []*Recipe)
 			out[i].Data = []byte{}
 			continue
 		}
-		out[i] = MemberFile{Member: m.Member, Size: m.Size, Data: m.Data}
+		out[i] = MemberFile{Member: m.Member, Size: m.Size}
 		wrapped(i, m.Kind)
 	}
 	for len(hs) > 0 {

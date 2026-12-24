@@ -122,6 +122,15 @@ func (a *Archive) AliasesFrom(ctx context.Context, roots []Hash, known map[Hash]
 					stack = append(stack, in.Ref.ID)
 				}
 			}
+			if r.Meta != nil && len(r.Meta.Empty) > 0 {
+				if empty := a.id.Sum(nil); !slices.Contains(stack, empty) {
+					if ok, err := a.Exists(empty); err != nil {
+						return AliasReport{}, err
+					} else if ok {
+						stack = append(stack, empty)
+					}
+				}
+			}
 		}
 	}
 	kinds, err := a.wantedKinds(false)

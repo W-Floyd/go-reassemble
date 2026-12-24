@@ -979,12 +979,20 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 	return fmt.Errorf("%w: recipe %s of %s", reassemble.ErrNotFound, id, target)
 }
 
-// memberID is what a member row holds of object h: nothing for an empty file, or one inline.
+// memberID is what a member row holds of object h: nothing for an empty file.
 func memberID(h reassemble.Hash) []byte {
 	if h == (reassemble.Hash{}) {
 		return []byte{}
 	}
 	return h[:]
+}
+
+// memberOf is the member of a row that holds b (memberID).
+func memberOf(b []byte) (h reassemble.Hash, err error) {
+	if len(b) > 0 {
+		h, err = hashOf(b)
+	}
+	return h, err
 }
 
 // Forget stages hs in a temporary table so each metadata table is scanned once, not once per
@@ -1048,44 +1056,41 @@ func (s *Store) MembersMatching(mq reassemble.MemberQuery, fn func(reassemble.Me
 	// The trigram index answers a phrase of three or more characters, case ignored; a shorter
 	// one is a scan; none, the size index, largest first.
 	sized, sizes := ` AND m.size >= ?`, []any{mq.MinSize}
-	if !mq.Inline {
-		sized += ` AND m.flags & 2 = 0` // flagInline
-	}
 	if mq.MaxSize >= 0 {
 		sized, sizes = sized+` AND m.size <= ?`, append(sizes, mq.MaxSize)
 	}
 	var q string
 	var args []any
-	match := func(string) bool { return true }
+	match, empty := func(string) bool { return true }, s.id.Sum(nil)
 	switch {
 	case mq.Sub == "":
-		q = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE 1` + sized + ` ORDER BY m.size DESC`
+		q = `SELECT m.container, m.path, m.member, m.size, m.flags FROM members m WHERE 1` + sized + ` ORDER BY m.size DESC`
 	case utf8.RuneCountInString(mq.Sub) < 3 && !ascii(mq.Sub):
-		q, match = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE 1`+sized, containsFold(mq.Sub)
+		q, match = `SELECT m.container, m.path, m.member, m.size, m.flags FROM members m WHERE 1`+sized, containsFold(mq.Sub)
 	case utf8.RuneCountInString(mq.Sub) < 3:
-		q, args = `SELECT m.container, m.path, m.member, m.size FROM members m WHERE instr(lower(m.path), ?) > 0`+sized, []any{strings.ToLower(mq.Sub)}
+		q, args = `SELECT m.container, m.path, m.member, m.size, m.flags FROM members m WHERE instr(lower(m.path), ?) > 0`+sized, []any{strings.ToLower(mq.Sub)}
 	default:
-		q, args = `SELECT m.container, m.path, m.member, m.size FROM member_paths p JOIN members m ON m.seq = p.rowid WHERE member_paths MATCH ?`+sized, []any{`"` + strings.ReplaceAll(mq.Sub, `"`, `""`) + `"`}
+		q, args = `SELECT m.container, m.path, m.member, m.size, m.flags FROM member_paths p JOIN members m ON m.seq = p.rowid WHERE member_paths MATCH ?`+sized, []any{`"` + strings.ReplaceAll(mq.Sub, `"`, `""`) + `"`}
 	}
 	args = append(args, sizes...)
 	err := s.db.rows(q, args, func(rows *sql.Rows) error {
-		var c, m []byte
-		var path string
-		var size int64
-		if err := rows.Scan(&c, &path, &m, &size); err != nil || !match(path) {
+		var c, id []byte
+		var m reassemble.Membership
+		var flags int
+		if err := rows.Scan(&c, &m.Path, &id, &m.Size, &flags); err != nil || !match(m.Path) {
 			return err
 		}
-		ch, err := hashOf(c)
-		if err != nil {
+		var err error
+		if m.Container, err = hashOf(c); err != nil {
 			return err
 		}
-		var mh reassemble.Hash
-		if len(m) > 0 {
-			if mh, err = hashOf(m); err != nil {
-				return err
-			}
+		if m.Member, err = memberOf(id); err != nil {
+			return err
 		}
-		if !fn(reassemble.Membership{Container: ch, Path: path, Member: mh, Size: size}) {
+		if flags&flagEmpty != 0 {
+			m.File = empty
+		}
+		if !fn(m) {
 			return errStop
 		}
 		return nil
@@ -1115,19 +1120,31 @@ func containsFold(sub string) func(string) bool {
 	return func(s string) bool { return strings.Contains(strings.ToLower(s), sub) }
 }
 
+const membershipsOf = `SELECT container, path, size, flags & 1 FROM members WHERE member = ?`
+
 func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
 	var out []reassemble.Membership
-	err := s.db.rows(`SELECT container, path, size FROM members WHERE member = ? ORDER BY container, path`, []any{h[:]}, func(rows *sql.Rows) error {
-		var c []byte
-		var path string
-		var size int64
-		if err := rows.Scan(&c, &path, &size); err != nil {
+	take := func(member reassemble.Hash) func(rows *sql.Rows) error {
+		return func(rows *sql.Rows) error {
+			var c []byte
+			m := reassemble.Membership{Member: member}
+			var empty bool
+			if err := rows.Scan(&c, &m.Path, &m.Size, &empty); err != nil {
+				return err
+			}
+			if empty {
+				m.File = s.id.Sum(nil)
+			}
+			var err error
+			m.Container, err = hashOf(c)
+			out = append(out, m)
 			return err
 		}
-		ch, err := hashOf(c)
-		out = append(out, reassemble.Membership{Container: ch, Path: path, Member: h, Size: size})
-		return err
-	})
+	}
+	err := s.db.rows(membershipsOf+` ORDER BY container, path`, []any{h[:]}, take(h))
+	if err == nil && h == s.id.Sum(nil) {
+		err = s.db.rows(membershipsOf+` AND flags & 1 ORDER BY container, path`, []any{[]byte{}}, take(reassemble.Hash{}))
+	}
 	return out, err
 }
 
@@ -1170,7 +1187,9 @@ func (s *Store) IDsWithPrefix(prefix string, limit int) ([]reassemble.Hash, erro
 		return nil, err
 	}
 	var out []reassemble.Hash
-	err = s.db.rows(`SELECT member FROM members WHERE member BETWEEN ?1 AND ?2 UNION SELECT id FROM refs WHERE id BETWEEN ?1 AND ?2 ORDER BY 1 LIMIT ?3`, []any{lo[:], hi[:], limit}, func(rows *sql.Rows) error {
+	empty := s.id.Sum(nil)
+	err = s.db.rows(`SELECT member FROM members WHERE member BETWEEN ?1 AND ?2 UNION SELECT id FROM refs WHERE id BETWEEN ?1 AND ?2
+UNION SELECT ?4 WHERE ?4 BETWEEN ?1 AND ?2 AND EXISTS (SELECT 1 FROM members WHERE member = x'' AND flags & 1) ORDER BY 1 LIMIT ?3`, []any{lo[:], hi[:], limit, empty[:]}, func(rows *sql.Rows) error {
 		var b []byte
 		if err := rows.Scan(&b); err != nil {
 			return err

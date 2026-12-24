@@ -94,12 +94,20 @@ func TestAliasKinds(t *testing.T) {
 				}
 			}
 		}
+		if as, err := HashBytes(tt.in, KindMD5, tt.kind); err != nil || len(as) != 2 || as[0].Kind != KindMD5 || as[1].Kind != tt.kind || !bytes.Equal(as[1].Digest, got) {
+			t.Errorf("HashBytes of %d bytes, md5 and %s: %x, %v", len(tt.in), tt.kind, as, err)
+		}
 		s := hex.EncodeToString(got)
 		if tt.format {
 			s = Alias{tt.kind, got}.Format(int64(len(tt.in)))
 		}
 		if s != tt.want {
 			t.Errorf("%s of %d bytes: %s, want %s", tt.kind, len(tt.in), s, tt.want)
+		}
+	}
+	for _, k := range []DigestKind{"", "sha3", "BLAKE3"} {
+		if as, err := HashBytes(nil, KindMD5, k); err == nil || as != nil {
+			t.Errorf("HashBytes of kind %q: %v, %v", k, as, err)
 		}
 	}
 	// CRC-32/BZIP2 by slicing against byte at a time, at every alignment.

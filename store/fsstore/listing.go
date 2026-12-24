@@ -1,7 +1,6 @@
 package fsstore
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -40,33 +39,19 @@ CREATE INDEX IF NOT EXISTS members_apart ON members (container) WHERE flags >= 4
 DROP INDEX IF EXISTS members_container;
 `
 
-// inlineIndexes finds the rows inline, few if any, and forgets their data when a recipe of
-// their container changes: an older build, making the rows again, would leave it.
-const inlineIndexes = `
-CREATE INDEX IF NOT EXISTS members_inline ON members (container) WHERE flags & 2;
-CREATE TRIGGER IF NOT EXISTS members_data AFTER UPDATE OF stale ON listings WHEN NEW.stale > OLD.stale BEGIN
-  UPDATE members SET data = NULL WHERE container = NEW.target AND flags & 2;
-END;
-`
+// dropInline removes what an older build has for files kept inline, which no store has now:
+// dropping their column, members.data, would rewrite every row.
+const dropInline = `DROP TRIGGER IF EXISTS members_data; DROP INDEX IF EXISTS members_inline`
 
-// dataless is whether a container has inline rows without their data, an older build's: it is
-// listed from its recipe until fillNames, which that build left it to as well, makes them again.
-// Without the + it could read every row in the store by its size.
-const dataless = `SELECT EXISTS (SELECT 1 FROM members WHERE container = ? AND flags & 2 AND data IS NULL AND +size > 0)`
-
-// members.flags. No object is a row inline: search has it only if asked (MemberQuery.Inline).
+// members.flags. An older build has 2 for a file kept inline.
 const (
-	flagEmpty  = 1
-	flagInline = 2
-	flagApart  = 4 // members_apart's
+	flagEmpty = 1
+	flagApart = 4 // members_apart's
 )
 
 func flagsOf(m reassemble.ListedMember) (f int) {
 	if m.Empty {
 		f |= flagEmpty
-	}
-	if m.Inline {
-		f |= flagInline
 	}
 	if m.Apart() {
 		f |= flagApart
@@ -76,8 +61,6 @@ func flagsOf(m reassemble.ListedMember) (f int) {
 
 // listedByQuery is 1 if listings are made by reassemble.ListedRecipe's rule.
 const listedByQuery = `SELECT count(*) FROM settings WHERE key = 'listed-by' AND value = 'version'`
-
-const dataColumn = `SELECT count(*) FROM pragma_table_info('members') WHERE name = 'data'`
 
 // migrateListings gives a store made before listings the table, every target stale, and
 // members its new columns: quick, whatever its size. The rest is fillListings'.
@@ -91,13 +74,8 @@ func migrateListings(tx *sql.Tx) error {
 			return err
 		}
 	}
-	if err := tx.QueryRow(dataColumn).Scan(&n); err != nil {
+	if _, err := tx.Exec(dropInline); err != nil {
 		return err
-	}
-	if n == 0 {
-		if _, err := tx.Exec(`ALTER TABLE members ADD COLUMN data BLOB`); err != nil {
-			return err
-		}
 	}
 	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'listings'`).Scan(&n); err != nil {
 		return err
@@ -128,11 +106,6 @@ INSERT INTO settings VALUES ('listed-by', 'version')`); err != nil {
 	}
 	if rows == 0 || n == 0 {
 		if _, err := tx.Exec(listingIndexes); err != nil {
-			return err
-		}
-	}
-	if rows == 0 {
-		if _, err := tx.Exec(inlineIndexes); err != nil {
 			return err
 		}
 	}
@@ -217,12 +190,7 @@ func (s *Store) fillListings(ctx context.Context) error {
 // indexListings makes the indexes of listings. It holds the write lock throughout: 1 s a
 // million members on an M4 Max.
 func (s *Store) indexListings(ctx context.Context) error {
-	ok, err := indexed(ctx, s.db.rd)
-	if err != nil {
-		return err
-	}
-	var inline int
-	if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name = 'members_inline'`).Scan(&inline); err != nil || ok && inline > 0 {
+	if ok, err := indexed(ctx, s.db.rd); err != nil || ok {
 		return err
 	}
 	start := time.Now()
@@ -234,7 +202,7 @@ func (s *Store) indexListings(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, listingIndexes+inlineIndexes); err != nil {
+	if _, err := tx.ExecContext(ctx, listingIndexes); err != nil {
 		return err
 	}
 	s.db.writes.Add(1)
@@ -279,7 +247,7 @@ func indexed(ctx context.Context, on querier) (bool, error) {
 	return n > 0, err
 }
 
-// fillInBackground runs fillListings, then fillNames, until the store closes, trying again
+// fillInBackground runs fillListings, fillEmpty, then fillNames, until the store closes, trying again
 // after a failure: another process may hold the write lock.
 func (s *Store) fillInBackground() {
 	defer s.db.bg.Done()
@@ -294,7 +262,7 @@ func (s *Store) fillInBackground() {
 	}()
 	for {
 		// Names do not wait for listings that fail.
-		err := errors.Join(s.fillListings(ctx), s.fillNames(ctx))
+		err := errors.Join(s.fillListings(ctx), s.fillEmpty(ctx), s.fillNames(ctx))
 		if err == nil || ctx.Err() != nil {
 			return
 		}
@@ -333,6 +301,8 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 		if err := s.exec(`DELETE FROM members WHERE container = ?`, target[:]); err != nil {
 			return err
 		}
+	} else if err := s.addEmpty(l.Members); err != nil {
+		return err
 	} else if changed, err := s.syncRows(target, l.Members); err != nil {
 		return err
 	} else if changed && unnamed <= stale { // else fillNames is to do it all
@@ -352,6 +322,34 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 		target[:], rs[0].Target.Size, analyzer, stale)
 }
 
+// addEmpty stores the empty object if one of ms is an empty file, which no input is.
+func (s *Store) addEmpty(ms []reassemble.ListedMember) error {
+	if !slices.ContainsFunc(ms, func(m reassemble.ListedMember) bool { return m.Empty }) {
+		return nil
+	}
+	return s.putEmpty()
+}
+
+func (s *Store) putEmpty() error {
+	d := s.id.Digests(nil)
+	if _, err := s.BlobSize(d.ID); !errors.Is(err, reassemble.ErrNotFound) {
+		return err
+	}
+	return s.adoptSmall(nil, d)
+}
+
+// fillEmpty is addEmpty for what an older build listed.
+func (s *Store) fillEmpty(ctx context.Context) error {
+	var is bool
+	if err := s.db.rd.QueryRowContext(ctx, listsEmpty).Scan(&is); err != nil || !is {
+		return err
+	}
+	return s.putEmpty()
+}
+
+// listsEmpty is whether any container lists an empty file no input is.
+const listsEmpty = `SELECT EXISTS (SELECT 1 FROM members WHERE member = x'' AND flags & 1)`
+
 type memberRow struct {
 	seq    int64
 	path   string
@@ -359,7 +357,6 @@ type memberRow struct {
 	size   int64
 	kind   string
 	flags  int
-	data   []byte
 }
 
 func (r *memberRow) is(m reassemble.ListedMember) bool {
@@ -388,8 +385,8 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		for i, r := range group {
 			if !same {
 				drop = append(drop, r.seq)
-			} else if m := ms[is[i]]; r.kind != m.Kind || r.flags != flagsOf(m) || !bytes.Equal(r.data, m.Data) {
-				r.kind, r.flags, r.data = m.Kind, flagsOf(m), m.Data
+			} else if m := ms[is[i]]; r.kind != m.Kind || r.flags != flagsOf(m) {
+				r.kind, r.flags = m.Kind, flagsOf(m)
 				change = append(change, r)
 			}
 		}
@@ -398,9 +395,9 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		}
 		group = group[:0]
 	}
-	err = s.db.rows(`SELECT seq, path, member, size, kind, flags, data FROM members WHERE container = ? ORDER BY path, seq`, []any{container[:]}, func(rows *sql.Rows) error {
+	err = s.db.rows(`SELECT seq, path, member, size, kind, flags FROM members WHERE container = ? ORDER BY path, seq`, []any{container[:]}, func(rows *sql.Rows) error {
 		var r memberRow
-		if err := rows.Scan(&r.seq, &r.path, &r.member, &r.size, &r.kind, &r.flags, &r.data); err != nil {
+		if err := rows.Scan(&r.seq, &r.path, &r.member, &r.size, &r.kind, &r.flags); err != nil {
 			return err
 		}
 		if len(group) > 0 && group[0].path != r.path {
@@ -419,7 +416,7 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		}
 	}
 	for _, r := range change {
-		if err := s.exec(`UPDATE members SET kind = ?, flags = ?, data = ? WHERE seq = ?`, r.kind, r.flags, r.data, r.seq); err != nil {
+		if err := s.exec(`UPDATE members SET kind = ?, flags = ? WHERE seq = ?`, r.kind, r.flags, r.seq); err != nil {
 			return false, err
 		}
 	}
@@ -427,7 +424,7 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		if _, ok := want[m.Name]; !ok {
 			continue
 		}
-		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags, data) VALUES (?, ?, ?, ?, ?, ?, ?)`, container[:], m.Name, memberID(m.Member), m.Size, m.Kind, flagsOf(m), m.Data); err != nil {
+		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags) VALUES (?, ?, ?, ?, ?, ?)`, container[:], m.Name, memberID(m.Member), m.Size, m.Kind, flagsOf(m)); err != nil {
 			return false, err
 		}
 	}
@@ -440,11 +437,8 @@ func (s *Store) MembersIn(ctx context.Context, c reassemble.Hash, dir string) (o
 			if l.Members, err = level(ctx, on, c, dir); err != nil {
 				return err
 			}
-			if err = withData(on, c, l); err != nil {
-				return err
-			}
 		}
-		out, err = l.In(dir)
+		out, err = l.Identify(s.id).In(dir)
 		return err
 	})
 	return out, err
@@ -456,11 +450,8 @@ func (s *Store) MemberAt(ctx context.Context, c reassemble.Hash, path string) (m
 			if l.Members, err = along(ctx, on, c, path); err != nil {
 				return err
 			}
-			if err = withData(on, c, l); err != nil {
-				return err
-			}
 		}
-		m, rest, err = l.At(path)
+		m, rest, err = l.Identify(s.id).At(path)
 		return err
 	})
 	return m, rest, err
@@ -497,43 +488,17 @@ func (s *Store) lister(ctx context.Context, c reassemble.Hash, fn func(on querie
 	})
 }
 
-// withData lists all of c from its recipes in l's place if a row of l is dataless.
-func withData(on querier, c reassemble.Hash, l *reassemble.MemberList) error {
-	if !slices.ContainsFunc(l.Members, func(m reassemble.ListedMember) bool { return m.Inline && m.Data == nil }) {
-		return nil
-	}
-	rs, err := scanRecipes(on, recipesOfTarget, []any{c[:]})
-	if err != nil {
-		return err
-	}
-	if whole := reassemble.ListMembers(rs); whole != nil {
-		*l = *whole
-	}
-	return nil
-}
-
-const listedCols = `SELECT path, member, size, kind, flags, data FROM members WHERE container = ?`
+const listedCols = `SELECT path, member, size, kind, flags FROM members WHERE container = ?`
 
 func scanListed(rows *sql.Rows) (m reassemble.ListedMember, err error) {
 	var id []byte
 	var flags int
-	if err := rows.Scan(&m.Name, &id, &m.Size, &m.Kind, &flags, &m.Data); err != nil {
+	if err := rows.Scan(&m.Name, &id, &m.Size, &m.Kind, &flags); err != nil {
 		return m, err
 	}
-	err = listedAs(&m, id, flags)
+	m.Empty = flags&flagEmpty != 0
+	m.Member, err = memberOf(id)
 	return m, err
-}
-
-// listedAs fills in m from the columns of its row that are not fields of it.
-func listedAs(m *reassemble.ListedMember, id []byte, flags int) (err error) {
-	m.Empty, m.Inline = flags&flagEmpty != 0, flags&flagInline != 0
-	if m.Inline && m.Size == 0 {
-		m.Data = []byte{} // scanned as nil
-	}
-	if len(id) > 0 {
-		m.Member, err = hashOf(id)
-	}
-	return err
 }
 
 // skipAfter is how many rows of one subdirectory are read before seeking past the rest.

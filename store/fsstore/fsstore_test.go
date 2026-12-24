@@ -988,11 +988,11 @@ func TestMembers(t *testing.T) {
 		{"from before listings", func() error {
 			// Reopened above, it makes this index in the background.
 			for n, end := 0, time.Now().Add(20*time.Second); n == 0; time.Sleep(time.Millisecond) {
-				if err := s.db.row(`SELECT count(*) FROM sqlite_master WHERE name = 'members_inline'`, nil, &n); err != nil {
+				if err := s.db.row(`SELECT count(*) FROM sqlite_master WHERE name = 'members_path'`, nil, &n); err != nil {
 					return err
 				}
 				if n == 0 && time.Now().After(end) {
-					return errors.New("members_inline is not made")
+					return errors.New("members_path is not made")
 				}
 			}
 			for _, q := range beforeListings {

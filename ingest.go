@@ -796,6 +796,9 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 	var err error
 	// Labeled for profiles: goroutines it starts, children's included, inherit the label.
 	pprof.Do(actx, pprof.Labels("analyzer", em.by), func(actx context.Context) { p, err = an.Analyze(actx, obj, em) })
+	if err == nil && p != nil {
+		err = em.empties(p.Empty)
+	}
 	if err != nil {
 		cancel() // children it started and no longer needs
 	}
@@ -835,6 +838,9 @@ func (a *Archive) propose(ctx context.Context, an Analyzer, obj Object, em *emit
 		Params: params,
 		Inputs: inputs,
 		Meta:   &Meta{Analyzer: an.ID().String(), Tool: a.tool, Created: a.now().UTC().Format(time.RFC3339), Entries: p.Entries, Empty: p.Empty},
+	}
+	if err := fileInline(rec); err != nil {
+		return nil, err
 	}
 	if !a.rebuildAll {
 		if op, ok := a.reg.Op(p.Op); ok {
@@ -1137,6 +1143,15 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 		e.recordOrigin(d.ID, r)
 	}
 	return e.settle(d, src, err)
+}
+
+// empties ingests the empty file if its container lists any: no input is it.
+func (e *emitter) empties(fs []EmptyFile) error {
+	if len(fs) == 0 {
+		return nil
+	}
+	_, err := e.Child(bytes.NewReader(nil), Hint{})
+	return err
 }
 
 // settle holds a child's bytes, as ingest returned them, until the parent's proposal is

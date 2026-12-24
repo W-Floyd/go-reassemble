@@ -216,6 +216,20 @@ func (g *recipeGraph) add(r *RecipeSummary, dropped map[Hash]bool) {
 	}
 }
 
+// listsEmpty reports whether an object of live lists an empty file, which no input is, or
+// whether that is not known yet.
+func (a *Archive) listsEmpty(live map[Hash]bool) (bool, error) {
+	mi, ok := a.store.(MemberIndex)
+	if !ok {
+		return false, nil
+	}
+	if done, err := mi.MembersComplete(); err != nil || !done {
+		return true, err
+	}
+	ms, err := mi.MembershipsOf(a.id.Sum(nil))
+	return slices.ContainsFunc(ms, func(m Membership) bool { return live[m.Container] }), err
+}
+
 // sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
 // anything.
 func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
@@ -284,6 +298,11 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 			}
 			live[h] = true
 			stack = append(stack, inputs[h]...)
+		}
+		if empty := a.id.Sum(nil); !live[empty] {
+			if live[empty], err = a.listsEmpty(live); err != nil {
+				return err
+			}
 		}
 		var deadRecipes []int // into g's
 		for i, h := range g.targets {

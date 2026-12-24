@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"slices"
+	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -44,9 +45,13 @@ func (s *Store) RefsOfAll(ctx context.Context, hs []reassemble.Hash) (map[reasse
 }
 
 func (s *Store) MembershipsOfAll(ctx context.Context, hs []reassemble.Hash) (map[reassemble.Hash][]reassemble.HeldMember, error) {
-	out, ids := map[reassemble.Hash][]reassemble.HeldMember{}, []any{idList(hs)}
+	out, ids, rowIDs := map[reassemble.Hash][]reassemble.HeldMember{}, []any{idList(hs)}, []any{idList(hs)}
+	empty := s.id.Sum(nil)
+	if slices.Contains(hs, empty) {
+		rowIDs[0] = strings.TrimSuffix(idList(hs), "]") + `,""]` // an empty file's row has no member
+	}
 	err := s.db.snapshot(nil, func(on querier) error {
-		if err := scanRowsCtx(ctx, on, membersOfIn, ids, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, membersOfIn, rowIDs, func(rows *sql.Rows) error {
 			var c, id sql.RawBytes
 			var m reassemble.HeldMember
 			var flags int
@@ -54,12 +59,20 @@ func (s *Store) MembershipsOfAll(ctx context.Context, hs []reassemble.Hash) (map
 			if err != nil {
 				return err
 			}
-			m.Empty, m.Inline = flags&flagEmpty != 0, flags&flagInline != 0
+			if m.Empty = flags&flagEmpty != 0; m.Empty {
+				m.File = empty
+			} else if len(id) == 0 {
+				return nil // an older build's, kept in the recipe
+			}
 			if m.Container, err = hashOf(c); err != nil {
 				return err
 			}
-			m.Member, err = hashOf(id)
-			out[m.Member] = append(out[m.Member], m)
+			h := empty
+			if len(id) > 0 {
+				h, err = hashOf(id)
+				m.Member = h
+			}
+			out[h] = append(out[h], m)
 			return err
 		}); err != nil {
 			return err
@@ -81,7 +94,7 @@ func (s *Store) MembershipsOfAll(ctx context.Context, hs []reassemble.Hash) (map
 			want[h] = h != reassemble.Hash{} // that of what no object holds
 		}
 		if err := recipesOf(ctx, on, idList(stale), func(c reassemble.Hash, rs []*reassemble.Recipe) {
-			l := reassemble.ListMembers(rs)
+			l := reassemble.ListMembers(rs).Identify(s.id)
 			if l == nil {
 				return
 			}

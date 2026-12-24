@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"unicode/utf8"
 
@@ -211,9 +210,6 @@ func (s *Store) fillNames(ctx context.Context) error {
 // fillNamesOf writes what container's names lack, reading it before it takes the write lock.
 // It stops, not done, when the container changes: its rows' numbers may be another's now.
 func (s *Store) fillNamesOf(ctx context.Context, container reassemble.Hash) (done bool, wrote int, err error) {
-	if err := s.fillData(ctx, container); err != nil {
-		return false, 0, err
-	}
 	const state = `SELECT coalesce((SELECT unnamed ` + unnamedContainers + ` AND target = ?), 0)`
 	var unnamed int64
 	var add, drop []posting
@@ -263,23 +259,6 @@ func (s *Store) fillNamesOf(ctx context.Context, container reassemble.Hash) (don
 	}
 }
 
-// fillData makes container's rows again if they are dataless. One whose recipe cannot be read
-// it leaves stale, which is no longer fillNames'.
-func (s *Store) fillData(ctx context.Context, container reassemble.Hash) error {
-	var is bool
-	if err := s.db.rd.QueryRowContext(ctx, dataless, container[:]).Scan(&is); err != nil || !is {
-		return err
-	}
-	if err := s.exec(`UPDATE listings SET stale = stale + 1 WHERE target = ?`, container[:]); err != nil {
-		return err
-	}
-	if _, err := scanRecipes(s.db.rd, recipesOfTarget, []any{container[:]}); err != nil {
-		slog.Warn("indexing names: left a container whose recipe cannot be read", "store", s.dir, "container", container, "err", err)
-		return nil
-	}
-	return s.syncMembers(container)
-}
-
 // hasNames reports whether the store has the tables: one open read-only may be from before them.
 func hasNames(ctx context.Context, on querier) (bool, error) {
 	var n int
@@ -315,7 +294,7 @@ func (s *Store) NamesComplete() (complete bool, err error) {
 
 const (
 	namesHolding = `SELECT n.name FROM name_trigrams t CROSS JOIN names n ON n.id = t.rowid WHERE name_trigrams MATCH ?`
-	membersNamed = `SELECT m.container, m.path, m.member, m.size, m.kind, m.flags, m.data, d.upto FROM names n CROSS JOIN named d ON d.name = n.id CROSS JOIN members m ON m.seq = d.seq CROSS JOIN listings l ON l.target = m.container
+	membersNamed = `SELECT m.container, m.path, m.member, m.size, m.kind, m.flags, d.upto FROM names n CROSS JOIN named d ON d.name = n.id CROSS JOIN members m ON m.seq = d.seq CROSS JOIN listings l ON l.target = m.container
 WHERE n.name IN (SELECT CAST(unhex(value) AS TEXT) FROM json_each(?)) AND l.stale = 0 AND l.unnamed = 0`
 )
 
@@ -347,6 +326,7 @@ func (s *Store) MembersNamed(ctx context.Context, names []string, fn func(reasse
 	if err != nil {
 		return err
 	}
+	empty := s.id.Sum(nil)
 	return s.readNames(ctx, func(on querier) error {
 		return scanRowsCtx(ctx, on, membersNamed, []any{string(b)}, func(rows *sql.Rows) error {
 			var c sql.RawBytes
@@ -354,7 +334,7 @@ func (s *Store) MembersNamed(ctx context.Context, names []string, fn func(reasse
 			var m reassemble.HeldMember
 			var flags int
 			var upto int64
-			err := rows.Scan(&c, &m.Name, &id, &m.Size, &m.Kind, &flags, &m.Data, &upto)
+			err := rows.Scan(&c, &m.Name, &id, &m.Size, &m.Kind, &flags, &upto)
 			if err != nil {
 				return err
 			}
@@ -366,8 +346,13 @@ func (s *Store) MembersNamed(ctx context.Context, names []string, fn func(reasse
 					return fmt.Errorf("fsstore: %s: directory of %d bytes of %q", m.Container, upto, m.Name)
 				}
 				m.ListedMember = reassemble.ListedMember{Name: m.Name[:upto], Dir: true}
-			} else if err := listedAs(&m.ListedMember, id, flags); err != nil {
-				return err
+			} else {
+				if m.Member, err = memberOf(id); err != nil {
+					return err
+				}
+				if m.Empty = flags&flagEmpty != 0; m.Empty {
+					m.File = empty
+				}
 			}
 			if !fn(m) {
 				return errStop

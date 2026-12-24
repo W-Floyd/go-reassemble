@@ -166,7 +166,8 @@ type Emitter interface {
 	// Views are found by Lookup like any object and kept while their object is. An analyzer
 	// may give views and a proposal, or views and leave the object opaque.
 	View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, error)
-	// Data returns an inline input; b must be at most MaxInline bytes.
+	// Data returns an inline input; b must be at most MaxInline bytes. Not for a file: a
+	// proposal that lists or decodes to one inline is refused.
 	Data(b []byte) (InputSpec, error)
 	// Known returns stored objects with this digest, so an analyzer whose container lists
 	// member digests can reference them without extracting.

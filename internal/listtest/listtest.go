@@ -44,7 +44,7 @@ func Check(t testing.TB, st Store) (containers, members int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		l := reassemble.ListMembers(rs)
+		l := reassemble.ListMembers(rs).Identify(st.Identity())
 		want := reassemble.ObjectInfo{Size: sizes[h]}
 		if l != nil {
 			want.Lists, want.Analyzer = true, l.Analyzer
@@ -83,7 +83,7 @@ func checkFiles(ctx context.Context, t testing.TB, st Store, h reassemble.Hash, 
 		return
 	}
 	for i, m := range l.Members {
-		want := reassemble.MemberFile{Member: m.Member, Size: m.Size, Data: m.Data}
+		want := reassemble.MemberFile{Member: m.Member, Size: m.Size}
 		if m.Empty {
 			want = reassemble.MemberFile{Data: []byte{}}
 		} else {
@@ -137,13 +137,13 @@ func checkNames(ctx context.Context, t testing.TB, st Store, targets []reassembl
 		return
 	}
 	want := map[string][]string{} // the places of each name
-	place := func(m reassemble.HeldMember) string { return fmt.Sprintf("%+v %v", m, m.Data == nil) }
+	place := func(m reassemble.HeldMember) string { return fmt.Sprintf("%+v", m) }
 	for _, h := range targets {
 		rs, err := st.Recipes(h)
 		if err != nil {
 			t.Fatal(err)
 		}
-		l := reassemble.ListMembers(rs)
+		l := reassemble.ListMembers(rs).Identify(st.Identity())
 		if l == nil {
 			continue
 		}
@@ -212,7 +212,8 @@ func checkNames(ctx context.Context, t testing.TB, st Store, targets []reassembl
 func checkAbove(ctx context.Context, t testing.TB, st Store, targets []reassemble.Hash) {
 	t.Helper()
 	refs, held, encoded := map[reassemble.Hash][]string{}, map[reassemble.Hash][]reassemble.HeldMember{}, map[reassemble.Hash][]reassemble.EncodedAs{}
-	objects := map[reassemble.Hash]bool{{}: true, {0xee}: true}
+	empty := st.Identity().Sum(nil)
+	objects := map[reassemble.Hash]bool{{}: true, {0xee}: true, empty: true}
 	targets = slices.SortedFunc(slices.Values(targets), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
 	for _, h := range targets {
 		objects[h] = true
@@ -227,12 +228,16 @@ func checkAbove(ctx context.Context, t testing.TB, st Store, targets []reassembl
 				}
 			}
 		}
-		if l := reassemble.ListMembers(rs); l != nil {
+		if l := reassemble.ListMembers(rs).Identify(st.Identity()); l != nil {
 			ms := slices.Clone(l.Members)
 			slices.SortStableFunc(ms, func(a, b reassemble.ListedMember) int { return cmp.Compare(a.Name, b.Name) })
 			for _, m := range ms {
-				if m.Member != (reassemble.Hash{}) {
-					held[m.Member] = append(held[m.Member], reassemble.HeldMember{Container: h, ListedMember: m})
+				of := m.Member
+				if of == (reassemble.Hash{}) {
+					of = m.File
+				}
+				if of != (reassemble.Hash{}) {
+					held[of] = append(held[of], reassemble.HeldMember{Container: h, ListedMember: m})
 				}
 			}
 		}
@@ -266,15 +271,26 @@ func checkAbove(ctx context.Context, t testing.TB, st Store, targets []reassembl
 	if got, err := st.RefsOfAll(ctx, hs); err != nil || !reflect.DeepEqual(got, refs) {
 		t.Errorf("refs %q, %v, want %q", got, err, refs)
 	}
+	ix, ok := st.(reassemble.MemberIndex)
+	complete := !ok
+	if ok {
+		var err error
+		if complete, err = ix.MembersComplete(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := st.MembershipsOfAll(ctx, hs)
+	if !complete { // the empty file's may be behind
+		delete(got, empty)
+		delete(held, empty)
+	}
 	if err != nil || !reflect.DeepEqual(got, held) {
 		t.Errorf("memberships\n%+v, %v, want\n%+v", got, err, held)
 	}
 	if got, err := st.EncodingsOf(ctx, hs); err != nil || !reflect.DeepEqual(got, encoded) {
 		t.Errorf("encodings %+v, %v, want %+v", got, err, encoded)
 	}
-	ix, ok := st.(reassemble.MemberIndex)
-	if !ok {
+	if !ok || !complete {
 		return
 	}
 	for h := range objects {
@@ -282,13 +298,9 @@ func checkAbove(ctx context.Context, t testing.TB, st Store, targets []reassembl
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Asked after, as it can only become so.
-		if done, err := ix.MembersComplete(); err != nil || !done {
-			return
-		}
 		all := make([]reassemble.Membership, 0, len(each))
 		for _, m := range got[h] {
-			all = append(all, reassemble.Membership{Container: m.Container, Path: m.Name, Member: m.Member, Size: m.Size})
+			all = append(all, reassemble.Membership{Container: m.Container, Path: m.Name, Member: m.Member, Size: m.Size, File: m.File})
 		}
 		slices.SortStableFunc(each, func(a, b reassemble.Membership) int {
 			return cmp.Or(bytes.Compare(a.Container[:], b.Container[:]), cmp.Compare(a.Path, b.Path))

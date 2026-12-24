@@ -39,7 +39,8 @@ type MemberLister interface {
 	RefsOfAll(ctx context.Context, hs []Hash) (map[Hash][]string, error)
 	// MembershipsOfAll returns where each of hs is a member, by container, then path, then
 	// container's order, as the containers' recipes list them now: MembershipsOf may be behind
-	// while MembersComplete is false.
+	// while MembersComplete is false, as this may for the empty file. As with any file, one
+	// stored compressed is found by EncodingsOf first.
 	MembershipsOfAll(ctx context.Context, hs []Hash) (map[Hash][]HeldMember, error)
 	// EncodingsOf returns the objects that decode to each of hs, by ID, of those Parents
 	// has: MemberFiles the other way, a layer at a time. One that is a container too is
@@ -65,13 +66,14 @@ type ListedMember struct {
 	// file its container does not name. An Apart member's is its path.
 	Name string
 	Dir  bool
-	// Member is zero for a directory, an empty file no input is, or bytes kept in the recipe.
+	// Member is zero for a directory and an empty file no input is, and for a file an older
+	// build kept in the recipe, which has no hash: an analyzer may list only objects now.
 	Member Hash
 	Size   int64  // Member's, or of the bytes kept: as stored, so compressed if Kind says so
 	Kind   string // Entry.Kind
 	Empty  bool   // Entry.Empty, or one of Meta.Empty
-	Inline bool   // bytes kept in the recipe: no object holds them
-	Data   []byte // those bytes, not to be changed; nil if not Inline
+	// File is the empty file's identity hash if Empty, else zero: a store sets it, not ListMembers.
+	File Hash
 }
 
 // Apart reports whether m is what a container has beside its files, an ext4 image's
@@ -104,7 +106,7 @@ func ListMembers(rs []*Recipe) *MemberList {
 			continue
 		}
 		in := r.Inputs[e.Input]
-		m := ListedMember{Name: e.Path, Size: in.Size(), Kind: e.Kind, Empty: e.Empty, Inline: in.Ref == nil, Data: in.Data}
+		m := ListedMember{Name: e.Path, Size: in.Size(), Kind: e.Kind, Empty: e.Empty}
 		if in.Ref != nil {
 			m.Member = in.Ref.ID
 		}
@@ -112,6 +114,20 @@ func ListMembers(rs []*Recipe) *MemberList {
 	}
 	for _, e := range r.Meta.Empty {
 		l.Members = append(l.Members, ListedMember{Name: e.Path, Empty: true})
+	}
+	return l
+}
+
+// Identify sets File in l, of a store of identity hash id, and returns l, which may be nil.
+func (l *MemberList) Identify(id HashAlgo) *MemberList {
+	if l == nil {
+		return nil
+	}
+	empty := id.Sum(nil)
+	for i := range l.Members {
+		if l.Members[i].Empty {
+			l.Members[i].File = empty
+		}
 	}
 	return l
 }
@@ -162,6 +178,22 @@ func namesFiles(r *Recipe) (names, objects bool) {
 		}
 	}
 	return names, false
+}
+
+// fileInline is an error if r keeps a file inline, listed or decoded, where it would have no
+// hash and nothing could find it.
+func fileInline(r *Recipe) error {
+	if r.Meta != nil {
+		for _, e := range r.Meta.Entries {
+			if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref == nil {
+				return fmt.Errorf("reassemble: file %q is inline: give it with Emitter.Child", e.Path)
+			}
+		}
+	}
+	if id, err := r.OpID(); err == nil && slices.Contains(decodedBy, id.Name) && len(r.Inputs) > 0 && r.Inputs[0].Ref == nil {
+		return fmt.Errorf("reassemble: what %s decodes to is inline: give it with Emitter.Child", id)
+	}
+	return nil
 }
 
 // supersedes reports whether r is by a later version of the analyzer that o is by.

@@ -128,6 +128,26 @@ type Alias struct {
 	Digest []byte
 }
 
+// HashBytes is b's digests of kinds, in their order: alias kinds, or identity hashes by name.
+func HashBytes(b []byte, kinds ...DigestKind) ([]Alias, error) {
+	out := make([]Alias, len(kinds))
+	for i, k := range kinds {
+		if k == KindBLAKE3 {
+			h := HashBLAKE3.Sum(b)
+			out[i] = Alias{k, h[:]}
+			continue
+		}
+		s, ok := aliasSpecs[k]
+		if !ok {
+			return nil, fmt.Errorf("reassemble: unknown digest kind %q", k)
+		}
+		h := s.new(int64(len(b)))
+		h.Write(b)
+		out[i] = Alias{k, h.Sum(nil)}
+	}
+	return out, nil
+}
+
 // Format spells a's digest as its kind's users do, for an object of size bytes: hex, and
 // for an S3 ETag the part count after it.
 func (a Alias) Format(size int64) string {

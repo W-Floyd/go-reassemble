@@ -305,8 +305,8 @@ func TestNamesInStep(t *testing.T) {
 	check(s, "a", "b", "one", "only", "two")
 }
 
-// TestFillInBackground opens a store with a listing that cannot be brought up to date, and a
-// dataless container whose recipe cannot be read: the rest is still done, and the log says so.
+// TestFillInBackground opens a store with a listing that cannot be brought up to date: the
+// rest is still done, and the log says so.
 func TestFillInBackground(t *testing.T) {
 	var log lockedLog
 	defer slog.SetDefault(slog.Default())
@@ -323,10 +323,8 @@ func TestFillInBackground(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, q := range []string{ // an older build's writes, of all but the first; its store's faults
+	for _, q := range []string{ // an older build's writes, of all but the first
 		`UPDATE recipes SET body = body WHERE target > x'02'`,
-		`UPDATE listings SET stale = 0`,
-		`UPDATE recipes SET body = x'00' WHERE target > x'03'`,
 		`UPDATE listings SET stale = 0`,
 		`INSERT INTO listings (target, stale) VALUES (x'ff', 1)`,
 	} {
@@ -348,15 +346,13 @@ func TestFillInBackground(t *testing.T) {
 	}
 	var in []byte
 	if err := s.MembersNamed(t.Context(), []string{"line"}, func(m reassemble.HeldMember) bool {
-		if in = append(in, m.Container[0]); string(m.Data) != "x" {
-			t.Errorf("%+v, want its data", m)
-		}
+		in = append(in, m.Container[0])
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if slices.Sort(in); string(in) != "\x01\x02" {
-		t.Errorf("found in %v, want 1 and 2", in)
+	if slices.Sort(in); string(in) != "\x01\x02\x03" {
+		t.Errorf("found in %v, want 1, 2 and 3", in)
 	}
 	const failed = `level=WARN msg="bringing listings and names up to date failed; trying again in a minute"`
 	for end := time.Now().Add(20 * time.Second); !strings.Contains(log.String(), failed) && time.Now().Before(end); {
@@ -364,7 +360,6 @@ func TestFillInBackground(t *testing.T) {
 	}
 	for _, want := range []string{
 		`msg="listing stale containers: started"`, `msg="indexing names: started"`, `msg="indexing names: done"`,
-		`level=WARN msg="indexing names: left a container whose recipe cannot be read"`, "container=03000000",
 		failed, "fsstore: 1-byte hash",
 	} {
 		if !strings.Contains(log.String(), want) {
@@ -452,7 +447,7 @@ func BenchmarkNames(b *testing.B) {
 	}
 	for name, find := range map[string]func() (int, error){
 		"MembersMatching": func() (n int, err error) {
-			err = s.MembersMatching(reassemble.MemberQuery{Sub: "Image", MaxSize: -1, Inline: true}, func(m reassemble.Membership) bool {
+			err = s.MembersMatching(reassemble.MemberQuery{Sub: "Image", MaxSize: -1}, func(m reassemble.Membership) bool {
 				if m.Path == "Image" || strings.HasSuffix(m.Path, "/Image") {
 					n++
 				}

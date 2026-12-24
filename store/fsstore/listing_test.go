@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +17,8 @@ import (
 // beforeListings makes a store what a build before listings left.
 var beforeListings = []string{
 	`DROP TRIGGER listings_recipe_insert`, `DROP TRIGGER listings_recipe_delete`, `DROP TRIGGER listings_recipe_update`, `DROP TABLE listings`,
-	`DROP INDEX members_inline`, `DROP INDEX members_path`, `DROP INDEX members_apart`, `CREATE INDEX members_container ON members (container)`,
-	`DELETE FROM members WHERE flags & 2`,
-	`ALTER TABLE members DROP COLUMN data`, `ALTER TABLE members DROP COLUMN kind`, `ALTER TABLE members DROP COLUMN flags`,
+	`DROP INDEX members_path`, `DROP INDEX members_apart`, `CREATE INDEX members_container ON members (container)`,
+	`ALTER TABLE members DROP COLUMN kind`, `ALTER TABLE members DROP COLUMN flags`,
 }
 
 type file struct {
@@ -133,7 +131,7 @@ func TestListings(t *testing.T) {
 	listtest.Check(t, mem)
 	var searched int
 	s.MembersMatching(reassemble.MemberQuery{MaxSize: -1}, func(m reassemble.Membership) bool { searched++; return true })
-	if want := len(awkward) - 2 + 1; searched != want { // not those inline
+	if want := len(awkward) + 2; searched != want {
 		t.Errorf("search finds %d members, want %d", searched, want)
 	}
 	complete := func(want bool) {
@@ -175,34 +173,25 @@ func TestListings(t *testing.T) {
 		t.Errorf("no index: %v", err)
 	}
 
-	// Bytes kept: by no build before their column, nor by one since that does not know it.
-	kept := func() (n int) {
-		t.Helper()
-		if err := s.db.row(`SELECT count(*) FROM members WHERE data IS NOT NULL`, nil, &n); err != nil {
-			t.Fatal(err)
+	// As a build that kept files inline left it, with no empty object.
+	exec(`ALTER TABLE members ADD COLUMN data BLOB`, `CREATE INDEX members_inline ON members (container) WHERE flags & 2`,
+		`CREATE TRIGGER members_data AFTER UPDATE OF stale ON listings WHEN NEW.stale > OLD.stale BEGIN UPDATE members SET data = NULL WHERE container = NEW.target AND flags & 2; END`,
+		`UPDATE members SET flags = flags | 2, data = x'78' WHERE member = x'' AND flags & 1 = 0`, `DELETE FROM blobs`)
+	check("files inline", 3)
+	reopen(OpenReadOnly)
+	check("files inline, read-only", 3)
+	reopen(Open)
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		if n, err := s.BlobSize(s.id.Sum(nil)); err == nil && n == 0 {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("no empty object: %v", err)
 		}
-		return n
 	}
-	for i, before := range [][]string{
-		append(slices.Clone(beforeNames), `DROP TRIGGER members_data`, `DROP INDEX members_inline`, `ALTER TABLE members DROP COLUMN data`),
-		{`UPDATE recipes SET body = body`, `UPDATE listings SET stale = 0`},
-	} {
-		if n := kept(); n != 3 {
-			t.Errorf("%d members' bytes kept, want 3", n)
-		}
-		exec(before...)
-		if i == 1 {
-			if n := kept(); n != 0 {
-				t.Errorf("%d members' bytes kept of recipes that changed", n)
-			}
-			check("bytes not kept", 3)
-		}
-		reopen(Open)
-		check("bytes kept or being", 3)
-		for end := time.Now().Add(20 * time.Second); kept() < 3 && time.Now().Before(end); time.Sleep(time.Millisecond) {
-		}
-		filled()
-		check("bytes kept", 3)
+	check("files once inline", 3)
+	var n int
+	if err := s.db.row(`SELECT count(*) FROM sqlite_master WHERE name IN ('members_inline', 'members_data')`, nil, &n); err != nil || n != 0 {
+		t.Errorf("%d of the inline files' index and trigger left (%v)", n, err)
 	}
 
 	// In a batch, seen by it alone; the meta replaced; the recipe that lists deleted.

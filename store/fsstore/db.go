@@ -128,12 +128,11 @@ func migrateTotals(tx *sql.Tx) error {
 }
 
 // membersTable and membersIndexes are each container's members (reassemble.ListMembers), for
-// lists (listing.go) and search, which leaves out those kept inline unless asked for them
-// (reassemble.MemberQuery): rows a container, not a path from every ref, so a container many
-// refs share costs its members once. seq keeps rowids stable for member_paths, a trigram
+// lists (listing.go) and search: rows a container, not a path from every ref, so a container
+// many refs share costs its members once. seq keeps rowids stable for member_paths, a trigram
 // index of the paths, which triggers keep in step.
 const membersTable = `
-CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 0, data BLOB); -- data: an inline row's bytes
+CREATE TABLE IF NOT EXISTS members (seq INTEGER PRIMARY KEY, container BLOB NOT NULL, path TEXT NOT NULL, member BLOB NOT NULL, size INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 0);
 `
 
 const membersIndexes = `
@@ -705,12 +704,6 @@ func (d *db) check() error {
 	}
 	if n == 0 {
 		return errors.New("its listings predate analyzer versions: open it writable once to migrate it")
-	}
-	if err := d.QueryRow(dataColumn).Scan(&n); err != nil {
-		return err
-	}
-	if n == 0 {
-		return errors.New("its listings predate inline members' bytes: open it writable once to migrate it")
 	}
 	return nil
 }

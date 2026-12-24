@@ -319,6 +319,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	if _, ok := m[id]; !ok {
 		m[id] = c
 		s.revise(c)
+		s.addEmpty(r.Target.ID)
 	}
 	return id, nil
 }
@@ -343,7 +344,21 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 	}
 	s.recipes[target][id] = n
 	s.revise(n)
+	s.addEmpty(target)
 	return nil
+}
+
+// addEmpty stores the empty object if t lists an empty file, which no input of it is; s.mu
+// is held.
+func (s *Store) addEmpty(t reassemble.Hash) {
+	empty := s.id.Sum(nil)
+	if _, ok := s.blobs[empty]; ok {
+		return
+	}
+	if l := s.listOf(t); l != nil && slices.ContainsFunc(l.Members, func(m reassemble.ListedMember) bool { return m.Empty }) {
+		s.blobs[empty] = []byte{}
+		s.changed(empty)
+	}
 }
 
 // revise counts a change to r. mu is held.
@@ -868,27 +883,32 @@ func (s *Store) Parents(h reassemble.Hash) ([]reassemble.Hash, error) {
 	return out, nil
 }
 
-// firstMembers is every container's members; s.mu is held.
-func (s *Store) firstMembers() []reassemble.Membership {
+// allMembers is every container's members; s.mu is held.
+func (s *Store) allMembers() []reassemble.Membership {
 	targets := slices.SortedFunc(maps.Keys(s.recipes), func(a, b reassemble.Hash) int { return bytes.Compare(a[:], b[:]) })
 	var out []reassemble.Membership
 	for _, t := range targets {
-		out = append(out, reassemble.FirstMembers(s.byID(t))...)
-	}
-	return out
-}
-
-// allMembers is firstMembers with those kept inline; s.mu is held.
-func (s *Store) allMembers() []reassemble.Membership {
-	var out []reassemble.Membership
-	for t := range s.recipes {
-		if l := reassemble.ListMembers(s.byID(t)); l != nil {
+		if l := s.listOf(t); l != nil {
 			for _, m := range l.Members {
-				out = append(out, reassemble.Membership{Container: t, Path: m.Name, Member: m.Member, Size: m.Size})
+				out = append(out, reassemble.Membership{Container: t, Path: m.Name, Member: m.Member, Size: m.Size, File: m.File})
 			}
 		}
 	}
 	return out
+}
+
+// listOf is what t lists, nil if nothing; s.mu is held.
+func (s *Store) listOf(t reassemble.Hash) *reassemble.MemberList {
+	return reassemble.ListMembers(s.byID(t)).Identify(s.id)
+}
+
+// heldAs is the hash m is looked for by where it is: the empty file's for one no input is,
+// zero for a file with none.
+func heldAs(member, file reassemble.Hash) reassemble.Hash {
+	if member == (reassemble.Hash{}) {
+		return file
+	}
+	return member
 }
 
 // byID is t's recipes in Recipes' order; s.mu is held.
@@ -904,7 +924,7 @@ func (s *Store) byID(t reassemble.Hash) []*reassemble.Recipe {
 func (s *Store) list(c reassemble.Hash) (*reassemble.MemberList, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if l := reassemble.ListMembers(s.byID(c)); l != nil {
+	if l := s.listOf(c); l != nil {
 		return l, nil
 	}
 	return nil, fmt.Errorf("%w: %s", reassemble.ErrNotContainer, c)
@@ -979,10 +999,10 @@ func (s *Store) MembershipsOfAll(_ context.Context, hs []reassemble.Hash) (map[r
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for t := range s.recipes {
-		if l := reassemble.ListMembers(s.byID(t)); l != nil {
+		if l := s.listOf(t); l != nil {
 			for _, m := range l.Members {
-				if want[m.Member] {
-					out[m.Member] = append(out[m.Member], reassemble.HeldMember{Container: t, ListedMember: m})
+				if h := heldAs(m.Member, m.File); want[h] {
+					out[h] = append(out[h], reassemble.HeldMember{Container: t, ListedMember: m})
 				}
 			}
 		}
@@ -1054,7 +1074,7 @@ func (s *Store) files() map[reassemble.Hash]bool {
 		out[h] = true
 	}
 	for t := range s.recipes {
-		if l := reassemble.ListMembers(s.byID(t)); l != nil {
+		if l := s.listOf(t); l != nil {
 			for _, m := range l.Members {
 				if (reassemble.Listed{Kind: m.Kind, Analyzer: l.Analyzer}).File() {
 					out[m.Member] = true
@@ -1066,12 +1086,8 @@ func (s *Store) files() map[reassemble.Hash]bool {
 }
 
 func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
-	members := s.firstMembers
-	if q.Inline {
-		members = s.allMembers
-	}
 	s.mu.Lock()
-	ms := members()
+	ms := s.allMembers()
 	s.mu.Unlock()
 	if q.Sub == "" {
 		slices.SortStableFunc(ms, func(a, b reassemble.Membership) int { return cmp.Compare(b.Size, a.Size) })
@@ -1132,7 +1148,7 @@ func (s *Store) eachNamed(fn func(name string, m reassemble.HeldMember)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for t := range s.recipes {
-		l := reassemble.ListMembers(s.byID(t))
+		l := s.listOf(t)
 		if l == nil {
 			continue
 		}
@@ -1160,8 +1176,8 @@ func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []reassemble.Membership
-	for _, m := range s.firstMembers() {
-		if m.Member == h && h != (reassemble.Hash{}) {
+	for _, m := range s.allMembers() {
+		if heldAs(m.Member, m.File) == h && h != (reassemble.Hash{}) {
 			out = append(out, m)
 		}
 	}
@@ -1189,10 +1205,10 @@ func (s *Store) IDsWithPrefix(prefix string, limit int) ([]reassemble.Hash, erro
 	}
 	s.mu.Lock()
 	seen := map[reassemble.Hash]bool{}
-	for _, m := range s.firstMembers() {
-		seen[m.Member] = true
+	for _, m := range s.allMembers() {
+		seen[heldAs(m.Member, m.File)] = true
 	}
-	delete(seen, reassemble.Hash{}) // empty files'
+	delete(seen, reassemble.Hash{})
 	for _, h := range s.refs {
 		seen[h] = true
 	}

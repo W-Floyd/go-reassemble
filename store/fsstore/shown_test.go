@@ -271,7 +271,6 @@ func TestShownPlans(t *testing.T) {
 		want []string // the steps but for those of the list and of sorting
 	}{
 		{aliasesIn, []any{`["md5"]`}, []string{"SEARCH aliases USING COVERING INDEX aliases_id (id=?)"}},
-		{dataless, nil, []string{"SEARCH members USING INDEX members_inline (container=?)"}},
 		{refsIn, nil, []string{"SEARCH refs USING INDEX refs_id (id=?)"}},
 		{membersOfIn, nil, []string{"SEARCH m USING INDEX members_member (member=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
 		{staleHolders, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},

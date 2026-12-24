@@ -430,14 +430,14 @@ func TestEmptyFiles(t *testing.T) {
 		if len(o.Members) != 3 {
 			t.Errorf("%s: members %+v, want 3", kind, o.Members)
 		}
-		for q, want := range map[string]int{"keep": 2, "txt": 3, "size:0": 2, "size:%3E0+txt": 1, st.Identity().Sum(nil).String(): 0} {
+		for q, want := range map[string]int{"keep": 2, "txt": 3, "size:0": 2, "size:%3E0+txt": 1, st.Identity().Sum(nil).String(): 1} {
 			var r browse.Results
 			get("/api/search?q="+q, &r)
 			if len(r.Hits) != want {
 				t.Errorf("%s: %s finds %+v, want %d", kind, q, r.Hits, want)
 			}
 		}
-		if ms, err := st.(reassemble.MemberIndex).MembershipsOf(st.Identity().Sum(nil)); err != nil || len(ms) != 0 {
+		if ms, err := st.(reassemble.MemberIndex).MembershipsOf(st.Identity().Sum(nil)); err != nil || len(ms) != 2 {
 			t.Errorf("%s: the empty object is at %v, %v", kind, ms, err)
 		}
 	}

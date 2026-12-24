@@ -172,8 +172,9 @@ type Store interface {
 type Membership struct {
 	Container Hash
 	Path      string
-	Member    Hash  // zero for an empty file, which no object of the container's is
+	Member    Hash  // as ListedMember's
 	Size      int64 // the member's
+	File      Hash  // as ListedMember's
 }
 
 // MemberQuery selects memberships: those whose path holds Sub, case ignored ("" for any), of
@@ -181,8 +182,6 @@ type Membership struct {
 type MemberQuery struct {
 	Sub              string
 	MinSize, MaxSize int64
-	// Inline has files whose bytes are kept in the recipe too, their Member zero.
-	Inline bool
 }
 
 // Holds reports whether m is one q selects.
@@ -194,8 +193,7 @@ func (q MemberQuery) Holds(m Membership) bool {
 // rather than having them walked from the refs.
 type MemberIndex interface {
 	// MembersMatching calls fn with each membership q selects until fn returns false: largest
-	// first when q.Sub is empty, else in no order. Files kept in the recipe are left out
-	// unless q.Inline.
+	// first when q.Sub is empty, else in no order.
 	MembersMatching(q MemberQuery, fn func(Membership) bool) error
 	// MembersComplete reports whether MembersMatching has every container's members as its
 	// recipes list them now. It may not while a store an older build wrote to is brought up to
@@ -213,8 +211,8 @@ type MemberIndex interface {
 	// NamesComplete is MembersComplete for NamesMatching and MembersNamed, which are complete
 	// later: until then containers are left out of them.
 	NamesComplete() (bool, error)
-	// MembershipsOf returns where h is a member. Empty files are not looked for by it, being
-	// everywhere: none for the empty object, unless a container's input is it.
+	// MembershipsOf returns where h is a member. The empty file is everywhere: 34,000 places
+	// in a store of 10M members.
 	MembershipsOf(h Hash) ([]Membership, error)
 	// RefsMatching calls fn with each ref whose name holds s, case ignored, in no order, until
 	// fn returns false.
@@ -237,9 +235,8 @@ func PrefixRange(prefix string) (lo, hi Hash, err error) {
 	return lo, hi, err
 }
 
-// FirstMembers is the entries and empty files of rs's ListedRecipe, but for those kept
-// inline: what MemberIndex lists of their target, unless asked for those too
-// (MemberQuery.Inline).
+// FirstMembers is the entries and empty files of rs's ListedRecipe: what MemberIndex lists of
+// their target, but for File, which a store sets.
 func FirstMembers(rs []*Recipe) []Membership {
 	r := ListedRecipe(rs)
 	if r == nil {
@@ -247,9 +244,12 @@ func FirstMembers(rs []*Recipe) []Membership {
 	}
 	var out []Membership
 	for _, e := range r.Meta.Entries {
-		if e.Input >= 0 && e.Input < len(r.Inputs) && r.Inputs[e.Input].Ref != nil {
-			in := r.Inputs[e.Input].Ref
-			out = append(out, Membership{r.Target.ID, e.Path, in.ID, in.Size})
+		if e.Input >= 0 && e.Input < len(r.Inputs) {
+			m := Membership{Container: r.Target.ID, Path: e.Path, Size: r.Inputs[e.Input].Size()}
+			if ref := r.Inputs[e.Input].Ref; ref != nil {
+				m.Member = ref.ID
+			}
+			out = append(out, m)
 		}
 	}
 	for _, e := range r.Meta.Empty {

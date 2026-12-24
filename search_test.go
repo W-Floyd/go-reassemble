@@ -8,8 +8,8 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-// TestMembersMatching searches a container's members with and without those kept inline, of
-// one recipe, then of another in its place.
+// TestMembersMatching searches a container's members, some inline as an older build kept them,
+// of one recipe, then of another in its place.
 func TestMembersMatching(t *testing.T) {
 	eachPlanStore(t, func(t *testing.T, st reassemble.Store) {
 		mi := st.(reassemble.MemberIndex)
@@ -29,11 +29,12 @@ func TestMembersMatching(t *testing.T) {
 		}
 		object, lock := found{"etc/Smaller/big", 50}, found{"etc/small.lock", 0}
 		small, fr := found{"etc/small", 7}, found{"Été", 10}
+		fileOf := map[bool]string{false: reassemble.Hash{}.String(), true: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}
 		tests := []struct {
 			name             string
 			sub              string
 			min, max         int64
-			objects, inlined []found // without Inline, and what it adds
+			objects, inlined []found
 		}{
 			{"three characters or more", "SMALL", 0, -1, []found{object, lock}, []found{small}},
 			{"inline alone", "tc/small", 1, -1, []found{object}, []found{small}},
@@ -51,29 +52,23 @@ func TestMembersMatching(t *testing.T) {
 		check := func(when string, has func(found) bool) {
 			t.Helper()
 			for _, tt := range tests {
-				for _, inline := range []bool{false, true} {
-					want := slices.Clone(tt.objects)
-					if inline {
-						want = append(want, tt.inlined...)
+				want := slices.DeleteFunc(slices.Concat(tt.objects, tt.inlined), func(f found) bool { return !has(f) })
+				var got []found
+				if err := mi.MembersMatching(reassemble.MemberQuery{Sub: tt.sub, MinSize: tt.min, MaxSize: tt.max}, func(m reassemble.Membership) bool {
+					if m.Container != target.ID || (m.Member == big.Ref.ID) != (m.Path == object.path) || m.File.String() != fileOf[m.Path == lock.path] || m.Path != object.path && m.Member != (reassemble.Hash{}) {
+						t.Errorf("%s, %s: %+v", when, tt.name, m)
 					}
-					want = slices.DeleteFunc(want, func(f found) bool { return !has(f) })
-					var got []found
-					if err := mi.MembersMatching(reassemble.MemberQuery{Sub: tt.sub, MinSize: tt.min, MaxSize: tt.max, Inline: inline}, func(m reassemble.Membership) bool {
-						if m.Container != target.ID || (m.Member == big.Ref.ID) != (m.Path == object.path) || m.Path != object.path && m.Member != (reassemble.Hash{}) {
-							t.Errorf("%s, %s: %+v", when, tt.name, m)
-						}
-						got = append(got, found{m.Path, m.Size})
-						return true
-					}); err != nil {
-						t.Fatal(err)
-					}
-					bySize := func(a, b found) int { return cmp.Compare(b.size, a.size) } // no two alike
-					if slices.SortFunc(want, bySize); tt.sub != "" {
-						slices.SortFunc(got, bySize)
-					}
-					if !slices.Equal(got, want) {
-						t.Errorf("%s, %s, inline %v: found %v, want %v", when, tt.name, inline, got, want)
-					}
+					got = append(got, found{m.Path, m.Size})
+					return true
+				}); err != nil {
+					t.Fatal(err)
+				}
+				bySize := func(a, b found) int { return cmp.Compare(b.size, a.size) } // no two alike
+				if slices.SortFunc(want, bySize); tt.sub != "" {
+					slices.SortFunc(got, bySize)
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s, %s: found %v, want %v", when, tt.name, got, want)
 				}
 			}
 			if ok, err := mi.MembersComplete(); !ok || err != nil {

@@ -331,6 +331,18 @@ func makeZImage(gz []byte) []byte {
 	return append(b, gz...)
 }
 
+// makeUImage is payload behind a U-Boot header that says it is size bytes.
+func makeUImage(payload []byte, size int) []byte {
+	be := binary.BigEndian
+	h := make([]byte, 64)
+	be.PutUint32(h, 0x27051956)
+	be.PutUint32(h[12:], uint32(size))
+	copy(h[28:], []byte{5, 2, 2, 0})
+	copy(h[32:], "Linux-2.6.35.3")
+	be.PutUint32(h[4:], crc32.ChecksumIEEE(h))
+	return append(h, payload...)
+}
+
 // makeSparse is fs as an Android sparse image, its runs of zero blocks left out.
 func makeSparse(fs []byte) []byte {
 	const bs = 4096
@@ -486,6 +498,7 @@ func TestIngestRebuild(t *testing.T) {
 	back := slices.Clone(sqlOrder)
 	slices.Reverse(back)
 	zvSQLBack, _, _ := makeZipvfs(sqlPages, back, nil) // the first slot wants the last page
+	zi := makeZImage(makeGzip(makeTar(files)))
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
@@ -527,6 +540,12 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "zipvfs database of a sqlite database, slots last page first", data: zvSQLBack, wantOp: "zipvfs@1"},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "zImage of a gzipped tar", data: makeZImage(makeGzip(makeTar(files))), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "uImage of a zImage", data: makeUImage(zi, len(zi)), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "uImage, padded", data: append(makeUImage(zi, len(zi)), make([]byte, 700)...), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "uImage, its header checksum wrong", data: flip(file{data: makeUImage(zi, len(zi))}, "", 40).data},
+		{name: "uImage, its payload cut short", data: makeUImage(zi, len(zi)+1)},
+		{name: "uImage of nothing", data: makeUImage(nil, 0)},
+		{name: "uImage, its header cut short", data: makeUImage(nil, 1)[:63]},
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
 		{name: "zlib stream of a tar", data: makeZlib(makeTar(files), zlib.DefaultCompression), wantOp: "splice@1", members: 3, passes: 1},
 		// A package's parts compressed a block at a time: streams back to back, to the end.

@@ -1172,7 +1172,7 @@ hold their own ops to the same rules.
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.
    A block compressed otherwise (the kernel's LZO1X-1, zlib, zstd) stays in the metadata child
    too: ops for those would only save space.
-5. **Embedded image containers** (the first use): uImage, FIT/DTB, Android OTA `payload.bin`,
+5. **Embedded image containers** (the first use): uImage (built), FIT/DTB, Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:
    WinZip AES members (method 99).

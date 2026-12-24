@@ -39,11 +39,16 @@ var ID = reassemble.OpID{Name: "aes", Version: 1}
 // back for analysis with emit.Remember(aes.KeyNote, hex.EncodeToString(key)); a caller with
 // a key in hand can store.AddNote(aes.KeyNote, []string{hex}) before opening the archive. A
 // recalled key is tried like a loaded one and counts toward the fingerprint, so adding one
-// re-tries objects left opaque before it was known.
+// re-tries objects left opaque before it was known. PairNote says which of them are Paired, each
+// as Pair makes it.
 const (
-	KeyNote = "aes.key"
-	IVNote  = "aes.iv"
+	KeyNote  = "aes.key"
+	IVNote   = "aes.iv"
+	PairNote = "aes.pair"
 )
+
+// Pair is a PairNote.
+func Pair(key, iv []byte) string { return hex.EncodeToString(key) + ":" + hex.EncodeToString(iv) }
 
 // Secret is a key, with the IV that goes with it and how the data is framed. Names are the
 // files they came from, for logs; key material is never logged.
@@ -52,6 +57,7 @@ type Secret struct {
 	Key, IV      []byte
 	Mode         string // "cbc" or "ecb"
 	IVPrefix     bool   // cbc, the first ciphertext block being the IV
+	Paired       bool   // the IV is named as the key's own: right, unless another shows itself to be
 }
 
 var nameWords = regexp.MustCompile(`[_.\-]+`)
@@ -98,12 +104,16 @@ func LoadSecrets(dir string) ([]Secret, error) {
 func framings(keys, ivs []Secret) []Secret {
 	var out []Secret
 	for _, k := range keys {
+		own := 0
+		for _, iv := range ivs {
+			own = max(own, namedFor(k.Name, iv.Name))
+		}
 		byName := append([]Secret(nil), ivs...)
 		sort.SliceStable(byName, func(i, j int) bool {
 			return nameAffinity(k.Name, byName[i].Name) > nameAffinity(k.Name, byName[j].Name)
 		})
 		for _, iv := range byName {
-			out = append(out, Secret{Name: k.Name, IVName: iv.Name, Key: k.Key, IV: iv.IV, Mode: "cbc"})
+			out = append(out, Secret{Name: k.Name, IVName: iv.Name, Key: k.Key, IV: iv.IV, Mode: "cbc", Paired: own > 0 && namedFor(k.Name, iv.Name) == own})
 		}
 	}
 	for _, k := range keys {
@@ -135,7 +145,30 @@ func recalled(note func(string) ([]string, error)) []Secret {
 		}
 		return out
 	}
-	return framings(read(KeyNote, 16, 24, 32), read(IVNote, aes.BlockSize))
+	out := framings(read(KeyNote, 16, 24, 32), read(IVNote, aes.BlockSize))
+	pairs, _ := note(PairNote)
+	paired := map[string]bool{}
+	for _, p := range pairs {
+		paired[p] = true
+	}
+	for i := range out {
+		s := &out[i]
+		s.Paired = s.Mode == "cbc" && !s.IVPrefix && paired[Pair(s.Key, s.IV)]
+	}
+	return out
+}
+
+// namedFor is how many words name an IV as key's, 0 if it is not: those of its name but "iv", if
+// key's name begins with them ("v2_iv" of "v2_image_key"). Of several such the longest is its own.
+func namedFor(key, iv string) int {
+	words := func(name, kind string) []string {
+		return slices.DeleteFunc(nameWords.Split(strings.ToLower(name), -1), func(w string) bool { return w == kind || w == "" })
+	}
+	k, v := words(key, "key"), words(iv, "iv")
+	if len(v) > len(k) || !slices.Equal(k[:len(v)], v) {
+		return 0
+	}
+	return len(v)
 }
 
 // nameAffinity is how much of two file names agree, to a word boundary: a build's key and
@@ -471,14 +504,16 @@ func (a Analyzer) best(i int, blk cipher.Block, d *decrypter) Secret {
 // shows is the evidence, in bits, that a first block is plaintext: noise reaches it less than
 // once in 2^shows, as each bit is a doubling of the odds against noise. sniffs is what a
 // format an analyzer knows counts for: more than noise does, less than a block that is
-// plainly plaintext beside a chance two bytes of magic.
+// plainly plaintext beside a chance two bytes of magic. named is what an IV Paired with the key
+// counts for: more than noise that shows by chance, less than a format.
 const (
 	shows  = 12
+	named  = 16
 	sniffs = 20
 )
 
 // score is how well d's framing decrypts the head: -1 if not to plaintext, 0 if only what is
-// alike under any IV is. shown is whether anything but that says its IV is right.
+// alike under any IV is. shown is whether anything but that, its name too, says its IV is right.
 func (a Analyzer) score(d *decrypter) (score float64, shown bool) {
 	size := d.ctSize - d.base()
 	if size <= 0 {
@@ -505,6 +540,9 @@ func (a Analyzer) score(d *decrypter) (score float64, shown bool) {
 			}
 			shown = d.s.IVPrefix || !a.known(head, size)
 		}
+	}
+	if d.s.Paired {
+		score, shown = score+named, true
 	}
 	return score, shown
 }
@@ -580,12 +618,18 @@ func (a Analyzer) Reconsider(_ context.Context, rec *reassemble.Recipe, input fu
 	score := func(s Secret) (float64, bool) {
 		return a.score(&decrypter{ra: bytes.NewReader(b), blk: blk, s: s, ctSize: rec.Target.Size})
 	}
-	now, shown := score(Secret{Key: key, IV: iv, Mode: p.Mode, IVPrefix: p.IVPrefix})
-	for _, s := range slices.Concat(a.Secrets, a.Recalled) {
+	is, all := Secret{Key: key, IV: iv, Mode: p.Mode, IVPrefix: p.IVPrefix}, slices.Concat(a.Secrets, a.Recalled)
+	is.Paired = slices.ContainsFunc(all, func(s Secret) bool { return s.Paired && s.framing() == is.framing() })
+	now, shown := score(is)
+	enough := max(now, 0) + shows
+	if is.Paired && now == named { // by its name alone
+		enough = sniffs
+	}
+	for _, s := range all {
 		if !bytes.Equal(s.Key, key) {
 			continue
 		}
-		if e, _ := score(s); e >= max(now, 0)+shows {
+		if e, _ := score(s); e >= enough {
 			return true, false, nil
 		}
 	}

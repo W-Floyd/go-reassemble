@@ -2289,6 +2289,9 @@ func TestDecrypt(t *testing.T) {
 	// The right IV, tried last.
 	lateIV := map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}
 	pair := map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv)}
+	// Nothing in its first block says which IV is right.
+	odd := append(rnd(46, 16), prose...)
+	named := map[string]string{"v2_image_key.txt": hexf(key), "v2_iv.txt": hexf(iv), "a_iv.txt": hexf(decoyIV), "v3_iv.txt": hexf(rnd(47, 16))}
 	tests := []struct {
 		name    string
 		params  aescbc.Params
@@ -2309,6 +2312,8 @@ func TestDecrypt(t *testing.T) {
 		// begins with must pick it.
 		{"cbc, iv by first block", aescbc.Params{Mode: "cbc", Padding: "pkcs7"},
 			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV), "zz/iv.dat": hexf(iv)}, false, true, nil, nil, false, false},
+		{"iv in front, beside a named pair", aescbc.Params{Mode: "cbc", IVPrefix: true, Padding: "pkcs7"},
+			map[string]string{"v2_key": hexf(key), "v2_iv": hexf(decoyIV)}, false, true, nil, nil, false, false},
 		{"cbc, unpadded", aescbc.Params{Mode: "cbc", Padding: "none"},
 			map[string]string{"image.dat": hexf(key), "iv.dat": hexf(iv)}, false, true, nil, nil, false, false},
 		{"ecb", aescbc.Params{Mode: "ecb", Padding: "pkcs7"}, map[string]string{"image.dat": hexf(key)}, false, true, nil, nil, false, false},
@@ -2329,6 +2334,8 @@ func TestDecrypt(t *testing.T) {
 		{"text", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, lateIV, false, true, prose, nil, false, false},
 		{"a device tree by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "none"}, lateIV, false, true, tree, nil, false, true},
 		{"text by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, lateIV, false, true, prose, nil, false, true},
+		{"an IV only its name shows", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, named, false, true, odd, nil, false, false},
+		{"an IV only its name shows, by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, named, false, true, odd, nil, false, true},
 		{"an image by a guessed IV", aescbc.Params{Mode: "cbc", Padding: "pkcs7"}, lateIV, false, true, nil, nil, false, true},
 	}
 	for _, tt := range tests {

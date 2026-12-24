@@ -131,7 +131,8 @@ on through the recipe that replaced it. An archive renews its pins until `Close`
 leaves expire on their own, or at once with `ReleasePins` once the refs are set.
 
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
-the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). Zip
+the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). An IV named like the key that
+opens an object is taken for its own, unless another plainly decrypts the first block. Zip
 passwords are listed one a line in files named with the word `password`, `passwd` or
 `wordlist`; a yymmdd date (a common choice: a package's build date) is found without one. A password that opens a
 member is also remembered in the store and reused on every other member and later file, so

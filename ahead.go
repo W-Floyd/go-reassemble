@@ -22,18 +22,23 @@ var BuildAhead int64 = 256 << 20
 const aheadInputs = 2
 
 // Past aheadInputs, small inputs are built further ahead, up to aheadSmallInputs while those
-// started ahead hold up to aheadSmallBytes: each input costs a start-up (plan lookups, a blob
+// started ahead hold up to BuildAheadSmall: each input costs a start-up (plan lookups, a blob
 // read, an op's setup) that only overlapping hides. A zip of 8,087 small deflated files
 // built in 1.0 s two ahead, 0.23 s 128 ahead.
-const (
-	aheadSmallInputs = 128
-	aheadSmallBytes  = 16 << 20
-)
+const aheadSmallInputs = 128
+
+// BuildAheadSmall is how many bytes of small inputs one CopySegments builds ahead, within
+// BuildAhead. More helps delta chunks (4 MiB each) whose bases are read from a slow disk: at a
+// simulated 5 ms a read they were made at 0.6 GB/s with 16 MiB, 1.0 with 64, 1.1 with 128.
+// Each also holds its base's window, outside BuildAhead: four builds at once took 20-45% more
+// memory with 64 MiB, and were no faster on 16 cores. The CLI's -tune build-ahead-small sets
+// it; set it before anything is built.
+var BuildAheadSmall int64 = 16 << 20
 
 // aheadOK is whether to start an input of size bytes i places past the one being read, those
 // between holding pending bytes.
 func aheadOK(i int, pending, size int64) bool {
-	return i <= aheadInputs || i <= aheadSmallInputs && pending+size <= aheadSmallBytes
+	return i <= aheadInputs || i <= aheadSmallInputs && pending+size <= BuildAheadSmall
 }
 
 const (

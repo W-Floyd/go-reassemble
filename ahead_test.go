@@ -58,3 +58,30 @@ func TestAheadGroups(t *testing.T) {
 		t.Fatal("a build's first chunk ahead waited on another build's unread inputs")
 	}
 }
+
+func TestAheadOK(t *testing.T) {
+	defer func(old int64) { BuildAheadSmall = old }(BuildAheadSmall)
+	const mib = 1 << 20
+	for _, tt := range []struct {
+		name        string
+		small, size int64
+		want        int // inputs of size started ahead
+	}{
+		{"4 MiB chunks, 16 MiB", 16 * mib, 4 * mib, 4},
+		{"4 MiB chunks, 64 MiB", 64 * mib, 4 * mib, 16},
+		{"large inputs, 64 MiB", 64 * mib, 200 * mib, 2},
+		{"tiny inputs, 64 MiB", 64 * mib, 1 << 10, 128},
+		{"none small", 0, 1 << 10, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			BuildAheadSmall = tt.small
+			n := 0
+			for aheadOK(n+1, int64(n)*tt.size, tt.size) {
+				n++
+			}
+			if n != tt.want {
+				t.Errorf("%d started ahead, want %d", n, tt.want)
+			}
+		})
+	}
+}

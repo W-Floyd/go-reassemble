@@ -94,6 +94,12 @@ var tunables = []tunable{
 			reassemble.BuildAhead = n
 			return nil, err
 		}},
+	{"build-ahead-small", "bytes of small inputs, such as delta chunks, one file built from parts builds ahead, within build-ahead; more helps where delta bases are read from a slow disk, for more memory", "16M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			reassemble.BuildAheadSmall = n
+			return nil, err
+		}},
 	{"zipvfs-hold", "a ZIPVFS file whose plain database is built, not stored, is made reading it in order if the images it holds for their slots peak at most at this, else at random; 0: always at random", "1G",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

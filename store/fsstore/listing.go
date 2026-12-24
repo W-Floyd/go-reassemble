@@ -236,8 +236,8 @@ func indexed(ctx context.Context, on querier) (bool, error) {
 	return n > 0, err
 }
 
-// fillInBackground runs fillListings until the store closes, trying again after a failure:
-// another process may hold the write lock.
+// fillInBackground runs fillListings, then fillNames, until the store closes, trying again
+// after a failure: another process may hold the write lock.
 func (s *Store) fillInBackground() {
 	defer s.db.bg.Done()
 	ctx, cancel := context.WithCancel(ctx)
@@ -249,7 +249,7 @@ func (s *Store) fillInBackground() {
 		case <-ctx.Done():
 		}
 	}()
-	for s.fillListings(ctx) != nil {
+	for s.fillListings(ctx) != nil || s.fillNames(ctx) != nil {
 		select {
 		case <-ctx.Done():
 			return
@@ -271,8 +271,8 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 	if err := s.exec(`UPDATE listings SET stale = stale WHERE target = ?`, target[:]); err != nil {
 		return err
 	}
-	var stale int64
-	if err := s.db.row(`SELECT coalesce((SELECT stale FROM listings WHERE target = ?), 0)`, []any{target[:]}, &stale); err != nil {
+	var stale, unnamed int64
+	if err := s.db.row(`SELECT coalesce(max(stale), 0), coalesce(max(unnamed), 0) FROM listings WHERE target = ?`, []any{target[:]}, &stale, &unnamed); err != nil {
 		return err
 	}
 	rs, err := s.recipes(recipesOfTarget, target[:])
@@ -284,8 +284,12 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 		if err := s.exec(`DELETE FROM members WHERE container = ?`, target[:]); err != nil {
 			return err
 		}
-	} else if err := s.syncRows(target, l.Members); err != nil {
+	} else if changed, err := s.syncRows(target, l.Members); err != nil {
 		return err
+	} else if changed && unnamed <= stale { // else fillNames is to do it all
+		if err := s.syncNames(target); err != nil {
+			return err
+		}
 	}
 	if len(rs) == 0 {
 		return s.exec(`DELETE FROM listings WHERE target = ? AND stale = ?`, target[:], stale)
@@ -295,7 +299,7 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 		analyzer = l.Analyzer
 	}
 	// What another writer has changed since is left counted.
-	return s.exec(`INSERT INTO listings (target, size, analyzer, stale) VALUES (?1, ?2, ?3, 0) ON CONFLICT (target) DO UPDATE SET size = ?2, analyzer = ?3, stale = stale - ?4`,
+	return s.exec(`INSERT INTO listings (target, size, analyzer, stale, unnamed) VALUES (?1, ?2, ?3, 0, 0) ON CONFLICT (target) DO UPDATE SET size = ?2, analyzer = ?3, stale = stale - ?4, unnamed = unnamed - ?4`,
 		target[:], rs[0].Target.Size, analyzer, stale)
 }
 
@@ -313,8 +317,9 @@ func (r *memberRow) is(m reassemble.ListedMember) bool {
 	return r.size == m.Size && string(r.member) == string(memberID(m.Member))
 }
 
-// syncRows makes container's rows ms, those of one path in ms' order.
-func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember) error {
+// syncRows makes container's rows ms, those of one path in ms' order, and reports whether
+// they were not.
+func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember) (changed bool, err error) {
 	want := make(map[string][]int, len(ms))
 	for i, m := range ms {
 		want[m.Name] = append(want[m.Name], i)
@@ -344,7 +349,7 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		}
 		group = group[:0]
 	}
-	err := s.db.rows(`SELECT seq, path, member, size, kind, flags, data FROM members WHERE container = ? ORDER BY path, seq`, []any{container[:]}, func(rows *sql.Rows) error {
+	err = s.db.rows(`SELECT seq, path, member, size, kind, flags, data FROM members WHERE container = ? ORDER BY path, seq`, []any{container[:]}, func(rows *sql.Rows) error {
 		var r memberRow
 		if err := rows.Scan(&r.seq, &r.path, &r.member, &r.size, &r.kind, &r.flags, &r.data); err != nil {
 			return err
@@ -356,17 +361,17 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	end()
 	for _, seq := range drop {
 		if err := s.exec(`DELETE FROM members WHERE seq = ?`, seq); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, r := range change {
 		if err := s.exec(`UPDATE members SET kind = ?, flags = ?, data = ? WHERE seq = ?`, r.kind, r.flags, r.data, r.seq); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, m := range ms {
@@ -374,10 +379,10 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 			continue
 		}
 		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags, data) VALUES (?, ?, ?, ?, ?, ?, ?)`, container[:], m.Name, memberID(m.Member), m.Size, m.Kind, flagsOf(m), m.Data); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return len(drop)+len(change)+len(want) > 0, nil
 }
 
 func (s *Store) MembersIn(ctx context.Context, c reassemble.Hash, dir string) (out reassemble.Listing, err error) {
@@ -466,6 +471,12 @@ func scanListed(rows *sql.Rows) (m reassemble.ListedMember, err error) {
 	if err := rows.Scan(&m.Name, &id, &m.Size, &m.Kind, &flags, &m.Data); err != nil {
 		return m, err
 	}
+	err = listedAs(&m, id, flags)
+	return m, err
+}
+
+// listedAs fills in m from the columns of its row that are not fields of it.
+func listedAs(m *reassemble.ListedMember, id []byte, flags int) (err error) {
 	m.Empty, m.Inline = flags&flagEmpty != 0, flags&flagInline != 0
 	if m.Inline && m.Size == 0 {
 		m.Data = []byte{} // scanned as nil
@@ -473,7 +484,7 @@ func scanListed(rows *sql.Rows) (m reassemble.ListedMember, err error) {
 	if len(id) > 0 {
 		m.Member, err = hashOf(id)
 	}
-	return m, err
+	return err
 }
 
 // skipAfter is how many rows of one subdirectory are read before seeking past the rest.

@@ -56,6 +56,7 @@ func TestListings(t *testing.T) {
 	awkward := append([]file{
 		{path: "a"}, {path: "a-b"}, {path: "a/b"}, {path: "a/c/d", kind: "deflate"}, {path: "a0"}, {path: "a.x"},
 		{path: "/etc/x"}, {path: "/"}, {path: "s//t"}, {path: "s/u"}, {path: "é/ü"}, {path: "\U0010ffff/z"}, {path: "\U0010ffff"},
+		{path: "case/Image"}, {path: "Case/image"}, {path: "deep/deep/deep"}, {path: "s/deep/x"}, {path: "blank", data: ""},
 		{path: "twice", data: "1"}, {path: "twice"}, {path: "twice", none: true}, {path: "zip/"}, {path: "zip/f", kind: "deflate", empty: true},
 		{path: ""}, {path: "%_"}, {path: "x/y/image#ext4-metadata", kind: "ext4-metadata"}, {path: "in/line", kind: "deflate", data: "z"}, {path: "e/m/pty", none: true},
 	}, deep...)
@@ -105,6 +106,7 @@ func TestListings(t *testing.T) {
 				t.Fatalf("%d listings still stale", stale())
 			}
 		}
+		named(t, s)
 	}
 	check := func(when string, want int) {
 		t.Helper()
@@ -121,6 +123,13 @@ func TestListings(t *testing.T) {
 		t.Fatalf("%d listings stale once put", n)
 	}
 	check("put", 3)
+	mem := memstore.New()
+	for _, r := range containers {
+		if _, err := mem.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listtest.Check(t, mem)
 	var searched int
 	s.MembersMatching(reassemble.MemberQuery{MaxSize: -1}, func(m reassemble.Membership) bool { searched++; return true })
 	if want := len(awkward) - 2 + 1; searched != want { // not those inline

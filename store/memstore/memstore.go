@@ -1087,6 +1087,75 @@ func (s *Store) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Mem
 // MembersComplete is always so: members are read from the recipes.
 func (s *Store) MembersComplete() (bool, error) { return true, nil }
 
+// NamesComplete is always so, as MembersComplete is.
+func (s *Store) NamesComplete() (bool, error) { return true, nil }
+
+func (s *Store) NamesMatching(ctx context.Context, sub string, fn func(string) bool) error {
+	sub = strings.ToLower(sub)
+	names := map[string]bool{}
+	s.eachNamed(func(name string, _ reassemble.HeldMember) {
+		if strings.Contains(strings.ToLower(name), sub) {
+			names[name] = true
+		}
+	})
+	for name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !fn(name) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *Store) MembersNamed(ctx context.Context, names []string, fn func(reassemble.HeldMember) bool) error {
+	var out []reassemble.HeldMember
+	s.eachNamed(func(name string, m reassemble.HeldMember) {
+		if slices.Contains(names, name) {
+			out = append(out, m)
+		}
+	})
+	for _, m := range out {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !fn(m) {
+			break
+		}
+	}
+	return nil
+}
+
+// eachNamed calls fn with each file and directory of every container, by its name.
+func (s *Store) eachNamed(fn func(name string, m reassemble.HeldMember)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for t := range s.recipes {
+		l := reassemble.ListMembers(s.byID(t))
+		if l == nil {
+			continue
+		}
+		dirs := map[string]bool{}
+		for _, m := range l.Members {
+			if m.Apart() {
+				continue
+			}
+			reassemble.EachName(m.Name, func(name string, dir int) {
+				at := reassemble.HeldMember{Container: t, ListedMember: m}
+				if dir > 0 {
+					at.ListedMember = reassemble.ListedMember{Name: m.Name[:dir], Dir: true}
+					if dirs[at.Name] {
+						return
+					}
+					dirs[at.Name] = true
+				}
+				fn(name, at)
+			})
+		}
+	}
+}
+
 func (s *Store) MembershipsOf(h reassemble.Hash) ([]reassemble.Membership, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

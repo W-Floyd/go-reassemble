@@ -210,6 +210,23 @@ func (l *MemberList) In(dir string) (Listing, error) {
 	return out, nil
 }
 
+// EachName calls fn with each name a member's path has: its directories', the first dir bytes
+// of path, then the file's, for which dir is 0. A path ending in a slash is of no file.
+func EachName(path string, fn func(name string, dir int)) {
+	at := 0
+	for {
+		seg, _, nested := strings.Cut(path[at:], "/")
+		if !nested || seg == "" {
+			break
+		}
+		fn(seg, at+len(seg))
+		at += len(seg) + 1
+	}
+	if !strings.HasSuffix(path, "/") {
+		fn(path[at:], 0)
+	}
+}
+
 // isDirPath reports whether a directory can be called dir: names starting with a slash are
 // not split.
 func isDirPath(dir string) bool {

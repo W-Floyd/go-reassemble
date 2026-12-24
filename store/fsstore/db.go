@@ -808,13 +808,18 @@ func (d *db) snapshot(hs []reassemble.Hash, f func(querier) error) error {
 		if on != querier(d.rd) {
 			return f(on) // a batch's transaction
 		}
-		tx, err := d.rd.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		return f(readTx{tx, d.rd.kept})
+		return d.snapshotRead(f)
 	})
+}
+
+// snapshotRead is snapshot of what is committed.
+func (d *db) snapshotRead(f func(querier) error) error {
+	tx, err := d.rd.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return f(readTx{tx, d.rd.kept})
 }
 
 // wrote reports whether the batch has written the rows of one of hs, or of any if hs is nil.
@@ -883,6 +888,9 @@ func (d *db) init(create *Settings) error {
 		if err := migrateListings(tx); err != nil {
 			return err
 		}
+		if err := migrateNames(tx); err != nil {
+			return err
+		}
 		if err := migrateRefNames(tx); err != nil {
 			return err
 		}
@@ -915,6 +923,9 @@ func (d *db) init(create *Settings) error {
 		return err
 	}
 	if err := migrateListings(tx); err != nil {
+		return err
+	}
+	if err := migrateNames(tx); err != nil {
 		return err
 	}
 	if err := migrateRefNames(tx); err != nil {

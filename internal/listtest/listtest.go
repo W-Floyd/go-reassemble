@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -67,6 +68,7 @@ func Check(t testing.TB, st Store) (containers, members int) {
 	}
 	checkAliases(ctx, t, st, append(all, reassemble.Hash{0xee}))
 	checkAbove(ctx, t, st, all)
+	checkNames(ctx, t, st, all)
 	return containers, members
 }
 
@@ -117,6 +119,90 @@ func checkFiles(ctx context.Context, t testing.TB, st Store, h reassemble.Hash, 
 		}
 		if !reflect.DeepEqual(got[i], want) {
 			t.Errorf("%s: %q (%s) is file %+v, want %+v", h, m.Name, m.Kind, got[i], want)
+		}
+	}
+}
+
+// checkNames is NamesMatching and MembersNamed against a walk of what the recipes list.
+func checkNames(ctx context.Context, t testing.TB, st Store, targets []reassemble.Hash) {
+	t.Helper()
+	ix, ok := st.(reassemble.MemberIndex)
+	if !ok {
+		return
+	}
+	if done, err := ix.NamesComplete(); err != nil || !done {
+		if err != nil {
+			t.Error(err)
+		}
+		return
+	}
+	want := map[string][]string{} // the places of each name
+	place := func(m reassemble.HeldMember) string { return fmt.Sprintf("%+v %v", m, m.Data == nil) }
+	for _, h := range targets {
+		rs, err := st.Recipes(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := reassemble.ListMembers(rs)
+		if l == nil {
+			continue
+		}
+		var walk func(dir string)
+		walk = func(dir string) {
+			ls, err := l.In(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range ls.Entries {
+				name := m.Name
+				if dir != "" {
+					m.Name = dir + "/" + name
+				}
+				if m.Apart() || !m.Dir && strings.HasSuffix(m.Name, "/") {
+					continue
+				}
+				want[name] = append(want[name], place(reassemble.HeldMember{Container: h, ListedMember: m}))
+				if m.Dir {
+					walk(m.Name)
+				}
+			}
+		}
+		walk("")
+	}
+	names := slices.Sorted(maps.Keys(want))
+	subs := []string{"", "a", "Z", "ü", "no such name", `"`}
+	for i, n := range names {
+		if r := []rune(n); i%(len(names)/20+1) == 0 && len(r) >= 3 {
+			subs = append(subs, strings.ToUpper(string(r[len(r)-3:])), n)
+		}
+	}
+	for _, sub := range subs {
+		var got, holding []string
+		if err := ix.NamesMatching(ctx, sub, func(n string) bool { got = append(got, n); return true }); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if strings.Contains(strings.ToLower(n), strings.ToLower(sub)) {
+				holding = append(holding, n)
+			}
+		}
+		if slices.Sort(got); !slices.Equal(got, holding) {
+			t.Errorf("names with %q: %q, want %q", sub, got, holding)
+		}
+	}
+	for _, some := range [][]string{names, append([]string{"no such name", "TWICE", "F"}, subs...), append(slices.Clone(names), names...), nil} {
+		var got, places []string
+		if err := ix.MembersNamed(ctx, some, func(m reassemble.HeldMember) bool { got = append(got, place(m)); return true }); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if slices.Contains(some, n) {
+				places = append(places, want[n]...)
+			}
+		}
+		slices.Sort(got)
+		if slices.Sort(places); !slices.Equal(got, places) {
+			t.Errorf("named %q:\n%s\nwant\n%s", some, strings.Join(got, "\n"), strings.Join(places, "\n"))
 		}
 	}
 }

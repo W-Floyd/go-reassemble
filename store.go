@@ -202,6 +202,17 @@ type MemberIndex interface {
 	// date, in the background once open for writing. Ask before searching: once complete, it
 	// stays so unless an older build writes to the store again.
 	MembersComplete() (bool, error)
+	// NamesMatching calls fn with each distinct name that holds sub, case ignored, once each,
+	// until fn returns false. A name is of a file or a directory in a container: EachName's
+	// of its members' paths, but for those Apart. fn does not write to the store, nor
+	// MembersNamed's.
+	NamesMatching(ctx context.Context, sub string, fn func(name string) bool) error
+	// MembersNamed calls fn with each file and directory called exactly one of names, in no
+	// order, until fn returns false. A directory is given once a container, with Dir set.
+	MembersNamed(ctx context.Context, names []string, fn func(HeldMember) bool) error
+	// NamesComplete is MembersComplete for NamesMatching and MembersNamed, which are complete
+	// later: until then containers are left out of them.
+	NamesComplete() (bool, error)
 	// MembershipsOf returns where h is a member. Empty files are not looked for by it, being
 	// everywhere: none for the empty object, unless a container's input is it.
 	MembershipsOf(h Hash) ([]Membership, error)

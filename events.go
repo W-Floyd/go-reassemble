@@ -8,7 +8,7 @@ import (
 )
 
 // Event is something an archive reports as it works, to WithObserver's function: one of
-// Phase, Progress, Stored, Rejected or Delta.
+// Phase, Progress, Stored, Proven, Disproven, Aliased, Rejected, Delta, TaskStarted or TaskEnded.
 type Event interface{ event() }
 
 // Phase is a long pass starting: an ingest or verify of an object, a pack, a rescan.
@@ -70,8 +70,21 @@ type Disproven struct {
 	Err    error
 }
 
+// Aliased is an object whose aliases an alias pass (Aliases, AliasesFrom, AliasesOf or
+// Prove) recorded, sent once they are committed: read whole from what the store builds it
+// from, it had its identity hash and size. One read from bytes the caller or an ingest had,
+// or proven while its blob stays, is not reported, nor one whose aliases an ingest records.
+type Aliased struct {
+	ID    Hash
+	Size  int64
+	Added int   // aliases recorded
+	From  int64 // where this pass's read began: past 0, an earlier one stopped there
+	Time  time.Time
+}
+
 func (Proven) event()    {}
 func (Disproven) event() {}
+func (Aliased) event()   {}
 
 // Rejected is an analyzer's proposal for an object turned away, and why.
 type Rejected struct {

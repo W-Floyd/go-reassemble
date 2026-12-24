@@ -33,6 +33,7 @@ type aliasRecord struct {
 	Hash    HashAlgo
 	Kinds   []DigestKind
 	States  [][]byte // the identity hash's, then Kinds'
+	Stored  bool     // the bytes were all the store's: false in records from before it was kept
 }
 
 // encode is r's JSON after its SHA-256: the identity checked at the end says nothing of the
@@ -71,6 +72,7 @@ type aliasCheckpoint struct {
 	js     [2]Journal
 	next   int
 	rec    *aliasRecord // to resume from
+	stored bool         // all hashed so far was the store's
 	at     int64        // the latest record's offset
 	last   time.Time
 	failed bool
@@ -165,19 +167,21 @@ func (c *aliasCheckpoint) load(r *aliasRecord, ah *aliasHasher) error {
 	return nil
 }
 
-// resume sets ah, new, to the record's state, and returns how far that is.
-func (c *aliasCheckpoint) resume(ah *aliasHasher) int64 {
+// resume sets ah, new, to the record's state, and returns how far that is, and whether all
+// ah takes is the store's, if what it takes from here is.
+func (c *aliasCheckpoint) resume(ah *aliasHasher, stored bool) (int64, bool) {
 	if c == nil {
-		return 0
+		return 0, stored
 	}
-	c.last = time.Now()
+	c.last, c.stored = time.Now(), stored
 	if c.rec == nil {
-		return 0
+		return 0, stored
 	}
+	c.stored = stored && c.rec.Stored
 	if err := c.load(c.rec, ah); err != nil { // usable loaded it
 		panic(err)
 	}
-	return c.rec.Off
+	return c.rec.Off, c.stored
 }
 
 // save journals ah, once each of its hashes has taken all that was written.
@@ -187,7 +191,7 @@ func (c *aliasCheckpoint) save(ah *aliasHasher) {
 	}
 	err := func() error {
 		ah.m.wait()
-		r := aliasRecord{Version: aliasRecordVersion, ID: c.want.ID, Size: c.want.Size, Off: ah.m.n, Hash: c.a.id, Kinds: c.kinds}
+		r := aliasRecord{Version: aliasRecordVersion, ID: c.want.ID, Size: c.want.Size, Off: ah.m.n, Hash: c.a.id, Kinds: c.kinds, Stored: c.stored}
 		for _, h := range ah.hs {
 			s, err := marshalHash(h)
 			if err != nil {

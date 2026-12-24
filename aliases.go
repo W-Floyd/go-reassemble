@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -183,7 +184,9 @@ type aliasResult struct {
 	size              int64
 	as                []Alias
 	read              bool
-	proven, disproven bool // a provisional recipe for h, by this build
+	from              int64 // where hashing began, past what a checkpoint had
+	stored            bool  // all that was hashed is what the store builds h from
+	proven, disproven bool  // a provisional recipe for h, by this build
 	err               error
 	ckpt              *aliasCheckpoint // removed once as are committed
 }
@@ -355,6 +358,9 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 		})
 		for _, r := range pending {
 			r.ckpt.end(err != nil)
+			if err == nil && r.stored && len(r.as) > 0 {
+				a.observe(Aliased{ID: r.h, Size: r.size, Added: len(r.as), From: r.from, Time: time.Now()})
+			}
 		}
 		pending = pending[:0]
 		return err
@@ -441,14 +447,16 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 			ckpt.end(ctx.Err() != nil || !hashed)
 		}
 	}()
-	// hash hashes what read writes, h's bytes from off, after what a checkpoint has.
-	hash := func(read func(w io.Writer, off int64) error) (d Digests, as []Alias, off int64, err error) {
+	// hash hashes what read writes, h's bytes from off, after what a checkpoint has. stored is
+	// whether those are the store's.
+	hash := func(stored bool, read func(w io.Writer, off int64) error) (d Digests, as []Alias, off int64, err error) {
 		ah, w, done, err := a.newHasher(ctx, missing, size, gate, drop)
 		if err != nil {
 			return d, nil, 0, err
 		}
 		hashed = true
-		off = ckpt.resume(ah)
+		off, r.stored = ckpt.resume(ah, stored)
+		r.from = off
 		t.startAt(off)
 		if t != nil {
 			w = &taskWriter{w: w, t: t}
@@ -462,7 +470,7 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		return d, as, off, err
 	}
 	if known != nil && prov == nil {
-		d, as, _, err := hash(func(w io.Writer, off int64) error {
+		d, as, _, err := hash(false, func(w io.Writer, off int64) error {
 			_, err := io.CopyBuffer(w, io.NewSectionReader(known, off, size-off), make([]byte, min(size, passBuffer)+1))
 			return err
 		})
@@ -484,10 +492,11 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	} else {
 		n, err = p.plan(h)
 	}
+	stored := err == nil && !a.plansHeld(n)
 	for again := err == nil; again; {
 		var d Digests
 		var off int64
-		d, r.as, off, err = hash(func(w io.Writer, off int64) error {
+		d, r.as, off, err = hash(stored, func(w io.Writer, off int64) error {
 			from := func(ctx context.Context, w io.Writer) error {
 				if off > 0 {
 					return a.writeFrom(ctx, n, off, w)
@@ -524,6 +533,10 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 			rr := a.aliasOne(ctx, h, size, kinds, known, gate, drop, prog)
 			rr.disproven = true
 			return rr
+		}
+		// Its blob kept all the same, that is what the store reads, and this did not.
+		if _, serr := a.store.BlobSize(h); !errors.Is(serr, ErrNotFound) {
+			r.stored = false
 		}
 	}
 	r.read, r.err = err == nil, err

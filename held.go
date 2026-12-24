@@ -89,6 +89,26 @@ func (a *Archive) heldBytes(h Hash) *holding {
 	return a.held[h]
 }
 
+// plansHeld is whether n reads bytes held, not the store's.
+func (a *Archive) plansHeld(n *node) bool {
+	a.heldMu.Lock()
+	none := len(a.held) == 0
+	a.heldMu.Unlock()
+	if none {
+		return false
+	}
+	seen := map[*node]bool{}
+	var holds func(n *node) bool
+	holds = func(n *node) bool {
+		if n == nil || seen[n] {
+			return false
+		}
+		seen[n] = true
+		return n.holding != nil || slices.ContainsFunc(n.inputs, holds)
+	}
+	return holds(n)
+}
+
 // sources are what hd's bytes can be read from now.
 func (hd *holding) sources() []*source {
 	hd.mu.Lock()

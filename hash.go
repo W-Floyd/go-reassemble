@@ -123,7 +123,8 @@ const DefaultWideHash = 1 << 30
 // newDigester is NewDigester for an object of size bytes (-1 if unknown): hashed across
 // cores from WithWideHash's size, and recording the object's range-check table.
 func (a *Archive) newDigester(size int64) *Digester {
-	wide := a.id == HashBLAKE3 && a.wideHash > 0 && size >= a.wideHash
+	from := a.wideHash.Load()
+	wide := a.id == HashBLAKE3 && from > 0 && size >= from
 	h := chunktree.New(a.id == HashBLAKE3, wide)
 	return &Digester{h, newMultiHash([]io.Writer{h}), a.keepTable}
 }

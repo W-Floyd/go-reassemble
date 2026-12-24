@@ -30,7 +30,12 @@ const DefaultProofHold = 64 << 30
 
 // WithProofHold sets the bytes ingest may keep for provisional recipes' proofs
 // (DefaultProofHold); 0 has every proposal proven as ingest makes it.
-func WithProofHold(n int64) Option { return func(a *Archive) { a.proofHold = n } }
+func WithProofHold(n int64) Option { return func(a *Archive) { a.SetProofHold(n) } }
+
+// SetProofHold changes WithProofHold's bytes while the archive is in use. Lowered, what is
+// kept stays until it is proven, and no more is kept till it fits. Raised from 0, an ingest
+// already begun leaves its provisional recipes to Prove or an alias pass.
+func (a *Archive) SetProofHold(n int64) { a.proofHold.Store(n) }
 
 // loadProvisional reads the notes once, and what their objects hold.
 func (a *Archive) loadProvisional() error {
@@ -103,10 +108,10 @@ func (a *Archive) isProvisional(r *Recipe) bool {
 
 // reserveHold takes n bytes of the proof hold, if they fit.
 func (a *Archive) reserveHold(n int64) bool {
-	if a.proofHold <= 0 || a.loadProvisional() != nil {
+	if a.proofHold.Load() <= 0 || a.loadProvisional() != nil {
 		return false
 	}
-	if a.provHeld.Add(n) > a.proofHold {
+	if a.provHeld.Add(n) > a.proofHold.Load() {
 		a.provHeld.Add(-n)
 		return false
 	}

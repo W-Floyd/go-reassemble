@@ -30,7 +30,11 @@ func WithIngestProofs(on bool) Option { return func(a *Archive) { a.ingestProofs
 const DefaultAliasPin = 64 << 30
 
 // WithAliasPin sets the scratch space the alias workers may hold (DefaultAliasPin).
-func WithAliasPin(n int64) Option { return func(a *Archive) { a.aliasPin = n } }
+func WithAliasPin(n int64) Option { return func(a *Archive) { a.SetAliasPin(n) } }
+
+// SetAliasPin changes WithAliasPin's bound while the archive is in use: lowered, what is held
+// is let go as it is read, and no more taken till it fits.
+func (a *Archive) SetAliasPin(n int64) { a.aliasPin.Store(n) }
 
 // idlePool is one ingest's work done on cores it leaves idle: aliases (WithIngestAliases) and
 // proofs (WithIngestProofs). An object that needs both is built once for them.
@@ -133,7 +137,7 @@ type aliasItem struct {
 // store has kinds to take. Their task, a top one named name, lasts until finish: it may
 // outlast the ingest's.
 func (a *Archive) startIdle(ctx context.Context, name string) (*idlePool, error) {
-	proofs := a.ingestProofs && a.proofHold > 0
+	proofs := a.ingestProofs && a.proofHold.Load() > 0
 	var kinds, optional []DigestKind
 	if a.ingestAliases {
 		var err error
@@ -176,7 +180,7 @@ func (p *idlePool) add(d Digests, known io.ReaderAt, pin *source) {
 	case known == nil:
 	case pin == nil:
 		it.known = known
-	case p.a.aliasPinned.Add(d.Size) <= p.a.aliasPin && pin.pin():
+	case p.a.aliasPinned.Add(d.Size) <= p.a.aliasPin.Load() && pin.pin():
 		it.known, it.pin = known, pin
 	default:
 		p.a.aliasPinned.Add(-d.Size)

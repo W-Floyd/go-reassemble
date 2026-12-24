@@ -24,6 +24,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/zlib"
@@ -250,7 +251,7 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 		return fmt.Errorf("plain database of %d bytes, the header says %d", inputs[0].Size(), h.Size)
 	}
 	if !inputs[0].Stored() {
-		if peak := held(ps); peak <= MaxHeld {
+		if peak := held(ps); peak <= maxHeld.Load() {
 			r, err := inputs[0].Open()
 			if err != nil {
 				return err
@@ -268,11 +269,17 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 
 var errStreamDone = errors.New("zipvfs: written")
 
-// MaxHeld bounds the images Build holds to read a plain database being built in order, not
+// maxHeld bounds the images Build holds to read a plain database being built in order, not
 // at random: a file whose slots are in page order holds next to none; one whose slots are
 // shuffled, most of itself. Past it the plain database is read at random, which waits on
 // its build reaching the pages wanted.
-var MaxHeld int64 = 1 << 30
+var maxHeld atomic.Int64
+
+func init() { maxHeld.Store(1 << 30) }
+
+// SetMaxHeld sets the images a build may hold to read its plain database in order (1 GiB; 0:
+// always read at random), for builds begun after it, and returns what it was.
+func SetMaxHeld(n int64) (old int64) { return maxHeld.Swap(n) }
 
 // held is the most image bytes stream holds at once laying out ps: compressed in page
 // order, each kept until its slot is written.

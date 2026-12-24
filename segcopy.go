@@ -45,7 +45,7 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 		for cur+1 < len(firsts) && firsts[cur+1].seg <= k {
 			cur++
 		}
-		for ; BuildAhead > 0 && ahead < len(firsts) &&
+		for ; buildAhead.Load() > 0 && ahead < len(firsts) &&
 			aheadOK(ahead-cur, sizes[ahead]-sizes[cur+1], inputs[firsts[ahead].input].Size()); ahead++ {
 			if s := st[firsts[ahead].input]; s.r == nil && !s.done {
 				if err := s.open(ctx, env, true); err != nil {
@@ -163,7 +163,8 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			}
 			continue
 		} else {
-			for BuildAhead > 0 && ahead < len(pieces) && aheadOK(ahead-k, sizes[ahead]-sizes[min(ahead, k+1)], pieces[ahead].n) {
+			ahead = max(ahead, k) // build-ahead may have been 0: pieces copied then are not opened again
+			for buildAhead.Load() > 0 && ahead < len(pieces) && aheadOK(ahead-k, sizes[ahead]-sizes[min(ahead, k+1)], pieces[ahead].n) {
 				q := &pieces[ahead]
 				if q.r == nil && q.input >= 0 && !inputs[q.input].Stored() && reads[q.input] <= 1 {
 					r, oerr := inputs[q.input].OpenRange(q.off, q.n)

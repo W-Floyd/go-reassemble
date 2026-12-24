@@ -175,7 +175,7 @@ func benchRebuildSequential(w io.Writer, quick bool) (string, error) {
 	if quick {
 		sizes, budget = []int{1 << 10}, 0
 	}
-	defer func(v int) { preflate.SequentialUpTo = v }(preflate.SequentialUpTo)
+	defer preflate.SetSequentialUpTo(preflate.SetSequentialUpTo(0))
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
 	fmt.Fprintln(tw, "size\tcalling thread\tpool\t")
 	rec := "0"
@@ -189,8 +189,8 @@ func benchRebuildSequential(w io.Writer, quick bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		run := func(seqUpTo int) (time.Duration, error) {
-			preflate.SequentialUpTo = seqUpTo
+		run := func(seqUpTo int64) (time.Duration, error) {
+			preflate.SetSequentialUpTo(seqUpTo)
 			return timeEach(budget, quick, func() error {
 				var out bytes.Buffer
 				if _, err := preflate.Rebuild(bytes.NewReader(plain), bytes.NewReader(corr), &out); err != nil {

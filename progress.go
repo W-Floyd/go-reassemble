@@ -47,8 +47,16 @@ const DefaultProgressEvery = 5 * time.Second
 // a large object) logs its progress and reports it as a Progress event (DefaultProgressEvery).
 // Tasks and Status are current whenever they are asked.
 func WithProgressEvery(d time.Duration) Option {
-	return func(a *Archive) { a.progressEvery = max(d, 100*time.Millisecond) }
+	return func(a *Archive) { a.SetProgressEvery(d) }
 }
+
+// SetProgressEvery changes WithProgressEvery's interval while the archive is in use; a pass
+// under way takes it up at its next report.
+func (a *Archive) SetProgressEvery(d time.Duration) {
+	a.progressEvery.Store(int64(max(d, 100*time.Millisecond)))
+}
+
+func (a *Archive) reportEvery() time.Duration { return time.Duration(a.progressEvery.Load()) }
 
 func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *progress {
 	return newUnitProgress(a, verb, "", blobs, sizes)
@@ -99,12 +107,13 @@ func startProgress(a *Archive, verb, unit string, n, total int64, sizes map[Hash
 	a.observe(Phase{Op: verb, Total: p.bytes, Unit: unit, Time: p.start})
 	go func() {
 		defer close(p.gone)
-		t := time.NewTicker(a.progressEvery)
+		t := time.NewTicker(a.reportEvery())
 		defer t.Stop()
 		w := stallWatch{after: stallAfter, since: time.Now()}
 		for {
 			select {
 			case <-t.C:
+				t.Reset(a.reportEvery())
 				p.log()
 				w.check(a, verb)
 			case <-p.quit:

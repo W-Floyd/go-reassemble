@@ -135,8 +135,7 @@ func TestMapBuild(t *testing.T) {
 			}
 			// With inputs built ahead or not, and a budget so small every chunk ahead waits.
 			for _, ahead := range []int64{0, 1, 256 << 20} {
-				defer func(old int64) { reassemble.BuildAhead = old }(reassemble.BuildAhead)
-				reassemble.BuildAhead = ahead
+				defer reassemble.SetBuildAhead(reassemble.SetBuildAhead(ahead))
 				inputs := []reassemble.Input{bytesInput(EncodeRuns(shifted))}
 				counts := make([]onDemand, len(tt.files))
 				for i, f := range tt.files {

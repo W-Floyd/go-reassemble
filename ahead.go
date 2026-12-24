@@ -9,36 +9,54 @@ import (
 	"sync/atomic"
 )
 
-// BuildAhead is the memory inputs built ahead may fill, across the process: CopySegments
+// buildAhead is the memory inputs built ahead may fill, across the process: CopySegments
 // starts the next inputs it will stream while it streams the current one, so that one's
 // last moments, which leave cores idle (a database's last cells, its next one's planning),
 // overlap the next one's build. A map tar of rebuilt databases ran at 71 MB/s, each
 // database alone at 100. 0: inputs are built only when read. The CLI's -tune build-ahead
 // sets it.
-var BuildAhead int64 = 256 << 20
+var buildAhead atomic.Int64
+
+func init() {
+	buildAhead.Store(256 << 20)
+	buildAheadSmall.Store(16 << 20)
+}
+
+// SetBuildAhead sets the memory inputs built ahead may fill, across the process (256 MiB; 0:
+// none are built ahead), and returns what it was. Builds in progress take it up; lowered, what
+// they hold is let go as it is read.
+func SetBuildAhead(n int64) (old int64) {
+	old = buildAhead.Swap(n)
+	wake(budget.admit())
+	return old
+}
 
 // aheadInputs is how many inputs past the latest one read CopySegments builds ahead. Each
 // is a build in progress, holding what its op holds besides what it has buffered.
 const aheadInputs = 2
 
 // Past aheadInputs, small inputs are built further ahead, up to aheadSmallInputs while those
-// started ahead hold up to BuildAheadSmall: each input costs a start-up (plan lookups, a blob
+// started ahead hold up to buildAheadSmall: each input costs a start-up (plan lookups, a blob
 // read, an op's setup) that only overlapping hides. A zip of 8,087 small deflated files
 // built in 1.0 s two ahead, 0.23 s 128 ahead.
 const aheadSmallInputs = 128
 
-// BuildAheadSmall is how many bytes of small inputs one CopySegments builds ahead, within
-// BuildAhead. More helps delta chunks (4 MiB each) whose bases are read from a slow disk: at a
+// buildAheadSmall is how many bytes of small inputs one CopySegments builds ahead, within
+// buildAhead. More helps delta chunks (4 MiB each) whose bases are read from a slow disk: at a
 // simulated 5 ms a read they were made at 0.6 GB/s with 16 MiB, 1.0 with 64, 1.1 with 128.
-// Each also holds its base's window, outside BuildAhead: four builds at once took 20-45% more
+// Each also holds its base's window, outside buildAhead: four builds at once took 20-45% more
 // memory with 64 MiB, and were no faster on 16 cores. The CLI's -tune build-ahead-small sets
-// it; set it before anything is built.
-var BuildAheadSmall int64 = 16 << 20
+// it.
+var buildAheadSmall atomic.Int64
+
+// SetBuildAheadSmall sets how many bytes of small inputs, such as delta chunks, one build
+// builds ahead (16 MiB), and returns what it was. Builds in progress take it up.
+func SetBuildAheadSmall(n int64) (old int64) { return buildAheadSmall.Swap(n) }
 
 // aheadOK is whether to start an input of size bytes i places past the one being read, those
 // between holding pending bytes.
 func aheadOK(i int, pending, size int64) bool {
-	return i <= aheadInputs || i <= aheadSmallInputs && pending+size <= BuildAheadSmall
+	return i <= aheadInputs || i <= aheadSmallInputs && pending+size <= buildAheadSmall.Load()
 }
 
 const (
@@ -52,7 +70,7 @@ const aheadLive = 4
 
 var chunks = sync.Pool{New: func() any { b := make([]byte, aheadChunk); return &b }}
 
-// aheadBudget is BuildAhead's: the bytes buffered by inputs not yet read. A fill waits for a
+// aheadBudget is buildAhead's: the bytes buffered by inputs not yet read. A fill waits for a
 // grant before it reads a chunk, in turn, first come first served, but for the first chunk
 // of a build holding none, which no other build's unread inputs make wait. Each reader has
 // a lock of its own: with one for the process, every chunk woke every reader and fill
@@ -91,7 +109,7 @@ type aheadReq struct {
 	granted atomic.Bool
 }
 
-func (b *aheadBudget) fits(n int64) bool { return b.used == 0 || b.used+n <= BuildAhead }
+func (b *aheadBudget) fits(n int64) bool { return b.used == 0 || b.used+n <= buildAhead.Load() }
 
 func (b *aheadBudget) grant(q *aheadReq) {
 	if q.el != nil {
@@ -138,6 +156,17 @@ func (b *aheadBudget) resize(q *aheadReq, n int64) []*aheadReader {
 		}
 	}
 	q.n = n
+	return append(woken, b.admitLocked()...)
+}
+
+// admit grants what now fits, and returns the readers to wake, as resize does.
+func (b *aheadBudget) admit() []*aheadReader {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.admitLocked()
+}
+
+func (b *aheadBudget) admitLocked() (woken []*aheadReader) {
 	for b.wait.Len() > 0 {
 		w := b.wait.Front().Value.(*aheadReq)
 		if !b.fits(w.n) {
@@ -172,7 +201,7 @@ func wake(rs []*aheadReader) {
 	}
 }
 
-// aheadReader reads src on a goroutine of its own, into chunks: up to BuildAhead in all
+// aheadReader reads src on a goroutine of its own, into chunks: up to buildAhead in all
 // before it is first read, and a few at a time once it is.
 type aheadReader struct {
 	src   io.ReadCloser

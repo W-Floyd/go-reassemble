@@ -80,7 +80,9 @@ var tunables = []tunable{
 	{"rebuild-sequential", "deflate streams of one frame up to this size are rebuilt on one thread, larger ones by a pool of a thread a core", "1M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
-			preflate.SequentialUpTo = int(n)
+			if err == nil {
+				preflate.SetSequentialUpTo(n)
+			}
 			return nil, err
 		}},
 	{"build-cache", "disk kept of objects built whole for random reads, such as delta bases, once nothing reads them, for the next read; what is costliest to build for its size and most read stays", "2G",
@@ -91,19 +93,25 @@ var tunables = []tunable{
 	{"build-ahead", "memory the next inputs of a file built from parts may fill, built while the current one is read; 0: each built only when read", "256M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
-			reassemble.BuildAhead = n
+			if err == nil {
+				reassemble.SetBuildAhead(n)
+			}
 			return nil, err
 		}},
 	{"build-ahead-small", "bytes of small inputs, such as delta chunks, one file built from parts builds ahead, within build-ahead; more helps where delta bases are read from a slow disk, for more memory", "16M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
-			reassemble.BuildAheadSmall = n
+			if err == nil {
+				reassemble.SetBuildAheadSmall(n)
+			}
 			return nil, err
 		}},
 	{"zipvfs-hold", "a ZIPVFS file whose plain database is built, not stored, is made reading it in order if the images it holds for their slots peak at most at this, else at random; 0: always at random", "1G",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
-			zipvfs.MaxHeld = n
+			if err == nil {
+				zipvfs.SetMaxHeld(n)
+			}
 			return nil, err
 		}},
 	{"preflate-workers", "groups of a large deflate stream analyzed at once, each from a block boundary; 0: the stream in order", "half the CPUs",
@@ -112,7 +120,7 @@ var tunables = []tunable{
 			if err != nil || n < 0 {
 				return nil, fmt.Errorf("preflate-workers %q: want a count", v)
 			}
-			deflate.ParallelWorkers = n
+			deflate.SetParallelWorkers(n)
 			return nil, nil
 		}},
 	{"inflate-ahead", "plain text go-rapidgzip may decode ahead of its readers, all together: deflate and gzip analyses' and rankflate's; past it each decodes in turn", "1G",

@@ -31,7 +31,7 @@ func (a *Archive) Status() Status {
 	s := Status{
 		SlotsUsed: len(a.slots), Slots: cap(a.slots),
 		DeltaHeld: a.deltaHeld.Load(), DeltaBudget: a.deltaBudget,
-		AliasPinned: a.aliasPinned.Load(), AliasPin: a.aliasPin,
+		AliasPinned: a.aliasPinned.Load(), AliasPin: a.aliasPin.Load(),
 		PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(),
 	}
 	for _, t := range a.Tasks() {

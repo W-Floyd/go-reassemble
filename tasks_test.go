@@ -172,7 +172,8 @@ func TestWorkDone(t *testing.T) {
 			return []*Task{m, n}
 		}, 0, 0},
 	} {
-		a := &Archive{archive: &archive{progressEvery: time.Hour}}
+		a := &Archive{archive: &archive{}}
+		a.progressEvery.Store(int64(time.Hour))
 		WithLogger(discardLog)(a)
 		h := Hash{1}
 		prog := newProgress(a, "rescanning", []Hash{h}, map[Hash]int64{h: 100})
@@ -208,7 +209,8 @@ func TestWorkDone(t *testing.T) {
 // TestTasksAsPassesStart asks for tasks, and for them from an observer, as passes start.
 func TestTasksAsPassesStart(t *testing.T) {
 	var a *Archive
-	a = &Archive{archive: &archive{progressEvery: time.Microsecond}}
+	a = &Archive{archive: &archive{}}
+	a.progressEvery.Store(int64(time.Microsecond))
 	WithLogger(discardLog)(a)
 	WithObserver(func(Event) { a.Tasks() })(a)
 	quit, gone := make(chan struct{}), make(chan struct{})

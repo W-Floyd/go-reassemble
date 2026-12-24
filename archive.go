@@ -55,11 +55,11 @@ type archive struct {
 	logf          func(format string, args ...any) // log's Info, formatted
 	migrated      sync.Once                        // migrateFingerprints
 	log           *slog.Logger
-	observer      func(Event)   // WithObserver
-	progressMin   int64         // WithProgressMin
-	progressEvery time.Duration // WithProgressEvery
-	tasks         tasks         // work in flight, for Tasks and Status
-	looks         lookCache     // planning's lookups, kept between plans
+	observer      func(Event)  // WithObserver
+	progressMin   int64        // WithProgressMin
+	progressEvery atomic.Int64 // WithProgressEvery, in nanoseconds
+	tasks         tasks        // work in flight, for Tasks and Status
+	looks         lookCache    // planning's lookups, kept between plans
 
 	ingestAliases bool
 	ingestProofs  bool
@@ -82,7 +82,7 @@ type archive struct {
 	objLocks  objLocks            // holdSource against settle
 	provRuns  map[Hash][][2]int64 // groups proven by ranges, loaded as they are added to
 	provHeld  atomic.Int64
-	proofHold int64
+	proofHold atomic.Int64
 	freeMu    sync.Mutex // lockFrees
 	heldMu    sync.Mutex
 	held      map[Hash]*holding
@@ -93,7 +93,7 @@ type archive struct {
 	slots chan struct{}
 	jobs  int // WithConcurrency's
 
-	wideHash int64 // WithWideHash's
+	wideHash atomic.Int64 // WithWideHash's
 
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *memBudget
@@ -113,7 +113,7 @@ type archive struct {
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
 	notes    atomic.Int64
 	synth    synthetics
-	aliasPin int64 // WithAliasPin
+	aliasPin atomic.Int64 // WithAliasPin
 	effort   Effort
 }
 
@@ -175,7 +175,11 @@ func WithEffort(e Effort) Option { return func(a *Archive) { a.effort = e } }
 // WithWideHash hashes objects of n bytes and more across cores, and the rest one core each;
 // n <= 0 hashes every object on one core. Where the crossover lies depends on the machine
 // and what else it runs: reassemble benchmark wide-hash measures it.
-func WithWideHash(n int64) Option { return func(a *Archive) { a.wideHash = n } }
+func WithWideHash(n int64) Option { return func(a *Archive) { a.SetWideHash(n) } }
+
+// SetWideHash changes WithWideHash's size while the archive is in use, for objects not yet
+// begun.
+func (a *Archive) SetWideHash(n int64) { a.wideHash.Store(n) }
 
 func (a *Archive) Store() Store        { return a.store }
 func (a *Archive) Registry() *Registry { return a.reg }

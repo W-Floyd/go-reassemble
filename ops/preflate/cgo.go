@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"unsafe"
 
 	_ "github.com/W-Floyd/go-reassemble/mimalloc" // what the C, C++ and Rust here allocate
@@ -225,12 +226,18 @@ func newRecreator(parallel bool) recreator {
 	return recreator{C.pf_recreator_new(C.size_t(PlainLimit), p), true}
 }
 
-// SequentialUpTo is the largest one-frame stream Rebuild recreates on the calling thread
+// sequentialUpTo is the largest one-frame stream Rebuild recreates on the calling thread
 // rather than with a pool of a thread a core, started and joined for each stream: the
 // trial server's 40 cost 2.5 ms, more than a 1 KB stream's 0.14 ms rebuild, and the pool
 // wins only from about 1 MB (256 KB on a 16-core M4). The CLI's -tune rebuild-sequential
 // sets it.
-var SequentialUpTo = 1 << 20
+var sequentialUpTo atomic.Int64
+
+func init() { sequentialUpTo.Store(1 << 20) }
+
+// SetSequentialUpTo sets the largest one-frame stream rebuilt on one thread (1 MiB), for
+// streams begun after it, and returns what it was.
+func SetSequentialUpTo(n int64) (old int64) { return sequentialUpTo.Swap(n) }
 
 func (r recreator) free() { C.pf_recreator_free(r.rc) }
 
@@ -318,7 +325,7 @@ func Rebuild(plain io.Reader, corrections io.Reader, w io.Writer) (int64, error)
 	// One small frame is recreated on this thread: decided once the first frame is read
 	// and nothing follows it.
 	return recreate(plain, corrections, w, func(first frame, more bool) (recreator, error) {
-		return newRecreator(more || len(first.text) > SequentialUpTo), nil
+		return newRecreator(more || int64(len(first.text)) > sequentialUpTo.Load()), nil
 	})
 }
 

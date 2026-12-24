@@ -22,7 +22,7 @@ import (
 // stream that needs none, which would hold every stream under ~150 bytes past the share.
 const minCorrections = 64
 
-const parallelDoc = "a stream of ParallelGroup or more: groups analyzed at once (ParallelWorkers)"
+const parallelDoc = "a stream of ParallelGroup or more: groups analyzed at once (SetParallelWorkers)"
 
 // fingerprint is preflate's backend and what rankflate is offered: a stream left opaque is
 // tried again when either changes.
@@ -56,10 +56,10 @@ func byPreflate(ctx context.Context, obj reassemble.Object, emit reassemble.Emit
 	var x preflate.Index
 	var err error
 	frame := PreflateFrame
-	if ParallelWorkers > 0 && obj.Size() >= ParallelGroup {
+	if workers := int(parallelWorkers.Load()); workers > 0 && obj.Size() >= ParallelGroup {
 		// Any failure but too many corrections is analyzed again in order: at worst, as before.
 		var groups int
-		p, corr, x, groups, err = parallel(ctx, obj, emit, verify)
+		p, corr, x, groups, err = parallel(ctx, obj, emit, verify, workers)
 		log := reassemble.LogOf(ctx).With("object", obj.Hint().Path, "size", obj.Size(), "groups", groups)
 		if err != nil && !errors.Is(err, preflate.ErrCorrections) && ctx.Err() == nil {
 			log.Warn("deflate: resumed analysis failed, analyzing in order", "err", err)

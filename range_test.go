@@ -602,8 +602,7 @@ func TestCopySegmentsRange(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, ahead := range []int64{0, 256 << 20} {
-				defer func(old int64) { reassemble.BuildAhead = old }(reassemble.BuildAhead)
-				reassemble.BuildAhead = ahead
+				defer reassemble.SetBuildAhead(reassemble.SetBuildAhead(ahead))
 				st := memstore.New()
 				var whole bytes.Buffer
 				if err := reassemble.CopySegments(context.Background(), st, tt.inputs, tt.segs, &whole); err != nil {
@@ -743,8 +742,7 @@ func TestCopySegmentsRangeFragmentedErrors(t *testing.T) {
 // and read through OpenRange while a fragmented one goes through ReaderAt: the
 // reads[input] <= 1 guard keeps the two paths apart.
 func TestCopySegmentsRangeMixed(t *testing.T) {
-	defer func(old int64) { reassemble.BuildAhead = old }(reassemble.BuildAhead)
-	reassemble.BuildAhead = 256 << 20
+	defer reassemble.SetBuildAhead(reassemble.SetBuildAhead(256 << 20))
 	frag, single := &countInput{b: fill(1, 400)}, &countInput{b: fill(2, 300)}
 	// Input 0 is read in two pieces apart; input 1 in one piece.
 	segs := []reassemble.Segment{{Input: 0, Off: 0, Len: 60}, {Input: 1, Off: 0, Len: 300}, {Input: -1, Len: 20}, {Input: 0, Off: 200, Len: 40}}
@@ -763,6 +761,46 @@ func TestCopySegmentsRangeMixed(t *testing.T) {
 	if single.nr != 0 || single.n != 1 {
 		t.Errorf("single-piece input read with %d OpenRange and %d ReaderAt, want 1 and 0", single.n, single.nr)
 	}
+}
+
+// TestBuildAheadSetWhileCopying checks that pieces copied while build-ahead was 0 are not
+// opened again once it is on.
+func TestBuildAheadSetWhileCopying(t *testing.T) {
+	const inputs, size = 12, 100
+	defer reassemble.SetBuildAhead(reassemble.SetBuildAhead(0))
+	var in []reassemble.Input
+	var segs []reassemble.Segment
+	var want []byte
+	for i := range inputs {
+		c := &countInput{b: fill(byte(i+1), size)}
+		in, want = append(in, c), append(want, c.b...)
+		segs = append(segs, reassemble.Segment{Input: int64(i), Len: size})
+	}
+	got := &settingWriter{at: map[int]int64{7 * size: 256 << 20, 9 * size: 0, 11 * size: 256 << 20}}
+	if err := reassemble.CopySegmentsRange(context.Background(), in, segs, 0, inputs*size, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.b.Bytes(), want) {
+		t.Error("bytes differ")
+	}
+	for i, c := range in {
+		if n := c.(*countInput).n; n != 1 {
+			t.Errorf("input %d opened %d times", i, n)
+		}
+	}
+}
+
+// settingWriter sets build-ahead to at[n] once n bytes are written.
+type settingWriter struct {
+	b  bytes.Buffer
+	at map[int]int64
+}
+
+func (w *settingWriter) Write(p []byte) (int, error) {
+	if n, ok := w.at[w.b.Len()+len(p)]; ok {
+		reassemble.SetBuildAhead(n)
+	}
+	return w.b.Write(p)
 }
 
 // errNoRandom is what failReaderInput's ReaderAt fails with.

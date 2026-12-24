@@ -48,11 +48,12 @@ func (a *Archive) startStream(ctx context.Context, cmd, name string, total int64
 	a.observe(Phase{Op: cmd, Object: name, Total: total, Time: p.start})
 	go func() {
 		defer close(p.gone)
-		t := time.NewTicker(a.progressEvery)
+		t := time.NewTicker(a.reportEvery())
 		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
+				t.Reset(a.reportEvery())
 				p.log()
 			case <-p.quit:
 				return

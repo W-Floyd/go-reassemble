@@ -24,10 +24,10 @@ import (
 // analyzes them at once: both halves of split are one thread's Huffman decode, which held an
 // 18.5 GB map tar.gz to ~45 MB/s on the trial server. The CLI's -tune sets these.
 var (
-	// ParallelWorkers is how many groups are analyzed at once; 0 analyzes in order (split).
+	// parallelWorkers is how many groups are analyzed at once; 0 analyzes in order (split).
 	// Cores rather than hardware threads: on the trial server 40 workers ran no faster than
 	// 20, and each holds a group's work.
-	ParallelWorkers = max(1, runtime.NumCPU()/2)
+	parallelWorkers atomic.Int64
 	// ParallelGroup is the plain text a group spans, about: groups end at the first
 	// boundary past it.
 	ParallelGroup int64 = 64 << 20
@@ -35,6 +35,12 @@ var (
 	// predictor: at least preflate's warm-up window (about 33 KiB).
 	ParallelLead int64 = 4 << 20
 )
+
+func init() { parallelWorkers.Store(int64(max(1, runtime.NumCPU()/2))) }
+
+// SetParallelWorkers sets how many groups of a large stream are analyzed at once (half the
+// CPUs; 0: the stream in order), for streams begun after it, and returns what it was.
+func SetParallelWorkers(n int) (old int) { return int(parallelWorkers.Swap(int64(n))) }
 
 // window is the plain text a group's dictionary takes from before its lead.
 const window = 32 << 10
@@ -105,11 +111,11 @@ type firstParams struct {
 // analyze at once, each verifying its chunks as it goes. Frames are those of the groups in
 // order; each group's plain text must hash as the child's does over the same range.
 // It also returns how many groups were analyzed and matched.
-func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, verify bool) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
+func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, verify bool, workers int) (reassemble.InputSpec, []byte, preflate.Index, int, error) {
 	size := obj.Size()
 	// Boundaries arrive during Read, on produce's goroutine, never past the plain text read.
 	var cps []checkpoint
-	r, err := rgz.NewRawReaderAt(obj, size, rgz.WithWorkers(ParallelWorkers), rgz.WithLiveCheckpointWindows(false),
+	r, err := rgz.NewRawReaderAt(obj, size, rgz.WithWorkers(workers), rgz.WithLiveCheckpointWindows(false),
 		rgz.WithLiveCheckpoints(func(c rgz.Checkpoint) {
 			cps = append(cps, checkpoint{uint64(c.CompressedBit), uint64(c.Uncompressed)})
 		}))
@@ -120,7 +126,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	groups := make(chan *group, ParallelWorkers)
+	groups := make(chan *group, workers)
 	sums := make(chan *group, 1<<10) // every group, in order, once its plain text is hashed
 	pr, pw := io.Pipe()
 	var perr error
@@ -154,8 +160,8 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		close(fready)
 	}()
 	var wg sync.WaitGroup
-	chk := &checks{sem: make(chan struct{}, ParallelWorkers), verify: verify}
-	for range ParallelWorkers {
+	chk := &checks{sem: make(chan struct{}, workers), verify: verify}
+	for range workers {
 		wg.Go(func() {
 			for g := range groups {
 				if g.i == 0 {

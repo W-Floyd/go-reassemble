@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -182,15 +183,15 @@ func TestListings(t *testing.T) {
 		}
 		return n
 	}
-	for _, before := range [][]string{
-		{`DROP TRIGGER members_data`, `DROP INDEX members_inline`, `ALTER TABLE members DROP COLUMN data`},
+	for i, before := range [][]string{
+		append(slices.Clone(beforeNames), `DROP TRIGGER members_data`, `DROP INDEX members_inline`, `ALTER TABLE members DROP COLUMN data`),
 		{`UPDATE recipes SET body = body`, `UPDATE listings SET stale = 0`},
 	} {
 		if n := kept(); n != 3 {
 			t.Errorf("%d members' bytes kept, want 3", n)
 		}
 		exec(before...)
-		if len(before) == 2 {
+		if i == 1 {
 			if n := kept(); n != 0 {
 				t.Errorf("%d members' bytes kept of recipes that changed", n)
 			}

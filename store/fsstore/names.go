@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -164,21 +163,17 @@ func (s *Store) syncNames(container reassemble.Hash) error {
 	return s.writePostings(add, drop)
 }
 
-// namesEvery is how often fillNames logs how far it is.
-var namesEvery = 30 * time.Second
-
 // namesHook, for tests, is called after each group of rows fillNames commits.
 var namesHook func()
 
 // fillNames makes the names of every container that lacks them, some rows to a transaction:
 // stopped, the next writable open goes on. A container written to meanwhile is looked at again.
 func (s *Store) fillNames(ctx context.Context) error {
-	var total, done, rows int
+	var total int
 	if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) `+unnamedContainers).Scan(&total); err != nil || total == 0 {
 		return err
 	}
-	start := time.Now()
-	logged := start
+	f := startFilling("indexing names", s.dir, total)
 	// More than once over: a container already passed may have been written to by an older build.
 	for after, found := []byte{}, false; ; {
 		var b []byte
@@ -203,23 +198,22 @@ func (s *Store) fillNames(ctx context.Context) error {
 			if named, n, err = s.fillNamesOf(ctx, h); err != nil {
 				return err
 			}
-			rows += n
-			if time.Since(logged) >= namesEvery {
-				logged = time.Now()
-				slog.Info("indexing names", "store", s.dir, "containers", done, "of", total, "rows", rows, "elapsed", time.Since(start).Round(time.Second))
-			}
+			f.rows += n
+			f.tick()
 		}
-		done++
+		f.done++
+		f.total = max(f.total, f.done)
 	}
-	if logged != start {
-		slog.Info("indexed names", "store", s.dir, "containers", done, "of", total, "rows", rows, "elapsed", time.Since(start).Round(time.Second))
-	}
+	f.log("done")
 	return nil
 }
 
 // fillNamesOf writes what container's names lack, reading it before it takes the write lock.
 // It stops, not done, when the container changes: its rows' numbers may be another's now.
 func (s *Store) fillNamesOf(ctx context.Context, container reassemble.Hash) (done bool, wrote int, err error) {
+	if err := s.fillData(ctx, container); err != nil {
+		return false, 0, err
+	}
 	const state = `SELECT coalesce((SELECT unnamed ` + unnamedContainers + ` AND target = ?), 0)`
 	var unnamed int64
 	var add, drop []posting
@@ -267,6 +261,23 @@ func (s *Store) fillNamesOf(ctx context.Context, container reassemble.Hash) (don
 			return true, wrote, nil
 		}
 	}
+}
+
+// fillData makes container's rows again if they are dataless. One whose recipe cannot be read
+// it leaves stale, which is no longer fillNames'.
+func (s *Store) fillData(ctx context.Context, container reassemble.Hash) error {
+	var is bool
+	if err := s.db.rd.QueryRowContext(ctx, dataless, container[:]).Scan(&is); err != nil || !is {
+		return err
+	}
+	if err := s.exec(`UPDATE listings SET stale = stale + 1 WHERE target = ?`, container[:]); err != nil {
+		return err
+	}
+	if _, err := scanRecipes(s.db.rd, recipesOfTarget, []any{container[:]}); err != nil {
+		slog.Warn("indexing names: left a container whose recipe cannot be read", "store", s.dir, "container", container, "err", err)
+		return nil
+	}
+	return s.syncMembers(container)
 }
 
 // hasNames reports whether the store has the tables: one open read-only may be from before them.

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -48,8 +49,10 @@ CREATE TRIGGER IF NOT EXISTS members_data AFTER UPDATE OF stale ON listings WHEN
 END;
 `
 
-// dataless are inline rows without their data, an older build's: listed from the recipe.
-const dataless = `SELECT m.container FROM members m JOIN listings l ON l.target = m.container WHERE m.flags & 2 AND m.data IS NULL AND m.size > 0 AND l.stale = 0`
+// dataless is whether a container has inline rows without their data, an older build's: it is
+// listed from its recipe until fillNames, which that build left it to as well, makes them again.
+// Without the + it could read every row in the store by its size.
+const dataless = `SELECT EXISTS (SELECT 1 FROM members WHERE container = ? AND flags & 2 AND data IS NULL AND +size > 0)`
 
 // members.flags. No object is a row inline: search has it only if asked (MemberQuery.Inline).
 const (
@@ -146,6 +149,11 @@ func (s *Store) fillListings(ctx context.Context) error {
 	if err := s.indexListings(ctx); err != nil {
 		return err
 	}
+	var total int
+	if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM listings WHERE stale <> 0`).Scan(&total); err != nil || total == 0 {
+		return err
+	}
+	f := startFilling("listing stale containers", s.dir, total)
 	after := []byte{}
 	for {
 		var group []reassemble.Hash
@@ -158,8 +166,12 @@ func (s *Store) fillListings(ctx context.Context) error {
 			group = append(group, h)
 			return err
 		})
-		if err != nil || len(group) == 0 {
+		if err != nil {
 			return err
+		}
+		if len(group) == 0 {
+			f.log("done")
+			return nil
 		}
 		last := group[len(group)-1]
 		// Decoded before the write lock is taken, and then found by syncMembers in the cache.
@@ -171,6 +183,7 @@ func (s *Store) fillListings(ctx context.Context) error {
 			}
 			rs, err := scanRecipes(s.db.rd, recipesOfTarget, []any{h[:]})
 			if err != nil { // left stale: listing it says what is wrong
+				slog.Warn("listing stale containers: left one whose recipe cannot be read", "store", s.dir, "container", h, "err", err)
 				continue
 			}
 			sound = append(sound, h)
@@ -193,28 +206,27 @@ func (s *Store) fillListings(ctx context.Context) error {
 			return err
 		}
 		after = last[:]
+		f.done, f.rows = f.done+len(sound), f.rows+members
+		f.tick()
 		if fillHook != nil {
 			fillHook()
 		}
 	}
 }
 
-// indexListings makes the indexes of listings, and stale those with dataless rows. It holds the write lock throughout: 1 s a million
-// members on an M4 Max.
+// indexListings makes the indexes of listings. It holds the write lock throughout: 1 s a
+// million members on an M4 Max.
 func (s *Store) indexListings(ctx context.Context) error {
 	ok, err := indexed(ctx, s.db.rd)
 	if err != nil {
 		return err
 	}
-	var inline, n int
-	if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name = 'members_inline'`).Scan(&inline); err != nil {
+	var inline int
+	if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name = 'members_inline'`).Scan(&inline); err != nil || ok && inline > 0 {
 		return err
 	}
-	if ok && inline > 0 {
-		if err := s.db.rd.QueryRowContext(ctx, `SELECT count(*) FROM (`+dataless+` LIMIT 1)`).Scan(&n); err != nil || n == 0 {
-			return err
-		}
-	}
+	start := time.Now()
+	slog.Info("making the indexes of listings", "store", s.dir)
 	s.db.wlock.Lock()
 	defer s.db.wlock.Unlock()
 	tx, err := s.db.DB.BeginTx(ctx, nil)
@@ -222,11 +234,42 @@ func (s *Store) indexListings(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, listingIndexes+inlineIndexes+`UPDATE listings SET stale = stale + 1 WHERE target IN (`+dataless+`)`); err != nil {
+	if _, err := tx.ExecContext(ctx, listingIndexes+inlineIndexes); err != nil {
 		return err
 	}
 	s.db.writes.Add(1)
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	slog.Info("made the indexes of listings", "store", s.dir, "elapsed", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// filling logs a background step: its start, its end, and how far it is every fillEvery.
+type filling struct {
+	what, store       string
+	done, total, rows int
+	start, logged     time.Time
+}
+
+// fillEvery is how often a filling logs how far it is.
+var fillEvery = 30 * time.Second
+
+func startFilling(what, store string, total int) *filling {
+	now := time.Now()
+	slog.Info(what+": started", "store", store, "containers", total)
+	return &filling{what: what, store: store, total: total, start: now, logged: now}
+}
+
+func (f *filling) tick() {
+	if time.Since(f.logged) >= fillEvery {
+		f.logged = time.Now()
+		f.log("going on")
+	}
+}
+
+func (f *filling) log(how string) {
+	slog.Info(f.what+": "+how, "store", f.store, "containers", f.done, "of", f.total, "rows", f.rows, "elapsed", time.Since(f.start).Round(time.Millisecond))
 }
 
 // indexed reports whether listingIndexes are made.
@@ -249,7 +292,13 @@ func (s *Store) fillInBackground() {
 		case <-ctx.Done():
 		}
 	}()
-	for s.fillListings(ctx) != nil || s.fillNames(ctx) != nil {
+	for {
+		// Names do not wait for listings that fail.
+		err := errors.Join(s.fillListings(ctx), s.fillNames(ctx))
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		slog.Warn("bringing listings and names up to date failed; trying again in a minute", "store", s.dir, "err", err)
 		select {
 		case <-ctx.Done():
 			return

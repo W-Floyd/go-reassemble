@@ -16,13 +16,14 @@ import (
 	"hash/crc32"
 	"hash/crc64"
 	"io"
-	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
+
+	"github.com/W-Floyd/go-reassemble/internal/xxh32"
 )
 
 // Alias kinds: digests other systems publish, or formats record beside compressed data so
@@ -65,7 +66,7 @@ var aliasSpecs = map[DigestKind]aliasSpec{
 	KindCRC32:      {4, 0, func(int64) hash.Hash { return crc32.NewIEEE() }},
 	KindAdler32:    {4, 0, func(int64) hash.Hash { return adler32.New() }},
 	KindXXH64:      {8, 0, func(int64) hash.Hash { return xxhash.New() }},
-	KindXXH32:      {4, 0, func(int64) hash.Hash { return newXXH32() }},
+	KindXXH32:      {4, 0, func(int64) hash.Hash { return xxh32.New() }},
 	KindCRC64:      {8, 0, func(int64) hash.Hash { return crc64.New(crc64ECMA) }},
 	KindCRC32BZIP2: {4, 0, func(int64) hash.Hash { return &crc32BZIP2{crc: ^uint32(0)} }},
 }
@@ -421,103 +422,5 @@ func (c *crc32BZIP2) UnmarshalBinary(p []byte) error {
 		return errHashState
 	}
 	c.crc = binary.LittleEndian.Uint32(p)
-	return nil
-}
-
-// xxh32 is XXH32 with seed 0, as LZ4 frames record it. No maintained Go package offers it
-// alone; it is small enough to keep here, checked against the reference vectors.
-type xxh32 struct {
-	v     [4]uint32
-	buf   [16]byte
-	nbuf  int
-	total uint64
-}
-
-const (
-	xxp1 uint32 = 2654435761
-	xxp2 uint32 = 2246822519
-	xxp3 uint32 = 3266489917
-	xxp4 uint32 = 668265263
-	xxp5 uint32 = 374761393
-)
-
-func newXXH32() *xxh32 { x := &xxh32{}; x.Reset(); return x }
-
-func (x *xxh32) Reset() {
-	p1, p2 := xxp1, xxp2 // variables, so the seed's sums wrap
-	*x = xxh32{v: [4]uint32{p1 + p2, p2, 0, -p1}}
-}
-
-func xxRound(v, in uint32) uint32 { return bits.RotateLeft32(v+in*xxp2, 13) * xxp1 }
-
-func (x *xxh32) stripe(b []byte) {
-	for i := range x.v {
-		x.v[i] = xxRound(x.v[i], binary.LittleEndian.Uint32(b[4*i:]))
-	}
-}
-
-func (x *xxh32) Write(p []byte) (int, error) {
-	n := len(p)
-	x.total += uint64(n)
-	if x.nbuf > 0 {
-		k := copy(x.buf[x.nbuf:], p)
-		x.nbuf += k
-		p = p[k:]
-		if x.nbuf < 16 {
-			return n, nil
-		}
-		x.stripe(x.buf[:])
-		x.nbuf = 0
-	}
-	for ; len(p) >= 16; p = p[16:] {
-		x.stripe(p)
-	}
-	x.nbuf = copy(x.buf[:], p)
-	return n, nil
-}
-
-func (x *xxh32) Sum(in []byte) []byte {
-	var h uint32
-	if x.total >= 16 {
-		h = bits.RotateLeft32(x.v[0], 1) + bits.RotateLeft32(x.v[1], 7) + bits.RotateLeft32(x.v[2], 12) + bits.RotateLeft32(x.v[3], 18)
-	} else {
-		h = x.v[2] + xxp5
-	}
-	h += uint32(x.total)
-	p := x.buf[:x.nbuf]
-	for ; len(p) >= 4; p = p[4:] {
-		h = bits.RotateLeft32(h+binary.LittleEndian.Uint32(p)*xxp3, 17) * xxp4
-	}
-	for _, b := range p {
-		h = bits.RotateLeft32(h+uint32(b)*xxp5, 11) * xxp1
-	}
-	h ^= h >> 15
-	h *= xxp2
-	h ^= h >> 13
-	h *= xxp3
-	h ^= h >> 16
-	return binary.BigEndian.AppendUint32(in, h)
-}
-
-func (x *xxh32) Size() int      { return 4 }
-func (x *xxh32) BlockSize() int { return 16 }
-
-func (x *xxh32) MarshalBinary() ([]byte, error) {
-	b := binary.LittleEndian.AppendUint64(nil, x.total)
-	for _, v := range x.v {
-		b = binary.LittleEndian.AppendUint32(b, v)
-	}
-	return append(b, x.buf[:x.nbuf]...), nil
-}
-
-func (x *xxh32) UnmarshalBinary(p []byte) error {
-	if len(p) < 24 || uint64(len(p)-24) != binary.LittleEndian.Uint64(p)%16 {
-		return errHashState
-	}
-	x.total = binary.LittleEndian.Uint64(p)
-	for i := range x.v {
-		x.v[i] = binary.LittleEndian.Uint32(p[8+4*i:])
-	}
-	x.nbuf = copy(x.buf[:], p[24:])
 	return nil
 }

@@ -1,5 +1,7 @@
 github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de h1:54Qa1IMQGqWxIT10h0d9HQ9BLNAKJbMKlOW/ucYg5Wc=
 github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de/go.mod h1:WXcGU+lr0bsbTKwhoq6czOsU+0DVGGSLiw5Rto+Lwyc=
+github.com/W-Floyd/go-lz4 v0.0.0-20261224172043-7b69148ead0c h1:vDPaIZQhCKApf2rZHVO5DlaxbSnEgzXsVy1w9J63Ck0=
+github.com/W-Floyd/go-lz4 v0.0.0-20261224172043-7b69148ead0c/go.mod h1:C92IJa39zPZvPZMqWitdzXCV4YL8gFJT+9CoXatZY8Y=
 github.com/W-Floyd/go-lzo v0.0.0-20261223223130-4246ae7dff8a h1:oph5MO/BHEkm+RbS4ik2Li0YDs1Bz2AYhiXvH/VF0ag=
 github.com/W-Floyd/go-lzo v0.0.0-20261223223130-4246ae7dff8a/go.mod h1:Lyy+fXvCOgbwnsop+AikAAzvjOug0u2i6Q0rUw8TqJE=
 github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb h1:91d3VdQLIOJ46LBrDYjCXEPXQ8buytALn8MB7zAVQPc=

@@ -1,0 +1,19 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    }
+  ],
+  "op": "lz4@1",
+  "params": {
+    "header": "04224d186050fb",
+    "level": 12,
+    "release": 10904
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "20c26949bafeeac62c3db161faccf9d3e1cb184c0cf3e05d9be5d9b93516bfb1",
+    "size": 166419
+  }
+}

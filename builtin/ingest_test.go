@@ -33,6 +33,9 @@ import (
 	"testing"
 	"time"
 
+	golz4 "github.com/W-Floyd/go-lz4/lz4"
+	"github.com/W-Floyd/go-lz4/lz4frame"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	deflateana "github.com/W-Floyd/go-reassemble/analyze/deflate"
@@ -331,6 +334,22 @@ func makeZImage(gz []byte) []byte {
 	return append(b, gz...)
 }
 
+// makeLZ4 is b as the program lz4 of release r writes it, by options f.
+func makeLZ4(b []byte, r golz4.Release, f lz4frame.Program) []byte {
+	f.Version.Release = r
+	return f.Compress(nil, b)
+}
+
+// makeSigned is payload behind a boot image header that says it is size bytes, and a signature's.
+func makeSigned(payload []byte, size int) []byte {
+	h := make([]byte, 1024)
+	copy(h, "BOOT_IMAGE!")
+	binary.LittleEndian.PutUint32(h[20:], 512)
+	binary.LittleEndian.PutUint32(h[24:], uint32(size))
+	copy(h[512:], "GSHV")
+	return append(h, payload...)
+}
+
 // makeUImage is payload behind a U-Boot header that says it is size bytes.
 func makeUImage(payload []byte, size int) []byte {
 	be := binary.BigEndian
@@ -499,6 +518,7 @@ func TestIngestRebuild(t *testing.T) {
 	slices.Reverse(back)
 	zvSQLBack, _, _ := makeZipvfs(sqlPages, back, nil) // the first slot wants the last page
 	zi := makeZImage(makeGzip(makeTar(files)))
+	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
@@ -546,6 +566,19 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "uImage, its payload cut short", data: makeUImage(zi, len(zi)+1)},
 		{name: "uImage of nothing", data: makeUImage(nil, 0)},
 		{name: "uImage, its header cut short", data: makeUImage(nil, 1)[:63]},
+		{name: "lz4, r116 -9, of a tar", data: lz, wantOp: "lz4@1", members: 3, passes: 1},
+		{name: "lz4, v1.9.4, of a tar", data: makeLZ4(makeTar(files), golz4.V1_9_4, lz4frame.Program{Level: 1}), wantOp: "lz4@1", members: 3, passes: 1},
+		{name: "lz4, its size in the header", data: makeLZ4(makeTar(files), golz4.V1_10_0, lz4frame.Program{Level: 12, ContentSize: true, NoContentChecksum: true}), wantOp: "lz4@1", members: 3, passes: 1},
+		{name: "lz4 of nothing", data: makeLZ4(nil, golz4.V1_9_4, lz4frame.Program{Level: 9})},
+		{name: "lz4, blocks linked", data: makeLZ4(slices.Concat(makeTar(files), makeTar(files)), golz4.V1_9_4, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, Linked: true})},
+		{name: "lz4, its last byte wrong", data: flip(file{data: lz}, "", len(lz)-1).data},
+		{name: "lz4, a byte in a block wrong", data: flip(file{data: lz}, "", len(lz)/2).data},
+		{name: "lz4, cut short", data: lz[:len(lz)-9]},
+		{name: "lz4, bytes after it", data: append(slices.Clone(lz), 0)},
+		{name: "lz4, its header checksum wrong", data: flip(file{data: lz}, "", 6).data},
+		{name: "signed image of lz4", data: append(makeSigned(lz, len(lz)), make([]byte, 11)...), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "signed image, its payload cut short", data: makeSigned(lz, len(lz)+1)},
+		{name: "signed image of nothing", data: makeSigned(nil, 0)},
 		{name: "two-member gzip", data: append(makeGzip(makeTar(files[:2])), makeGzip(makeTar(files[2:]))...), wantOp: "splice@1", members: 3, passes: 2},
 		{name: "zlib stream of a tar", data: makeZlib(makeTar(files), zlib.DefaultCompression), wantOp: "splice@1", members: 3, passes: 1},
 		// A package's parts compressed a block at a time: streams back to back, to the end.

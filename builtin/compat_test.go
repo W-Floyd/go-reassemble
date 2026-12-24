@@ -29,6 +29,8 @@ import (
 
 	rankflate "github.com/W-Floyd/go-rankflate"
 
+	golz4 "github.com/W-Floyd/go-lz4/lz4"
+	"github.com/W-Floyd/go-lz4/lz4frame"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -40,6 +42,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/lz4"
 	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -379,6 +382,34 @@ func fixtures(t *testing.T) []fixture {
 		}
 		fs = append(fs, fixture{fmt.Sprintf("level-%d", level), recipe(ID("lzoblocks", 1), lzoblocks.Params{Level: level}, specs...), inputs, file, false})
 	}
+	// lz4: a case for each set of releases that write the same bytes, as a change to go-lz4 may
+	// change one alone. want is from its frame writer, which the op does not use.
+	machines := map[string]golz4.Machine{"le32": golz4.LittleEndian32, "arm64": golz4.ARM64, "be64": golz4.BigEndian64}
+	lz4Case := func(name string, p lz4.Params, f lz4frame.Program, plain []byte) fixture {
+		f.Version, f.Level, f.BlockSize = golz4.Version{Release: golz4.Release(p.Release), Machine: machines[p.Machine]}, max(p.Level, 1), lz4frame.Block256K
+		want := f.Compress(nil, plain)
+		h, err := lz4.ParseHeader(want)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		p.Header = hex.EncodeToString(want[:h.Len])
+		return fixture{"lz4-" + name, recipe(lz4.ID, p, ref(plain)), [][]byte{plain}, want, false}
+	}
+	for _, r := range []int{116, 118, 124, 125, 128, 129, 10703, 10705, 10800, 10801, 10802, 10803, 10902, 10904, 11000, 11101} {
+		fs = append(fs, lz4Case(fmt.Sprintf("%d-hc", r), lz4.Params{Release: r, Level: 9}, lz4frame.Program{BlockChecksum: true}, fixFrames))
+		if r < 11000 { // whose program has level 1 as before, and 2 as HC's
+			fs = append(fs, lz4Case(fmt.Sprintf("%d-fast", r), lz4.Params{Release: r}, lz4frame.Program{}, fixFrames))
+		}
+	}
+	for m := range machines {
+		fs = append(fs, lz4Case("118-fast-"+m, lz4.Params{Release: 118, Machine: m}, lz4frame.Program{}, fixFrames),
+			lz4Case("10904-hc-"+m, lz4.Params{Release: 10904, Machine: m, Level: 9}, lz4frame.Program{}, fixFrames))
+	}
+	for _, l := range []int{3, 6, 10, 12} {
+		fs = append(fs, lz4Case(fmt.Sprintf("10904-hc-%d", l), lz4.Params{Release: 10904, Level: l}, lz4frame.Program{NoContentChecksum: true}, fixFrames))
+	}
+	fs = append(fs, lz4Case("empty", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{}, empty),
+		lz4Case("stored", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{BlockChecksum: true}, a))
 	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
 	sp := sqliteParams
 	sp.Raw = sqlRaw

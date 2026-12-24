@@ -1172,10 +1172,14 @@ hold their own ops to the same rules.
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.
    A block compressed otherwise (the kernel's LZO1X-1, zlib, zstd) stays in the metadata child
    too: ops for those would only save space.
-5. **Embedded image containers** (the first use): uImage (built), FIT/DTB, Android OTA `payload.bin`,
+   LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
+   frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Not yet: linked blocks,
+   and legacy frames (`lz4 -l`).
+5. **Embedded image containers** (the first use): uImage and signed boot images (built), Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:
-   WinZip AES members (method 99).
+   WinZip AES members (method 99). Flattened device trees need no analyzer: pack leaves 73 of
+   them, 12.7 MB, at 0.22 MB, and at 0.25 MB if split into structure and strings.
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
 7. **Lifecycle** (`rescan`, `gc` built): `rescan`, `gc`, `stats`, `doctor`, `ls`; measured

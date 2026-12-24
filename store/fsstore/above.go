@@ -6,16 +6,16 @@ import (
 	"context"
 	"database/sql"
 	"slices"
-	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
 const (
 	// + keeps the order out of the plan: it would walk every ref by name.
-	refsIn      = `SELECT id, name FROM refs WHERE id IN ` + idsIn + ` ORDER BY +name`
+	refsIn = `SELECT id, name FROM refs WHERE id IN ` + idsIn + ` ORDER BY +name`
+	// membersOfIn's ?2 is whether to find an empty file's rows too, which have no member.
 	membersOfIn = `SELECT m.container, m.path, m.member, m.size, m.kind, m.flags FROM members m CROSS JOIN listings l ON l.target = m.container
-WHERE m.member IN ` + idsIn + ` AND l.stale = 0 ORDER BY +m.container, +m.path, +m.seq`
+WHERE m.member IN (` + eachID + ` UNION ALL SELECT x'' WHERE ?2) AND l.stale = 0 ORDER BY +m.container, +m.path, +m.seq`
 	// staleHolders are targets whose members rows may lack one of the IDs, or have it wrongly.
 	staleHolders = `SELECT DISTINCT i.target FROM recipe_inputs i CROSS JOIN listings l ON l.target = i.target WHERE i.input IN ` + idsIn + ` AND l.stale <> 0`
 	// smallParents leaves out recipes of more objects than one that decodes has (3 at most):
@@ -45,13 +45,10 @@ func (s *Store) RefsOfAll(ctx context.Context, hs []reassemble.Hash) (map[reasse
 }
 
 func (s *Store) MembershipsOfAll(ctx context.Context, hs []reassemble.Hash) (map[reassemble.Hash][]reassemble.HeldMember, error) {
-	out, ids, rowIDs := map[reassemble.Hash][]reassemble.HeldMember{}, []any{idList(hs)}, []any{idList(hs)}
+	out, ids := map[reassemble.Hash][]reassemble.HeldMember{}, []any{idList(hs)}
 	empty := s.id.Sum(nil)
-	if slices.Contains(hs, empty) {
-		rowIDs[0] = strings.TrimSuffix(idList(hs), "]") + `,""]` // an empty file's row has no member
-	}
 	err := s.db.snapshot(nil, func(on querier) error {
-		if err := scanRowsCtx(ctx, on, membersOfIn, rowIDs, func(rows *sql.Rows) error {
+		if err := scanRowsCtx(ctx, on, membersOfIn, []any{ids[0], slices.Contains(hs, empty)}, func(rows *sql.Rows) error {
 			var c, id sql.RawBytes
 			var m reassemble.HeldMember
 			var flags int

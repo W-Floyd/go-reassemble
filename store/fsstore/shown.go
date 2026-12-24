@@ -10,8 +10,14 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-// idsIn selects the IDs idList lists in its parameter: any number in one query.
-const idsIn = `(SELECT unhex(value) FROM json_each(?1))`
+// eachID selects the IDs idList packs in its parameter, any number in one query, by a JSON
+// list of as many zeros. substr returns each in the connection's own memory; unhex, of a list
+// in hex, took the allocator's lock for each, which every connection shares: 8 readers then
+// did half as much, and 16 less than 8.
+const (
+	eachID = `SELECT substr(?1, 32*key+1, 32) FROM json_each('[' || substr(replace(hex(zeroblob(length(?1)/32)), '00', ',0'), 2) || ']')`
+	idsIn  = `(` + eachID + `)`
+)
 
 const (
 	recipesIn     = `SELECT target, id, body FROM recipes WHERE target IN ` + idsIn + ` ORDER BY target, id`
@@ -19,14 +25,23 @@ const (
 	listingsIn    = `SELECT target, size, analyzer, stale FROM listings WHERE target IN ` + idsIn
 	aliasSettings = `SELECT value FROM settings WHERE key IN ('aliases', 'aliases-optional')`
 	// storedIn looks in recipes only for what is no blob.
-	storedIn = `SELECT unhex(value) FROM json_each(?1) WHERE EXISTS (SELECT 1 FROM blobs WHERE id = unhex(value)) OR EXISTS (SELECT 1 FROM recipes WHERE target = unhex(value))`
+	storedIn = `WITH q(id) AS MATERIALIZED ` + idsIn + ` SELECT id FROM q WHERE EXISTS (SELECT 1 FROM blobs WHERE id = q.id) OR EXISTS (SELECT 1 FROM recipes WHERE target = q.id)`
 	// aliasesIn seeks each object once, not once a kind: + keeps kind out of the seek.
-	aliasesIn   = `SELECT id, kind, digest FROM aliases WHERE id IN ` + idsIn + ` AND +kind IN (SELECT value FROM json_each(?2))`
+	aliasesIn = `SELECT id, kind, digest FROM aliases WHERE id IN ` + idsIn + ` AND +kind IN (SELECT value FROM json_each(?2))`
+	// syntheticIn's IDs are hexList's, as notes has them.
 	syntheticIn = `SELECT unhex(val) FROM notes WHERE ns = ?2 AND val IN (SELECT value FROM json_each(?1))
 EXCEPT SELECT unhex(val) FROM notes WHERE ns = ?3 AND val IN (SELECT value FROM json_each(?1))`
 )
 
-func idList(hs []reassemble.Hash) string {
+func idList(hs []reassemble.Hash) []byte {
+	b := make([]byte, 0, len(hs)*len(reassemble.Hash{}))
+	for _, h := range hs {
+		b = append(b, h[:]...)
+	}
+	return b
+}
+
+func hexList(hs []reassemble.Hash) string {
 	b := make([]byte, 0, 2+len(hs)*(2*len(reassemble.Hash{})+3))
 	b = append(b, '[')
 	for i, h := range hs {
@@ -41,7 +56,7 @@ func idList(hs []reassemble.Hash) string {
 }
 
 // recipesOf calls fn with the recipes of each of the targets ids lists, by ID.
-func recipesOf(ctx context.Context, on querier, ids string, fn func(reassemble.Hash, []*reassemble.Recipe)) error {
+func recipesOf(ctx context.Context, on querier, ids []byte, fn func(reassemble.Hash, []*reassemble.Recipe)) error {
 	var rs []*reassemble.Recipe
 	err := scanRowsCtx(ctx, on, recipesIn, []any{ids}, func(rows *sql.Rows) error {
 		var target, id, z []byte // the cache keeps z
@@ -212,7 +227,7 @@ func syntheticAmong[V any](ctx context.Context, on querier, hs map[reassemble.Ha
 		list = append(list, h)
 	}
 	syn := map[reassemble.Hash]bool{}
-	if err := scanRowsCtx(ctx, on, syntheticIn, []any{idList(list), reassemble.SyntheticNote, reassemble.RealNote}, func(rows *sql.Rows) error {
+	if err := scanRowsCtx(ctx, on, syntheticIn, []any{hexList(list), reassemble.SyntheticNote, reassemble.RealNote}, func(rows *sql.Rows) error {
 		var b sql.RawBytes
 		if err := rows.Scan(&b); err != nil {
 			return err

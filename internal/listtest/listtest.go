@@ -287,6 +287,9 @@ func checkAbove(ctx context.Context, t testing.TB, st Store, targets []reassembl
 	if err != nil || !reflect.DeepEqual(got, held) {
 		t.Errorf("memberships\n%+v, %v, want\n%+v", got, err, held)
 	}
+	if got, err := st.MembershipsOfAll(ctx, slices.DeleteFunc(slices.Clone(hs), func(h reassemble.Hash) bool { return h == empty })); err != nil || got[empty] != nil {
+		t.Errorf("the empty file's memberships, not asked for: %+v, %v", got[empty], err)
+	}
 	if got, err := st.EncodingsOf(ctx, hs); err != nil || !reflect.DeepEqual(got, encoded) {
 		t.Errorf("encodings %+v, %v, want %+v", got, err, encoded)
 	}

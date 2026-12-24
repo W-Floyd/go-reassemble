@@ -709,8 +709,9 @@ func (d *db) check() error {
 	return nil
 }
 
-// readConns bounds rd's reads, ver aside: enough for build-ahead's concurrent blob reads.
-var readConns = min(8, runtime.GOMAXPROCS(0))
+// readConns bounds rd's reads, ver aside: enough for build-ahead's concurrent blob reads, and
+// lookups of many objects go on getting faster to about this many.
+var readConns = min(16, runtime.GOMAXPROCS(0))
 
 // keptQueries are asked so often of so few objects that preparing them was much of their cost.
 var keptQueries = []string{recipesOfTarget, recipesIn, blobsIn, listingsIn, aliasSettings, storedIn, aliasesIn, syntheticIn, refsIn, membersOfIn, staleHolders, smallParents}

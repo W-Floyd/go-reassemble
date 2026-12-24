@@ -263,6 +263,30 @@ func TestAliasesOfGone(t *testing.T) {
 	}
 }
 
+// TestEachID has the query give back the IDs it is passed, whatever is in them.
+func TestEachID(t *testing.T) {
+	s, _ := shownStore(t, 1, 1)
+	many := make([]reassemble.Hash, 5000)
+	for i := range many {
+		binary.BigEndian.PutUint32(many[i][28:], uint32(i)) // the first all zeros
+	}
+	text := reassemble.Hash([]byte("00,00]\"',\xff\xfe\x00\xc3 0,0 abcdefghijklmn"))
+	for _, hs := range [][]reassemble.Hash{nil, {text}, {text, {}, text}, many} {
+		var got []reassemble.Hash
+		if err := s.db.rows(eachID, []any{idList(hs)}, func(rows *sql.Rows) error {
+			var b []byte
+			if err := rows.Scan(&b); err != nil {
+				return err
+			}
+			h, err := hashOf(b)
+			got = append(got, h)
+			return err
+		}); err != nil || !slices.Equal(got, hs) {
+			t.Errorf("%d IDs: got %d, %v", len(hs), len(got), err)
+		}
+	}
+}
+
 // TestShownPlans has each query seek by the IDs it is given.
 func TestShownPlans(t *testing.T) {
 	s, c := shownStore(t, 9, 9)
@@ -273,7 +297,7 @@ func TestShownPlans(t *testing.T) {
 	}{
 		{aliasesIn, []any{`["md5"]`}, []string{"SEARCH aliases USING COVERING INDEX aliases_id (id=?)"}},
 		{refsIn, nil, []string{"SEARCH refs USING INDEX refs_id (id=?)"}},
-		{membersOfIn, nil, []string{"SEARCH m USING INDEX members_member (member=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
+		{membersOfIn, []any{true}, []string{"SEARCH m USING INDEX members_member (member=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
 		{staleHolders, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
 		{smallParents, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH n USING COVERING INDEX recipe_inputs_recipe (target=? AND recipe=?)", "SEARCH r USING INDEX sqlite_autoindex_recipes_1 (target=? AND id=?)"}},
 	} {
@@ -441,7 +465,7 @@ func TestShownAtOnce(t *testing.T) {
 // BenchmarkReaders looks up many objects at a time from several goroutines at once.
 func BenchmarkReaders(b *testing.B) {
 	defer func(n int) { readConns = n }(readConns)
-	readConns = 16
+	readConns = 32
 	const n, each = 60_000, 500
 	s, c := shownStore(b, n, n)
 	top, err := s.MembersIn(b.Context(), c, "dir0000")
@@ -465,7 +489,7 @@ func BenchmarkReaders(b *testing.B) {
 			return len(m), err
 		}},
 	} {
-		for _, readers := range []int{1, 4, 8, 16} {
+		for _, readers := range []int{1, 4, 8, 16, 32} {
 			b.Run(fmt.Sprintf("%s/%d", way.name, readers), func(b *testing.B) {
 				var left atomic.Int64
 				left.Store(int64(b.N))

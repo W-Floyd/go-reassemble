@@ -48,6 +48,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
+	"github.com/W-Floyd/go-reassemble/ops/zlibblocks"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -123,6 +124,10 @@ func synthetic() optest.Source {
 	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
 	for level := 1; level <= 9; level++ {
 		_, inputs := lzoFixture(level)
+		gens = append(gens, inputs...)
+	}
+	for _, p := range zlibBlocksParams {
+		_, inputs := zlibBlocksFixture(p)
 		gens = append(gens, inputs...)
 	}
 	for _, f := range storeFiles() {
@@ -381,6 +386,14 @@ func fixtures(t *testing.T) []fixture {
 			specs[i] = ref(b)
 		}
 		fs = append(fs, fixture{fmt.Sprintf("level-%d", level), recipe(ID("lzoblocks", 1), lzoblocks.Params{Level: level}, specs...), inputs, file, false})
+	}
+	for _, p := range zlibBlocksParams {
+		file, inputs := zlibBlocksFixture(p)
+		specs := make([]reassemble.InputSpec, len(inputs))
+		for i, b := range inputs {
+			specs[i] = ref(b)
+		}
+		fs = append(fs, fixture{fmt.Sprintf("blocks-%d-%d-%d-%d", p.Level, p.WindowBits, p.MemLevel, p.Strategy), recipe(ID("zlibblocks", 1), p, specs...), inputs, file, false})
 	}
 	// lz4: a case for each set of releases that write the same bytes, as a change to go-lz4 may
 	// change one alone. want is from its frame writer, which the op does not use.
@@ -744,6 +757,55 @@ func lzoFixture(level int) (file []byte, inputs [][]byte) {
 	pack(0, len(plain))
 	between(len(left))
 	return file, [][]byte{residue, lzoblocks.EncodeRuns(runs), plain, noise}
+}
+
+// zlibBlocksParams are every level, and one other each of the rest.
+var zlibBlocksParams = []izlib.Params{
+	{Level: 0, WindowBits: 15, MemLevel: 8}, {Level: 1, WindowBits: 15, MemLevel: 8}, {Level: 2, WindowBits: 15, MemLevel: 8},
+	{Level: 3, WindowBits: 15, MemLevel: 8}, {Level: 4, WindowBits: 15, MemLevel: 8}, {Level: 5, WindowBits: 15, MemLevel: 8},
+	{Level: 6, WindowBits: 15, MemLevel: 8}, {Level: 7, WindowBits: 15, MemLevel: 8}, {Level: 8, WindowBits: 15, MemLevel: 8},
+	{Level: 9, WindowBits: 15, MemLevel: 8}, {Level: 9, WindowBits: 8, MemLevel: 8}, {Level: 9, WindowBits: 15, MemLevel: 9},
+	{Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 1}, {Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 2},
+	{Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 3}, {Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 4},
+}
+
+// zlibBlocksFixture is a file of blocks by p: of one source, 16 KiB each, one of the ends of
+// both files, one of all the first, some bytes of two as they are, and a residue between them.
+func zlibBlocksFixture(p izlib.Params) (file []byte, inputs [][]byte) {
+	plain, noise, residue := text(70, 60_000), rnd(71, 9000), rnd(72, 500)
+	for _, b := range rnd(70, 30_000) {
+		plain = append(plain, b%2)
+	}
+	files := [][]byte{plain, noise}
+	var runs []zlibblocks.Run
+	left := residue
+	between := func(n int) { file, left = append(file, left[:n]...), left[n:] }
+	of := func(ss []zlibblocks.Source) (b []byte) {
+		for _, s := range ss {
+			b = append(b, files[s.Input-2][s.Off:][:s.Len]...)
+		}
+		return b
+	}
+	pack := func(ss ...zlibblocks.Source) {
+		at := len(file)
+		var err error
+		if file, err = izlib.Deflate(file, of(ss), p); err != nil {
+			panic(err)
+		}
+		runs = append(runs, zlibblocks.Run{Off: int64(at), Packed: uint32(len(file) - at), From: ss})
+	}
+	between(96)
+	for off := 0; off < len(plain); off += 16 << 10 {
+		pack(zlibblocks.Source{Off: int64(off), Input: 2, Len: uint32(min(16<<10, len(plain)-off))})
+		between(off >> 14)
+	}
+	pack(zlibblocks.Source{Off: 89_000, Input: 2, Len: 1000}, zlibblocks.Source{Off: 8900, Input: 3, Len: 100}, zlibblocks.Source{Off: 5, Input: 2, Len: 1})
+	stored := []zlibblocks.Source{{Off: 1, Input: 3, Len: 8000}, {Off: 40_000, Input: 2, Len: 700}}
+	runs = append(runs, zlibblocks.Run{Off: int64(len(file)), From: stored})
+	file = append(file, of(stored)...)
+	pack(zlibblocks.Source{Input: 2, Len: uint32(len(plain))})
+	between(len(left))
+	return file, [][]byte{residue, zlibblocks.EncodeRuns(runs), plain, noise}
 }
 
 func TestGenerateFixtures(t *testing.T) {

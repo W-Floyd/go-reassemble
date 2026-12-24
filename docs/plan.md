@@ -1162,8 +1162,7 @@ hold their own ops to the same rules.
      is not zero stays metadata, since `blockmap@1` zero-pads.
    - go-ext4 refuses images without extents, so ext2/3 are not read yet. It read only
      flex_bg images until 3eb0cf4; Android's are built without.
-   FAT, ISO 9660, squashfs (per-block compression: `splice` of
-   `zlib`/`xz`/`zstd` blocks), GPT/MBR, qcow2, JFFS2.
+   FAT, ISO 9660, GPT/MBR, qcow2, JFFS2.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found: an analyzer sees
    one object, and joining the parts needs them all.
@@ -1172,6 +1171,14 @@ hold their own ops to the same rules.
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.
    A block compressed otherwise (the kernel's LZO1X-1, zlib, zstd) stays in the metadata child
    too: ops for those would only save space.
+   squashfs 4.0 images of zlib blocks are built (`zlibblocks@1`): one op, not a splice of a
+   `zlib@1` object for each block, whose plain text would be an object too. A block of many
+   files' ends is a run of as many sources. The pinned zlib gives every block of the four
+   images seen first; only their tables, 0.7 MB each, are left. One such image takes more
+   than it did (498 MB for 480): zstd does no better on the files than zlib -9 on the blocks.
+   The gain is what images share: the four, 1.92 GB, take 1.00 GB, and 0.47 GB packed, where
+   kept whole they pack to 0.68 GB. Not yet: xz, lzo, lz4 and zstd blocks, versions before
+   4.0, and strategies other than the default, whose blocks stay in the metadata child.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Not yet: linked blocks,
    and legacy frames (`lz4 -l`).
@@ -1180,6 +1187,8 @@ hold their own ops to the same rules.
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:
    WinZip AES members (method 99). Flattened device trees need no analyzer: pack leaves 73 of
    them, 12.7 MB, at 0.22 MB, and at 0.25 MB if split into structure and strings.
+   Update files of tagged records are built (`tagrec@1`, a splice): files cut into 1 MiB
+   records are whole again, and images of one name, for variants of a device, are numbered.
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need
    only the zip analyzer), ar, deb, rpm, 7z, OCI and Docker image layers.
 7. **Lifecycle** (`rescan`, `gc` built): `rescan`, `gc`, `stats`, `doctor`, `ls`; measured

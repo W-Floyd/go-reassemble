@@ -44,6 +44,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
+	"github.com/W-Floyd/go-reassemble/internal/squashfstest"
 	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
@@ -424,6 +425,33 @@ func makeUBI(data []byte) []byte {
 	return out
 }
 
+// makeTagrec is files as an update file of tagged records, each in parts of 64 KiB.
+func makeTagrec(files []file) []byte {
+	le := binary.LittleEndian
+	out := []byte{1, 1, 0, 1, 0, 0, 0, 1, 0, 1}
+	record := func(kind byte, body []byte) {
+		out = le.AppendUint32(append(out, kind, 1, 0), uint32(len(body)))
+		out = append(append(out, 1, 0), body...)
+	}
+	for _, f := range files {
+		more := ""
+		for part := range slices.Chunk(f.data, 64<<10) {
+			record(2, []byte("TargetPath=/fs/;Name="+f.name+";Tag=FIL;"+more))
+			record(4, part)
+			more = "Append=On;"
+		}
+	}
+	return out
+}
+
+func makeSquashFS(files []file) []byte {
+	var m squashfstest.Image
+	for _, f := range files {
+		m.File(f.name, f.data)
+	}
+	return m.Bytes()
+}
+
 func makeUBIFS(files []file) []byte {
 	var m ubifstest.Image
 	m.Inode(1, 0o040755, 0)
@@ -624,6 +652,15 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
 	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@1", members: 3})
+	sq, tr := makeSquashFS(files), makeTagrec(files)
+	tests = append(tests,
+		ingestCase{name: "squashfs", data: sq, wantOp: "zlibblocks@1", members: 3},
+		ingestCase{name: "squashfs, a byte of its inodes wrong", data: flip(file{data: sq}, "", int(binary.LittleEndian.Uint64(sq[64:]))+9).data},
+		ingestCase{name: "squashfs, cut short", data: sq[:len(sq)-4096]},
+		ingestCase{name: "tagged records", data: tr, wantOp: "splice@1", members: 3},
+		ingestCase{name: "tagged records, a length wrong", data: flip(file{data: tr}, "", 13).data},
+		ingestCase{name: "tagged records, cut short", data: tr[:len(tr)-1]},
+	)
 	if mke2fs() != "" {
 		tests = append(tests,
 			ingestCase{name: "ext4", data: makeExt4(t, files, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},

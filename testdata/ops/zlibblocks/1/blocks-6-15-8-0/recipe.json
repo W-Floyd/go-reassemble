@@ -1,0 +1,32 @@
+{
+  "inputs": [
+    {
+      "id": "14aa66ef7d3b249323f55824b5f7b55503eb6003261c9c8c4cf11c759c04cb87",
+      "size": 500
+    },
+    {
+      "id": "3a515b69b6afc002e1fd4fde61e1507cee6f4b8bd3a7f1ce73801f7714a4e5e2",
+      "size": 336
+    },
+    {
+      "id": "910f900be3c619618a6d6a0a42345235f1b1e2259be48b4d14e10d27092cc637",
+      "size": 90000
+    },
+    {
+      "id": "cf88cab4dc4fe3334ef3f0ccab31e283ca8ea0ef0d6634d8c78706c714a436fb",
+      "size": 9000
+    }
+  ],
+  "op": "zlibblocks@1",
+  "params": {
+    "level": 6,
+    "memLevel": 8,
+    "strategy": 0,
+    "windowBits": 15
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "2a2da039141e53ce9d02b7c8e132c8a312004d8de8c57c5b9ef7a14453fc2483",
+    "size": 37765
+  }
+}

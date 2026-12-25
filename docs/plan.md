@@ -1179,6 +1179,9 @@ hold their own ops to the same rules.
    The gain is what images share: the four, 1.92 GB, take 1.00 GB, and 0.47 GB packed, where
    kept whole they pack to 0.68 GB. Not yet: xz, lzo, lz4 and zstd blocks, versions before
    4.0, and strategies other than the default, whose blocks stay in the metadata child.
+   QNX FFS3 (f3s) images are built: a splice of the files' extents and a metadata child, mostly
+   free space. The format was worked out from images as they are flashed. Not yet: little-endian
+   ones, and ones written to since, whose extents supersede others: these are kept whole.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Not yet: linked blocks,
    and legacy frames (`lz4 -l`).

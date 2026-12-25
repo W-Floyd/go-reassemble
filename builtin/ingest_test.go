@@ -43,6 +43,7 @@ import (
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
+	"github.com/W-Floyd/go-reassemble/internal/f3stest"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/internal/squashfstest"
 	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
@@ -452,6 +453,14 @@ func makeSquashFS(files []file) []byte {
 	return m.Bytes()
 }
 
+func makeF3S(files []file) []byte {
+	m := f3stest.Image{Log: 15, Mount: "/fs"}
+	for _, f := range files {
+		m.File(f.name, f.data)
+	}
+	return m.Bytes()
+}
+
 func makeUBIFS(files []file) []byte {
 	var m ubifstest.Image
 	m.Inode(1, 0o040755, 0)
@@ -662,7 +671,7 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
 	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@1", members: 3})
-	sq, tr := makeSquashFS(files), makeTagrec(files)
+	sq, tr, f3 := makeSquashFS(files), makeTagrec(files), makeF3S(files)
 	tests = append(tests,
 		ingestCase{name: "squashfs", data: sq, wantOp: "zlibblocks@1", members: 3},
 		ingestCase{name: "squashfs, a byte of its inodes wrong", data: flip(file{data: sq}, "", int(binary.LittleEndian.Uint64(sq[64:]))+9).data},
@@ -670,6 +679,10 @@ func TestIngestRebuild(t *testing.T) {
 		ingestCase{name: "tagged records", data: tr, wantOp: "splice@1", members: 3},
 		ingestCase{name: "tagged records, a length wrong", data: flip(file{data: tr}, "", 13).data},
 		ingestCase{name: "tagged records, cut short", data: tr[:len(tr)-1]},
+		ingestCase{name: "f3s", data: f3, wantOp: "splice@1", members: 3},
+		ingestCase{name: "f3s, a tar in it", data: makeF3S([]file{{"payload.tar", makeTar(files)}}), wantOp: "splice@1", members: 3, passes: 1},
+		ingestCase{name: "f3s, a status wrong", data: flip(file{data: f3}, "", 32<<10-29).data},
+		ingestCase{name: "f3s, cut short", data: f3[:len(f3)-32<<10]},
 	)
 	if mke2fs() != "" {
 		tests = append(tests,

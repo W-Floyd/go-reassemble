@@ -37,6 +37,7 @@ import (
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/internal/listtest"
+	"github.com/W-Floyd/go-reassemble/internal/ndsc"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
@@ -120,8 +121,9 @@ func fixZlib6() []byte {
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
+	nzFile, nzPlain, nzResidue := ndscFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
 	for level := 1; level <= 9; level++ {
 		_, inputs := lzoFixture(level)
 		gens = append(gens, inputs...)
@@ -379,6 +381,8 @@ func fixtures(t *testing.T) []fixture {
 	)
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
+	nzFile, nzPlain, nzResidue := ndscFixture()
+	fs = append(fs, fixture{"ndsc", recipe(ID("zipvfs", 2), zop.Params2{Codec: "ndsc", Raw: []int64{2}}, ref(nzPlain), ref(nzResidue)), [][]byte{nzPlain, nzResidue}, nzFile, false})
 	for level := 1; level <= 9; level++ {
 		file, inputs := lzoFixture(level)
 		specs := make([]reassemble.InputSpec, len(inputs))
@@ -659,12 +663,41 @@ func ID(name string, v int) reassemble.OpID { return reassemble.OpID{Name: name,
 // zvPage is the fixture ZIPVFS file's page size, the format's smallest.
 const zvPage = 512
 
+// zvCodec makes a fixture ZIPVFS file's page images.
+type zvCodec struct {
+	algo  string
+	image func(page []byte) []byte
+}
+
+func zvZlib(p izlib.Params) zvCodec {
+	return zvCodec{"zlib", func(page []byte) []byte {
+		img, err := izlib.Deflate(nil, page, p)
+		if err != nil {
+			panic(err)
+		}
+		return img
+	}}
+}
+
+var (
+	zvDefault = zvZlib(izlib.Default)
+	zvNDSC    = zvCodec{"ndsc", func(page []byte) []byte { return new(ndsc.Encoder).Encode(nil, page) }}
+	// Literals only, as no ndsc encoder leaves a page that has anything to match.
+	zvLiterals = zvCodec{"ndsc", func(page []byte) (img []byte) {
+		for g := range slices.Chunk(page, 8) {
+			img = append(append(img, 0), g...)
+		}
+		return img
+	}}
+)
+
 // makeZipvfs lays out a ZIPVFS file of pages as the format describes, independently of
 // ops/zipvfs: slots in order's order (page numbers), a free slot of stale bytes after the
-// second, padding after some images, a trailer; each image is zlib's at izlib.Default, or at
-// other[page]. It returns the file, the plain database and the residue: the file without
-// the images other does not name.
-func makeZipvfs(pages [][]byte, order []int64, other map[int64]izlib.Params) (file, plain, residue []byte) {
+// second, padding after some images, a trailer; each image is c's, or other[page]'s. It
+// returns the file, the plain database and the residue: the file without the images other
+// does not name.
+func makeZipvfs(c zvCodec, pages [][]byte, order []int64, other map[int64]zvCodec) (file, plain, residue []byte) {
+	pageSize := int64(len(pages[0]))
 	be := binary.BigEndian
 	n := int64(len(pages))
 	mapEnd := int64(200 + 8*n)
@@ -677,15 +710,11 @@ func makeZipvfs(pages [][]byte, order []int64, other map[int64]izlib.Params) (fi
 		return []byte{byte(v >> 40), byte(v >> 32), byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
 	}
 	for i, pg := range order {
-		zp := izlib.Default
-		keep := false
-		if o, ok := other[pg]; ok {
-			zp, keep = o, true
+		pc, keep := other[pg]
+		if !keep {
+			pc = c
 		}
-		img, err := izlib.Deflate(nil, pages[pg-1], zp)
-		if err != nil {
-			panic(err)
-		}
+		img := pc.image(pages[pg-1])
 		pad := stale[:i%3*5]
 		off := dataStart + int64(data.Len())
 		entries[pg-1] = uint64(off)<<24 | uint64(len(img))<<7 | uint64(len(pad))
@@ -705,13 +734,13 @@ func makeZipvfs(pages [][]byte, order []int64, other map[int64]izlib.Params) (fi
 		}
 	}
 	h := make([]byte, 200)
-	copy(h, "ZV-zlib")
+	copy(h, "ZV-"+c.algo)
 	copy(h[16:100], rnd(51, 84))
 	dataEnd := dataStart + int64(data.Len())
-	for o, v := range map[int]int64{108: dataStart, 116: dataEnd, 140: n * zvPage} {
+	for o, v := range map[int]int64{108: dataStart, 116: dataEnd, 140: n * pageSize} {
 		be.PutUint64(h[o:], uint64(v))
 	}
-	be.PutUint32(h[172:], zvPage)
+	be.PutUint32(h[172:], uint32(pageSize))
 	be.PutUint32(h[176:], 1)
 	head := bytes.Clone(h)
 	for _, e := range entries {
@@ -728,7 +757,23 @@ func makeZipvfs(pages [][]byte, order []int64, other map[int64]izlib.Params) (fi
 // level 1 so its image stays in the residue.
 func zipvfsFixture() (file, plain, residue []byte) {
 	pages := [][]byte{text(40, zvPage)[:zvPage], text(41, zvPage)[:zvPage], rnd(42, zvPage), text(43, zvPage)[:zvPage]}
-	return makeZipvfs(pages, []int64{3, 1, 4, 2}, map[int64]izlib.Params{2: {Level: 1, WindowBits: 15, MemLevel: 8}})
+	return makeZipvfs(zvDefault, pages, []int64{3, 1, 4, 2}, map[int64]zvCodec{2: zvZlib(izlib.Params{Level: 1, WindowBits: 15, MemLevel: 8})})
+}
+
+// ndscFixture is zipvfsFixture of 64 KiB pages by ndsc, the first of every kind of token: noise
+// longer than one token's literals, a run longer than one token's, and matches short and
+// long, near and at the farthest, and past it.
+func ndscFixture() (file, plain, residue []byte) {
+	const size = 64 << 10
+	noise := rnd(44, 9000)
+	mixed := slices.Concat(noise, make([]byte, 5000), noise[:300], noise[290:4000], noise[5:9], noise[8000:], noise[:3],
+		noise[3900:4100], text(45, size))[:size]
+	two := rnd(48, size) // of two symbols: matches everywhere, a longer one often a byte on
+	for i := range two {
+		two[i] %= 2
+	}
+	pages := [][]byte{mixed, text(46, size), rnd(47, size), two}
+	return makeZipvfs(zvNDSC, pages, []int64{3, 1, 4, 2}, map[int64]zvCodec{2: zvLiterals})
 }
 
 // lzoFixture is a file of blocks at level, 4 KiB each and one of 60,000 bytes, one of noise as

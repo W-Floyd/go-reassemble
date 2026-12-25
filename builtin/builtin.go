@@ -45,7 +45,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zlibop.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}, lz4.Op{}, zlibblocks.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zipvfs.Op2{}, zlibop.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}, lz4.Op{}, zlibblocks.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer
@@ -61,7 +61,7 @@ func Registry() *reassemble.Registry {
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int
-	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {squashfs.Analyzer{}, 149}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {bootimg.Analyzer{}, 140}, {qcdt.Analyzer{}, 135}, {uimage.Analyzer{}, 132}, {signedimg.Analyzer{}, 131}, {zimage.Analyzer{}, 130}, {tagrec.Analyzer{}, 125}, {lz4ana.Analyzer{}, 120}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}} {
+	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {squashfs.Analyzer{}, 149}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {bootimg.Analyzer{}, 140}, {qcdt.Analyzer{}, 135}, {uimage.Analyzer{}, 132}, {signedimg.Analyzer{}, 131}, {zimage.Analyzer{}, 130}, {tagrec.Analyzer{}, 125}, {lz4ana.Analyzer{}, 120}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {zipvfsana.NDSC{}, 89}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}} {
 		if err := r.RegisterAnalyzer(a.a, a.p); err != nil {
 			panic(err)
 		}

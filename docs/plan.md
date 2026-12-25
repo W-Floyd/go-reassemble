@@ -1182,6 +1182,9 @@ hold their own ops to the same rules.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Not yet: linked blocks,
    and legacy frames (`lz4 -l`).
+   ZIPVFS databases of `ndsc` pages are built (`zipvfs@2`: `zipvfs@1` with the page
+   compressor in its params). Its analyzer is `zipvfs-ndsc`, not `zipvfs` at a later version,
+   which would have a rescan redo every zlib one. Not yet: a database split into parts.
 5. **Embedded image containers** (the first use): uImage and signed boot images (built), Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:

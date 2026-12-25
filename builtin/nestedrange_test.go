@@ -40,7 +40,16 @@ func TestNestedRanges(t *testing.T) {
 			for i := range pages {
 				pages[i], order[i] = text(uint64(i+1), zvPage), int64(i*7%n+1)
 			}
-			b, _, _ := makeZipvfs(pages, order, nil)
+			b, _, _ := makeZipvfs(zvDefault, pages, order, nil)
+			return b
+		}},
+		{"a zipvfs database of ndsc pages, slots out of order", 1, func(*testing.T) []byte {
+			const n = 40
+			pages, order := make([][]byte, n), make([]int64, n)
+			for i := range pages {
+				pages[i], order[i] = text(uint64(i+1), 64<<10)[:64<<10], int64(i*7%n+1)
+			}
+			b, _, _ := makeZipvfs(zvNDSC, pages, order, nil)
 			return b
 		}},
 	} {

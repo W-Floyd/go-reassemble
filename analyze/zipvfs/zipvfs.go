@@ -16,11 +16,15 @@ import (
 	"sync"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/ndsc"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
 )
 
-var ID = reassemble.OpID{Name: "zipvfs", Version: 1}
+var (
+	ID     = reassemble.OpID{Name: "zipvfs", Version: 1}
+	NDSCID = reassemble.OpID{Name: "zipvfs-ndsc", Version: 1}
+)
 
 // maxRaw is the share of pages the zlib settings may miss, past minRaw of them: each costs
 // its image in the residue as well as its page, and past it the file is another encoder's,
@@ -30,7 +34,70 @@ const (
 	minRaw = 16
 )
 
+// Analyzer is for files of zlib's pages.
 type Analyzer struct{}
+
+// NDSC is for files of ndsc's. It is an analyzer of its own, not a later version of Analyzer,
+// so that a rescan of a store tries it on what Analyzer left without redoing what it did.
+type NDSC struct{}
+
+func (NDSC) ID() reassemble.OpID { return NDSCID }
+
+func (NDSC) Parallel() string { return Analyzer{}.Parallel() }
+
+func (NDSC) Role() reassemble.Role { return Analyzer{}.Role() }
+
+func (NDSC) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
+	return size >= zop.HeaderSize && bytes.HasPrefix(head, []byte("ZV-ndsc\x00"))
+}
+
+func (NDSC) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return analyze(ctx, obj, emit, "ndsc", func(zop.Header, []zop.Entry, []int64) (codec, error) {
+		return codec{
+			Codec:       zop.NDSC{},
+			newInflater: func() (inflater, error) { return ndscInflater{}, nil },
+			op:          zop.ID2,
+			params:      func(raw []int64) any { return zop.Params2{Codec: "ndsc", Raw: raw} },
+		}, nil
+	})
+}
+
+// codec is a file's: what decompresses its pages, compresses them again, and says so in a
+// recipe.
+type codec struct {
+	zop.Codec
+	newInflater func() (inflater, error)
+	op          reassemble.OpID
+	params      func(raw []int64) any
+}
+
+// inflater decompresses images as izlib.Inflater does.
+type inflater interface {
+	InflateEach(dst, src []byte, ends, maxes []int64) ([]byte, []int64)
+	Close()
+}
+
+type ndscInflater struct{}
+
+func (ndscInflater) Close() {}
+
+func (ndscInflater) InflateEach(dst, src []byte, ends, maxes []int64) ([]byte, []int64) {
+	outs, from := make([]int64, len(ends)), int64(0)
+	var total int64
+	for _, m := range maxes {
+		total += m
+	}
+	dst = slices.Grow(dst, int(total))
+	for i, end := range ends {
+		page, err := ndsc.Decode(dst, src[from:end], int(maxes[i]))
+		if from = end; err != nil {
+			outs[i] = -1
+			continue
+		}
+		dst, outs[i] = page, int64(len(page))
+	}
+	return dst, outs
+}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
@@ -44,6 +111,26 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return analyze(ctx, obj, emit, "zlib", func(h zop.Header, es []zop.Entry, used []int64) (codec, error) {
+		zp, err := settings(obj, h, es, used)
+		return codec{
+			Codec: zop.Zlib(zp),
+			newInflater: func() (inflater, error) {
+				f, err := izlib.NewInflater()
+				if err != nil {
+					return nil, err
+				}
+				return f, nil
+			},
+			op:     zop.ID,
+			params: func(raw []int64) any { return zop.Params{Params: zp, Raw: raw} },
+		}, err
+	})
+}
+
+// analyze decomposes obj, whose pages are to be algo's, by the codec that codecOf finds from
+// its layout: used are the pages with an image, in file order.
+func analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, algo string, codecOf func(h zop.Header, es []zop.Entry, used []int64) (codec, error)) (*reassemble.Proposal, error) {
 	size := obj.Size()
 	hb := make([]byte, zop.HeaderSize)
 	if _, err := obj.ReadAt(hb, 0); err != nil {
@@ -53,7 +140,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	if h.Algo != "zlib" {
+	if h.Algo != algo {
 		return nil, fmt.Errorf("pages compressed by %q", h.Algo)
 	}
 	if h.DataEnd > size {
@@ -83,7 +170,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if h.Size%int64(h.PageSize) != 0 {
 		return nil, fmt.Errorf("database of %d bytes, not whole %d-byte pages", h.Size, h.PageSize)
 	}
-	zp, err := settings(obj, h, es, used)
+	c, err := codecOf(h, es, used)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +185,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	dc := make(chan done, 1)
 	pr, pw := io.Pipe()
 	go func() {
-		raw, err := pages(ctx, obj, h, es, isUsed, zp, pw)
+		raw, err := pages(ctx, obj, h, es, isUsed, c, pw)
 		pw.CloseWithError(err)
 		dc <- done{raw, err}
 	}()
@@ -114,7 +201,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	}
 	raw := d.raw
 	if len(raw) > minRaw && float64(len(raw)) > maxRaw*float64(len(used)) {
-		return nil, fmt.Errorf("zlib %+v reproduces only %d of %d pages", zp, len(used)-len(raw), len(used))
+		return nil, fmt.Errorf("%s %+v reproduces only %d of %d pages", algo, c.Codec, len(used)-len(raw), len(used))
 	}
 	isRaw := map[int64]bool{}
 	for _, pg := range raw {
@@ -124,8 +211,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	params := zop.Params{Params: zp, Raw: raw}
-	if err := proveLayout(ctx, obj, size, es, params, residue); err != nil {
+	if err := proveLayout(ctx, obj, size, es, raw, residue); err != nil {
 		return nil, err
 	}
 	res, err := emit.Raw(bytes.NewReader(residue))
@@ -134,7 +220,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	}
 	// Verified: pages compared every used page's image with zop's compression of the very
 	// page it wrote to the plain database, and proveLayout every other byte with zop's layout.
-	return &reassemble.Proposal{Op: zop.ID, Params: params, Inputs: []reassemble.InputSpec{in, res}, Verified: true}, nil
+	return &reassemble.Proposal{Op: c.op, Params: c.params(raw), Inputs: []reassemble.InputSpec{in, res}, Verified: true}, nil
 }
 
 // image reads page pg's image.
@@ -241,9 +327,9 @@ const (
 
 // pages writes the plain database to w, page after page, a page with no image as zeros,
 // inflating on every core a window ahead of the writer. Each used page is compressed with
-// zp as zop compresses it, and compared with its image: it returns the pages that differ,
+// c as zop compresses it, and compared with its image: it returns the pages that differ,
 // ascending.
-func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, used map[int64]bool, zp izlib.Params, w io.Writer) ([]int64, error) {
+func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, used map[int64]bool, c codec, w io.Writer) ([]int64, error) {
 	type job struct {
 		first, n int64 // pages first..first+n-1; n 0: one page of zeros
 		out      chan [][]byte
@@ -258,11 +344,11 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			f, ferr := izlib.NewInflater()
+			f, ferr := c.newInflater()
 			if ferr == nil {
 				defer f.Close()
 			}
-			z, zerr := zop.NewCompressor(zp)
+			z, zerr := c.NewCompressor()
 			if zerr == nil {
 				defer z.Close()
 			}
@@ -293,7 +379,7 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 					plains, outs = f.InflateEach(plains, imgs, ends, maxes)
 					for i, o := range outs {
 						if o != int64((i+1)*h.PageSize) {
-							err = fmt.Errorf("page %d: not one zlib stream of a page", j.first+int64(i))
+							err = fmt.Errorf("page %d: not one compressed page", j.first+int64(i))
 							break
 						}
 					}
@@ -390,11 +476,11 @@ func pages(ctx context.Context, obj io.ReaderAt, h zop.Header, es []zop.Entry, u
 	return raw, ctx.Err()
 }
 
-// proveLayout checks that zop lays out obj from params and residue, its pages' images
-// standing in for compressing them: residue pieces match obj's bytes where they fall, and
-// each image piece falls where its page's image is.
-func proveLayout(ctx context.Context, obj io.ReaderAt, size int64, es []zop.Entry, params zop.Params, residue []byte) error {
-	_, ps, err := zop.Plan(params, residue, size)
+// proveLayout checks that zop lays out obj from residue, which keeps raw's images, the other
+// pages' images standing in for compressing them: residue pieces match obj's bytes where
+// they fall, and each image piece falls where its page's image is.
+func proveLayout(ctx context.Context, obj io.ReaderAt, size int64, es []zop.Entry, raw []int64, residue []byte) error {
+	_, ps, err := zop.Plan(raw, residue, size)
 	if err != nil {
 		return err
 	}

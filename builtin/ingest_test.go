@@ -541,10 +541,17 @@ func TestIngestRebuild(t *testing.T) {
 		sqlOrder = append(sqlOrder, int64(len(sqlPages)))
 	}
 	sqlOrder[0], sqlOrder[1] = 2, 1
-	zvSQL, _, _ := makeZipvfs(sqlPages, sqlOrder, nil)
+	zvSQL, _, _ := makeZipvfs(zvDefault, sqlPages, sqlOrder, nil)
 	back := slices.Clone(sqlOrder)
 	slices.Reverse(back)
-	zvSQLBack, _, _ := makeZipvfs(sqlPages, back, nil) // the first slot wants the last page
+	zvSQLBack, _, _ := makeZipvfs(zvDefault, sqlPages, back, nil) // the first slot wants the last page
+	nzFile, _, _ := ndscFixture()
+	nzSQL, _, _ := makeZipvfs(zvNDSC, sqlPages, back, nil)
+	var same []int64
+	for i := range int64(20) {
+		same = append(same, i+1)
+	}
+	nzOther, _, _ := makeZipvfs(zvLiterals, slices.Repeat(sqlPages[:1], len(same)), same, nil)
 	zi := makeZImage(makeGzip(makeTar(files)))
 	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
 	tests := []ingestCase{
@@ -586,6 +593,9 @@ func TestIngestRebuild(t *testing.T) {
 		// for zipvfs@1 to read at random.
 		{name: "zipvfs database of a sqlite database", data: zvSQL, wantOp: "zipvfs@1"},
 		{name: "zipvfs database of a sqlite database, slots last page first", data: zvSQLBack, wantOp: "zipvfs@1"},
+		{name: "zipvfs database of ndsc pages", data: nzFile, wantOp: "zipvfs@2"},
+		{name: "zipvfs database of ndsc pages, of a sqlite database, slots last page first", data: nzSQL, wantOp: "zipvfs@2"},
+		{name: "zipvfs database of ndsc pages by another encoder", data: nzOther},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "zImage of a gzipped tar", data: makeZImage(makeGzip(makeTar(files))), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "uImage of a zImage", data: makeUImage(zi, len(zi)), wantOp: "splice@1", members: 3, passes: 1},
@@ -926,7 +936,7 @@ func TestIngestRebuild(t *testing.T) {
 					h, _ := reassemble.ParseHash(s)
 					isSyn[h] = true
 				}
-				if (tt.wantOp == "zipvfs@1" || tt.wantOp == "sqliteblob@1") && len(isSyn) == 0 {
+				if (tt.wantOp == "zipvfs@1" || tt.wantOp == "zipvfs@2" || tt.wantOp == "sqliteblob@1") && len(isSyn) == 0 {
 					t.Errorf("%s stored nothing synthetic", tt.wantOp)
 				}
 				objects := map[reassemble.Hash]bool{}

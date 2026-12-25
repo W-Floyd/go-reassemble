@@ -1,10 +1,11 @@
-// Package zipvfs is the zipvfs@1 op: a SQLite ZIPVFS database (each page compressed into a
-// slot of its own, https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its
-// pages and everything else. inputs: [plain, residue]: plain is the decompressed database,
-// page after page; residue is every byte of the file but the page images, in file order,
-// stale bytes in padding and free slots included. params: the zlib settings that compress
-// each page back into its image (internal/zlib), and the pages they do not reproduce, whose
-// images the residue keeps.
+// Package zipvfs is the zipvfs op: a SQLite ZIPVFS database (each page compressed into a
+// slot of its own, by zlib for @1 and by the codec its params name for @2,
+// https://www.sqlite.org/zipvfs/doc/trunk/www/fileformat.wiki) from its pages and
+// everything else. inputs: [plain, residue]: plain is the decompressed database, page after
+// page; residue is every byte of the file but the page images, in file order, stale bytes in
+// padding and free slots included. params: what compresses each page back into its image, for
+// @1 zlib's settings (internal/zlib), for @2 a codec's name (codec.go), and the pages that
+// does not reproduce, whose images the residue keeps.
 //
 // Rebuilding walks the residue as the file is laid out: the header and page map, then each
 // slot of the data area in file order, whose header names its page; a slot the page map
@@ -174,7 +175,7 @@ func Walk(h Header, es []Entry, at func(off int64, n int) ([]byte, error), image
 	return ps, r, nil
 }
 
-// Params are the zlib settings that make each page's image, and the pages they do not,
+// Params are @1's: the zlib settings that make each page's image, and the pages they do not,
 // ascending.
 type Params struct {
 	zlib.Params
@@ -192,7 +193,7 @@ func (Op) RangeCost() string {
 }
 
 func (Op) Parallel() string {
-	return "Build, and a range of over 64 pages: pages compressed on every core"
+	return "Build, and a range of over 64 pages, or 256 KiB of them: pages compressed on every core"
 }
 
 // Estimate: zlib -6 on every core of a small machine, pages of map data that barely compress.
@@ -203,16 +204,24 @@ func parse(params json.RawMessage) (Params, error) {
 	if err := json.Unmarshal(params, &p); err != nil {
 		return p, err
 	}
-	if !slices.IsSorted(p.Raw) || len(slices.Compact(slices.Clone(p.Raw))) != len(p.Raw) {
-		return p, errors.New("raw pages not ascending")
+	return p, checkRaw(p.Raw)
+}
+
+func checkRaw(raw []int64) error {
+	if !slices.IsSorted(raw) || len(slices.Compact(slices.Clone(raw))) != len(raw) {
+		return errors.New("raw pages not ascending")
 	}
-	return p, nil
+	return nil
 }
 
 func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	if _, err := parse(params); err != nil {
 		return err
 	}
+	return checkInputs(inputs, size)
+}
+
+func checkInputs(inputs []int64, size int64) error {
 	if len(inputs) != 2 {
 		return fmt.Errorf("want inputs [plain, residue], got %d", len(inputs))
 	}
@@ -231,6 +240,11 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return err
 	}
+	return build(ctx, Zlib(p.Params), p.Raw, inputs, size, w)
+}
+
+// build writes the file of inputs whose pages c compresses, but for raw.
+func build(ctx context.Context, c Codec, raw []int64, inputs []reassemble.Input, size int64, w io.Writer) error {
 	if inputs[1].Size() > MaxResidue {
 		return fmt.Errorf("residue of %d bytes", inputs[1].Size())
 	}
@@ -243,7 +257,7 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return err
 	}
-	h, ps, err := Plan(p, res, size)
+	h, ps, err := Plan(raw, res, size)
 	if err != nil {
 		return err
 	}
@@ -257,14 +271,14 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 				return err
 			}
 			defer r.Close()
-			return stream(ctx, w, ps, res, r, h, p.Params)
+			return stream(ctx, w, ps, res, r, h, c)
 		}
 	}
 	plain, err := inputs[0].ReaderAt()
 	if err != nil {
 		return err
 	}
-	return write(ctx, w, ps, res, plain, h.PageSize, p.Params)
+	return write(ctx, w, ps, res, plain, h.PageSize, c)
 }
 
 var errStreamDone = errors.New("zipvfs: written")
@@ -313,8 +327,9 @@ func held(ps []Piece) int64 {
 // every core as they come, a batch at a time, and each image is held until its slot.
 // Reading runs at most a window of pages past the furthest page a slot written so far
 // wanted, so what is held stays near held(ps).
-func stream(ctx context.Context, w io.Writer, ps []Piece, res []byte, r io.Reader, h Header, zp zlib.Params) error {
+func stream(ctx context.Context, w io.Writer, ps []Piece, res []byte, r io.Reader, h Header, c Codec) error {
 	workers := runtime.GOMAXPROCS(0)
+	batch := batchOf(h.PageSize)
 	window := int64(4 * batch * workers)
 	isImage := map[int64]bool{}
 	for _, p := range ps {
@@ -346,7 +361,7 @@ func stream(ctx context.Context, w io.Writer, ps []Piece, res []byte, r io.Reade
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			z, err := NewCompressor(zp)
+			z, err := c.NewCompressor()
 			if err != nil {
 				fail(err)
 				for range jobs {
@@ -452,9 +467,9 @@ func stream(ctx context.Context, w io.Writer, ps []Piece, res []byte, r io.Reade
 	return nil
 }
 
-// Plan lays out a file of size from p and its residue, res: what Build writes, piece by
-// piece.
-func Plan(p Params, res []byte, size int64) (Header, []Piece, error) {
+// Plan lays out a file of size from its residue, res, which keeps raw's images: what Build
+// writes, piece by piece.
+func Plan(rawPages []int64, res []byte, size int64) (Header, []Piece, error) {
 	h, err := ParseHeader(res)
 	if err != nil {
 		return h, nil, err
@@ -467,7 +482,7 @@ func Plan(p Params, res []byte, size int64) (Header, []Piece, error) {
 		return h, nil, err
 	}
 	raw := map[int64]bool{}
-	for _, pg := range p.Raw {
+	for _, pg := range rawPages {
 		raw[pg] = true
 	}
 	at := func(off int64, n int) ([]byte, error) {
@@ -486,16 +501,18 @@ func Plan(p Params, res []byte, size int64) (Header, []Piece, error) {
 	return h, ps, nil
 }
 
-// batch is the pages a goroutine compresses at a time: of 4 KiB each, the handoffs between
-// goroutines cost as much CPU as compressing.
-const batch = 64
+// batchOf is the pages a goroutine compresses at a time: one by one, of 4 KiB each, the
+// handoffs between goroutines cost as much CPU as compressing. Larger pages go in fewer, so
+// that what the windows of them hold does not grow with the page.
+func batchOf(pageSize int) int { return min(64, max(1, 256<<10/pageSize)) }
 
 // write writes ps, compressing images on every core, a window of them ahead of the writer.
-func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.ReaderAt, pageSize int, zp zlib.Params) error {
+func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.ReaderAt, pageSize int, c Codec) error {
 	type job struct {
 		pages []int64
 		out   chan result
 	}
+	batch := batchOf(pageSize)
 	workers := min(runtime.GOMAXPROCS(0), len(ps)/batch+1)
 	window := make(chan *job, 4*workers) // images in order, compressed ahead
 	jobs := make(chan *job, 4*workers)
@@ -504,7 +521,7 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			z, zerr := NewCompressor(zp)
+			z, zerr := c.NewCompressor()
 			if zerr == nil {
 				defer z.Close()
 			}
@@ -591,26 +608,6 @@ func write(ctx context.Context, w io.Writer, ps []Piece, res []byte, plain io.Re
 	return nil
 }
 
-// Compressor makes pages' images as Build does: an analyzer that compares its output with
-// the images has proved Build's.
-type Compressor struct{ d *zlib.Deflater }
-
-func NewCompressor(zp zlib.Params) (*Compressor, error) {
-	d, err := zlib.NewDeflater(zp)
-	return &Compressor{d}, err
-}
-
-// Compress appends page's image to dst.
-func (c *Compressor) Compress(dst, page []byte) ([]byte, error) { return c.d.Deflate(dst, page) }
-
-// CompressEach appends the streams of pages lying end to end in src, the ith ending at
-// ends[i], to dst end to end, returning where each ends: as Compress does each, in one call.
-func (c *Compressor) CompressEach(dst, src []byte, ends []int64) ([]byte, []int64, error) {
-	return c.d.DeflateEach(dst, src, ends)
-}
-
-func (c *Compressor) Close() { c.d.Close() }
-
 // result is a batch's images, end to end, and where each ends.
 type result struct {
 	img  []byte
@@ -628,7 +625,7 @@ type planned struct {
 }
 
 // planOf is the plan for a range read: kept in cache, made from the residue once.
-func planOf(cache reassemble.Cache, p Params, residue reassemble.Input, size int64) (*planned, error) {
+func planOf(cache reassemble.Cache, raw []int64, residue reassemble.Input, size int64) (*planned, error) {
 	if cache != nil {
 		if v, ok := cache.Get("plan"); ok {
 			return v.(*planned), nil
@@ -646,7 +643,7 @@ func planOf(cache reassemble.Cache, p Params, residue reassemble.Input, size int
 	if err != nil {
 		return nil, err
 	}
-	h, ps, err := Plan(p, res, size)
+	h, ps, err := Plan(raw, res, size)
 	if err != nil {
 		return nil, err
 	}
@@ -673,8 +670,12 @@ func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMes
 	if err != nil {
 		return err
 	}
+	return buildRange(ctx, env, Zlib(p.Params), p.Raw, inputs, size, off, n, w)
+}
+
+func buildRange(ctx context.Context, env reassemble.Env, c Codec, raw []int64, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
 	cache, _ := reassemble.CacheOf(env)
-	pl, err := planOf(cache, p, inputs[1], size)
+	pl, err := planOf(cache, raw, inputs[1], size)
 	if err != nil {
 		return err
 	}
@@ -715,13 +716,13 @@ func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMes
 		}
 		i = j
 	}
-	if len(want) > batch {
+	if len(want) > batchOf(pl.h.PageSize) {
 		out := &clip{w: w, skip: off - pl.at[first], n: n}
-		return write(ctx, out, pieces, pl.res, pageMap{pages, ps}, pl.h.PageSize, p.Params)
+		return write(ctx, out, pieces, pl.res, pageMap{pages, ps}, pl.h.PageSize, c)
 	}
-	var z *Compressor
+	var z Compressor
 	if len(want) > 0 {
-		if z, err = NewCompressor(p.Params); err != nil {
+		if z, err = c.NewCompressor(); err != nil {
 			return err
 		}
 		defer z.Close()

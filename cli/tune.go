@@ -9,6 +9,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
 )
@@ -133,6 +134,14 @@ var tunables = []tunable{
 		func(v string) (reassemble.Option, error) {
 			n, err := parseSize(v)
 			preflate.SetMemory(n)
+			return nil, err
+		}},
+	{"lzma-memory", "memory a rebuild of LZMA streams may take past one encoder each, by estimate (about 11 dictionaries an encoder); less runs fewer at once", "8G",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			if err == nil {
+				lzma.SetMemory(n)
+			}
 			return nil, err
 		}},
 	{"preflate-group", "plain text a group spans, about: it ends at the first block boundary past this; streams smaller than this are analyzed in order", "64M",

@@ -10,6 +10,8 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/analyze/efd"
+	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -17,6 +19,8 @@ import (
 
 // Ranges of containers in containers, each planned from nothing, are what a full build gives.
 func TestNestedRanges(t *testing.T) {
+	defer func(f func(lzma.Props) int64) { efd.IndexSpacing = f }(efd.IndexSpacing)
+	efd.IndexSpacing = func(lzma.Props) int64 { return 200 << 10 }
 	var fs []file
 	for i := range 60 {
 		fs = append(fs, file{string(rune('a'+i%26)) + string(rune('a'+i/26)), text(uint64(i+1), 20<<10)})
@@ -32,6 +36,9 @@ func TestNestedRanges(t *testing.T) {
 				t.Skip("no mke2fs")
 			}
 			return infoZip(t, []file{{"fs.img", makeExt4(t, fs, "8M", "-t", "ext4")}, {"b", text(99, 1000)}}, "", false, false)
+		}},
+		{"a tar in an EFD image, indexed", 3, func(*testing.T) []byte {
+			return makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, makeTar(fs))
 		}},
 		{"a tar in a tar", 1, func(*testing.T) []byte { return makeTar([]file{{"in.tar", makeTar(fs)}, {"b", text(99, 1000)}}) }},
 		{"a zipvfs database, slots out of order", 1, func(*testing.T) []byte { // ranges of over a batch of pages
@@ -70,6 +77,9 @@ func TestNestedRanges(t *testing.T) {
 			var members []reassemble.Hash
 			if err := st.AllRecipes(func(r *reassemble.Recipe) error {
 				members = append(members, r.Target.ID)
+				if r.Op == "lzma@1" && len(r.Inputs) != 2 {
+					t.Errorf("an lzma@1 of %d inputs: no index", len(r.Inputs))
+				}
 				return nil
 			}); err != nil || len(members) < tt.recipes {
 				t.Fatalf("%d recipes, %v", len(members), err)

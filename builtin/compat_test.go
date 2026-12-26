@@ -44,6 +44,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
+	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
@@ -427,6 +428,49 @@ func fixtures(t *testing.T) []fixture {
 	}
 	fs = append(fs, lz4Case("empty", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{}, empty),
 		lz4Case("stored", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{BlockChecksum: true}, a))
+	// lzma: by the encoder that ops/lzma's TestEncoder holds to another build's bytes.
+	lzmaCase := func(name string, header, prefix []byte, s lzma.Settings, plain []byte) fixture {
+		p, err := lzma.ParseProps(header)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		e, err := lzma.Encoder(p, s)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		want, err := e.CompressRaw(slices.Clone(header), slices.Concat(prefix, plain), true)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		return fixture{"lzma-" + name, recipe(lzma.ID, lzma.NewParams(header, prefix, s), ref(plain)), [][]byte{plain}, want, false}
+	}
+	lzmaIndexed := func(name string, header, prefix []byte, s lzma.Settings, plain []byte) fixture {
+		f := lzmaCase(name, header, prefix, s, plain)
+		p, err := lzma.ParseProps(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x, err := lzma.BuildIndex(t.Context(), p, s, bytes.NewReader(slices.Concat(prefix, plain)), int64(len(plain)/3), io.Discard)
+		if err != nil || x == nil {
+			t.Fatalf("lzma-%s: an index of %d bytes, %v", name, len(x), err)
+		}
+		f.recipe = recipe(lzma.ID, lzma.NewParams(header, prefix, s), ref(plain), ref(x))
+		f.inputs = append(f.inputs, x)
+		return f
+	}
+	bt4 := lzma.Settings{Finder: "bt4", Nice: 64}
+	fs = append(fs,
+		lzmaCase("bt4-64", []byte{0x5d, 0, 0, 1, 0}, nil, bt4, fixFrames),
+		lzmaCase("prefix", []byte{0x48, 0, 0, 0x60, 0}, []byte("\x00\x00\x00\x00table"), bt4, fixFrames),
+		lzmaCase("small-dict", []byte{0x8b, 0, 0x10, 0, 0}, nil, bt4, fixFrames),
+		lzmaCase("bt4-273", []byte{0x5d, 0, 0, 0x80, 0}, nil, lzma.Settings{Finder: "bt4", Nice: 273}, fixFrames),
+		lzmaCase("bt3-depth", []byte{0x5d, 0, 0, 1, 0}, nil, lzma.Settings{Finder: "bt3", Nice: 32, Depth: 9}, fixText),
+		lzmaCase("bt2-fast", []byte{0x5d, 0, 0, 1, 0}, nil, lzma.Settings{Fast: true, Finder: "bt2", Nice: 32}, fixText),
+		lzmaCase("hc4-fast", []byte{0x5d, 0, 0, 1, 0}, nil, lzma.Settings{Fast: true, Finder: "hc4", Nice: 128}, fixFrames),
+		lzmaCase("hc3-fast", []byte{0x5d, 0, 0, 1, 0}, nil, lzma.Settings{Fast: true, Finder: "hc3", Nice: 273}, fixText),
+		lzmaCase("empty", []byte{0x5d, 0, 0, 1, 0}, nil, bt4, empty),
+		lzmaIndexed("index", []byte{0x48, 0, 0, 1, 0}, []byte("\x00\x00\x00\x00table"), bt4, fixFrames),
+		lzmaIndexed("index-fast", []byte{0x5d, 0, 0x40, 0, 0}, nil, lzma.Settings{Fast: true, Finder: "hc4", Nice: 128}, fixFrames))
 	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
 	sp := sqliteParams
 	sp.Raw = sqlRaw

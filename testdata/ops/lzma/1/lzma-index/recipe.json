@@ -1,0 +1,25 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    },
+    {
+      "id": "21af3864ead38ff57943ca2f62b1bb9a1edc4f51213c71cf6f81a7c5023538d8",
+      "size": 33137
+    }
+  ],
+  "op": "lzma@1",
+  "params": {
+    "finder": "bt4",
+    "header": "4800000100",
+    "mode": "normal",
+    "nice": 64,
+    "prefix": "000000007461626c65"
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "9814ae5a1728de368dd9e54de94f7f2f909a1dd1d3cc47e2e7b4d8906697d822",
+    "size": 112714
+  }
+}

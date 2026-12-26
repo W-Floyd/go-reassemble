@@ -27,6 +27,7 @@ putting the container back together lets that content be shared. The design is i
 | U-Boot legacy images (uImage) | `splice@1`: the header, and the payload, decomposed in turn (a multi-file image's is one payload) | working |
 | signed boot images (`BOOT_IMAGE!` and `GSHV` headers) | `splice@1`: the headers, and the payload, decomposed in turn | working |
 | LZ4 frames | `lz4@1`: compressed again as the release of the LZ4 library that wrote them did, found by trying them (go-lz4) | working (independent blocks; not linked ones, dictionaries or legacy frames) |
+| EFD update packages of partition images (version 5) | `splice@1`: each image's LZMA stream, an `lzma@1` of the image, decomposed in turn, as liblzma compresses it; the rest as it is | working (sections that write an image whole; not those of other kinds, nor the bytes of no known meaning between them, a third of a package) |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |
 | Android sparse images | `splice@1`: the raw image they expand to, decomposed in turn, and the chunk headers; a part of a split image gives only its own span | working |
@@ -69,7 +70,7 @@ Commits are gofmt-checked by `.githooks/pre-commit`; enable it once per clone wi
 
 preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup
 (`ops/preflate/ffi/rust-toolchain` pins the version), and on macOS Homebrew's `llvm` (to
-strip bitcode Go refuses to link). HDiffPatch and zstd are vendored C and C++ that cgo
+strip bitcode Go refuses to link). HDiffPatch, zstd and zlib are vendored C and C++ that cgo
 compiles itself, with the C and C++ compilers (`CC`, `CXX`). HDiffPatch links LLVM's OpenMP
 runtime, built from source: that needs git, cmake, ninja and python3, and the first build
 fetches the LLVM sources (cached under `~/.cache/reassemble`):

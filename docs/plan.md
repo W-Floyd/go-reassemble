@@ -1230,6 +1230,18 @@ hold their own ops to the same rules.
    QNX FFS3 (f3s) images are built: a splice of the files' extents and a metadata child, mostly
    free space. The format was worked out from images as they are flashed. Not yet: little-endian
    ones, and ones written to since, whose extents supersede others: these are kept whole.
+   EFD update packages (version 5) are built: each partition image is a raw LZMA stream behind
+   a header, and `lzma@1` is liblzma's encoder (go-lzma's, in Go) at the settings they were made with
+   (BT4, nice length 64), so any LZMA1 stream ending in a marker can use it. Nothing says how
+   long a stream or what follows it is: streams are found by their headers' first bytes and
+   measured by decoding. LZMA has no blocks, but an encoder's state (10 KB at lc 2) and the
+   dictionary before a point are all it needs to go on from there: a match finder given exactly
+   the dictionary finds the same matches. So an image has an index of its encoder's states, two
+   dictionaries apart (at least 16 MiB), by which the stretches between are compressed at once,
+   and a range from the point before it: 128 MiB in 13 s, not 65, on a busy server. Making the
+   index is a pass on one core, a few MB/s, beside the image's analysis. Not yet: that pass in
+   stretches too, each from a decoder's probabilities, the encoder's price tables being what a
+   decoder does not have; sections of other kinds, `.lzma` files and xz.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Not yet: linked blocks,
    and legacy frames (`lz4 -l`).

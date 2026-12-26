@@ -1,0 +1,24 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    },
+    {
+      "id": "e907648f2ce1de3dcfbb33d490a5de74b936a0b76d19dec543e78b289af07797",
+      "size": 29425
+    }
+  ],
+  "op": "lzma@1",
+  "params": {
+    "finder": "hc4",
+    "header": "5d00400000",
+    "mode": "fast",
+    "nice": 128
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "6c6095834da7ecbaf4e1bb11e6dbe8dee8cfb2b68838ee98bbe621dd8ae7553e",
+    "size": 146192
+  }
+}

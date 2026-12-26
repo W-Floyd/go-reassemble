@@ -1,0 +1,20 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    }
+  ],
+  "op": "lzma@1",
+  "params": {
+    "finder": "bt4",
+    "header": "5d00008000",
+    "mode": "normal",
+    "nice": 273
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "93f09704f7ea3d52c080388d8e9521dfd0e0c1f0010b629a4bde9debcc24e29e",
+    "size": 107407
+  }
+}

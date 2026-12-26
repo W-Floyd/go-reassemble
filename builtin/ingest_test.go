@@ -39,6 +39,7 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	deflateana "github.com/W-Floyd/go-reassemble/analyze/deflate"
+	"github.com/W-Floyd/go-reassemble/analyze/efd"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
@@ -49,6 +50,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -352,6 +354,50 @@ func makeSigned(payload []byte, size int) []byte {
 	return append(h, payload...)
 }
 
+// makeEFD is a package of images, each a stream by e behind its header and before noise, with a
+// section of another kind between.
+func makeEFD(e lzma.Settings, images ...[]byte) []byte {
+	le := binary.LittleEndian
+	noise := rand.New(rand.NewPCG(8, 0))
+	section := func(kind uint32, size int) []byte {
+		h := make([]byte, 160)
+		copy(h, "\x00\x10\x12\x00\x00\x20\x11\x00\x00\x00\x00\x80")
+		le.PutUint32(h[32:], 256<<10)
+		le.PutUint32(h[40:], kind)
+		le.PutUint32(h[44:], 1)
+		le.PutUint32(h[64:], uint32(size))
+		return h
+	}
+	b := make([]byte, 0x6c)
+	copy(b, "RedBendEFDPackage")
+	le.PutUint32(b[0x14:], 5)
+	for i, im := range images {
+		for range 5000 + i {
+			b = append(b, byte(noise.Uint32()))
+		}
+		b = append(b, section(0x5c, 77)...)
+		b = append(b, section(1, len(im))...)
+		p := []byte{0x48, 0, 0, 1, 0}
+		b = append(b, p...)
+		props, err := lzma.ParseProps(p)
+		if err != nil {
+			panic(err)
+		}
+		enc, err := lzma.Encoder(props, e)
+		if err != nil {
+			panic(err)
+		}
+		plain := le.AppendUint32(make([]byte, 4), uint32(len(im)))
+		plain = append(append(plain, make([]byte, 6)...), im...)
+		if b, err = enc.CompressRaw(b, plain, true); err != nil {
+			panic(err)
+		}
+	}
+	b = append(b, "end"...)
+	le.PutUint32(b[0x1c:], uint32(len(b)))
+	return b
+}
+
 // makeUImage is payload behind a U-Boot header that says it is size bytes.
 func makeUImage(payload []byte, size int) []byte {
 	be := binary.BigEndian
@@ -523,6 +569,8 @@ type ingestCase struct {
 }
 
 func TestIngestRebuild(t *testing.T) {
+	defer func(f func(lzma.Props) int64) { efd.IndexSpacing = f }(efd.IndexSpacing)
+	efd.IndexSpacing = func(lzma.Props) int64 { return 1 << 20 }
 	files := corpus(1)
 	nested := makeZip([]file{{"inner.tar", makeTar(files)}, {"readme", []byte("hello")}}, zip.Store)
 	// release2 is files with tool (70 KB) and lib/libfoo.so (5 KB) replaced by others.
@@ -672,7 +720,13 @@ func TestIngestRebuild(t *testing.T) {
 	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
 	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@1", members: 3})
 	sq, tr, f3 := makeSquashFS(files), makeTagrec(files), makeF3S(files)
+	ef := makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, makeTar(files), corpus(9)[1].data)
 	tests = append(tests,
+		ingestCase{name: "efd, a tar in it", data: ef, wantOp: "splice@1", members: 3, passes: 1},
+		ingestCase{name: "efd, an image over what encoders are tried on", data: makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, makeTar(append(slices.Clone(files), file{"big.bin", machineCode(t, 3<<20)}))), wantOp: "splice@1", members: 3, passes: 1},
+		ingestCase{name: "efd, by another encoder", data: makeEFD(lzma.Settings{Fast: true, Finder: "hc3", Nice: 9}, makeTar(files)), wantOp: "splice@1"},
+		ingestCase{name: "efd, its size wrong", data: append(slices.Clone(ef), 0)},
+		ingestCase{name: "efd of no images", data: makeEFD(lzma.Settings{})},
 		ingestCase{name: "squashfs", data: sq, wantOp: "zlibblocks@1", members: 3},
 		ingestCase{name: "squashfs, a byte of its inodes wrong", data: flip(file{data: sq}, "", int(binary.LittleEndian.Uint64(sq[64:]))+9).data},
 		ingestCase{name: "squashfs, cut short", data: sq[:len(sq)-4096]},

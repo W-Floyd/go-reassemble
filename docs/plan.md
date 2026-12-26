@@ -752,8 +752,13 @@ a test reads the source for any other that could. It works on what is past the r
 
 The first object that does not build stops it. Files are unlinked only when a checkpoint has
 made durable both their rows' deletion and all that proved them unneeded; a crash before leaves
-files without rows, which are given rows, and wait out the retention again. It does not see a
-disk that returns, from its own or the system's cache, what it can no longer read.
+files without rows, which are given rows, and wait out the retention again.
+
+`TestKilled` (`builtin`) does all of this in random order, in one process or two at once, each
+killed at a random commit, rename or unlink (`internal/killpoint`); after each, every ref, and
+every logged ref still kept, must build. It does not cover a power loss, where writes not yet
+synced go too. Nor does purge see a disk that returns, from its own or the system's cache, what
+it can no longer read.
 
 ## Deltas between similar objects
 

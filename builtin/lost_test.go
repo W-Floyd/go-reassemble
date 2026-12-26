@@ -324,7 +324,7 @@ type newerTar struct{ antar.Analyzer }
 func (newerTar) ID() reassemble.OpID { return reassemble.OpID{Name: "tar", Version: 99} }
 
 // TestRepair loses the bytes a ring of images is built from, as a rescan once did: what is
-// lost is found, a rescan passes over it, and ingesting a file that holds an image, some
+// lost is found, a rescan passes over it or brings it back, and ingesting a file that holds an image, some
 // containers deep, brings back all of it.
 func TestRepair(t *testing.T) {
 	ctx := context.Background()
@@ -349,86 +349,127 @@ func TestRepair(t *testing.T) {
 		{name: "a new file, through a pipe, files cut short", lose: cutFile, file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
 		{name: "a new file, through a pipe", file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			eachStore(t, func(t *testing.T, st reassemble.Store) {
-				tt.lose.needs(t, st)
-				r := newRing(t, st, 2)
-				pkg := tt.file(r)
-				old := pkg
-				if tt.new {
-					old = tarred(t, r.image[0], file{"z", []byte("z")})
-				}
-				a := reassemble.New(st, Registry())
-				defer a.Close()
-				pd, err := a.Ingest(ctx, bytes.NewReader(old), reassemble.Hint{Path: "pkg"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := st.SetRef("pkg", pd.ID); err != nil {
-					t.Fatal(err)
-				}
-				if err := st.SetRef("apart", mustIngest(t, a, []byte("apart"))); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := a.Rescan(ctx); err != nil {
-					t.Fatal(err)
-				}
-				r.builds(t, "rescan")
-				lost := map[reassemble.Hash]bool{}
-				for _, f := range slices.Concat(r.image, r.root) {
-					h := ref(f.data).Ref.ID
-					lost[h] = true
-					tt.lose.of(t, st, h)
-				}
-				rep, err := a.Unbuildable(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for h := range lost {
-					if !slices.ContainsFunc(rep.Objects, func(x reassemble.Target) bool { return x.ID == h }) {
-						t.Errorf("%s not found lost", h)
+		for keep, kept := range []string{"image0", "image1", "root0", "root1"} {
+			t.Run(tt.name+", from "+kept, func(t *testing.T) {
+				eachStore(t, func(t *testing.T, st reassemble.Store) {
+					tt.lose.needs(t, st)
+					r := newRing(t, st, 2)
+					pkg := tt.file(r)
+					old := pkg
+					if tt.new {
+						old = tarred(t, r.image[0], file{"z", []byte("z")})
 					}
-				}
-				var names []string
-				for _, f := range rep.Refs {
-					names = append(names, f.Name)
-					if f.Builds {
-						t.Errorf("%s said to build", f.Name)
+					a := reassemble.New(st, Registry())
+					defer a.Close()
+					pd, err := a.Ingest(ctx, bytes.NewReader(old), reassemble.Hint{Path: "pkg"})
+					if err != nil {
+						t.Fatal(err)
 					}
-				}
-				if want := []string{"image0", "image1", "pkg", "root0", "root1"}; !slices.Equal(names, want) {
-					t.Errorf("refs %q, want %q", names, want)
-				}
+					if err := st.SetRef("pkg", pd.ID); err != nil {
+						t.Fatal(err)
+					}
+					if err := st.SetRef("apart", mustIngest(t, a, []byte("apart"))); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := a.Rescan(ctx); err != nil {
+						t.Fatal(err)
+					}
+					// Which one it leaves as bytes, all built from it, is a race: here, kept.
+					all := slices.Concat(r.image, r.root)
+					tmp, err := st.CreateBlobTemp()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := tmp.Write(all[keep].data); err != nil {
+						t.Fatal(err)
+					}
+					if err := st.AdoptBlob(tmp, reassemble.Digests(*ref(all[keep].data).Ref)); err != nil {
+						t.Fatal(err)
+					}
+					for i, f := range all {
+						if i != keep {
+							if err := st.TrashBlob(ref(f.data).Ref.ID, "test"); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					r.builds(t, "rescan")
+					lost := map[reassemble.Hash]bool{}
+					for _, f := range all {
+						h := ref(f.data).Ref.ID
+						lost[h] = true
+						tt.lose.of(t, st, h)
+					}
+					rep, err := a.Unbuildable(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for h := range lost {
+						if !slices.ContainsFunc(rep.Objects, func(x reassemble.Target) bool { return x.ID == h }) {
+							t.Errorf("%s not found lost", h)
+						}
+					}
+					var names []string
+					for _, f := range rep.Refs {
+						names = append(names, f.Name)
+						if f.Builds {
+							t.Errorf("%s said to build", f.Name)
+						}
+					}
+					if want := []string{"image0", "image1", "pkg", "root0", "root1"}; !slices.Equal(names, want) {
+						t.Errorf("refs %q, want %q", names, want)
+					}
 
-				reg := Registry()
-				if err := reg.RegisterAnalyzer(newerTar{}, 1000); err != nil {
-					t.Fatal(err)
-				}
-				b := reassemble.New(st, reg)
-				defer b.Close()
-				whole := tarred(t, file{"w", []byte("w")})
-				if err := st.SetRef("whole", mustIngest(t, a, whole)); err != nil {
-					t.Fatal(err)
-				}
-				if rep, err := b.Rescan(ctx); err != nil || rep.Revised == 0 || !slices.Contains(rep.Unbuildable, ref(r.image[1].data).Ref.ID) {
-					t.Errorf("rescan over what is lost: %+v, %v", rep, err)
-				}
+					reg := Registry()
+					if err := reg.RegisterAnalyzer(newerTar{}, 1000); err != nil {
+						t.Fatal(err)
+					}
+					b := reassemble.New(st, reg)
+					defer b.Close()
+					whole := tarred(t, file{"w", []byte("w")})
+					if err := st.SetRef("whole", mustIngest(t, a, whole)); err != nil {
+						t.Fatal(err)
+					}
+					rep2, err := b.Rescan(ctx)
+					if err != nil || rep2.Revised == 0 {
+						t.Errorf("rescan over what is lost: %+v, %v", rep2, err)
+					}
+					// It passes over an image, or brings it back: the other holds its root too.
+					if im := r.image[1].data; !slices.Contains(rep2.Unbuildable, ref(im).Ref.ID) {
+						var got bytes.Buffer
+						if err := b.Build(ctx, ref(im).Ref.ID, &got); err != nil || !bytes.Equal(got.Bytes(), im) {
+							t.Errorf("rescan neither passed over image1 nor brought it back: %+v, %v", rep2, err)
+						}
+					}
 
-				var in io.Reader = bytes.NewReader(pkg)
-				if tt.pipe {
-					in = bytes.NewBuffer(pkg)
-				}
-				d, err := a.Ingest(ctx, in, reassemble.Hint{Path: "pkg"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := st.BlobSize(d.ID); tt.name != "a root" && !errors.Is(err, reassemble.ErrNotFound) {
-					t.Errorf("the file itself is kept whole: %v", err)
-				}
-				r.builds(t, "repair")
+					var in io.Reader = bytes.NewReader(pkg)
+					if tt.pipe {
+						in = bytes.NewBuffer(pkg)
+					}
+					d, err := a.Ingest(ctx, in, reassemble.Hint{Path: "pkg"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if whole, err := storedWhole(st, d.ID); tt.name != "a root" && (whole || err != nil) {
+						t.Errorf("the file itself is kept whole: %v", err)
+					}
+					r.builds(t, "repair")
+				})
 			})
-		})
+		}
 	}
+}
+
+// storedWhole reports whether h's bytes are stored: a row whose file is lost is not that.
+func storedWhole(st reassemble.Store, h reassemble.Hash) (bool, error) {
+	if bc, ok := st.(reassemble.BlobChecker); ok {
+		return bc.StoredBlob(h)
+	}
+	_, err := st.BlobSize(h)
+	if errors.Is(err, reassemble.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func mustIngest(t *testing.T, a *reassemble.Archive, b []byte) reassemble.Hash {

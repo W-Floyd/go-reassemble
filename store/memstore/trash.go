@@ -108,6 +108,61 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 	return nil
 }
 
+// DestroyTrash is fsstore's.
+func (s *Store) DestroyTrash(p purge.Permit, seqs []int64) (gone []int64, err error) {
+	p.Check()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trash = slices.DeleteFunc(s.trash, func(t trashed) bool {
+		if !slices.Contains(seqs, t.Seq) || time.Since(t.At) < s.keep {
+			return false
+		}
+		gone = append(gone, t.Seq)
+		return true
+	})
+	return gone, nil
+}
+
+func (s *Store) FlushTrash(p purge.Permit) error { p.Check(); return nil }
+
+// DestroyRefLog is fsstore's.
+func (s *Store) DestroyRefLog(p purge.Permit, olds []reassemble.Hash) (int, error) {
+	p.Check()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.refLog)
+	s.refLog = slices.DeleteFunc(s.refLog, func(c reassemble.RefChange) bool {
+		return slices.Contains(olds, c.Old) && time.Since(c.At) >= s.keep
+	})
+	return n - len(s.refLog), nil
+}
+
+// TrashedInputs is fsstore's.
+func (s *Store) TrashedInputs(_ context.Context, fn func(int64, reassemble.Hash, []reassemble.Hash) error) error {
+	s.mu.Lock()
+	all := slices.Clone(s.trash)
+	s.mu.Unlock()
+	for _, t := range all {
+		var err error
+		if t.recipe != nil {
+			var in []reassemble.Hash
+			for _, i := range t.recipe.Inputs {
+				if i.Ref != nil {
+					in = append(in, i.Ref.ID)
+				}
+			}
+			err = fn(t.Seq, t.Object, in)
+		}
+		for _, v := range t.views {
+			err = errors.Join(err, fn(t.Seq, v.Of, []reassemble.Hash{v.ID}))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) Restore(seq int64) (bool, error) {
 	s.mu.Lock()
 	i := slices.IndexFunc(s.trash, func(t trashed) bool { return t.Seq == seq })

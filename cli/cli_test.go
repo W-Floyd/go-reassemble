@@ -362,6 +362,19 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "verify", "rel/1"}, want: "ok "},
 		{args: []string{"--store", store, "restore", "--since", "1h"}, want: "unreached  " + looseID},
 		{args: []string{"--store", store, "verify", "--all"}, want: "ok "},
+		{args: []string{"--store", store, "gc"}, want: "moved to trash"},
+		{args: []string{"--store", store, "purge"}, want: "0 objects (0 bytes) rebuilt; 0 blobs, 0 recipes, 0 bytes on disk, destroyed"},
+		{args: []string{"--store", store, "purge", "now"}, wantErr: "purge takes no arguments"},
+		{args: []string{"--store", store, "trash", "--retention", "0s"}},
+		{args: []string{"--store", store, "--read-only", "purge", "--dry-run"}, want: "would be destroyed", same: store},
+		{args: []string{"--store", store, "trash"}, want: looseID},
+		{args: []string{"--store", store, "doctor"}, pre: lose, want: "rel/1  does not build", wantErr: "the store is damaged"},
+		{args: []string{"--store", store, "purge"}, want: "  reached by rel/1\n", wantErr: "purge stopped"},
+		{args: []string{"--store", store, "restore", "rel/1"}, want: "1 blobs"},
+		{args: []string{"--store", store, "purge"}, want: " 0 deletions still needed"},
+		{args: []string{"--store", store, "trash"}, want: ""},
+		{args: []string{"--store", store, "restore", looseID}, wantErr: "still do not build"},
+		{args: []string{"--store", store, "verify", "--all"}, want: "ok "},
 	}
 	for _, s := range steps {
 		if s.pre != nil {

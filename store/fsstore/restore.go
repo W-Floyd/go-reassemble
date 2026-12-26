@@ -290,6 +290,9 @@ func parseTrashName(name string) (f form, wall int64, why reassemble.Reason, ok 
 // FindTrash gives each file under trash/ that has no row one: a store.db from before its
 // deletion was put back, or the deletion was rolled back. Its retention starts again.
 func (s *Store) FindTrash(ctx context.Context) (int, error) {
+	if err := s.settleFiles(nil); err != nil {
+		return 0, err
+	}
 	known := map[string]bool{}
 	list := func(on querier) error {
 		return scanRowsCtx(ctx, on, `SELECT file FROM trash WHERE file IS NOT NULL`, nil, func(rows *sql.Rows) error {

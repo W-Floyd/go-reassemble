@@ -374,6 +374,7 @@ type batch struct {
 	toSync    []string
 	files     bool   // it deleted the rows of files (settleFiles)
 	toDestroy []form // of those, the ones not for trash
+	purged    []string
 }
 
 // fairLock is a mutex that hands itself to its waiters in the order they came, and may be
@@ -1146,6 +1147,9 @@ func (s *Store) finish(b *batch, err error) error {
 		}
 		b.tx.Store(nil)
 		d.wlock.Unlock()
+	}
+	if err == nil {
+		s.addPurged(b.purged)
 	}
 	b.clean()
 	d.writes.Add(1)

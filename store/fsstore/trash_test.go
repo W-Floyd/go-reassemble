@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/purge"
@@ -389,4 +390,66 @@ func TestTrashDurable(t *testing.T) {
 	if got := count(); got != "0 1" {
 		t.Errorf("after it: %s, want 0 1", got)
 	}
+}
+
+// TestFlushTrash: files whose rows are destroyed go once a checkpoint has made that durable,
+// and not in a batch rolled back.
+func TestFlushTrash(t *testing.T) {
+	defer func(d time.Duration) { flushWait = d }(flushWait)
+	flushWait = 100 * time.Millisecond
+	st, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := stream(2, LargeBlob)
+	s := &trashStore{st, t, data, reassemble.DefaultHash.Digests(data)}
+	defer func() { s.Close() }()
+	s.put()
+	s.del()
+	var seq int64
+	s.check(s.db.row(`SELECT seq FROM trash`, nil, &seq))
+	destroy := func(want int) {
+		t.Helper()
+		if gone, err := s.DestroyTrash(purge.Grant(), []int64{seq, 99}); err != nil || len(gone) != want {
+			t.Fatalf("destroyed %v, %v; want %d", gone, err, want)
+		}
+	}
+	left := func(want int) {
+		t.Helper()
+		if fs := files(t, filepath.Join(s.dir, trashDir)); len(fs) != want {
+			t.Fatalf("files left: %v, want %d", fs, want)
+		}
+	}
+	destroy(0) // within the retention
+	s.check(s.SetRetention(0))
+	s.check(s.exec(`UPDATE trash SET moved = 0`))
+	destroy(0)
+	s.check(s.exec(`UPDATE trash SET moved = 1`))
+	failed := errors.New("failed")
+	if err := s.Batch(func() error { destroy(1); return failed }); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	s.check(s.FlushTrash(purge.Grant()))
+	left(1)
+
+	tx, err := s.db.rd.DB.Begin()
+	s.check(err)
+	var n int
+	s.check(tx.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n))
+	s.check(s.Batch(func() error { destroy(1); return nil }))
+	left(1)
+	if err := s.FlushTrash(purge.Grant()); err == nil {
+		t.Error("flushed beside a reader of what was before")
+	}
+	left(1)
+	s.check(tx.Rollback())
+	s.check(s.FlushTrash(purge.Grant()))
+	left(0)
+
+	defer func() {
+		if recover() == nil {
+			t.Error("destroyed without a permit")
+		}
+	}()
+	s.DestroyTrash(purge.Permit{}, nil)
 }

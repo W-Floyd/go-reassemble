@@ -43,7 +43,7 @@ func setOf(hs ...Hash) map[Hash]bool {
 // builds reports whether h builds, by what a's store says now of what c has not read yet.
 func (c *buildCheck) builds(a *Archive, h Hash) (bool, error) {
 	if c.ok == nil {
-		c.ok, c.seen, c.waits = map[Hash]bool{}, map[Hash]bool{}, map[Hash][]*waitingRecipe{}
+		c.start()
 	}
 	c.want(h)
 	for !c.ok[h] && len(c.todo) > 0 {
@@ -60,6 +60,10 @@ func (c *buildCheck) builds(a *Archive, h Hash) (bool, error) {
 		}
 	}
 	return c.ok[h], nil
+}
+
+func (c *buildCheck) start() {
+	c.ok, c.seen, c.waits = map[Hash]bool{}, map[Hash]bool{}, map[Hash][]*waitingRecipe{}
 }
 
 func (c *buildCheck) want(h Hash) {

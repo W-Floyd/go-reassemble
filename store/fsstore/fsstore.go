@@ -60,6 +60,9 @@ type core struct {
 	id      reassemble.HashAlgo
 	written atomic.Int64
 	dropped atomic.Int64
+
+	purgedMu sync.Mutex
+	purged   []string // files under trash/ of rows destroyed, for FlushTrash
 }
 
 // Written is how many bytes the store has written to files of blobs and scratch space since

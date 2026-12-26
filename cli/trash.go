@@ -194,3 +194,48 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 	}
 	return time.Time{}, fmt.Errorf("--since %q: want a date, an RFC 3339 time or a duration", s)
 }
+
+func (c *command) purge() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "purge [--dry-run] [-v]",
+		Short: "destroy what has been in trash past the retention, once proven unneeded",
+		Long: `Destroy what has been in trash for longer than the store's retention (see trash). This is final,
+and the only command that destroys what a store holds. First all that a ref reaches is checked to
+build, by the index; then each such object with something in trash is rebuilt from the disk
+without it, and its hash checked, before that goes. The first that does not build stops the purge,
+with what is left in trash kept, and is named with the refs that reach it. Interrupted, it can be
+run again. --dry-run does the first check, and says what would be rebuilt and destroyed.`,
+	}
+	dry := cmd.Flags().Bool("dry-run", false, "rebuild and destroy nothing, report what would be")
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) != 0 {
+			return usageError{"purge takes no arguments"}
+		}
+		var opts []reassemble.Option
+		if err := c.addLogger(&opts, *verbose); err != nil {
+			return err
+		}
+		_, a, err := c.open(opts...)
+		if err != nil {
+			return err
+		}
+		start := time.Now()
+		rep, err := a.Purge(c.ctx, reassemble.PurgeOptions{DryRun: *dry})
+		for _, f := range rep.Failed {
+			fmt.Fprintf(c.stdout, "does not build  %s  %v\n", f.Object, f.Err)
+			for _, r := range f.Refs {
+				fmt.Fprintf(c.stdout, "  reached by %s\n", r)
+			}
+			fmt.Fprintf(c.stdout, "  to bring back what was deleted of it: %s --store %s restore %s\n", c.name, c.storeDir, f.Object)
+		}
+		built, gone := "rebuilt", "destroyed"
+		if *dry {
+			built, gone = "to be rebuilt", "would be destroyed"
+		}
+		fmt.Fprintf(c.stdout, "%d objects (%d bytes) %s; %d blobs, %d recipes, %d bytes on disk, %s; %d deletions still needed, %s\n",
+			rep.Proven, rep.ProvenBytes, built, rep.Blobs, rep.Recipes, rep.Freed, gone, rep.Waiting, time.Since(start).Round(time.Millisecond))
+		return err
+	})
+	return cmd
+}

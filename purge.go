@@ -1,6 +1,17 @@
 package reassemble
 
-import "github.com/W-Floyd/go-reassemble/internal/purge"
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/W-Floyd/go-reassemble/internal/purge"
+)
 
 // destroyer is a Store that can destroy what it stores, which only this file may ask of it:
 // every other deletion goes to trash.
@@ -8,6 +19,23 @@ type destroyer interface {
 	// DestroyProven destroys h's bytes, once that is durable: they were kept only to prove
 	// the recipe that has just built them, their source not the store's.
 	DestroyProven(p purge.Permit, h Hash) error
+	// DestroyTrash deletes the entries seqs of trash (Trashed.Seq) and returns those it did:
+	// not any within the retention, or not wholly in trash yet. What they take on disk is
+	// freed by FlushTrash, after the batch it is called in commits.
+	DestroyTrash(p purge.Permit, seqs []int64) (gone []int64, err error)
+	FlushTrash(p purge.Permit) error
+	// DestroyRefLog deletes RefLog's rows, not Kept, of refs that named olds.
+	DestroyRefLog(p purge.Permit, olds []Hash) (int, error)
+	// TrashedInputs calls fn with the inputs of each recipe in trash, and the views there of
+	// each object. fn does not write to the store.
+	TrashedInputs(ctx context.Context, fn func(seq int64, of Hash, inputs []Hash) error) error
+}
+
+// proofOpener is a Store that can read a blob for a proof: by no cache.
+type proofOpener interface {
+	// OpenForProof is OpenBlob, and what tells Unchanged how the blob is stored.
+	OpenForProof(h Hash) (Blob, any, error)
+	Unchanged(h Hash, as any) (bool, error)
 }
 
 // destroyProven is destroyer.DestroyProven, or for a store without it, TrashBlob; it reports
@@ -17,4 +45,666 @@ func (a *Archive) destroyProven(h Hash) (bool, error) {
 		return true, d.DestroyProven(purge.Grant(), h)
 	}
 	return false, a.store.TrashBlob(h, ReasonDecomposed)
+}
+
+// PurgeReport says what a purge destroyed, or with DryRun would.
+type PurgeReport struct {
+	Proven         int   // objects rebuilt first, or to be
+	ProvenBytes    int64 // of them
+	Blobs, Recipes int   // destroyed
+	Freed          int64 // what all destroyed took on disk
+	Refs           int   // moves and deletions of refs forgotten; not counted by DryRun
+	// Waiting is what is past the retention but stays: something in use, or that can still be
+	// restored, may need it.
+	Waiting int
+	// Failed are the objects that did not build, for which the purge stopped.
+	Failed []PurgeFailure
+}
+
+// PurgeFailure is an object that does not build without trash. Restore it, and look into why.
+type PurgeFailure struct {
+	Object Hash
+	Refs   []string // that reach it
+	Err    error
+}
+
+// PurgeOptions chooses what Purge does.
+type PurgeOptions struct {
+	DryRun bool // report, rebuild nothing, destroy nothing
+}
+
+// Purge destroys what has been in trash for longer than the store's Retention, on proof that
+// it is not needed. It is the only thing that does, and nothing calls it but its user.
+//
+// First everything a ref reaches, or reached within the retention, must build by the store's
+// index, its files there; if anything does not, nothing is destroyed. Then each reached
+// object with something to purge is rebuilt whole, from what is on disk and not in trash, by
+// no cache and no unproven recipe, and must be itself; what of it is in trash is then
+// destroyed, if all the rebuild read is still there. Last goes what nothing reaches: no ref,
+// no work in progress, and nothing in trash that can still be restored.
+//
+// The first object that does not build stops it, with what it had destroyed before gone and
+// all else as it was: the error, and Failed, say which. Cancelled, it stops between objects;
+// run again, it goes on with the rest.
+func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, error) {
+	var rep PurgeReport
+	d, ok := a.store.(destroyer)
+	if !ok {
+		return rep, fmt.Errorf("reassemble: %T cannot purge", a.store)
+	}
+	ctx, t := a.countTask(ctx, "purge", "store", "", 0)
+	defer t.End()
+	if f, ok := a.store.(TrashFinder); ok && !opts.DryRun {
+		if _, err := f.FindTrash(ctx); err != nil {
+			return rep, err
+		}
+	}
+	p := &purger{a: a, d: d, rep: &rep, dry: opts.DryRun, done: map[int64]bool{}}
+	if err := p.read(ctx, a); err != nil {
+		return rep, err
+	}
+	if len(p.expired) == 0 && !p.oldRefs {
+		return rep, nil
+	}
+	reached, err := a.reached(ctx, p.live, nil)
+	if err != nil {
+		return rep, err
+	}
+	if err := p.checkIndex(ctx, reached); err != nil {
+		return rep, err
+	}
+	err = p.purgeReached(ctx, reached)
+	if err == nil {
+		err = p.purgeUnreached(ctx)
+	}
+	if !opts.DryRun {
+		// What is committed is gone from trash, cancelled or not.
+		if ferr := d.FlushTrash(purge.Grant()); err == nil {
+			err = ferr
+		}
+	}
+	return rep, err
+}
+
+type purger struct {
+	a    *Archive
+	d    destroyer
+	rep  *PurgeReport
+	dry  bool
+	done map[int64]bool // destroyed, or in a dry run to be
+
+	graph   *recipeGraph
+	live    map[Hash][]Hash // each object's inputs and views
+	trashed []trashedEdge
+	expired []Trashed // in the order deleted
+	kept    []Hash    // objects of what is not expired
+	oldRefs bool      // the ref log has rows past the retention
+}
+
+// trashedEdge is what a deletion would give an object back to build from.
+type trashedEdge struct {
+	seq    int64
+	of     Hash
+	inputs []Hash
+}
+
+// read reads trash, and what every object is built from, through a.
+func (p *purger) read(ctx context.Context, a *Archive) error {
+	g, err := a.readGraph(ctx, false, nil)
+	if err != nil {
+		return err
+	}
+	p.graph, p.live, p.trashed, p.expired, p.kept, p.oldRefs = g, g.inputs, nil, nil, nil, false
+	if err := a.store.ViewRows(func(v View) error {
+		p.live[v.Of] = append(p.live[v.Of], v.ID)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := a.store.(destroyer).TrashedInputs(ctx, func(seq int64, of Hash, inputs []Hash) error {
+		p.trashed = append(p.trashed, trashedEdge{seq, of, inputs})
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := a.store.Trash(ctx, func(t Trashed) error {
+		if t.Expired {
+			p.expired = append(p.expired, t)
+		} else {
+			p.kept = append(p.kept, t.Object)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	log, err := a.store.RefLog()
+	p.oldRefs = slices.ContainsFunc(log, func(c RefChange) bool { return !c.Kept })
+	return err
+}
+
+// checkIndex checks that all of reached builds, as far as the index and files' sizes say.
+func (p *purger) checkIndex(ctx context.Context, reached map[Hash]bool) error {
+	_, t := p.a.countTask(ctx, "purge", "checking the index", "objects", int64(len(reached)))
+	defer t.End()
+	c := &buildCheck{ctx: ctx}
+	hs := make([]Hash, 0, len(reached))
+	for h := range reached {
+		hs = append(hs, h)
+	}
+	slices.SortFunc(hs, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
+	c.start()
+	for _, h := range hs {
+		c.want(h) // together, for the store to look them up so
+	}
+	empty := p.a.id.Sum(nil)
+	var bad []Hash
+	for _, h := range hs {
+		ok, err := c.builds(p.a, h)
+		if err != nil {
+			return err
+		}
+		if t.Add(1); !ok && h != empty {
+			bad = append(bad, h)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	return p.fail(bad, errors.New("nothing stored builds it"))
+}
+
+// fail reports hs as what stopped the purge, with the refs that reach them.
+func (p *purger) fail(hs []Hash, why error) error {
+	names := map[Hash][]string{}
+	refs, err := p.a.store.Refs()
+	if err != nil {
+		return errors.Join(why, err)
+	}
+	for name, h := range refs {
+		names[h] = append(names[h], name)
+	}
+	log, err := p.a.store.RefLog()
+	if err != nil {
+		return errors.Join(why, err)
+	}
+	for _, c := range log {
+		if c.Kept {
+			names[c.Old] = append(names[c.Old], c.Name+" before "+c.At.UTC().Format(time.RFC3339))
+		}
+	}
+	above := map[Hash][]Hash{}
+	for h, in := range p.live {
+		for _, i := range in {
+			above[i] = append(above[i], h)
+		}
+	}
+	for _, h := range hs {
+		f := PurgeFailure{Object: h, Err: why}
+		seen := map[Hash]bool{h: true}
+		for stack := []Hash{h}; len(stack) > 0; {
+			x := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			f.Refs = append(f.Refs, names[x]...)
+			for _, u := range above[x] {
+				if !seen[u] {
+					seen[u] = true
+					stack = append(stack, u)
+				}
+			}
+		}
+		slices.Sort(f.Refs)
+		f.Refs = slices.Compact(f.Refs)
+		p.rep.Failed = append(p.rep.Failed, f)
+	}
+	if len(hs) == 1 {
+		return fmt.Errorf("reassemble: purge stopped: %s does not build without trash: %w", hs[0], why)
+	}
+	return fmt.Errorf("reassemble: purge stopped: %d objects do not build without trash", len(hs))
+}
+
+// flushAt is how many deletions wait for one FlushTrash, which waits for the disk.
+const flushAt = 256
+
+// purgeReached proves each object of reached with something to purge, and purges that.
+func (p *purger) purgeReached(ctx context.Context, reached map[Hash]bool) error {
+	of := map[Hash][]Trashed{}
+	var hs []Hash
+	var total int64
+	for _, t := range p.expired {
+		if !reached[t.Object] {
+			continue
+		}
+		if of[t.Object] == nil {
+			n, err := p.a.Size(t.Object)
+			if errors.Is(err, ErrNotFound) && t.Object == p.a.id.Sum(nil) {
+				continue // the empty file, listed but not stored
+			} else if err != nil {
+				return p.fail([]Hash{t.Object}, err)
+			}
+			total += n
+			hs = append(hs, t.Object)
+		}
+		of[t.Object] = append(of[t.Object], t)
+	}
+	if p.dry {
+		p.rep.Proven, p.rep.ProvenBytes = len(hs), total
+		for _, h := range hs {
+			p.count(of[h], nil)
+		}
+		return nil
+	}
+	_, t := p.a.countTask(ctx, "purge", "proving", "bytes", total)
+	defer t.End()
+	waiting := 0
+	for _, h := range hs {
+		gone, n, err := p.purgeObject(ctx, h, of[h], t)
+		if err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			return p.fail([]Hash{h}, err)
+		}
+		p.rep.Proven++
+		p.rep.ProvenBytes += n
+		p.count(of[h], gone)
+		if waiting += len(gone); waiting >= flushAt {
+			waiting = 0
+			if err := p.d.FlushTrash(purge.Grant()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// count adds to the report those of ts in gone, all of them if it is nil.
+func (p *purger) count(ts []Trashed, gone []int64) {
+	is := map[int64]bool{}
+	for _, seq := range gone {
+		is[seq] = true
+	}
+	for _, t := range ts {
+		if gone != nil && !is[t.Seq] {
+			continue
+		}
+		p.done[t.Seq] = true
+		p.rep.Freed += t.Stored
+		switch t.Kind {
+		case TrashedBlob:
+			p.rep.Blobs++
+		case TrashedRecipe:
+			p.rep.Recipes++
+		}
+	}
+}
+
+// proofTries is how often an object is rebuilt because what it was built from has since been
+// replaced, by a pack beside the purge say.
+const proofTries = 5
+
+// purgeObject rebuilds h and destroys ts, its deletions, returning those destroyed.
+func (p *purger) purgeObject(ctx context.Context, h Hash, ts []Trashed, t *Task) ([]int64, int64, error) {
+	seqs := make([]int64, len(ts))
+	for i, x := range ts {
+		seqs[i] = x.Seq
+	}
+	for range proofTries {
+		pr, err := p.a.proveStored(ctx, h, t)
+		if err != nil {
+			return nil, 0, err
+		}
+		gone, stands := []int64{}, false
+		if err := p.a.batch(func(a *Archive) error {
+			// First, for the write lock: nothing the proof read goes before what it proved
+			// unneeded has.
+			err := a.store.DropPins(a.now())
+			if err == nil {
+				stands, err = pr.stands(a)
+			}
+			if err != nil || !stands {
+				return err
+			}
+			gone, err = a.store.(destroyer).DestroyTrash(purge.Grant(), seqs)
+			return err
+		}); err != nil {
+			return nil, 0, err
+		}
+		if stands {
+			if gone == nil {
+				gone = []int64{}
+			}
+			return gone, pr.size, nil
+		}
+		t.Add(-pr.size)
+	}
+	return nil, 0, errors.New("what it is built from kept changing: purge when less is going on")
+}
+
+// unreachedAt is how many deletions of unreached objects are destroyed in one commit.
+const unreachedAt = 1 << 14
+
+// purgeUnreached destroys what is expired of objects that nothing reaches, through anything
+// stored or in trash: no ref, pin or deletion that can still be undone.
+func (p *purger) purgeUnreached(ctx context.Context) error {
+	_, t := p.a.countTask(ctx, "purge", "destroying", "deletions", int64(len(p.expired)))
+	defer t.End()
+	stuck := map[int64]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var ts []Trashed
+		var gone []int64
+		more, refs := false, 0
+		pass := func(a *Archive) error {
+			more = false
+			if !p.dry {
+				if err := a.store.DropPins(a.now()); err != nil { // for the write lock, as GC
+					return err
+				}
+				if !p.graph.current(a) {
+					if err := p.read(ctx, a); err != nil {
+						return err
+					}
+				}
+			}
+			reached, err := p.wanted(ctx, a)
+			if err != nil {
+				return err
+			}
+			left := map[Hash]bool{}
+			p.rep.Waiting, ts = 0, nil
+			for _, x := range p.expired {
+				switch {
+				case p.done[x.Seq]:
+				case reached[x.Object] || stuck[x.Seq]:
+					p.rep.Waiting++
+					left[x.Object] = true
+				case len(ts) == unreachedAt && !p.dry:
+					more = true
+				default:
+					ts = append(ts, x)
+				}
+			}
+			if p.dry {
+				return nil
+			}
+			seqs := make([]int64, len(ts))
+			for i, x := range ts {
+				seqs[i] = x.Seq
+			}
+			if gone, err = a.store.(destroyer).DestroyTrash(purge.Grant(), seqs); err != nil {
+				return err
+			}
+			if more {
+				return nil
+			}
+			for _, h := range p.kept {
+				left[h] = true
+			}
+			refs, err = p.forgetRefs(ctx, a, left)
+			return err
+		}
+		if p.dry {
+			err := pass(p.a)
+			p.count(ts, nil)
+			return err
+		}
+		if err := p.a.batch(pass); err != nil {
+			return err
+		}
+		if gone == nil {
+			gone = []int64{}
+		}
+		p.count(ts, gone)
+		p.rep.Refs += refs
+		t.Add(int64(len(ts)))
+		for _, x := range ts { // files yet to move to trash
+			if !p.done[x.Seq] {
+				stuck[x.Seq] = true
+				p.rep.Waiting++
+			}
+		}
+		if !more {
+			return nil
+		}
+		if err := p.d.FlushTrash(purge.Grant()); err != nil {
+			return err
+		}
+	}
+}
+
+// wanted is what is reached from refs, those logged and kept, pins, and objects with
+// deletions that can still be undone, through what is stored and what is in trash.
+func (p *purger) wanted(ctx context.Context, a *Archive) (map[Hash]bool, error) {
+	all := make(map[Hash][]Hash, len(p.live))
+	for h, in := range p.live {
+		all[h] = in
+	}
+	for _, e := range p.trashed {
+		if !p.done[e.seq] {
+			all[e.of] = append(slices.Clip(all[e.of]), e.inputs...)
+		}
+	}
+	pinned, err := a.store.Pinned(a.now())
+	if err != nil {
+		return nil, err
+	}
+	return a.reached(ctx, all, append(pinned, p.kept...))
+}
+
+// forgetRefs deletes the ref log's rows past the retention, but those of an object in left,
+// or stored and yet to be collected: restore finds an object by a name it had.
+func (p *purger) forgetRefs(ctx context.Context, a *Archive, left map[Hash]bool) (int, error) {
+	if !p.oldRefs {
+		return 0, nil
+	}
+	log, err := a.store.RefLog()
+	if err != nil {
+		return 0, err
+	}
+	reached, err := a.reached(ctx, p.live, nil)
+	if err != nil {
+		return 0, err
+	}
+	var olds []Hash
+	for _, c := range log {
+		if c.Kept || left[c.Old] || slices.Contains(olds, c.Old) {
+			continue
+		}
+		if !reached[c.Old] {
+			if ok, err := a.Exists(c.Old); err != nil {
+				return 0, err
+			} else if ok {
+				continue
+			}
+		}
+		olds = append(olds, c.Old)
+	}
+	if len(olds) == 0 {
+		return 0, nil
+	}
+	return a.store.(destroyer).DestroyRefLog(purge.Grant(), olds)
+}
+
+// proof is what a rebuild read.
+type proof struct {
+	size    int64
+	st      *proofStore
+	at      Generation
+	atKnown bool
+}
+
+// proveStored rebuilds h from what is stored and checks it is h, reading each blob from disk,
+// and nothing an archive has cached, and taking no provisional recipe. t counts the bytes.
+func (a *Archive) proveStored(ctx context.Context, h Hash, t *Task) (*proof, error) {
+	pr := &proof{st: &proofStore{Store: a.store, opened: map[Hash]any{}, recipes: map[Hash][]*Recipe{}, prov: map[Hash]Hash{}}}
+	pr.at, pr.atKnown = a.committed()
+	notes, err := a.store.Note(provisionalNote)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range notes {
+		var th, rh Hash
+		if len(v) != 4*len(th)+1 {
+			return nil, fmt.Errorf("reassemble: provisional note %q", v)
+		}
+		if th, err = ParseHash(v[:2*len(th)]); err == nil {
+			rh, err = ParseHash(v[2*len(th)+1:])
+		}
+		if err != nil {
+			return nil, err
+		}
+		pr.st.prov[th] = rh
+	}
+	// An archive each: one keeps what it builds for a while, whatever its caches' bounds.
+	b := New(pr.st, a.reg, WithRangeCache(0), WithBuildCache(0), WithPlanCache(0), WithIngestProofs(false), WithLogger(a.log), WithConcurrency(a.jobs), WithMaxDepth(a.maxDepth))
+	defer func() { errors.Join(b.ReleasePins(), b.Close()) }()
+	w := &taskWriter{w: io.Discard, t: t}
+	n, err := b.plannerFor(ctx).plan(h)
+	if err != nil {
+		return nil, err
+	}
+	release, err := b.pinRead(h)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	dg, err := b.runPlanned(ctx, n, w) // which checks it is h
+	pr.size = dg.Size
+	return pr, err
+}
+
+// stands reports whether all the proof read is stored still, as it was. a holds the write lock.
+func (pr *proof) stands(a *Archive) (bool, error) {
+	pr.st.mu.Lock()
+	defer pr.st.mu.Unlock()
+	if o, ok := a.store.(proofOpener); ok {
+		for h, as := range pr.st.opened {
+			if same, err := o.Unchanged(h, as); err != nil || !same {
+				return false, err
+			}
+		}
+	}
+	if at, ok := a.committed(); ok && pr.atKnown && at == pr.at {
+		return true, nil
+	}
+	for h := range pr.st.opened {
+		if ok, err := a.storedBlob(h); err != nil || !ok {
+			return false, err
+		}
+	}
+	for h, rs := range pr.st.recipes {
+		now, err := a.store.Recipes(h)
+		if err != nil {
+			return false, err
+		}
+		for _, r := range rs {
+			id, err := r.ID()
+			if err != nil {
+				return false, err
+			}
+			if !slices.ContainsFunc(now, func(x *Recipe) bool {
+				if x == r {
+					return true
+				}
+				xid, err := x.ID()
+				return err == nil && xid == id
+			}) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// proofStore is the store as a proof reads it, noting what it does.
+type proofStore struct {
+	Store
+	prov    map[Hash]Hash // provisional recipes, which prove nothing
+	mu      sync.Mutex
+	opened  map[Hash]any       // as proofOpener's
+	recipes map[Hash][]*Recipe // that plans chose from
+}
+
+func (s *proofStore) Note(ns string) ([]string, error) {
+	if ns == provisionalNote { // none is there to be planned or settled
+		return nil, nil
+	}
+	return s.Store.Note(ns)
+}
+
+func (s *proofStore) OpenBlob(h Hash) (b Blob, err error) {
+	var as any
+	if o, ok := s.Store.(proofOpener); ok {
+		b, as, err = o.OpenForProof(h)
+	} else {
+		b, err = s.Store.OpenBlob(h)
+	}
+	if err == nil {
+		s.mu.Lock()
+		if _, ok := s.opened[h]; !ok {
+			s.opened[h] = as
+		}
+		s.mu.Unlock()
+	}
+	return b, err
+}
+
+func (s *proofStore) seen(h Hash, rs []*Recipe) ([]*Recipe, error) {
+	if id, ok := s.prov[h]; ok {
+		var out []*Recipe
+		for _, r := range rs {
+			rid, err := r.ID()
+			if err != nil {
+				return nil, err
+			}
+			if rid != id {
+				out = append(out, r)
+			}
+		}
+		rs = out
+	}
+	if len(rs) > 0 {
+		s.mu.Lock()
+		s.recipes[h] = rs
+		s.mu.Unlock()
+	}
+	return rs, nil
+}
+
+func (s *proofStore) Recipes(h Hash) ([]*Recipe, error) {
+	rs, err := s.Store.Recipes(h)
+	if err != nil {
+		return nil, err
+	}
+	return s.seen(h, rs)
+}
+
+func (s *proofStore) LookupForPlan(hs []Hash) (map[Hash]int64, map[Hash][]*Recipe, error) {
+	if pl, ok := s.Store.(PlanLookup); ok {
+		sizes, recipes, err := pl.LookupForPlan(hs)
+		if err != nil {
+			return nil, nil, err
+		}
+		for h, rs := range recipes {
+			if recipes[h], err = s.seen(h, rs); err != nil {
+				return nil, nil, err
+			}
+		}
+		return sizes, recipes, nil
+	}
+	sizes, recipes := map[Hash]int64{}, map[Hash][]*Recipe{}
+	for _, h := range hs {
+		n, err := s.Store.BlobSize(h)
+		if err == nil {
+			sizes[h] = n
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, nil, err
+		}
+		if recipes[h], err = s.Recipes(h); err != nil {
+			return nil, nil, err
+		}
+	}
+	return sizes, recipes, nil
 }

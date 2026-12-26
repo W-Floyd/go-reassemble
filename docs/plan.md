@@ -737,6 +737,24 @@ bytes, never as proven. `RestoreMissing` is for a `store.db` older than the file
 files in `trash/` no row names, by their names, then gives each blob whose file is missing the
 copy there.
 
+**Purge** (`Archive.Purge`) is the only thing that destroys, and nothing calls it but its user;
+a test reads the source for any other that could. It works on what is past the retention:
+
+1. All that refs, and logged refs still kept, reach must build by the index, files' sizes
+   included. If not, nothing is destroyed.
+2. Each reached object with something expired is rebuilt whole by an archive of its own, with
+   no cache, blobs read afresh from disk and provisional recipes left out, and its hash checked.
+   Then, under the write lock, every blob it read (file, size, modification time) and recipe it
+   chose from is looked up again; changed, it is rebuilt again; as it was, the expired entries go.
+3. Entries of other objects go once nothing wants them: following inputs of recipes stored and
+   in trash, and views, from refs, pins, and every object with an entry not yet expired. So what
+   a deleted recipe needs outlasts the recipe, and an object is restorable whole or not at all.
+
+The first object that does not build stops it. Files are unlinked only when a checkpoint has
+made durable both their rows' deletion and all that proved them unneeded; a crash before leaves
+files without rows, which are given rows, and wait out the retention again. It does not see a
+disk that returns, from its own or the system's cache, what it can no longer read.
+
 ## Deltas between similar objects
 
 Decomposition only shares content that is byte-identical. Most of what differs between
@@ -1101,6 +1119,7 @@ reassemble gc [--dry-run]
 reassemble trash [--retention D]          what was deleted and can be restored; how long it is kept
 reassemble restore OBJECT... | --since T | --missing
                                           undo deletions; put back files an older store.db lacks
+reassemble purge [--dry-run]              destroy what is past the retention, once proven unneeded
 reassemble cache [stats | pin REF | unpin REF | warm REF | evict [HASH]]
                                           what is cached, its value and hit rate; pins and warming
 reassemble stats                          logical vs stored bytes, by op and by ref

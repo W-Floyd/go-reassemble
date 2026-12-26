@@ -126,6 +126,8 @@ reassemble --store DIR gc --prune-superseded   # or those a newer analyzer versi
 reassemble --store DIR trash                   # what was deleted, when and why; --retention 720h sets how long it is kept
 reassemble --store DIR restore releases/v1     # bring a deleted object back, with what it is built from; its ref is yours to set
 reassemble --store DIR restore --since 2h      # or all that was deleted since
+reassemble --store DIR purge --dry-run         # what has been in trash for longer than that, and would be destroyed
+reassemble --store DIR purge                   # destroy it, each object rebuilt without it first
 reassemble --store DIR export -o x.bundle releases/v1 releases/v2
                                                # all that builds them, once, in one file
 reassemble unbundle -o OUT x.bundle            # rebuild them from it, with no store
@@ -141,12 +143,20 @@ for reading. A reader whose plan names a blob that pack or compact has since rep
 on through the recipe that replaced it. An archive renews its pins until `Close`; pins it
 leaves expire on their own, or at once with `ReleasePins` once the refs are set.
 
-Nothing deletes bytes or recipes outright: gc, pack and rescan move them to trash, in the
+Only `purge` deletes bytes or recipes for good, and only you run it: gc, pack and rescan move them to trash, in the
 store, where no read finds them, and `stats` says what they take. The one exception is the
 copy an ingest keeps of an object until its recipe has rebuilt it exactly. `restore` checks
 each copy against its hash before it stores it, and takes an earlier one if it is damaged.
 What it brings back that no ref reaches it lists: name it with `ref`, or the next gc deletes
 it again. Aliases of a collected object are not kept: take them again with `aliases`.
+
+`purge` destroys what has been in trash for longer than the retention (30 days). Every object a
+ref reaches, or did within the retention, that has something to purge is first rebuilt from the
+disk without it, and its hash checked. If one does not build, purge stops, keeps the rest, and
+says which refs reach that object and how to restore it. It reads as much as those objects are
+long, can be interrupted, and goes on from there when run again. A ref's object is thus safe for
+two retentions after the ref is deleted: one before gc takes it, one in trash. When the disk
+fills, move the store or add space; do not lower the retention to make room.
 
 To put back an older copy of `store.db`, first stop every process that has the store open, and
 remove `store.db-wal` and `store.db-shm`, which belong to the newer one and would corrupt it.

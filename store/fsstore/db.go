@@ -20,6 +20,7 @@ import (
 	_ "modernc.org/sqlite" // pure Go: cgo stays confined to preflate
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/killpoint"
 	_ "github.com/W-Floyd/go-reassemble/internal/pagecache"
 	"github.com/W-Floyd/go-reassemble/internal/sqliteuri"
 )
@@ -330,7 +331,6 @@ type base struct {
 	// ambient is the batch Store.Batch opened: writes through the store's own handle join it.
 	ambient atomic.Pointer[batch]
 	batchMu sync.Mutex // one ambient batch at a time
-	refMu   sync.Mutex // moveRef's
 
 	soon soonPins
 	// ckMu is held by a checkpoint: settleFiles's must not find another's under way.
@@ -369,6 +369,7 @@ type batch struct {
 	broken  atomic.Pointer[error] // writeAll's, which left the batch half a change: it cannot commit
 
 	syncMu sync.Mutex // one syncMembers at a time
+	allMu  sync.Mutex // one writeAll at a time: its goroutines share the transaction
 
 	pendingMu sync.Mutex
 	toSync    []string
@@ -621,6 +622,8 @@ func (s *Store) Uncommitted() bool {
 // commit commits tx, which changed n blob or recipe rows, those of hs. wlock is held. They
 // are logged first: a reader of the generation it makes finds them.
 func (d *db) commit(tx *sql.Tx, hs []reassemble.Hash, n int64) error {
+	killpoint.Here()
+	defer killpoint.Here()
 	if n == 0 {
 		return tx.Commit()
 	}

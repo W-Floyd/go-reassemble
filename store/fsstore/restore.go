@@ -15,10 +15,12 @@ import (
 	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/killpoint"
 )
 
 // Restore is reassemble.Store's. A crash in the middle of a large blob's leaves its file in
-// one place or the other and its row in trash: done again, it is found in either.
+// one place or the other and its row in trash, as of a file yet to move there: done again, it
+// is found in either.
 func (s *Store) Restore(seq int64) (bool, error) {
 	var kind string
 	var object, recipe, data []byte
@@ -155,6 +157,30 @@ func (s *Store) isWhole(h reassemble.Hash, r blobRow, p string) (bool, error) {
 	return s.id.Sum(b) == h, nil
 }
 
+// wholeInTrash is isWhole of row seq of trash, whose file may move there meanwhile, or out
+// of it with the row.
+func (s *Store) wholeInTrash(seq int64, f form, r blobRow, file string) (bool, error) {
+	at := ""
+	for {
+		was := at
+		if r.file {
+			var err error
+			if at, err = s.trashedAt(f, file); err != nil || at == was {
+				return false, err // where it was when it was found not to be
+			}
+		}
+		if ok, err := s.isWhole(f.h, r, at); err != nil || ok || !r.file {
+			return ok, err
+		}
+		var n int
+		if err := s.db.row(`SELECT count(*) FROM trash WHERE seq = ?`, []any{seq}, &n); err != nil {
+			return false, err
+		} else if n == 0 {
+			return false, fmt.Errorf("%w: entry %d of trash", reassemble.ErrNotFound, seq)
+		}
+	}
+}
+
 func (s *Store) restoreBlob(seq int64, h reassemble.Hash, r blobRow, file string) (bool, error) {
 	var was *blobRow
 	if err := s.db.read([]reassemble.Hash{h}, func(on querier) (err error) {
@@ -169,24 +195,26 @@ func (s *Store) restoreBlob(seq int64, h reassemble.Hash, r blobRow, file string
 		}
 	}
 	f := form{h, r.zstd}
-	from := ""
-	if r.file {
-		var err error
-		if from, err = s.trashedAt(f, file); err != nil {
-			return false, err
-		}
-	}
-	if ok, err := s.isWhole(h, r, from); err != nil {
+	if ok, err := s.wholeInTrash(seq, f, r, file); err != nil {
 		return false, err
 	} else if !ok {
 		return false, fmt.Errorf("%w: blob %s in trash", reassemble.ErrDamaged, h)
 	}
-	done := false
-	err := s.db.writeAll([]reassemble.Hash{h}, func(on querier, _ *batch) (int64, error) {
-		done = false
-		var n int
-		if err := on.QueryRowContext(ctx, `SELECT count(*) FROM trash WHERE seq = ?`, seq).Scan(&n); err != nil || n == 0 {
-			return 0, err // another process has
+	done, again := false, false
+	put := func(on querier, b *batch) (int64, error) {
+		done, again = false, false
+		var moved bool
+		if err := on.QueryRowContext(ctx, `SELECT moved FROM trash WHERE seq = ?`, seq).Scan(&moved); errors.Is(err, sql.ErrNoRows) {
+			return 0, nil // another process has
+		} else if err != nil {
+			return 0, err
+		}
+		if r.file && moved && b == nil {
+			// Committed before the file leaves trash: if this dies before its own commit, the
+			// next to settle files puts it back, or in two places if it is a blob's by then.
+			again = true
+			_, err := on.ExecContext(ctx, `UPDATE trash SET moved = 0 WHERE seq = ?`, seq)
+			return 0, err
 		}
 		live, err := s.blobRow(on, h)
 		if err != nil {
@@ -228,8 +256,12 @@ func (s *Store) restoreBlob(seq int64, h reassemble.Hash, r blobRow, file string
 		}
 		done = true
 		return replaceRow(on, h, r)
-	})
-	return done && err == nil, err
+	}
+	for {
+		if err := s.db.writeAll([]reassemble.Hash{h}, put); err != nil || !again {
+			return done && err == nil, err
+		}
+	}
 }
 
 // evict gives trash the bytes of live, h's damaged row, which is about to be replaced; stays
@@ -267,6 +299,7 @@ func (s *Store) untrashFile(on querier, f form, file string, dirs map[string]boo
 	if err := os.Rename(from, to); err != nil {
 		return false, err
 	}
+	killpoint.Here()
 	dirs[filepath.Dir(from)], dirs[filepath.Dir(to)], dirs[filepath.Dir(filepath.Dir(to))] = true, true, true
 	return false, nil
 }

@@ -81,11 +81,30 @@ func (s *Store) FlushTrash(p purge.Permit) error {
 		s.addPurged(files)
 		return err
 	}
-	for i, f := range files {
-		if err := destroyFile(s.trashPath(f)); err != nil {
-			s.addPurged(files[i:])
+	for len(files) > 0 {
+		c := files[:min(len(files), 256)]
+		if err := s.db.alone(func(on querier) error {
+			for _, f := range c {
+				// Another process may have found it without a row, and given it one.
+				var n int
+				if t, _, _, ok := parseTrashName(f); !ok {
+					return fmt.Errorf("fsstore: %q in trash", f)
+				} else if err := on.QueryRowContext(ctx, `SELECT count(*) FROM trash WHERE object = ? AND file = ?`, t.h[:], f).Scan(&n); err != nil {
+					return err
+				}
+				if n > 0 {
+					continue
+				}
+				if err := destroyFile(s.trashPath(f)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			s.addPurged(files)
 			return err
 		}
+		files = files[len(c):]
 	}
 	return nil
 }
@@ -219,10 +238,15 @@ func (s *Store) OpenForProof(h reassemble.Hash) (reassemble.Blob, any, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return fresh(b), openedAs{*r, fi}, nil
+}
+
+// fresh has b read by no frames decoded before it was opened.
+func fresh(b reassemble.Blob) reassemble.Blob {
 	if z, ok := b.(*seekableBlob); ok {
 		z.id, z.path = seekableIDs.Add(1), ""
 	}
-	return b, openedAs{*r, fi}, nil
+	return b
 }
 
 // Unchanged reports whether h is stored as it was when as was returned for it.

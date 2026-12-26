@@ -15,6 +15,7 @@ import (
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/killpoint"
 	"github.com/W-Floyd/go-reassemble/internal/purge"
 )
 
@@ -290,6 +291,7 @@ func (s *Store) toTrash(f form, file string, keep bool, dirs map[string]bool) er
 	} else if err != nil {
 		return err
 	}
+	killpoint.Here()
 	dirs[filepath.Dir(from)], dirs[filepath.Dir(to)] = true, true
 	return nil
 }
@@ -352,6 +354,7 @@ func destroyFile(p string) error {
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	killpoint.Here()
 	return nil
 }
 
@@ -395,6 +398,7 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 			if err := os.Rename(src, dst); err != nil {
 				return 0, err
 			}
+			killpoint.Here()
 		}
 		fi, err := os.Stat(dst)
 		if err != nil {
@@ -421,6 +425,11 @@ func (s *Store) vacate(on querier, f form, live *blobRow, dirs map[string]bool) 
 	if err := scanRows(on, `SELECT file FROM trash WHERE moved = 0 AND object = ? AND zstd = ?`, []any{f.h[:], f.zstd}, func(rows *sql.Rows) error {
 		var file string
 		err := rows.Scan(&file)
+		if err == nil {
+			if _, serr := os.Lstat(s.trashPath(file)); serr == nil {
+				return nil // it has its own: one being restored (restoreBlob)
+			}
+		}
 		files = append(files, file)
 		return err
 	}); err != nil {
@@ -451,7 +460,7 @@ func (s *Store) vacate(on querier, f form, live *blobRow, dirs map[string]bool) 
 	return false, s.toTrash(f, file, false, dirs)
 }
 
-// fileIs reports whether the file at p is blob f.h, whole.
+// fileIs reports whether the file at p, as it is on disk, is blob f.h, whole.
 func (s *Store) fileIs(p string, f form) (bool, error) {
 	b, err := openForm(p, f.zstd)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -459,6 +468,7 @@ func (s *Store) fileIs(p string, f form) (bool, error) {
 	} else if err != nil {
 		return false, nil // no such file as it wrote
 	}
+	b = fresh(b)
 	defer b.Close()
 	dg := s.id.New()
 	if _, err := io.CopyBuffer(dg, struct{ io.Reader }{io.NewSectionReader(b, 0, b.Size())}, make([]byte, 1<<20)); err != nil {

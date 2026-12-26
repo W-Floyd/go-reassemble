@@ -186,31 +186,38 @@ func (p *purger) read(ctx context.Context, a *Archive) error {
 func (p *purger) checkIndex(ctx context.Context, reached map[Hash]bool) error {
 	_, t := p.a.countTask(ctx, "purge", "checking the index", "objects", int64(len(reached)))
 	defer t.End()
-	c := &buildCheck{ctx: ctx}
 	hs := make([]Hash, 0, len(reached))
 	for h := range reached {
 		hs = append(hs, h)
 	}
 	slices.SortFunc(hs, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
-	c.start()
-	for _, h := range hs {
-		c.want(h) // together, for the store to look them up so
-	}
 	empty := p.a.id.Sum(nil)
-	var bad []Hash
-	for _, h := range hs {
-		ok, err := c.builds(p.a, h)
-		if err != nil {
-			return err
+	for range proofTries {
+		at, _ := p.a.committed()
+		c := &buildCheck{ctx: ctx}
+		c.start()
+		for _, h := range hs {
+			c.want(h) // together, for the store to look them up so
 		}
-		if t.Add(1); !ok && h != empty {
-			bad = append(bad, h)
+		var bad []Hash
+		for _, h := range hs {
+			ok, err := c.builds(p.a, h)
+			if err != nil {
+				return err
+			}
+			if t.Add(1); !ok && h != empty {
+				bad = append(bad, h)
+			}
 		}
+		if hs = bad; len(bad) == 0 {
+			return nil
+		}
+		t.Add(int64(-len(bad)))
+		if now, _ := p.a.committed(); now == at {
+			break
+		} // else what it read was of more than one moment
 	}
-	if len(bad) == 0 {
-		return nil
-	}
-	return p.fail(bad, errors.New("nothing stored builds it"))
+	return p.fail(hs, errors.New("nothing stored builds it"))
 }
 
 // fail reports hs as what stopped the purge, with the refs that reach them.
@@ -348,9 +355,15 @@ func (p *purger) purgeObject(ctx context.Context, h Hash, ts []Trashed, t *Task)
 	for i, x := range ts {
 		seqs[i] = x.Seq
 	}
+	failed := errors.New("what it is built from kept changing: purge when less is going on")
 	for range proofTries {
 		pr, err := p.a.proveStored(ctx, h, t)
 		if err != nil {
+			if at, ok := p.a.committed(); ctx.Err() == nil && ok && at != pr.at {
+				failed = err
+				t.Add(-pr.size)
+				continue
+			}
 			return nil, 0, err
 		}
 		gone, stands := []int64{}, false
@@ -377,7 +390,7 @@ func (p *purger) purgeObject(ctx context.Context, h Hash, ts []Trashed, t *Task)
 		}
 		t.Add(-pr.size)
 	}
-	return nil, 0, errors.New("what it is built from kept changing: purge when less is going on")
+	return nil, 0, failed
 }
 
 // unreachedAt is how many deletions of unreached objects are destroyed in one commit.
@@ -542,18 +555,18 @@ func (a *Archive) proveStored(ctx context.Context, h Hash, t *Task) (*proof, err
 	pr.at, pr.atKnown = a.committed()
 	notes, err := a.store.Note(provisionalNote)
 	if err != nil {
-		return nil, err
+		return pr, err
 	}
 	for _, v := range notes {
 		var th, rh Hash
 		if len(v) != 4*len(th)+1 {
-			return nil, fmt.Errorf("reassemble: provisional note %q", v)
+			return pr, fmt.Errorf("reassemble: provisional note %q", v)
 		}
 		if th, err = ParseHash(v[:2*len(th)]); err == nil {
 			rh, err = ParseHash(v[2*len(th)+1:])
 		}
 		if err != nil {
-			return nil, err
+			return pr, err
 		}
 		pr.st.prov[th] = rh
 	}
@@ -563,11 +576,11 @@ func (a *Archive) proveStored(ctx context.Context, h Hash, t *Task) (*proof, err
 	w := &taskWriter{w: io.Discard, t: t}
 	n, err := b.plannerFor(ctx).plan(h)
 	if err != nil {
-		return nil, err
+		return pr, err
 	}
 	release, err := b.pinRead(h)
 	if err != nil {
-		return nil, err
+		return pr, err
 	}
 	defer release()
 	dg, err := b.runPlanned(ctx, n, w) // which checks it is h

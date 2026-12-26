@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/purge"
 )
@@ -225,6 +227,19 @@ func TestTrashBlobs(t *testing.T) {
 		{"restored, not yet moved", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.back(true, nil) }, true, nil, 1, 0},
 		{"restored, stored already", large, func(s *trashStore) { s.put(); s.del(); s.put(); s.back(false, nil) }, true, []string{"test"}, 1, 1},
 		{"restored, small, stored already", small, func(s *trashStore) { s.put(); s.del(); s.put(); s.back(false, nil) }, true, []string{"test"}, 0, 0},
+		{"restored by a store that read it before it was damaged", words, func(s *trashStore) {
+			s.put()
+			s.del()
+			p := s.onlyTrashed()
+			if ok, err := s.fileIs(p, form{s.d.ID, true}); err != nil || !ok {
+				s.t.Fatal(ok, err)
+			}
+			b, err := os.ReadFile(p)
+			s.check(err)
+			b[20] ^= 0xff
+			s.check(errors.Join(os.Chmod(p, 0o644), os.WriteFile(p, b, 0o444)))
+			s.back(false, reassemble.ErrDamaged)
+		}, false, []string{"test!"}, 0, 1},
 		{"restored, damaged", large, func(s *trashStore) {
 			s.put()
 			s.del()
@@ -443,6 +458,14 @@ func TestFlushTrash(t *testing.T) {
 	}
 	left(1)
 	s.check(tx.Rollback())
+	// Found by another process before it went, it stays for that.
+	if n, err := s.FindTrash(context.Background()); err != nil || n != 1 {
+		t.Fatalf("found %d, %v", n, err)
+	}
+	s.check(s.FlushTrash(purge.Grant()))
+	left(1)
+	s.check(s.db.row(`SELECT seq FROM trash`, nil, &seq))
+	destroy(1)
 	s.check(s.FlushTrash(purge.Grant()))
 	left(0)
 
@@ -452,4 +475,33 @@ func TestFlushTrash(t *testing.T) {
 		}
 	}()
 	s.DestroyTrash(purge.Permit{}, nil)
+}
+
+// TestStoredAtOnce stores each of many blobs from several goroutines in one batch, whose
+// statements must not come between one another's: replacing a row takes two.
+func TestStoredAtOnce(t *testing.T) {
+	st, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const n = 200
+	if err := st.Batch(func() error {
+		var g errgroup.Group
+		for i := range n {
+			data := stream(byte(i), 100)
+			d := reassemble.DefaultHash.Digests(data)
+			start := make(chan struct{})
+			for range 8 {
+				g.Go(func() error { <-start; return st.adoptSmall(data, d) })
+			}
+			close(start)
+		}
+		return g.Wait()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if tot, err := st.Totals(); err != nil || tot.Blobs != n || tot.Bytes != n*100 {
+		t.Errorf("totals %+v, %v", tot, err)
+	}
 }

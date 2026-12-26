@@ -8,6 +8,7 @@ import (
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/killpoint"
 )
 
 // keepSchema is what deletion is undone from. aged is store time (tick) and wall the clock's,
@@ -115,6 +116,8 @@ func (d *db) alone(fn func(on querier) error) error {
 	if err := fn(tx); err != nil {
 		return err
 	}
+	killpoint.Here()
+	defer killpoint.Here()
 	return tx.Commit()
 }
 
@@ -153,8 +156,6 @@ func (s *Store) DeleteRef(name string) error { return s.moveRef(name, nil) }
 // moveRef sets name to h, or deletes it if h is nil, and logs what it named.
 func (s *Store) moveRef(name string, h *reassemble.Hash) error {
 	return s.db.writeAll(nil, func(on querier, _ *batch) (int64, error) {
-		s.db.refMu.Lock() // a batch's goroutines share its transaction
-		defer s.db.refMu.Unlock()
 		var old []byte
 		err := on.QueryRowContext(ctx, `SELECT id FROM refs WHERE name = ?`, name).Scan(&old)
 		switch none := errors.Is(err, sql.ErrNoRows); {
@@ -214,7 +215,7 @@ func (s *Store) RefLog() ([]reassemble.RefChange, error) {
 	return out, err
 }
 
-// writeAll runs fn's statements together: in the batch's transaction, b, begun if it has
+// writeAll runs fn's statements together, and no other call's between them: in the batch's transaction, b, begun if it has
 // none, or else in one of their own, b nil. of are the objects whose blob or recipe rows it
 // writes, and it returns how many. If it fails in a batch, all of the batch does: what it had
 // written by then must not commit alone.
@@ -258,6 +259,8 @@ func (d *db) writeAll(of []reassemble.Hash, fn func(on querier, b *batch) (int64
 			continue
 		}
 		defer b.stmtMu.RUnlock()
+		b.allMu.Lock()
+		defer b.allMu.Unlock()
 		n, err := fn(tx, b)
 		if err != nil {
 			if !errors.Is(err, reassemble.ErrNotFound) {

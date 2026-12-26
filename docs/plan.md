@@ -712,7 +712,8 @@ This is how old objects benefit from a new format: register an analyzer, run
 someone is browsing, ahead of a whole-store rescan running beside it: an object one of them
 is working on, the other waits for, then skips.
 
-**GC** keeps everything a ref reaches through any of its recipes' inputs, and removes the
+**GC** keeps everything a ref reaches through any of its recipes' inputs, or reached until it
+was moved or deleted within the store's retention (`Store.RefLog`; 30 days), and removes the
 rest: blobs, recipes, and the digest index, paths and analyses recorded for them. Keeping
 only what the cheapest resolution of each ref needs would free more, but deleting a reached
 blob needs the recipe replacing it built and verified first.
@@ -1073,6 +1074,7 @@ reassemble find HASH|FILE                 objects with that digest (FILE: hashed
                                           walking each ref's recipe tree)
 reassemble reindex                        rebuild index/ from recipes and blobs
 reassemble ref [NAME [HASH]]              list, show or set named roots
+reassemble ref --delete NAME | --history  delete one; every ref moved or deleted, and from what
 reassemble rescan [--analyzer NAME]       decompose stored blobs with current analyzers
 reassemble verify [HASH|REF... | --all]   rebuild and check every reachable object
 reassemble pack                           delta similar blobs against each other

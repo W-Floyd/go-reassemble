@@ -37,8 +37,9 @@ import (
 )
 
 // Format is the store layout version this package writes, kept in store.db's user_version.
-// Like an op version it is frozen: readers support every format ever written.
-const Format = 1
+// Like an op version it is frozen: readers support every format ever written. 2 has a log of
+// refs moved (reflog.go), which a build of 1 would not keep to.
+const Format = 2
 
 // LargeBlob is the size from which a blob is a file rather than a row: at 1M objects a 64
 // KiB cut left 10k files and used no more disk than 16 KiB (spike/storebench).
@@ -1317,14 +1318,6 @@ func (s *Store) Lookup(d reassemble.Digest) ([]reassemble.Hash, error) {
 		return s.hashes(`SELECT id FROM aliases WHERE kind = ? AND digest = ? AND size = ?`, string(d.Kind), key, d.Size)
 	}
 	return s.hashes(`SELECT id FROM aliases WHERE kind = ? AND digest = ?`, string(d.Kind), key)
-}
-
-func (s *Store) SetRef(name string, h reassemble.Hash) error {
-	if err := reassemble.ValidRefName(name); err != nil {
-		return fmt.Errorf("fsstore: %w", err)
-	}
-	// Not OR REPLACE, which the triggers' own writes would take on.
-	return s.exec(`INSERT INTO refs VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET id = excluded.id`, name, h[:])
 }
 
 func (s *Store) Ref(name string) (reassemble.Hash, error) {

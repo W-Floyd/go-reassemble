@@ -28,7 +28,8 @@ type GCOptions struct {
 // GC removes every object no ref reaches: its blob, its recipes, and what the store indexes
 // about it. What work in progress has pinned (Store.Pin) counts as reached: an ingest's
 // objects until it ends and its ref is set, an object open for reading, in this process or
-// another. An object is reached from a ref through every input of every recipe it has, and
+// another. So does what a ref named until it was moved or deleted, for the store's Retention
+// (Store.RefLog). An object is reached from a ref through every input of every recipe it has, and
 // through its views, so
 // whatever can build a reached object stays, whichever recipe a read would choose. Removing
 // only what nothing reached cannot leave a reached object unbuildable, so nothing is rebuilt
@@ -284,6 +285,15 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 		stack := pinned
 		for _, h := range refs {
 			stack = append(stack, h)
+		}
+		moved, err := a.store.RefLog()
+		if err != nil {
+			return err
+		}
+		for _, c := range moved {
+			if c.Kept {
+				stack = append(stack, c.Old)
+			}
 		}
 		for n := 0; len(stack) > 0; n++ {
 			if n%(1<<16) == 0 {

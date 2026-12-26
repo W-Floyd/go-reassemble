@@ -117,6 +117,8 @@ reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-si
                                                # streams rankflate stored at 1% or more, if now smaller;
                                                # older builds may then be unable to read them
 reassemble --store DIR pack                    # delta blobs against other releases' files
+reassemble --store DIR ref --delete releases/v1 # gc keeps what it named for 30 days (Store.Retention);
+                                               # ref --history: every ref moved or deleted, and from what
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
 reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
 reassemble --store DIR gc --prune-superseded   # or those a newer analyzer version replaced

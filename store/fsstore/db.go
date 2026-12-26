@@ -330,6 +330,7 @@ type base struct {
 	// ambient is the batch Store.Batch opened: writes through the store's own handle join it.
 	ambient atomic.Pointer[batch]
 	batchMu sync.Mutex // one ambient batch at a time
+	refMu   sync.Mutex // moveRef's
 
 	soon soonPins
 	// ckMu is held by a checkpoint: removeDurable's must not find another's under way.
@@ -365,6 +366,7 @@ type batch struct {
 	dirty   map[reassemble.Hash]bool
 	// changed is how many of those rows its transaction has written: plan_gen's triggers' count.
 	changed int64
+	broken  atomic.Pointer[error] // writeAll's, which left the batch half a change: it cannot commit
 
 	syncMu sync.Mutex // one syncMembers at a time
 
@@ -509,8 +511,9 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 	d.stop = make(chan struct{})
 	if !ro {
 		d.soon.kick = make(chan struct{}, 1)
-		d.bg.Add(2)
+		d.bg.Add(3)
 		go d.checkpoints()
+		go d.ticks()
 		go d.flushPins()
 	}
 	return d, nil
@@ -690,7 +693,7 @@ func (d *db) check() error {
 	if version != Format {
 		return fmt.Errorf("format %d, not %d: open it writable once to migrate it", version, Format)
 	}
-	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+listingsSchema+refNamesTable+refNamesIndexes, -1) {
+	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+listingsSchema+refNamesTable+refNamesIndexes+keepSchema, -1) {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = ?`, m[1]).Scan(&n); err != nil {
 			return err
@@ -832,6 +835,19 @@ func (b *batch) wrote(hs []reassemble.Hash) bool {
 	return false
 }
 
+// mark records that the batch wrote n rows of hs's. stmtMu is held.
+func (b *batch) mark(hs []reassemble.Hash, n int64) {
+	b.dirtyMu.Lock()
+	defer b.dirtyMu.Unlock()
+	b.changed += n
+	if b.dirty == nil {
+		b.dirty = map[reassemble.Hash]bool{}
+	}
+	for _, h := range hs {
+		b.dirty[h] = true
+	}
+}
+
 // clean forgets what the batch wrote, once committed or rolled back. stmtMu is held alone.
 func (b *batch) clean() {
 	b.dirtyMu.Lock()
@@ -889,6 +905,9 @@ func (d *db) init(create *Settings) error {
 		if err := migrateRefNames(tx); err != nil {
 			return err
 		}
+		if err := migrateKeep(tx); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`INSERT INTO settings VALUES ('hash', ?), ('aliases', ?), ('aliases-optional', ?)`, string(create.Hash), joinKinds(create.Aliases), joinKinds(create.OptionalAliases)); err != nil {
 			return err
 		}
@@ -924,6 +943,9 @@ func (d *db) init(create *Settings) error {
 		return err
 	}
 	if err := migrateRefNames(tx); err != nil {
+		return err
+	}
+	if err := migrateKeep(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -990,15 +1012,7 @@ func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q strin
 		res, err := tx.ExecContext(ctx, q, args...)
 		if err == nil && len(of) > 0 {
 			n, _ := res.RowsAffected()
-			b.dirtyMu.Lock()
-			b.changed += n
-			if b.dirty == nil {
-				b.dirty = map[reassemble.Hash]bool{}
-			}
-			for _, h := range of {
-				b.dirty[h] = true
-			}
-			b.dirtyMu.Unlock()
+			b.mark(of, n)
 		}
 		d.writes.Add(1)
 		if len(of) > 0 {
@@ -1145,6 +1159,9 @@ func (s *Store) finish(b *batch, err error) error {
 		d.rollbacks.Add(1) // before Uncommitted says no: a plan made of them is not kept
 	}
 	toSync, toRemove := b.end()
+	if broken := b.broken.Load(); err == nil && broken != nil {
+		err = *broken
+	}
 	if err == nil {
 		err = syncPaths(toSync)
 	}
@@ -1189,6 +1206,9 @@ func (s *Store) Checkpoint() error {
 	tx := b.tx.Load()
 	if tx == nil {
 		return nil
+	}
+	if broken := b.broken.Load(); broken != nil {
+		return *broken
 	}
 	// Files removed stay listed for the batch's end: removing them waits on a WAL
 	// checkpoint, which a transaction of the batch's would hold up.

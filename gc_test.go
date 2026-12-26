@@ -268,21 +268,38 @@ func TestGC(t *testing.T) {
 		}},
 	}
 	tests := []struct {
-		name  string
-		opts  reassemble.GCOptions
-		swept int // objects
-		gone  func(s store) []reassemble.Hash
+		name    string
+		opts    reassemble.GCOptions
+		swept   int // objects
+		gone    func(s store) []reassemble.Hash
+		refs    func(s store) error
+		recipes int // swept
 	}{
-		{"sweep", reassemble.GCOptions{}, 3, func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c} }},
+		{"sweep", reassemble.GCOptions{}, 3, func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c} }, nil, 1},
 		// Dropping the wider recipe leaves the "H" blob unreached, so it is swept too.
 		{"prune, then sweep", reassemble.GCOptions{PruneRecipes: true}, 4,
-			func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c, s.hblob} }},
-		{"dry run", reassemble.GCOptions{PruneRecipes: true, DryRun: true}, 4, func(store) []reassemble.Hash { return nil }},
+			func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c, s.hblob} }, nil, 1},
+		{"dry run", reassemble.GCOptions{PruneRecipes: true, DryRun: true}, 4, func(store) []reassemble.Hash { return nil }, nil, 1},
+		{"a ref moved from an object", reassemble.GCOptions{}, 1, func(s store) []reassemble.Hash { return []reassemble.Hash{s.b} },
+			func(s store) error {
+				return errors.Join(s.st.SetRef("moved", s.loose), s.st.SetRef("moved", s.a), s.st.DeleteRef("moved"))
+			}, 0},
+		{"a ref deleted", reassemble.GCOptions{}, 1, func(s store) []reassemble.Hash { return []reassemble.Hash{s.b} },
+			func(s store) error { return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone")) }, 0},
+		{"a ref deleted, past the retention", reassemble.GCOptions{}, 3, func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c} },
+			func(s store) error {
+				return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone"), s.st.SetRetention(0))
+			}, 1},
 	}
 	for _, sto := range stores {
 		for _, tt := range tests {
 			t.Run(sto.name+"/"+tt.name, func(t *testing.T) {
 				s := setup(t, sto.open(t))
+				if tt.refs != nil {
+					if err := tt.refs(s); err != nil {
+						t.Fatal(err)
+					}
+				}
 				reg := reassemble.NewRegistry()
 				if err := reg.RegisterOp(catOp{}); err != nil {
 					t.Fatal(err)
@@ -311,8 +328,8 @@ func TestGC(t *testing.T) {
 					tt.opts.PruneRecipes != counted("pruning", true) || !tt.opts.DryRun != counted("deleting", true) {
 					t.Errorf("gc's tasks: %+v", ended)
 				}
-				if rep.Swept != tt.swept || rep.SweptRecipes != 1 {
-					t.Errorf("swept %d objects, %d recipes; want %d, 1", rep.Swept, rep.SweptRecipes, tt.swept)
+				if rep.Swept != tt.swept || rep.SweptRecipes != tt.recipes {
+					t.Errorf("swept %d objects, %d recipes; want %d, %d", rep.Swept, rep.SweptRecipes, tt.swept, tt.recipes)
 				}
 				gone := tt.gone(s)
 				for _, h := range []reassemble.Hash{s.kept, s.a, s.loose, s.b, s.c, s.hblob} {

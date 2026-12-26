@@ -1236,11 +1236,66 @@ func (c *command) printRecipes(args []string) error {
 }
 
 func (c *command) ref() *cobra.Command {
-	return &cobra.Command{
-		Use:   "ref [NAME [OBJECT]]",
-		Short: "list refs, show one, or set one",
-		RunE:  c.run(c.refs),
+	cmd := &cobra.Command{
+		Use:   "ref [NAME [OBJECT]] | --delete NAME | --history",
+		Short: "list refs, show one, set one, or delete one",
+		Long: `List refs, show one, set one, or delete one. --history lists each ref moved to another object or
+deleted, oldest first: when, the name, the object it named, and the one it was moved to. gc
+keeps what it named for the store's retention; those it no longer does are marked expired.`,
 	}
+	del := cmd.Flags().Bool("delete", false, "delete NAME")
+	history := cmd.Flags().Bool("history", false, "list what refs named before they were moved or deleted")
+	cmd.RunE = c.run(func(args []string) error {
+		switch {
+		case *del && *history:
+			return usageError{"ref takes --delete or --history, not both"}
+		case *del:
+			return c.deleteRef(args)
+		case *history:
+			return c.refHistory(args)
+		}
+		return c.refs(args)
+	})
+	return cmd
+}
+
+func (c *command) deleteRef(args []string) error {
+	if len(args) != 1 {
+		return usageError{"ref --delete takes one name"}
+	}
+	st, a, err := c.open()
+	if err != nil {
+		return err
+	}
+	if err := st.DeleteRef(args[0]); err != nil {
+		return err
+	}
+	return c.syncTrees(st, a, tree.Refs)
+}
+
+func (c *command) refHistory(args []string) error {
+	if len(args) != 0 {
+		return usageError{"ref --history takes no arguments"}
+	}
+	st, _, err := c.open()
+	if err != nil {
+		return err
+	}
+	cs, err := st.RefLog()
+	if err != nil {
+		return err
+	}
+	for _, r := range cs {
+		to, note := "deleted", ""
+		if r.New != nil {
+			to = "-> " + r.New.String()
+		}
+		if !r.Kept {
+			note = "  (expired)"
+		}
+		fmt.Fprintf(c.stdout, "%s  %s  %s %s%s\n", r.At.UTC().Format(time.RFC3339), r.Name, r.Old, to, note)
+	}
+	return nil
 }
 
 func (c *command) refs(args []string) error {

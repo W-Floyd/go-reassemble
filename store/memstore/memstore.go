@@ -31,6 +31,8 @@ type Store struct {
 	aliases map[reassemble.Hash][]reassemble.Alias
 	index   map[aliasKey][]aliasRow
 	refs    map[string]reassemble.Hash
+	refLog  []reassemble.RefChange // Kept as of RefLog, not here
+	keep    time.Duration          // Retention
 	paths   []pathRow
 	sigs    map[reassemble.Hash][]byte
 	// sigAnchors are the anchors recorded beside sigs.
@@ -93,6 +95,7 @@ func NewWith(id reassemble.HashAlgo) *Store {
 		aliases:    map[reassemble.Hash][]reassemble.Alias{},
 		index:      map[aliasKey][]aliasRow{},
 		refs:       map[string]reassemble.Hash{},
+		keep:       reassemble.DefaultRetention,
 		pins:       map[pinKey]time.Time{},
 		sigs:       map[reassemble.Hash][]byte{},
 		sigAnchors: map[reassemble.Hash][]byte{},
@@ -708,7 +711,48 @@ func (s *Store) SetRef(name string, h reassemble.Hash) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if old, ok := s.refs[name]; ok && old != h {
+		s.refLog = append(s.refLog, reassemble.RefChange{Name: name, Old: old, New: &h, At: time.Now()})
+	}
 	s.refs[name] = h
+	return nil
+}
+
+func (s *Store) DeleteRef(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, ok := s.refs[name]
+	if !ok {
+		return fmt.Errorf("%w: ref %s", reassemble.ErrNotFound, name)
+	}
+	s.refLog = append(s.refLog, reassemble.RefChange{Name: name, Old: old, At: time.Now()})
+	delete(s.refs, name)
+	return nil
+}
+
+func (s *Store) RefLog() ([]reassemble.RefChange, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := slices.Clone(s.refLog)
+	for i := range out {
+		out[i].Kept = time.Since(out[i].At) < s.keep
+	}
+	return out, nil
+}
+
+func (s *Store) Retention() (time.Duration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keep, nil
+}
+
+func (s *Store) SetRetention(keep time.Duration) error {
+	if keep < 0 {
+		return fmt.Errorf("memstore: retention %s", keep)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keep = keep
 	return nil
 }
 

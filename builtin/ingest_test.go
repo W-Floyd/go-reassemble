@@ -3148,7 +3148,7 @@ func TestViews(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := errors.Join(st.SetRef("data", other.ID), a.ReleasePins()); err != nil {
+			if err := errors.Join(st.SetRetention(0), st.SetRef("data", other.ID), a.ReleasePins()); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {

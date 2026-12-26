@@ -146,7 +146,18 @@ type Store interface {
 	// ViewRows calls fn for every view recorded; fn must not write to the store.
 	ViewRows(fn func(View) error) error
 
+	// SetRef makes name name h. Moved from another object, that is logged (RefLog).
 	SetRef(name string, h Hash) error
+	// DeleteRef removes name, logging it: ErrNotFound if there is none.
+	DeleteRef(name string) error
+	// RefLog returns every ref moved to another object or deleted, oldest first, until it is
+	// purged. GC takes the old object of one Kept for reached.
+	RefLog() ([]RefChange, error)
+	// Retention is how long what is deleted can be brought back (DefaultRetention unless
+	// set), in the time the store has seen pass: a clock set wrong expires nothing.
+	Retention() (time.Duration, error)
+	// SetRetention changes it, for what is deleted already too.
+	SetRetention(time.Duration) error
 	Ref(name string) (Hash, error)
 	Refs() (map[string]Hash, error)
 	// RefsWithPrefix returns the refs whose names start with prefix, byte for byte, by an
@@ -165,6 +176,18 @@ type Store interface {
 	Pinned(now time.Time) ([]Hash, error)
 	// DropPins removes the pins expired by now.
 	DropPins(now time.Time) error
+}
+
+// DefaultRetention is a new store's Retention.
+const DefaultRetention = 30 * 24 * time.Hour
+
+// RefChange is a ref moved from Old to New, or deleted if New is nil.
+type RefChange struct {
+	Name string
+	Old  Hash
+	New  *Hash
+	At   time.Time // by the clock then
+	Kept bool      // within the retention
 }
 
 // Membership is one entry of a container's member listing: the entries and empty files of the

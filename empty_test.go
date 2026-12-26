@@ -3,6 +3,7 @@ package reassemble_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -136,7 +137,7 @@ func TestEmptyFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := st.SetRef("full", full); err != nil {
+		if err := errors.Join(st.SetRetention(0), st.SetRef("full", full)); err != nil {
 			t.Fatal(err)
 		}
 		check("none listed", false, map[reassemble.Hash][]string{full: nil})

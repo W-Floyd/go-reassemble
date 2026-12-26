@@ -91,7 +91,7 @@ func newRing(t *testing.T, st reassemble.Store, n int) ring {
 			Params: params, Inputs: []reassemble.InputSpec{ref(im)}, Meta: &reassemble.Meta{Analyzer: "delta"}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.DeleteBlob(ref(root).Ref.ID); err != nil {
+		if err := st.TrashBlob(ref(root).Ref.ID, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -142,7 +142,7 @@ func TestPassesKeepAllBuilding(t *testing.T) {
 						size += int64(len(f.data))
 					}
 					// One at a time, each finds the roots built through it, and keeps those.
-					if err != nil || rep.Decomposed != n || rep.Freed == 0 || jobs == 1 && rep.Freed != size {
+					if err != nil || rep.Decomposed != n || rep.Trashed == 0 || jobs == 1 && rep.Trashed != size {
 						t.Fatalf("rescan: %+v, %v", rep, err)
 					}
 					r.builds(t, "rescan")
@@ -224,7 +224,7 @@ func (l loss) needs(t *testing.T, st reassemble.Store) {
 func (l loss) of(t *testing.T, st reassemble.Store, h reassemble.Hash) {
 	t.Helper()
 	if l == loseRow {
-		if err := st.DeleteBlob(h); err != nil {
+		if err := st.TrashBlob(h, "test"); err != nil {
 			t.Fatal(err)
 		}
 		return

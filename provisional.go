@@ -25,6 +25,11 @@ const provisionalNote = "provisional"
 // recipe have proven (checkedRange): all of them prove the recipe.
 const provenGroupsNote = "proven-groups "
 
+// forProofNote is the namespace, of a provisional object's identity hash (hex) after it, that
+// says its bytes were not stored before they were kept for the proof: proven, they are
+// destroyed, where bytes the store had go to trash.
+const forProofNote = "kept-for-proof "
+
 // DefaultProofHold bounds the bytes of objects kept for their provisional recipes' proofs.
 const DefaultProofHold = 64 << 30
 
@@ -213,6 +218,17 @@ func (a *Archive) storeHeld(src *source, d Digests, rec *Recipe, id Hash) error 
 	if err := a.store.AddNote(provisionalNote, []string{provisionalValue(d.ID, id)}); err != nil {
 		return err
 	}
+	ns := forProofNote + d.ID.String()
+	if _, err := a.store.BlobSize(d.ID); err == nil {
+		err = a.store.DeleteNote(ns, "yes") // of a proof cut short
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	} else if err := a.store.AddNote(ns, []string{"yes"}); err != nil {
+		return err
+	}
 	if err := a.adopt(src, d); err != nil {
 		return err
 	}
@@ -228,13 +244,13 @@ func (a *Archive) storeHeld(src *source, d Digests, rec *Recipe, id Hash) error 
 
 // settle ends rec's provisional state: proven, its object's kept bytes go (unless
 // WithKeepBlobs); disproven, the recipe goes and the bytes stay.
-func (a *Archive) settle(rec *Recipe, proven bool, why error) error {
+func (a *Archive) settle(rec *Recipe, proven bool, why error) (Event, error) {
 	var ev Event
 	if err := a.settleLocked(rec, proven, why, &ev); err != nil {
-		return err
+		return nil, err
 	}
 	a.observe(ev)
-	return nil
+	return ev, nil
 }
 
 // settleLocked is settle under the object's lock, ev what it did.
@@ -247,6 +263,10 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	unlock := a.objLocks.lock(h) // against holdSource
 	defer unlock()
 	size, _ := a.store.BlobSize(h)
+	forProof, err := a.store.Note(forProofNote + h.String())
+	if err != nil {
+		return err
+	}
 	if proven {
 		p := Proven{ID: h, Recipe: rec.Op}
 		// Before its bytes go: a plan made between would have neither them nor the recipe.
@@ -255,7 +275,7 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 		delete(a.prov, h)
 		a.provMu.Unlock()
 		if err := a.batch(func(a *Archive) error {
-			p.Released = 0
+			p.Released, p.Trashed = 0, 0
 			if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
 				return err
 			}
@@ -263,7 +283,7 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 				return nil
 			}
 			// Since the proof was planned, what it read may have become a delta of h.
-			freed, err := a.free(context.Background(), h, deletion{blob: true, proven: true})
+			freed, err := a.free(context.Background(), h, deletion{blob: true, why: ReasonDecomposed, proven: true, forProof: len(forProof) > 0})
 			if err != nil {
 				return err
 			}
@@ -271,7 +291,11 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 				a.logf("%s: %s proven, but keeping the blob: it does not build without it", h, rec.Op)
 				return nil
 			}
-			p.Released = size
+			if len(forProof) > 0 {
+				p.Released = size
+			} else {
+				p.Trashed = size
+			}
 			return nil
 		}); err != nil {
 			if noted {
@@ -285,10 +309,15 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	} else {
 		*ev = Disproven{ID: h, Recipe: rec.Op, Err: why}
 		a.logf("%s: provisional %s disproven, kept as it is: %v", h, rec.Op, why)
-		if err := a.store.DeleteRecipe(h, id); err != nil {
+		if err := a.store.TrashRecipe(h, id, ReasonDisproven); err != nil {
 			return err
 		}
 		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
+			return err
+		}
+	}
+	for _, v := range forProof {
+		if err := a.store.DeleteNote(forProofNote+h.String(), v); err != nil {
 			return err
 		}
 	}
@@ -358,7 +387,8 @@ func (a *Archive) proveGroup(n *node, g int64) error {
 	}
 	a.provMu.Unlock()
 	defer a.provMu.Lock()
-	return a.settle(n.recipe, true, nil)
+	_, err := a.settle(n.recipe, true, nil)
+	return err
 }
 
 // mergeRuns sorts half-open runs and joins those that touch.
@@ -378,14 +408,16 @@ func mergeRuns(runs [][2]int64) [][2]int64 {
 // ProveReport counts provisional recipes settled.
 type ProveReport struct {
 	Proven, Disproven int
-	Released          int64 // bytes kept for the proven ones, released
+	Released          int64 // bytes kept only for the proven ones, destroyed
+	Trashed           int64 // bytes the store had of them before, moved to trash
 	Elapsed           time.Duration
 }
 
 func (r *ProveReport) add(a aliasResult) {
 	if a.proven {
 		r.Proven++
-		r.Released += a.size
+		r.Released += a.released
+		r.Trashed += a.trashed
 	}
 	if a.disproven {
 		r.Disproven++
@@ -498,7 +530,7 @@ func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mod
 		if err != nil { // alike, so the kept bytes are not n's: neither is trusted
 			return Digests{}, err
 		}
-		if serr := a.settle(n.recipe, true, nil); serr != nil {
+		if _, serr := a.settle(n.recipe, true, nil); serr != nil {
 			return Digests{}, serr
 		}
 		return dg.Sum(), nil
@@ -512,7 +544,7 @@ func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mod
 	if a.inconclusive(ctx, n.recipe, err) {
 		return dg.Sum(), nil
 	}
-	if serr := a.settle(n.recipe, false, err); serr != nil {
+	if _, serr := a.settle(n.recipe, false, err); serr != nil {
 		return Digests{}, serr
 	}
 	return dg.Sum(), nil

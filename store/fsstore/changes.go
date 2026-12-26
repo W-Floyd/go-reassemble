@@ -30,22 +30,20 @@ END;
 `, on, row)
 }
 
-// storageOnly runs write, which puts or deletes recipe id, unrecorded if quiet.
-func (s *Store) storageOnly(quiet bool, id reassemble.Hash, write func() (sql.Result, error)) (sql.Result, error) {
+// storageOnly runs write, which puts or deletes recipe id and says how many rows that
+// changed, unrecorded if quiet.
+func (s *Store) storageOnly(quiet bool, id reassemble.Hash, write func() (int64, error)) (int64, error) {
 	if !quiet {
 		return write()
 	}
 	if err := s.exec(`INSERT INTO recipe_quiet VALUES (?) ON CONFLICT DO NOTHING`, id[:]); err != nil {
-		return nil, err
+		return 0, err
 	}
-	res, err := write()
-	if err != nil {
-		return res, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 { // no trigger ran
+	n, err := write()
+	if err == nil && n == 0 { // no trigger ran
 		err = s.exec(`DELETE FROM recipe_quiet WHERE id = ?`, id[:])
 	}
-	return res, err
+	return n, err
 }
 
 // isStorageOnly is Recipe.StorageOnly of target's recipe id, false if there is none.

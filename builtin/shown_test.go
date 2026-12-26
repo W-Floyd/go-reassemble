@@ -125,7 +125,7 @@ func TestMemberFiles(t *testing.T) {
 				t.Fatalf("%d recipes: %v", len(rs), err)
 			}
 			id, _ := rs[0].ID()
-			if err := st.DeleteRecipe(h, id); err != nil {
+			if err := st.TrashRecipe(h, id, "test"); err != nil {
 				t.Fatal(err)
 			}
 			check("undone", map[string]reassemble.MemberFile{"locked": locked})

@@ -29,8 +29,9 @@ type Store interface {
 	// AdoptBlob makes f, whose identity hash and size are d, a blob. f is gone afterwards, whether or not
 	// the store already had it. One the store has damaged (BlobChecker) is replaced.
 	AdoptBlob(f TempFile, d Digests) error
-	// DeleteBlob removes h's bytes. The caller has checked h can still be built.
-	DeleteBlob(h Hash) error
+	// TrashBlob moves h's bytes to trash: h is no blob from then on, to any reader. The
+	// caller has checked it can still be built.
+	TrashBlob(h Hash, why Reason) error
 	// Blobs calls fn for every blob, in no particular order.
 	Blobs(fn func(h Hash, size int64) error) error
 	// Totals returns the blobs' running totals, kept as they are added and deleted: one
@@ -41,9 +42,16 @@ type Store interface {
 	Recipes(h Hash) ([]*Recipe, error)
 	// PutRecipe stores r under its ID.
 	PutRecipe(r *Recipe) (id Hash, err error)
-	// DeleteRecipe removes the recipe with id (from Recipe.ID) that builds target. The caller
-	// has checked target can still be built. Deleting one that is not there changes nothing.
-	DeleteRecipe(target, id Hash) error
+	// TrashRecipe moves the recipe with id (from Recipe.ID) that builds target to trash, as
+	// TrashBlob does bytes. The caller has checked target can still be built. One that is not
+	// there changes nothing.
+	TrashRecipe(target, id Hash, why Reason) error
+	// Trash calls fn with all that is in trash, in the order it was deleted, until ctx is
+	// done. Nothing else reads trash: not a build, a plan, a Lookup or Totals. fn does not
+	// write to the store.
+	Trash(ctx context.Context, fn func(Trashed) error) error
+	// TrashTotals sums it.
+	TrashTotals() (TrashTotals, error)
 	// AllRecipes calls fn for every recipe, in no particular order.
 	AllRecipes(fn func(r *Recipe) error) error
 	// Parents returns the objects with a recipe that takes h as an input: where a member
@@ -55,7 +63,8 @@ type Store interface {
 	// and digest, and of d's size unless that is NoSize.
 	Lookup(d Digest) ([]Hash, error)
 	// Forget removes what the store records about objects beyond their bytes and recipes (the
-	// alias index, paths, signatures, analyses), once the caller has deleted those.
+	// alias index, paths, signatures, analyses), once the caller has deleted those. Paths and
+	// views, which cannot be computed again, go to trash.
 	Forget(hs []Hash) error
 
 	// AliasKinds is the store's setting: the alias kinds the alias step computes, which an
@@ -180,6 +189,49 @@ type Store interface {
 
 // DefaultRetention is a new store's Retention.
 const DefaultRetention = 30 * 24 * time.Hour
+
+// Reason is why something was deleted: lower-case letters.
+type Reason string
+
+const (
+	ReasonGC         Reason = "gc"         // nothing reached it
+	ReasonPruned     Reason = "pruned"     // a recipe another makes redundant
+	ReasonDecomposed Reason = "decomposed" // bytes a recipe now builds
+	ReasonPacked     Reason = "packed"     // what a delta replaced
+	ReasonRedone     Reason = "redone"     // a recipe a rescan replaced, or did not take
+	ReasonDisproven  Reason = "disproven"  // a recipe that built something else
+	ReasonReplaced   Reason = "replaced"   // a file not of its blob's bytes
+)
+
+// TrashKind is what of an object was deleted.
+type TrashKind string
+
+const (
+	TrashedBlob   TrashKind = "blob"
+	TrashedRecipe TrashKind = "recipe"
+	TrashedPaths  TrashKind = "paths" // where it was found (Store.AddPath)
+	TrashedViews  TrashKind = "views" // of it, or it as one (Store.AddView)
+)
+
+// Trashed is one deletion that can be undone.
+type Trashed struct {
+	Seq     int64
+	Kind    TrashKind
+	Object  Hash
+	Recipe  Hash // a recipe's ID
+	Size    int64
+	Stored  int64 // on disk
+	Why     Reason
+	At      time.Time // by the clock then
+	Expired bool      // past the retention
+}
+
+// TrashTotals is what trash holds.
+type TrashTotals struct {
+	Blobs, Recipes int64
+	Bytes, Stored  int64     // the blobs' own; what all of it takes on disk
+	Oldest         time.Time // zero if there is nothing
+}
 
 // RefChange is a ref moved from Old to New, or deleted if New is nil.
 type RefChange struct {

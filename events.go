@@ -55,11 +55,13 @@ type Stored struct {
 }
 
 // Proven is a provisional recipe (Stored.Provisional) proven: Released are the bytes kept
-// for it, freed (0 under WithKeepBlobs).
+// only for it, destroyed, or Trashed those the store had before, moved to trash (both 0 under
+// WithKeepBlobs).
 type Proven struct {
 	ID       Hash
 	Recipe   string
 	Released int64
+	Trashed  int64
 }
 
 // Disproven is a provisional recipe found not to build its object, and dropped: the bytes

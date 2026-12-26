@@ -272,7 +272,7 @@ func TestGCBesideIngestAndReads(t *testing.T) {
 				if _, err := other.PutRecipe(catRecipe(t, other, y, reassemble.RefTo(h1.ID, h1.Size), reassemble.RefTo(h2.ID, h2.Size))); err != nil {
 					t.Fatal(err)
 				}
-				if err := other.DeleteBlob(dy.ID); err != nil {
+				if err := other.TrashBlob(dy.ID, "test"); err != nil {
 					t.Fatal(err)
 				}
 				rest, err := io.ReadAll(rc)

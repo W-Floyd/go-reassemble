@@ -909,8 +909,8 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 		return err
 	}
 	rep, err := a.Pack(c.ctx)
-	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d with no base yet, %d stored as deltas, %d bytes freed for %d bytes of deltas, %d whole deltas rechunked, %s\n",
-		rep.Tried, rep.Skipped, rep.Alone, rep.Deltas, rep.Freed, rep.Added, rep.Rechunked, rep.Elapsed.Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d with no base yet, %d stored as deltas, %d bytes moved to trash for %d bytes of deltas, %d whole deltas rechunked, %s\n",
+		rep.Tried, rep.Skipped, rep.Alone, rep.Deltas, rep.Trashed, rep.Added, rep.Rechunked, rep.Elapsed.Round(time.Millisecond))
 	fmt.Fprintf(c.stdout, "cascade: %d sized out, %d screened out (%d candidates dropped), %d anchored out, %d probed out, %d encoded; at most %d MB budgeted at once\n",
 		rep.Sized, rep.Screened, rep.Dropped, rep.Anchored, rep.Probed, rep.Encoded, rep.MemoryPeak>>20)
 	if err != nil {
@@ -1050,8 +1050,8 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 	if rep.Relisted > 0 {
 		fmt.Fprintf(c.stdout, "%d containers' files listed again\n", rep.Relisted)
 	}
-	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes freed, %s\n",
-		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Freed, time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes moved to trash, %s\n",
+		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Trashed, time.Since(start).Round(time.Millisecond))
 	if err != nil {
 		return err
 	}
@@ -1106,19 +1106,19 @@ func (c *command) proveRecipes(verbose bool) error {
 		return err
 	}
 	rep, err := a.Prove(c.ctx)
-	fmt.Fprintf(c.stdout, "%d provisional recipes proven (%d bytes released), %d disproven, %s\n", rep.Proven, rep.Released, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "%d provisional recipes proven (%d bytes released, %d moved to trash), %d disproven, %s\n", rep.Proven, rep.Released, rep.Trashed, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
 	return err
 }
 
 func (c *command) gc() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "gc [--prune-recipes] [--prune-superseded] [--dry-run] [-v]",
-		Short: "remove objects no ref reaches",
-		Long:  "Remove objects no ref reaches; --prune-recipes first drops recipes a cheaper one makes\nredundant; --prune-superseded those of an older analyzer version, where a newer one's is\nproven, and with them files only the older found.",
+		Short: "move objects no ref reaches to trash",
+		Long:  "Move objects no ref reaches to trash, and what only they use; --prune-recipes first drops recipes a cheaper one makes\nredundant; --prune-superseded those of an older analyzer version, where a newer one's is\nproven, and with them files only the older found.",
 	}
 	prune := cmd.Flags().Bool("prune-recipes", false, "first drop recipes a cheaper one makes redundant")
 	old := cmd.Flags().Bool("prune-superseded", false, "first drop recipes a newer version of their analyzer has replaced")
-	dry := cmd.Flags().Bool("dry-run", false, "remove nothing, report what would be")
+	dry := cmd.Flags().Bool("dry-run", false, "move nothing, report what would be")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	cmd.RunE = c.run(func(args []string) error {
 		return c.collect(args, reassemble.GCOptions{PruneRecipes: *prune, PruneSuperseded: *old, DryRun: *dry}, *verbose)
@@ -1140,9 +1140,9 @@ func (c *command) collect(args []string, gco reassemble.GCOptions, verbose bool)
 	}
 	start := time.Now()
 	rep, err := a.GC(c.ctx, gco)
-	verb := "removed"
+	verb := "moved to trash"
 	if gco.DryRun {
-		verb = "would be removed"
+		verb = "would be moved to trash"
 	}
 	if gco.PruneSuperseded {
 		fmt.Fprintf(c.stdout, "%d superseded recipes %s\n", rep.Superseded, verb)
@@ -1151,7 +1151,7 @@ func (c *command) collect(args []string, gco reassemble.GCOptions, verbose bool)
 		fmt.Fprintf(c.stdout, "%d dominated recipes of %d objects %s\n", rep.Pruned, rep.Thinned, verb)
 	}
 	fmt.Fprintf(c.stdout, "%d unreferenced objects (%d recipes, %d blob bytes) %s, %s\n",
-		rep.Swept, rep.SweptRecipes, rep.Freed, verb, time.Since(start).Round(time.Millisecond))
+		rep.Swept, rep.SweptRecipes, rep.Trashed, verb, time.Since(start).Round(time.Millisecond))
 	if err != nil || gco.DryRun {
 		return err
 	}

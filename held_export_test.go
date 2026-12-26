@@ -39,7 +39,7 @@ func (a *Archive) PlanStored(h Hash) (open func() (io.ReadCloser, error), err er
 }
 
 // SettleProven settles r, provisional, as a build through it that proved it does.
-func (a *Archive) SettleProven(r *Recipe) error { return a.settle(r, true, nil) }
+func (a *Archive) SettleProven(r *Recipe) error { _, err := a.settle(r, true, nil); return err }
 
 // HoldBytes holds r for h, as an ingest does a child read in place, until release.
 func (a *Archive) HoldBytes(h Hash, r io.ReaderAt, size int64) (release func()) {

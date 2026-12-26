@@ -173,7 +173,7 @@ func (c *checkedRange) next() error {
 				err = fmt.Errorf("bytes [%d, %d) fail its range table", start, start+size)
 			}
 			if !c.a.inconclusive(c.ctx, c.node.recipe, err) {
-				if serr := c.a.settle(c.node.recipe, false, err); serr != nil {
+				if _, serr := c.a.settle(c.node.recipe, false, err); serr != nil {
 					return serr
 				}
 			}

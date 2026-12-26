@@ -55,22 +55,25 @@ func TestProvisional(t *testing.T) {
 		held, stored bool
 		by           string // what proves it: Prove, Verify, a whole read (Build), or ranges
 		early        bool   // disproven by the first range, its first group wrong
+		had          bool   // the bytes were stored before they were kept for the proof
 	}{
-		{"held, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false},
-		{"held, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true},
-		{"held, then proven by verify", 1 << 20, propose("OBJ head", b, true, false), true, true, "verify", false},
-		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "verify", true},
-		{"held, then proven by a read", 1 << 20, propose("OBJ head", b, true, false), true, true, "read", false},
-		{"held, then disproven by a read", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "read", true},
-		{"held, then disproven at its end", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "prove", false},
-		{"held, then disproven at its end by verify", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "verify", false},
-		{"held, then proven by ranges", 1 << 20, propose("OBJ head", b, true, false), true, true, "ranges", false},
-		{"held, then disproven by a range", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "ranges", false},
-		{"held, then disproven partway by a read", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "read", false},
-		{"no hold: checked at ingest", 0, propose("OBJ head", b, true, false), false, true, "prove", false},
-		{"no hold: refused at ingest", 0, propose("OBJ HEAD", b, true, false), false, false, "prove", false},
-		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", b, true, false), false, false, "prove", false},
-		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", b, false, true), false, false, "prove", false},
+		{"held, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, false},
+		{"held, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true, false},
+		{"held, then proven by verify", 1 << 20, propose("OBJ head", b, true, false), true, true, "verify", false, false},
+		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "verify", true, false},
+		{"held, then proven by a read", 1 << 20, propose("OBJ head", b, true, false), true, true, "read", false, false},
+		{"held, then disproven by a read", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "read", true, false},
+		{"held, then disproven at its end", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "prove", false, false},
+		{"held, then disproven at its end by verify", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "verify", false, false},
+		{"held, then proven by ranges", 1 << 20, propose("OBJ head", b, true, false), true, true, "ranges", false, false},
+		{"held, then disproven by a range", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "ranges", false, false},
+		{"held, then disproven partway by a read", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "read", false, false},
+		{"no hold: checked at ingest", 0, propose("OBJ head", b, true, false), false, true, "prove", false, false},
+		{"no hold: refused at ingest", 0, propose("OBJ HEAD", b, true, false), false, false, "prove", false, false},
+		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", b, true, false), false, false, "prove", false, false},
+		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", b, false, true), false, false, "prove", false, false},
+		{"held, stored before, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, true},
+		{"held, stored before, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true, true},
 	} {
 		// The range table's leaves prove themselves in a BLAKE3 store, and are trusted as
 		// recorded in a SHA-256 one: ranges prove recipes in both.
@@ -79,10 +82,17 @@ func TestProvisional(t *testing.T) {
 				ctx := context.Background()
 				reg := reassemble.NewRegistry()
 				reg.RegisterOp(splice.Op{})
-				if err := reg.RegisterAnalyzer(proposeAna{tt.propose}, 0); err != nil {
+				st := memstore.NewWith(id)
+				propose := tt.propose
+				if tt.had {
+					propose = func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+						st.PutBlob(obj)
+						return tt.propose(o, emit)
+					}
+				}
+				if err := reg.RegisterAnalyzer(proposeAna{propose}, 0); err != nil {
 					t.Fatal(err)
 				}
-				st := memstore.NewWith(id)
 				// Left provisional by the ingest, for what follows to prove.
 				var proving []reassemble.TaskStatus // Prove's task, counting what it settles
 				var stored []reassemble.Stored
@@ -180,6 +190,8 @@ func TestProvisional(t *testing.T) {
 				read("after the proof")
 				var want []reassemble.Event
 				switch {
+				case tt.held && tt.stored && tt.had:
+					want = []reassemble.Event{reassemble.Proven{ID: d.ID, Recipe: splice.ID.String(), Trashed: d.Size}}
 				case tt.held && tt.stored:
 					want = []reassemble.Event{reassemble.Proven{ID: d.ID, Recipe: splice.ID.String(), Released: d.Size}}
 				case tt.held:
@@ -197,7 +209,26 @@ func TestProvisional(t *testing.T) {
 				if !slices.Equal(settled, want) {
 					t.Errorf("settled %+v, want %+v", settled, want)
 				}
-				for _, ns := range []string{"provisional", "proven-groups " + d.ID.String()} {
+				var trashed []string
+				if err := st.Trash(ctx, func(x reassemble.Trashed) error {
+					if x.Object == d.ID {
+						trashed = append(trashed, string(x.Kind)+" "+string(x.Why))
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var wantTrashed []string
+				switch {
+				case tt.held && !tt.stored:
+					wantTrashed = []string{"recipe disproven"}
+				case tt.had:
+					wantTrashed = []string{"blob decomposed"}
+				}
+				if !slices.Equal(trashed, wantTrashed) {
+					t.Errorf("in trash: %q, want %q", trashed, wantTrashed)
+				}
+				for _, ns := range []string{"provisional", "proven-groups " + d.ID.String(), "kept-for-proof " + d.ID.String()} {
 					if notes, _ := st.Note(ns); len(notes) != 0 {
 						t.Errorf("%s notes left: %v", ns, notes)
 					}
@@ -242,7 +273,7 @@ func TestProvisionalNoteAlone(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.DeleteBlob(d.ID); err != nil {
+			if err := st.TrashBlob(d.ID, "test"); err != nil {
 				t.Fatal(err)
 			}
 			return d.ID, true
@@ -510,7 +541,7 @@ func TestProvisionalProvenLate(t *testing.T) {
 		}
 		if turned { // as pack makes a member a delta of the object it is in
 			p, _ := json.Marshal(splice.Params{Segments: []splice.Segment{{0, int64(len(a)), int64(len(b))}}})
-			if err := st.DeleteBlob(putRecipe(t, st, splice.ID, b, p, reassemble.RefTo(d.ID, d.Size))); err != nil {
+			if err := st.TrashBlob(putRecipe(t, st, splice.ID, b, p, reassemble.RefTo(d.ID, d.Size)), "test"); err != nil {
 				t.Fatal(err)
 			}
 		}

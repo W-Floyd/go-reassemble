@@ -3,12 +3,12 @@
 //
 //	store.db              SQLite: settings, every blob's size, small blobs' bytes, recipes, alias and path index, refs (see db.go)
 //	blobs/9f/9f2c…[.zst]  bytes of blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)
+//	trash/9f/9f2c….WHEN.RANDOM.WHY[.zst]  those of blobs deleted, until purged (see trash.go)
 //	tmp/                  files on their way in
 //
 // store.db alone says which blobs exist, their sizes and encodings; a large blob's file only
-// holds its bytes. A file without a row is left by an adoption that never committed, or a
-// deletion whose removal a busy checkpoint put off: garbage, replaced if the same content is
-// adopted again. Large blobs are written to tmp/ and renamed into place, so writing the same
+// holds its bytes. A file without a row is left by an adoption that never committed, or by a
+// deletion, whose row in trash says so, until a checkpoint lets it move there. Large blobs are written to tmp/ and renamed into place, so writing the same
 // content twice is harmless.
 package fsstore
 
@@ -336,10 +336,18 @@ func (s *Store) DamagedBlobs(ctx context.Context, hs []reassemble.Hash) (map[rea
 }
 
 // StoredBlob is reassemble.BlobChecker's.
-func (s *Store) StoredBlob(h reassemble.Hash) (bool, error) {
+func (s *Store) StoredBlob(h reassemble.Hash) (ok bool, err error) {
+	err = s.db.read([]reassemble.Hash{h}, func(on querier) error {
+		ok, err = s.storedBlob(on, h)
+		return err
+	})
+	return ok, err
+}
+
+func (s *Store) storedBlob(on querier, h reassemble.Hash) (bool, error) {
 	var z, file bool
 	var stored sql.NullInt64
-	err := s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL, stored FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &stored)
+	err := on.QueryRowContext(ctx, `SELECT zstd, data IS NULL, stored FROM blobs WHERE id = ?`, h[:]).Scan(&z, &file, &stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	} else if err != nil || !file {
@@ -374,9 +382,12 @@ func (s *Store) openFile(h reassemble.Hash, z bool, stored sql.NullInt64) (reass
 }
 
 func (s *Store) openFileOf(h reassemble.Hash, z bool) (reassemble.Blob, error) {
-	p := s.blobPath(h)
+	return openForm(s.filePath(h, z), z)
+}
+
+func openForm(p string, z bool) (reassemble.Blob, error) {
 	if z {
-		return openSeekable(p + zstSuffix)
+		return openSeekable(p)
 	}
 	f, err := os.Open(p)
 	if err != nil {
@@ -388,25 +399,6 @@ func (s *Store) openFileOf(h reassemble.Hash, z bool) (reassemble.Blob, error) {
 		return nil, err
 	}
 	return blob{f, fi.Size()}, nil
-}
-
-func (s *Store) DeleteBlob(h reassemble.Hash) error {
-	if _, err := s.db.write([]reassemble.Hash{h}, `DELETE FROM blobs WHERE id = ?`, h[:]); err != nil {
-		return err
-	}
-	if s.db.deferRemove(h) {
-		return nil
-	}
-	return s.removeDurable(map[reassemble.Hash]bool{h: true})
-}
-
-func (s *Store) removeFiles(h reassemble.Hash) error {
-	for _, p := range []string{s.blobPath(h), s.blobPath(h) + zstSuffix} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
 }
 
 // StoredSizes calls fn with every blob and the bytes it takes on disk: its file, compressed
@@ -677,7 +669,6 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if ok, err := s.StoredBlob(d.ID); ok || err != nil {
 		return err
 	}
-	s.db.cancelRemove(d.ID)
 	if t, ok := tf.(*blobTemp); ok {
 		return s.adoptBlobTemp(t, d)
 	}
@@ -702,42 +693,6 @@ func (s *Store) adoptRaw(path string, d reassemble.Digests) error {
 		defer os.Remove(src)
 	}
 	return s.place(src, z, d)
-}
-
-// replaceBlob has a blob's new row replace the one there: of a damaged blob, or one adopted by
-// another since AdoptBlob looked, whose bytes are the same.
-const replaceBlob = ` ON CONFLICT (id) DO UPDATE SET zstd = excluded.zstd, data = excluded.data, stored = excluded.stored`
-
-// place renames the file at src into place as the blob d, compressed or not, and records it.
-func (s *Store) place(src string, z bool, d reassemble.Digests) error {
-	dst := s.blobPath(d.ID)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if z {
-		dst += zstSuffix
-	}
-	if err := os.Chmod(src, 0o444); err != nil {
-		return err
-	}
-	fi, err := os.Stat(src)
-	if err != nil {
-		return err
-	}
-	// Under the write lock, which removeRowless takes the file for garbage under until it has
-	// its row.
-	_, err = s.db.writeAfter([]reassemble.Hash{d.ID}, func(b *batch) error {
-		if err := os.Rename(src, dst); err != nil {
-			return err
-		}
-		// The row commits only once the file is durable (a batch syncs before committing).
-		if b != nil {
-			b.deferSync(dst)
-			return nil
-		}
-		return syncPaths([]string{dst})
-	}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, NULL, ?)`+replaceBlob, d.ID[:], d.Size, z, fi.Size())
-	return err
 }
 
 // syncPaths makes files, and their renames into place, durable.
@@ -765,18 +720,6 @@ func syncPath(p string) error {
 	}
 	defer f.Close()
 	return f.Sync()
-}
-
-func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
-	if data == nil {
-		data = []byte{} // nil binds as NULL
-	}
-	z := false
-	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
-		data, z = c, true
-	}
-	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, ?, ?)`+replaceBlob, d.ID[:], d.Size, z, data, len(data))
-	return err
 }
 
 // maybeCompress writes path's contents compressed to a new temporary file, and returns that
@@ -1019,13 +962,17 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 		}
 	}
 	// The first one stored keeps its meta.
-	res, err := s.storageOnly(r.StorageOnly(), id, func() (sql.Result, error) {
-		return s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+	n, err := s.storageOnly(r.StorageOnly(), id, func() (int64, error) {
+		res, err := s.db.write([]reassemble.Hash{r.Target.ID}, `INSERT INTO recipes VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, r.Target.ID[:], id[:], zenc.EncodeAll(b, nil))
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
 	})
 	if err != nil {
 		return id, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		return id, nil
 	}
 	if reassemble.ListMembers([]*reassemble.Recipe{r}) == nil {
@@ -1099,6 +1046,9 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 			return err
 		}
 	}
+	if err := s.trashForgotten(); err != nil {
+		return err
+	}
 	for _, t := range []string{"aliases", "paths", "signatures", "sig_anchors", "bands", "anchor_keys", "heads", "analyzed", "views", "chunktables"} {
 		if err := s.exec(`DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM gone)`); err != nil {
 			return err
@@ -1114,13 +1064,20 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	return s.exec(`DELETE FROM views WHERE of IN (SELECT id FROM gone)`)
 }
 
-func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
+func (s *Store) TrashRecipe(target, id reassemble.Hash, why reassemble.Reason) error {
+	if err := checkReason(why); err != nil {
+		return err
+	}
 	quiet, err := s.isStorageOnly(target, id)
 	if err != nil {
 		return err
 	}
-	res, err := s.storageOnly(quiet, id, func() (sql.Result, error) {
-		return s.db.write([]reassemble.Hash{target}, `DELETE FROM recipes WHERE target = ? AND id = ?`, target[:], id[:])
+	n, err := s.storageOnly(quiet, id, func() (n int64, err error) {
+		err = s.db.writeAll([]reassemble.Hash{target}, func(on querier, _ *batch) (int64, error) {
+			n, err = trashRecipeRow(on, target, id, why)
+			return n, err
+		})
+		return n, err
 	})
 	if err != nil {
 		return err
@@ -1128,7 +1085,7 @@ func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
 	if err := s.exec(`DELETE FROM recipe_inputs WHERE target = ? AND recipe = ?`, target[:], id[:]); err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		return nil
 	}
 	return s.syncMembers(target)

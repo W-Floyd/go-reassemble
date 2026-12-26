@@ -48,7 +48,7 @@ func TestVerifyNamesBroken(t *testing.T) {
 			inner := recipe("hello world!", reassemble.RefTo(leaf.ID, leaf.Size), reassemble.InputSpec{Data: []byte("!")})
 			top := recipe("hello world!?", reassemble.RefTo(inner.Target.ID, inner.Target.Size), reassemble.InputSpec{Data: []byte("?")})
 			if tt.leaf != "hello world" {
-				if err := st.DeleteBlob(leaf.ID); err != nil {
+				if err := st.TrashBlob(leaf.ID, "test"); err != nil {
 					t.Fatal(err)
 				}
 				tf, _ := st.CreateTemp()

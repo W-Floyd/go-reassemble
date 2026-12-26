@@ -1659,7 +1659,7 @@ func rescanOne(t *testing.T, packed bool, chosen int) {
 		t.Errorf("rescan after RescanOf: %+v; want the other %d tried", rep, len(ds)-chosen)
 	}
 	rep.Decomposed += first.Decomposed
-	rep.Freed += first.Freed
+	rep.Trashed += first.Trashed
 	for seed := range uint64(2) { // what rescan stored got its aliases, as ingest's would
 		dg := reassemble.NewDigester(reassemble.DefaultHash)
 		dg.Write(makeTar(corpus(seed + 1)))
@@ -1667,7 +1667,7 @@ func rescanOne(t *testing.T, packed bool, chosen int) {
 			t.Errorf("tar %d: aliases %v, %v", seed, as, err)
 		}
 	}
-	if rep.Decomposed < len(ds) || rep.Freed < blobs {
+	if rep.Decomposed < len(ds) || rep.Trashed < blobs {
 		t.Errorf("rescan: %+v; want %d decomposed, %d bytes freed", rep, len(ds), blobs)
 	}
 	if rep, err := a.Rescan(ctx); err != nil || rep.Tried != 0 || rep.Skipped == 0 {
@@ -1725,7 +1725,7 @@ func TestRescanOfTasks(t *testing.T) {
 	before, _ := st.Tried(other, "") // by the analyzers the tar was ingested with
 	a := newArchive(t, st, Registry(), reassemble.WithObserver(obs), reassemble.WithProgressMin(0))
 	rep, err := a.RescanOf(ctx, []reassemble.Hash{member})
-	if err != nil || rep.Decomposed != 1 || rep.Freed != int64(len(gz)) {
+	if err != nil || rep.Decomposed != 1 || rep.Trashed != int64(len(gz)) {
 		t.Fatalf("RescanOf: %+v, %v", rep, err)
 	}
 	if !slices.Equal(names, []string{"pkg/inner.tar.gz"}) {
@@ -2250,8 +2250,8 @@ func TestDeltas(t *testing.T) {
 				if rep.MemoryPeak <= 0 && tt.encoded > 0 {
 					t.Errorf("pack budgeted %d bytes at most", rep.MemoryPeak)
 				}
-				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Freed) {
-					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Freed, deltas)
+				if rep.Deltas != deltas || (deltas > 0) != (rep.Added > 0 && rep.Added < rep.Trashed) {
+					t.Errorf("pack made %d deltas, %d bytes for %d freed; want %d", rep.Deltas, rep.Added, rep.Trashed, deltas)
 				}
 				// Each delta is an event saying what a log line of it needs.
 				checkDeltaEvents := func(when string, want int, chunked bool) {
@@ -2560,7 +2560,7 @@ func TestDecrypt(t *testing.T) {
 					t.Fatal(err)
 				}
 				if oldID, _ := old.ID(); oldID != id {
-					if err := st.DeleteRecipe(encHash, id); err != nil {
+					if err := st.TrashRecipe(encHash, id, "test"); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -3790,7 +3790,7 @@ func TestPackWindowInBase(t *testing.T) {
 			}
 			recipe(c0, "hdiffpatch@1", "delta-chunk", params, ref(w), blob(patch))
 			recipe(x, "splice@1", "delta-chunks", segs(chunk, 2*chunk), ref(c0), blob(x[chunk:]))
-			if err := st.DeleteBlob(xh); err != nil {
+			if err := st.TrashBlob(xh, "test"); err != nil {
 				t.Fatal(err)
 			}
 

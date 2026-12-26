@@ -93,9 +93,9 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 				change func(t *testing.T) error
 			}{
 				{"as stored", func(*testing.T) error { return nil }},
-				{"input blob deleted", func(*testing.T) error { return st.DeleteBlob(a.ID) }},
+				{"input blob deleted", func(*testing.T) error { return st.TrashBlob(a.ID, "test") }},
 				{"input blob stored again", func(t *testing.T) error { putBlob(t, st, []byte("aaaa")); return nil }},
-				{"deleted by another process", func(*testing.T) error { return other.DeleteBlob(a.ID) }},
+				{"deleted by another process", func(*testing.T) error { return other.TrashBlob(a.ID, "test") }},
 				{"stored by another process", func(t *testing.T) error { putBlob(t, other, []byte("aaaa")); return nil }},
 				{"recipe added by another process", func(*testing.T) error { _, err := other.PutRecipe(y); return err }},
 				{"deleted in a batch rolled back", func(t *testing.T) error {
@@ -110,7 +110,7 @@ func TestPlanCacheFollowsTheStore(t *testing.T) {
 						if !buildable(fresh, z.Target.ID) {
 							t.Error("a recipe put in the batch does not plan in it")
 						}
-						if err := st.DeleteBlob(a.ID); err != nil {
+						if err := st.TrashBlob(a.ID, "test"); err != nil {
 							return err
 						}
 						if buildable(fresh, x.Target.ID) {

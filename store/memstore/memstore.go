@@ -33,6 +33,8 @@ type Store struct {
 	refs    map[string]reassemble.Hash
 	refLog  []reassemble.RefChange // Kept as of RefLog, not here
 	keep    time.Duration          // Retention
+	trash   []trashed
+	trashes int64 // ever
 	paths   []pathRow
 	sigs    map[reassemble.Hash][]byte
 	// sigAnchors are the anchors recorded beside sigs.
@@ -183,14 +185,6 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blobs[d.ID] = b
-	return nil
-}
-
-func (s *Store) DeleteBlob(h reassemble.Hash) error {
-	defer s.changed(h)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.blobs, h)
 	return nil
 }
 
@@ -388,22 +382,6 @@ func (s *Store) RecipesChanged(_ context.Context, after int64, limit int) ([]rea
 	return ids, s.revised[ids[len(ids)-1]], nil
 }
 
-func (s *Store) DeleteRecipe(target, id reassemble.Hash) error {
-	defer s.changed(target)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.recipes[target]; m != nil {
-		if r := m[id]; r != nil {
-			s.revise(r)
-		}
-		delete(m, id)
-		if len(m) == 0 {
-			delete(s.recipes, target)
-		}
-	}
-	return nil
-}
-
 func (s *Store) Forget(hs []reassemble.Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -422,6 +400,7 @@ func (s *Store) Forget(hs []reassemble.Hash) error {
 	for h := range gone {
 		delete(s.aliases, h)
 	}
+	s.trashForgotten(gone)
 	s.paths = slices.DeleteFunc(s.paths, func(r pathRow) bool { return gone[r.h] })
 	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool { return gone[v.Of] || gone[v.ID] })
 	for h := range gone {

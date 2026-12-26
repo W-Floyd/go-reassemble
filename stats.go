@@ -24,6 +24,7 @@ type Stats struct {
 	Synthetic, SyntheticBlobs int
 	SyntheticStored           int64
 	GC                        GCReport // what gc would sweep now (a dry run)
+	Trash                     TrashTotals
 	// Unpacked blobs pack would consider (recorded at a path, within its size limits) have
 	// never been through it: pack's backlog. NoAliases are objects other than synthetic ones
 	// still lacking their aliases: the alias step's backlog.
@@ -231,6 +232,9 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	st.Provisional = len(a.prov)
 	a.provMu.Unlock()
 	st.ProvisionalHeld = a.provHeld.Load()
+	if st.Trash, err = a.store.TrashTotals(); err != nil {
+		return st, err
+	}
 	if err := a.sweepGraph(ctx, true, g, &st.GC); err != nil {
 		return st, err
 	}

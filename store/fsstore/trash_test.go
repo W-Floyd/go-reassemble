@@ -1,0 +1,280 @@
+package fsstore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/purge"
+)
+
+// trashStore is a store and one blob's bytes, stored in either form.
+type trashStore struct {
+	*Store
+	t    *testing.T
+	data []byte
+	d    reassemble.Digests
+}
+
+func (s *trashStore) check(err error) {
+	s.t.Helper()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// put stores the blob as a store would choose to.
+func (s *trashStore) put() {
+	s.t.Helper()
+	tf, err := s.CreateTemp()
+	s.check(err)
+	_, err = tf.Write(s.data)
+	s.check(err)
+	s.check(s.AdoptBlob(tf, s.d))
+}
+
+// putAs stores the blob as a file of the form given.
+func (s *trashStore) putAs(zstd bool) {
+	s.t.Helper()
+	p := filepath.Join(s.TempDir(), "put")
+	f, err := os.Create(p)
+	s.check(err)
+	if zstd {
+		in, err := os.CreateTemp(s.t.TempDir(), "")
+		s.check(err)
+		defer in.Close()
+		_, err = in.Write(s.data)
+		s.check(err)
+		_, err = compress(f, in, s.d.Size)
+		s.check(err)
+	} else {
+		_, err = f.Write(s.data)
+		s.check(err)
+	}
+	s.check(f.Close())
+	defer os.Remove(p)
+	s.check(s.place(p, zstd, s.d))
+}
+
+func (s *trashStore) del() { s.t.Helper(); s.check(s.TrashBlob(s.d.ID, "test")) }
+
+func (s *trashStore) reopen() {
+	s.t.Helper()
+	dir := s.dir
+	s.check(s.Close())
+	st, err := Open(dir)
+	s.check(err)
+	s.Store = st
+}
+
+// undoMove is a crash between the deletion's commit and its file's move to trash.
+func (s *trashStore) undoMove() {
+	s.t.Helper()
+	var file string
+	s.check(s.db.row(`SELECT file FROM trash`, nil, &file))
+	s.check(os.Rename(s.trashPath(file), s.filePath(s.d.ID, filepath.Ext(file) == zstSuffix)))
+	s.check(s.exec(`UPDATE trash SET moved = 0`))
+}
+
+func files(t *testing.T, dir string) (out []string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			out = append(out, p)
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestTrashBlobs(t *testing.T) {
+	failed := errors.New("failed")
+	small, large, words := stream(1, 1000), stream(2, LargeBlob), bytes.Repeat([]byte("words, "), LargeBlob)
+	tests := []struct {
+		name  string
+		data  []byte
+		do    func(s *trashStore)
+		live  bool
+		trash []string // why, oldest first
+		// files under blobs/ and trash/
+		blobs, trashed int
+	}{
+		{"empty", nil, func(s *trashStore) { s.put(); s.del() }, false, []string{"test"}, 0, 0},
+		{"small", small, func(s *trashStore) { s.put(); s.del() }, false, []string{"test"}, 0, 0},
+		{"large", large, func(s *trashStore) { s.put(); s.del() }, false, []string{"test"}, 0, 1},
+		{"large, compressed", words, func(s *trashStore) { s.put(); s.del() }, false, []string{"test"}, 0, 1},
+		{"not there", large, func(s *trashStore) { s.del() }, false, nil, 0, 0},
+		{"stored again", large, func(s *trashStore) { s.put(); s.del(); s.put() }, true, []string{"test"}, 1, 1},
+		{"twice", large, func(s *trashStore) { s.put(); s.del(); s.put(); s.del() }, false, []string{"test", "test"}, 0, 2},
+		{"small, twice", small, func(s *trashStore) { s.put(); s.del(); s.put(); s.del() }, false, []string{"test", "test"}, 0, 0},
+		{"in both forms", words, func(s *trashStore) { s.putAs(true); s.del(); s.putAs(false); s.del() }, false, []string{"test", "test"}, 0, 2},
+		{"stored again in a batch", large, func(s *trashStore) {
+			s.put()
+			s.check(s.Batch(func() error { s.del(); s.put(); return nil }))
+		}, true, []string{"test"}, 1, 1},
+		{"stored again and deleted in a batch", large, func(s *trashStore) {
+			s.put()
+			s.check(s.Batch(func() error { s.del(); s.put(); s.del(); return nil }))
+		}, false, []string{"test", "test"}, 0, 2},
+		{"a batch rolled back", large, func(s *trashStore) {
+			s.put()
+			if err := s.Batch(func() error { s.del(); return failed }); !errors.Is(err, failed) {
+				s.t.Fatal(err)
+			}
+		}, true, nil, 1, 0},
+		{"stored again, and rolled back", large, func(s *trashStore) {
+			s.put()
+			if err := s.Batch(func() error { s.del(); s.put(); return failed }); !errors.Is(err, failed) {
+				s.t.Fatal(err)
+			}
+		}, true, nil, 1, 1},
+		{"not yet moved", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.check(s.settleFiles(nil)) }, false, []string{"test"}, 0, 1},
+		{"not yet moved, reopened", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.reopen(); s.db.stopBackground() }, false, []string{"test"}, 0, 1},
+		{"not yet moved, stored again", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.put() }, true, []string{"test"}, 1, 1},
+		{"not yet moved, damaged, stored again", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.undoMove()
+			p := s.filePath(s.d.ID, false)
+			s.check(errors.Join(os.Chmod(p, 0o644), os.Truncate(p, 10)))
+			s.put()
+		}, true, []string{"test!"}, 1, 1},
+		{"damaged, stored again", large, func(s *trashStore) {
+			s.put()
+			p := s.filePath(s.d.ID, false)
+			s.check(errors.Join(os.Chmod(p, 0o644), os.Truncate(p, 10)))
+			s.put()
+		}, true, []string{"replaced!"}, 1, 1},
+		{"lost, stored again", large, func(s *trashStore) {
+			s.put()
+			s.check(os.Remove(s.filePath(s.d.ID, false)))
+			s.put()
+		}, true, nil, 1, 0},
+		{"lost, deleted", large, func(s *trashStore) {
+			s.put()
+			s.check(os.Remove(s.filePath(s.d.ID, false)))
+			s.del()
+		}, false, []string{"test!"}, 0, 0},
+		{"kept for a proof", large, func(s *trashStore) { s.put(); s.check(s.DestroyProven(purge.Grant(), s.d.ID)) }, false, nil, 0, 0},
+		{"deleted, then kept for a proof in a batch", large, func(s *trashStore) {
+			s.put()
+			s.check(s.Batch(func() error {
+				s.del()
+				s.put()
+				return s.DestroyProven(purge.Grant(), s.d.ID)
+			}))
+		}, false, []string{"test"}, 0, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st, err := Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &trashStore{st, t, tt.data, reassemble.DefaultHash.Digests(tt.data)}
+			defer func() { s.Close() }()
+			tt.do(s)
+
+			live, err := s.StoredBlob(s.d.ID)
+			if err != nil || live != tt.live {
+				t.Errorf("a blob: %v, %v; want %v", live, err, tt.live)
+			}
+			sizes := map[reassemble.Hash]int64{}
+			if live {
+				sizes[s.d.ID] = s.d.Size
+				b, err := s.OpenBlob(s.d.ID)
+				s.check(err)
+				checkRead(t, b, tt.data)
+				b.Close()
+			} else if hs, err := s.Lookup(reassemble.Digest{Kind: reassemble.DigestKind(s.id), Hex: s.d.ID.String(), Size: reassemble.NoSize}); err != nil || len(hs) > 0 {
+				t.Errorf("looked up: %v, %v", hs, err)
+			}
+			checkTotals(t, s.Store, sizes)
+			var got []string
+			s.check(s.Trash(context.Background(), func(x reassemble.Trashed) error {
+				if x.Object != s.d.ID || x.Kind != reassemble.TrashedBlob || x.At.IsZero() || x.Expired || x.Size != s.d.Size {
+					t.Errorf("trashed %+v", x)
+				}
+				var data []byte
+				var z, inline, moved bool
+				var file *string
+				if err := s.db.row(`SELECT zstd, data IS NOT NULL, data, file, moved FROM trash WHERE seq = ?`, []any{x.Seq}, &z, &inline, &data, &file, &moved); err != nil {
+					return err
+				}
+				if !moved {
+					t.Error("not moved")
+				}
+				whole := false
+				if inline {
+					if z {
+						data, _ = zdec.DecodeAll(data, nil)
+					}
+					whole = string(data) == string(tt.data)
+				} else {
+					whole, _ = s.fileIs(s.trashPath(*file), form{s.d.ID, z})
+				}
+				why := string(x.Why)
+				if !whole {
+					why += "!"
+				}
+				got = append(got, why)
+				return nil
+			}))
+			if !slices.Equal(got, tt.trash) {
+				t.Errorf("in trash: %q, want %q", got, tt.trash)
+			}
+			if b, x := files(t, filepath.Join(s.dir, "blobs")), files(t, filepath.Join(s.dir, trashDir)); len(b) != tt.blobs || len(x) != tt.trashed {
+				t.Errorf("files %v and %v, want %d and %d", b, x, tt.blobs, tt.trashed)
+			}
+			tot, err := s.TrashTotals()
+			if err != nil || tot.Blobs != int64(len(tt.trash)) || tot.Bytes != int64(len(tt.trash))*s.d.Size || tot.Oldest.IsZero() != (len(tt.trash) == 0) {
+				t.Errorf("totals %+v, %v", tot, err)
+			}
+			if left := files(t, s.TempDir()); len(left) > 0 {
+				t.Errorf("temporary files left: %v", left)
+			}
+		})
+	}
+}
+
+// TestTrashDurable: files leave blobs/ only once a checkpoint has made the deletion of their
+// rows durable, which another connection's reader holds back.
+func TestTrashDurable(t *testing.T) {
+	st, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := stream(2, LargeBlob)
+	s := &trashStore{st, t, data, reassemble.DefaultHash.Digests(data)}
+	defer func() { s.Close() }()
+	s.put()
+	tx, err := s.db.rd.DB.Begin()
+	s.check(err)
+	var n int
+	s.check(tx.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n))
+	count := func() string {
+		return fmt.Sprint(len(files(t, filepath.Join(s.dir, "blobs"))), len(files(t, filepath.Join(s.dir, trashDir))))
+	}
+	s.del()
+	if got := count(); got != "1 0" {
+		t.Errorf("beside a reader, files in blobs and trash: %s, want 1 0", got)
+	}
+	s.check(tx.Rollback())
+	s.check(s.settleFiles(nil))
+	if got := count(); got != "0 1" {
+		t.Errorf("after it: %s, want 0 1", got)
+	}
+}

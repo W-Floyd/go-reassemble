@@ -78,7 +78,7 @@ func TestSuperseded(t *testing.T) {
 			if _, err := st.PutRecipe(r); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.DeleteBlob(right.ID); err != nil {
+			if err := st.TrashBlob(right.ID, "test"); err != nil {
 				t.Fatal(err)
 			}
 		}},

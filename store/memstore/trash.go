@@ -1,0 +1,127 @@
+package memstore
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/purge"
+)
+
+// trashed is a deletion with what it took, in one of the fields after it.
+type trashed struct {
+	reassemble.Trashed // Expired as of Trash, not here
+	blob               []byte
+	recipe             *reassemble.Recipe
+	paths              []string
+	views              []reassemble.View
+}
+
+// throw puts t in trash. mu is held.
+func (s *Store) throw(t trashed) {
+	s.trashes++
+	t.Seq, t.At = s.trashes, time.Now()
+	s.trash = append(s.trash, t)
+}
+
+func (s *Store) TrashBlob(h reassemble.Hash, why reassemble.Reason) error {
+	defer s.changed(h)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.blobs[h]; ok {
+		n := int64(len(b))
+		s.throw(trashed{Trashed: reassemble.Trashed{Kind: reassemble.TrashedBlob, Object: h, Size: n, Stored: n, Why: why}, blob: b})
+		delete(s.blobs, h)
+	}
+	return nil
+}
+
+// DestroyProven is fsstore's.
+func (s *Store) DestroyProven(p purge.Permit, h reassemble.Hash) error {
+	p.Check()
+	defer s.changed(h)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.blobs, h)
+	return nil
+}
+
+func (s *Store) TrashRecipe(target, id reassemble.Hash, why reassemble.Reason) error {
+	defer s.changed(target)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.recipes[target]
+	r := m[id]
+	if r == nil {
+		return nil
+	}
+	b, err := r.Encode()
+	if err != nil {
+		return err
+	}
+	s.throw(trashed{Trashed: reassemble.Trashed{Kind: reassemble.TrashedRecipe, Object: target, Recipe: id, Stored: int64(len(b)), Why: why}, recipe: r})
+	s.revise(r)
+	delete(m, id)
+	if len(m) == 0 {
+		delete(s.recipes, target)
+	}
+	return nil
+}
+
+// trashForgotten puts the paths and views of gone in trash. mu is held.
+func (s *Store) trashForgotten(gone map[reassemble.Hash]bool) {
+	paths := map[reassemble.Hash][]string{}
+	for _, r := range s.paths {
+		if gone[r.h] {
+			paths[r.h] = append(paths[r.h], r.key)
+		}
+	}
+	for h, keys := range paths {
+		s.throw(trashed{Trashed: reassemble.Trashed{Kind: reassemble.TrashedPaths, Object: h, Why: reassemble.ReasonGC}, paths: keys})
+	}
+	views := map[reassemble.Hash][]reassemble.View{}
+	for _, v := range s.views {
+		if gone[v.Of] {
+			views[v.Of] = append(views[v.Of], v)
+		} else if gone[v.ID] {
+			views[v.ID] = append(views[v.ID], v)
+		}
+	}
+	for h, vs := range views {
+		s.throw(trashed{Trashed: reassemble.Trashed{Kind: reassemble.TrashedViews, Object: h, Why: reassemble.ReasonGC}, views: vs})
+	}
+}
+
+func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) error {
+	s.mu.Lock()
+	all, keep := slices.Clone(s.trash), s.keep
+	s.mu.Unlock()
+	for _, t := range all {
+		t.Expired = time.Since(t.At) >= keep
+		if err := errors.Join(ctx.Err(), fn(t.Trashed)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) TrashTotals() (reassemble.TrashTotals, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var t reassemble.TrashTotals
+	for i, x := range s.trash {
+		switch x.Kind {
+		case reassemble.TrashedBlob:
+			t.Blobs++
+		case reassemble.TrashedRecipe:
+			t.Recipes++
+		}
+		t.Bytes, t.Stored = t.Bytes+x.Size, t.Stored+x.Stored
+		if i == 0 {
+			t.Oldest = x.At
+		}
+	}
+	return t, nil
+}

@@ -23,7 +23,7 @@ type RescanReport struct {
 	Tried, Decomposed int
 	Skipped           int   // objects every analyzer had already left opaque
 	Revised           int   // decomposed objects a newer analyzer version gave a recipe
-	Freed             int64 // bytes of blobs deleted because a recipe now builds them
+	Trashed           int64 // bytes of blobs moved to trash because a recipe now builds them
 	// Selected objects of SelectedBytes in all are those RedoWith offers (or would).
 	Selected      int
 	SelectedBytes int64
@@ -429,7 +429,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 				return err
 			}
 			if freed {
-				rep.Freed += b.size
+				rep.Trashed += b.size
 			}
 		}
 		return nil
@@ -1051,7 +1051,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 				switch {
 				case before[id] != nil:
 				case slices.Contains(o.Avoid, r.Op), inputBytes(r.Inputs) >= least: // the old stays
-					if _, err := a.free(ctx, h, deletion{recipes: []Hash{id}}); err != nil {
+					if _, err := a.free(ctx, h, deletion{recipes: []Hash{id}, why: ReasonRedone}); err != nil {
 						return err
 					}
 				default:
@@ -1065,7 +1065,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 			}
 			for id, r := range before {
 				if fresh && selected(r) && (worse == nil || worse[id]) { // a new one beside it: the old goes
-					freed, err := a.free(ctx, h, deletion{recipes: []Hash{id}})
+					freed, err := a.free(ctx, h, deletion{recipes: []Hash{id}, why: ReasonRedone})
 					if err != nil {
 						return err
 					}
@@ -1251,7 +1251,7 @@ func (a *Archive) undoRefused(ctx context.Context, rc Rechecker, recs map[Hash][
 				if err != nil {
 					return err
 				}
-				if _, err := a.free(ctx, h, deletion{recipes: []Hash{id}}); err != nil {
+				if _, err := a.free(ctx, h, deletion{recipes: []Hash{id}, why: ReasonRedone}); err != nil {
 					return err
 				}
 			}

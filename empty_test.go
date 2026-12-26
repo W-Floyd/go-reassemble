@@ -52,7 +52,7 @@ func TestEmptyFiles(t *testing.T) {
 				err = st.(interface {
 					ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) error
 				}).ReplaceMeta(r.Target.ID, rid, r.Meta)
-			} else if err = st.DeleteRecipe(r.Target.ID, rid); err == nil {
+			} else if err = st.TrashRecipe(r.Target.ID, rid, "test"); err == nil {
 				_, err = st.PutRecipe(r)
 			}
 			if err != nil {

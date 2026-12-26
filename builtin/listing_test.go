@@ -333,12 +333,12 @@ func TestContainersListEveryFile(t *testing.T) {
 						rs, _ := mem.Recipes(in.ID)
 						for _, x := range rs {
 							xid, _ := x.ID()
-							if err := mem.DeleteRecipe(in.ID, xid); err != nil {
+							if err := mem.TrashRecipe(in.ID, xid, "test"); err != nil {
 								t.Fatal(err)
 							}
 						}
 						if _, err := mem.BlobSize(in.ID); err == nil {
-							if err := mem.DeleteBlob(in.ID); err != nil {
+							if err := mem.TrashBlob(in.ID, "test"); err != nil {
 								t.Fatal(err)
 							}
 						}

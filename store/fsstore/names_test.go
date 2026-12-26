@@ -84,7 +84,7 @@ func TestFillNames(t *testing.T) {
 		{"stopped", func(_ *testing.T, _ *Store, stop func()) { stop() }},
 		{"written", func(t *testing.T, s *Store, _ func()) {
 			for _, c := range containers {
-				if err := s.DeleteRecipe(c.Target.ID, id(c)); err != nil {
+				if err := s.TrashRecipe(c.Target.ID, id(c), "test"); err != nil {
 					t.Error(err)
 				}
 				if _, err := s.PutRecipe(changed[c.Target.ID[0]]); err != nil {
@@ -93,7 +93,7 @@ func TestFillNames(t *testing.T) {
 			}
 		}},
 		{"deleted", func(t *testing.T, s *Store, _ func()) {
-			if err := s.DeleteRecipe(containers[1].Target.ID, id(containers[1])); err != nil {
+			if err := s.TrashRecipe(containers[1].Target.ID, id(containers[1]), "test"); err != nil {
 				t.Error(err)
 			}
 		}},
@@ -256,7 +256,7 @@ func TestNamesInStep(t *testing.T) {
 	put(s, two)
 	check(s, "Two", "a", "b", "c", "two")
 	id, _ := two.ID()
-	if err := s.DeleteRecipe(two.Target.ID, id); err != nil {
+	if err := s.TrashRecipe(two.Target.ID, id, "test"); err != nil {
 		t.Fatal(err)
 	}
 	check(s, "a", "b", "one", "only", "two")

@@ -34,7 +34,7 @@ func TestStats(t *testing.T) {
 		Objects: 9, Blobs: 7, BlobBytes: 8 + 12 + 4 + 3 + 6 + 2 + 9,
 		Recipes:   map[string]reassemble.OpStats{"cat@1": {Recipes: 3, Bytes: 9 + 5 + 4}},
 		Synthetic: 2, SyntheticBlobs: 1, // s and synR; r was found real
-		GC:        reassemble.GCReport{Swept: 5, SweptRecipes: 2, Freed: 3 + 6 + 2},
+		GC:        reassemble.GCReport{Swept: 5, SweptRecipes: 2, Trashed: 3 + 6 + 2},
 		Unpacked:  2, // a and r: b is tried, tiny too small, kept has a recipe
 		NoAliases: 6, // all but a and the synthetic two
 	}

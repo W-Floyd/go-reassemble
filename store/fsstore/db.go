@@ -333,7 +333,7 @@ type base struct {
 	refMu   sync.Mutex // moveRef's
 
 	soon soonPins
-	// ckMu is held by a checkpoint: removeDurable's must not find another's under way.
+	// ckMu is held by a checkpoint: settleFiles's must not find another's under way.
 	ckMu sync.Mutex
 	stop chan struct{} // closed to stop the goroutines below
 	bg   sync.WaitGroup
@@ -347,7 +347,7 @@ type base struct {
 //
 // Large blobs' bytes are files, outside the transaction; their rows are in it. A batch
 // syncs the files it wrote before committing, so no row (nor recipe) outlives its file
-// after a power loss, and deletes the files it removed only once the commit is durable,
+// after a power loss, and moves the files it deleted to trash only once the commit is durable,
 // so a rollback or a power loss cannot leave a row without its file, or an object with
 // neither its blob nor the recipe that replaced it.
 type batch struct {
@@ -372,7 +372,8 @@ type batch struct {
 
 	pendingMu sync.Mutex
 	toSync    []string
-	toRemove  map[reassemble.Hash]bool
+	files     bool   // it deleted the rows of files (settleFiles)
+	toDestroy []form // of those, the ones not for trash
 }
 
 // fairLock is a mutex that hands itself to its waiters in the order they came, and may be
@@ -429,43 +430,14 @@ func (b *batch) deferSync(p string) {
 	b.toSync = append(b.toSync, p)
 }
 
-// deferRemove checks for a batch under pendingMu, which the batch's end holds as it ends:
-// what it adds is either in its list or done at once.
-func (d *db) deferRemove(h reassemble.Hash) bool {
-	b := d.cur()
-	if b == nil {
-		return false
-	}
-	b.pendingMu.Lock()
-	defer b.pendingMu.Unlock()
-	if b.done.Load() {
-		return false
-	}
-	if b.toRemove == nil {
-		b.toRemove = map[reassemble.Hash]bool{}
-	}
-	b.toRemove[h] = true
-	return true
-}
-
-func (d *db) cancelRemove(h reassemble.Hash) {
-	b := d.cur()
-	if b == nil {
-		return
-	}
-	b.pendingMu.Lock()
-	defer b.pendingMu.Unlock()
-	delete(b.toRemove, h)
-}
-
 // end marks b ended for statements, and takes what it deferred.
-func (b *batch) end() ([]string, map[reassemble.Hash]bool) {
+func (b *batch) end() (sync []string, files bool, destroy []form) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	b.done.Store(true)
-	sync, remove := b.toSync, b.toRemove
-	b.toSync, b.toRemove = nil, nil
-	return sync, remove
+	sync, files, destroy = b.toSync, b.files, b.toDestroy
+	b.toSync, b.files, b.toDestroy = nil, false, nil
+	return sync, files, destroy
 }
 
 func openDB(dir string, create *Settings, ro bool) (*db, error) {
@@ -693,7 +665,7 @@ func (d *db) check() error {
 	if version != Format {
 		return fmt.Errorf("format %d, not %d: open it writable once to migrate it", version, Format)
 	}
-	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+listingsSchema+refNamesTable+refNamesIndexes+keepSchema, -1) {
+	for _, m := range schemaNames.FindAllStringSubmatch(schema+totalsSchema+membersTable+membersIndexes+listingsSchema+refNamesTable+refNamesIndexes+keepSchema+trashSchema, -1) {
 		var n int
 		if err := d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = ?`, m[1]).Scan(&n); err != nil {
 			return err
@@ -1146,7 +1118,7 @@ func (s *Store) BatchScope(fn func(reassemble.Store) error) error {
 	return s.finish(b, fn(v))
 }
 
-// finish ends b, committing it if err is nil, and removes the files it deleted.
+// finish ends b, committing it if err is nil, and moves the files it deleted to trash.
 func (s *Store) finish(b *batch, err error) error {
 	d := s.db
 	// Held through the commit: a statement outside the batch would wait for the
@@ -1158,7 +1130,7 @@ func (s *Store) finish(b *batch, err error) error {
 	if err != nil && n > 0 {
 		d.rollbacks.Add(1) // before Uncommitted says no: a plan made of them is not kept
 	}
-	toSync, toRemove := b.end()
+	toSync, files, destroy := b.end()
 	if broken := b.broken.Load(); err == nil && broken != nil {
 		err = *broken
 	}
@@ -1182,10 +1154,10 @@ func (s *Store) finish(b *batch, err error) error {
 	d.ambient.CompareAndSwap(b, nil)
 	b.stmtMu.Unlock()
 	b.beginMu.Unlock()
-	if err != nil {
+	if err != nil || !files {
 		return err
 	}
-	return s.removeDurable(toRemove)
+	return s.settleFiles(destroy)
 }
 
 // Checkpoint commits the open batch's writes so far and frees the write lock until the
@@ -1210,7 +1182,7 @@ func (s *Store) Checkpoint() error {
 	if broken := b.broken.Load(); broken != nil {
 		return *broken
 	}
-	// Files removed stay listed for the batch's end: removing them waits on a WAL
+	// The files of rows deleted wait for the batch's end: moving them waits on a WAL
 	// checkpoint, which a transaction of the batch's would hold up.
 	b.pendingMu.Lock()
 	toSync := b.toSync
@@ -1228,56 +1200,6 @@ func (s *Store) Checkpoint() error {
 	d.wlock.Unlock()
 	b.clean() // committed, or, failed, rolled back: either way rd's view is the store's
 	return err
-}
-
-func (s *Store) removeDurable(hs map[reassemble.Hash]bool) error {
-	if len(hs) == 0 {
-		return nil
-	}
-	// A checkpoint syncs the log first: with synchronous=NORMAL, a commit alone is not
-	// yet durable. One another process's reader holds back is not complete, and the files
-	// stay, rowless: they only waste space.
-	var busy, logged, done int
-	s.db.ckMu.Lock()
-	err := s.db.rowMain(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done)
-	s.db.ckMu.Unlock()
-	if err != nil {
-		return err
-	}
-	if busy != 0 || done < logged {
-		return nil
-	}
-	for c := range slices.Chunk(slices.Collect(maps.Keys(hs)), 256) { // other writers get in between
-		if err := s.removeRowless(c); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// removeRowless removes the files of those of hs with no row: one may have been stored again
-// since it was deleted. It holds the write lock, as place does from its rename to its row.
-func (s *Store) removeRowless(hs []reassemble.Hash) error {
-	s.db.wlock.Lock()
-	defer s.db.wlock.Unlock()
-	tx, err := s.db.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, h := range hs {
-		var n int
-		if err := tx.QueryRow(`SELECT count(*) FROM blobs WHERE id = ?`, h[:]).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			continue
-		}
-		if err := s.removeFiles(h); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Store) exec(q string, args ...any) error { return s.db.exec(q, args...) }

@@ -86,7 +86,7 @@ func TestMembersMatching(t *testing.T) {
 		if _, err := st.PutRecipe(without); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.DeleteRecipe(target.ID, id); err != nil {
+		if err := st.TrashRecipe(target.ID, id, "test"); err != nil {
 			t.Fatal(err)
 		}
 		check("replaced", func(f found) bool { return f == object })

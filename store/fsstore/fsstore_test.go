@@ -159,7 +159,7 @@ func TestBlobs(t *testing.T) {
 			defer s.Close()
 			checkSizes(t, s, sizes)
 			for h := range sizes {
-				if err := s.DeleteBlob(h); err != nil {
+				if err := s.TrashBlob(h, "test"); err != nil {
 					t.Fatal(err)
 				}
 				delete(sizes, h)
@@ -357,7 +357,7 @@ func TestBatch(t *testing.T) {
 				}
 				err = s.Batch(func() error {
 					if tt.del {
-						if err := s.DeleteBlob(d.ID); err != nil {
+						if err := s.TrashBlob(d.ID, "test"); err != nil {
 							return err
 						}
 						checkSizes(t, s, map[reassemble.Hash]int64{}, d.ID)
@@ -910,7 +910,7 @@ func TestTotalsLegacy(t *testing.T) {
 	if got, _ := s.Totals(); got.Stored != walked || got.Incomplete() {
 		t.Errorf("after backfill %+v, stat walk %d", got, walked)
 	}
-	if err := s.DeleteBlob(big); err != nil {
+	if err := s.TrashBlob(big, "test"); err != nil {
 		t.Fatal(err)
 	}
 	delete(want, big)
@@ -963,12 +963,12 @@ func TestMembers(t *testing.T) {
 	}{
 		{"a recipe", put(rA), listed(rA)},
 		{"another of it: the first by ID", put(rB), listed(first)},
-		{"the first deleted", func() error { return s.DeleteRecipe(ct, firstID) }, listed(second)},
+		{"the first deleted", func() error { return s.TrashRecipe(ct, firstID, "test") }, listed(second)},
 		{"a recipe with no entries", put(&reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: h(9), Size: 1}, Op: "splice@1", Params: []byte(`{}`), Inputs: []reassemble.InputSpec{reassemble.RefTo(a, 5)}}), listed(second)},
 		{"forgotten", func() error { return s.Forget([]reassemble.Hash{ct}) }, nil},
 		{"both again", func() error {
-			s.DeleteRecipe(ct, idA)
-			s.DeleteRecipe(ct, idB)
+			s.TrashRecipe(ct, idA, "test")
+			s.TrashRecipe(ct, idB, "test")
 			return errors.Join(put(rA)(), put(rB)())
 		}, listed(first)},
 		// As made before the index: filled from the recipes on opening.
@@ -1286,8 +1286,8 @@ func TestBesideAnother(t *testing.T) {
 		defer done.Store(true)
 		for i := range n {
 			if err := errors.Join(
-				o.Batch(func() error { _, err := o.PutRecipe(r); return errors.Join(err, o.DeleteBlob(d.ID)) }),
-				o.Batch(func() error { return errors.Join(adopt(), o.DeleteRecipe(d.ID, id)) }),
+				o.Batch(func() error { _, err := o.PutRecipe(r); return errors.Join(err, o.TrashBlob(d.ID, "test")) }),
+				o.Batch(func() error { return errors.Join(adopt(), o.TrashRecipe(d.ID, id, "test")) }),
 				o.AddTried(d.ID, "k", []string{fmt.Sprintf("o%03d", i)})); err != nil {
 				t.Error(err)
 				return
@@ -1400,7 +1400,7 @@ func TestPlanChanges(t *testing.T) {
 		{"a blob stored again", func() []reassemble.Hash { put(s, "first"); return nil }, true},
 		{"two blobs, one deleted", func() []reassemble.Hash {
 			hs := []reassemble.Hash{put(s, "a"), put(s, "b"), first}
-			s.DeleteBlob(first)
+			s.TrashBlob(first, "test")
 			return hs
 		}, true},
 		{"a batch, checkpointed", func() (hs []reassemble.Hash) {

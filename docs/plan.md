@@ -718,6 +718,16 @@ rest: blobs, recipes, and the digest index, paths and analyses recorded for them
 only what the cheapest resolution of each ref needs would free more, but deleting a reached
 blob needs the recipe replacing it built and verified first.
 
+**Trash.** What GC, pack, a rescan or a prune deletes goes to trash (`Store.TrashBlob`,
+`TrashRecipe`): in one transaction its row moves to the trash table, with a small blob's bytes
+or the recipe's body, and once that is durable a large blob's file is renamed to
+`trash/9f/<hash>.<when>.<random>.<why>[.zst]`. A crash between leaves the file where it was,
+and the next deletion or open moves it. Each deletion is an entry of its own, so an object
+deleted twice, in either form, is there twice. Nothing reads trash but what undoes or purges
+it: a wrong deletion must show while it can be undone. Only bytes an ingest kept for a proof,
+which the store did not have before, are destroyed once the proof has rebuilt them. Destroying
+takes a permit (`internal/purge`) no other pass has.
+
 ## Deltas between similar objects
 
 Decomposition only shares content that is byte-identical. Most of what differs between

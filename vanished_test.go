@@ -161,7 +161,7 @@ func TestPlannedBlobsVanish(t *testing.T) {
 	}
 	like := func(b []byte, i int) []byte { return slices.Concat(b[:size-100], part(i)[size-100:]) }
 	del := func(s store, b []byte) {
-		if err := s.st.DeleteBlob(ref(b).Ref.ID); err != nil {
+		if err := s.st.TrashBlob(ref(b).Ref.ID, "test"); err != nil {
 			s.t.Error(err)
 		}
 	}
@@ -181,7 +181,7 @@ func TestPlannedBlobsVanish(t *testing.T) {
 		}
 	}
 	drop := func(s store, b []byte, id reassemble.Hash) {
-		if err := s.st.DeleteRecipe(ref(b).Ref.ID, id); err != nil {
+		if err := s.st.TrashRecipe(ref(b).Ref.ID, id, "test"); err != nil {
 			s.t.Error(err)
 		}
 	}

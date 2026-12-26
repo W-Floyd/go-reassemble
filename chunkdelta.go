@@ -774,7 +774,7 @@ func (pk *packer) rechunkOne(ctx context.Context, p *planner, r *Recipe, base *n
 			return err
 		}
 		stored = true
-		return a.store.DeleteRecipe(d.ID, id)
+		return a.store.TrashRecipe(d.ID, id, ReasonPacked)
 	}); err != nil || !stored {
 		return err
 	}

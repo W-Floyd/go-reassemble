@@ -224,7 +224,13 @@ func printStats(w io.Writer, s reassemble.Stats) {
 		fmt.Fprintf(w, " (%s on disk)", gb(d.Stored))
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "gc          would sweep %d objects, %s of blobs\n", s.GC.Swept, gb(s.GC.Freed))
+	fmt.Fprintf(w, "gc          would sweep %d objects, %s of blobs\n", s.GC.Swept, gb(s.GC.Trashed))
+	t := s.Trash
+	fmt.Fprintf(w, "trash       %s on disk: %d blobs, %d recipes", gb(t.Stored), t.Blobs, t.Recipes)
+	if !t.Oldest.IsZero() {
+		fmt.Fprintf(w, ", since %s", t.Oldest.Format(time.DateOnly))
+	}
+	fmt.Fprintln(w)
 	fmt.Fprintf(w, "backlog     %d blobs pack has not been through, %d objects lacking aliases, %d provisional recipes (%s kept for them)\n",
 		s.Unpacked, s.NoAliases, s.Provisional, gb(s.ProvisionalHeld))
 	ops := make([]string, 0, len(s.Recipes))

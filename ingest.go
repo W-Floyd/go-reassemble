@@ -226,7 +226,7 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 // freeOpened deletes h's blob, now that it has a recipe, unless something it is built from
 // needs it. freed, if set, is told whether it did.
 func (a *Archive) freeOpened(ctx context.Context, h Hash, freed *bool) error {
-	ok, err := a.free(ctx, h, deletion{blob: true})
+	ok, err := a.free(ctx, h, deletion{blob: true, why: ReasonDecomposed})
 	if err == nil && !ok {
 		a.logf("%s: decomposed, but keeping the blob: it does not build without it", h)
 	}
@@ -1376,7 +1376,7 @@ func (a *Archive) views(ctx context.Context, an Analyzer, v Viewer, obj Object, 
 // dropDecoded deletes the blobs of views given a recipe from their object, but not of one
 // rec, the object's own recipe if it has one, needs: each would need the other.
 func (e *emitter) dropDecoded(rec *Recipe) error {
-	d := deletion{blob: true}
+	d := deletion{blob: true, why: ReasonDecomposed}
 	if len(e.decoded) > 0 {
 		id := e.obj.Digests().ID
 		if fo, ok := e.obj.(*fileObject); ok && (rec == nil || fo.provisional == rec) {

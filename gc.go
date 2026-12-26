@@ -13,7 +13,7 @@ type GCReport struct {
 	Superseded   int   // superseded recipes dropped
 	Swept        int   // objects no ref reaches, removed
 	SweptRecipes int   // their recipes
-	Freed        int64 // bytes of their blobs
+	Trashed      int64 // bytes of their blobs
 }
 
 // GCOptions chooses what GC does.
@@ -25,8 +25,8 @@ type GCOptions struct {
 	DryRun          bool // report, change nothing
 }
 
-// GC removes every object no ref reaches: its blob, its recipes, and what the store indexes
-// about it. What work in progress has pinned (Store.Pin) counts as reached: an ingest's
+// GC moves every object no ref reaches to trash, its blob and its recipes, and deletes what the
+// store indexes about it: its space comes back when it is purged. What work in progress has pinned (Store.Pin) counts as reached: an ingest's
 // objects until it ends and its ref is set, an object open for reading, in this process or
 // another. So does what a ref named until it was moved or deleted, for the store's Retention
 // (Store.RefLog). An object is reached from a ref through every input of every recipe it has, and
@@ -118,7 +118,7 @@ func (a *Archive) pruneRecipes(ctx context.Context, opts GCOptions, dropped map[
 		if !opts.DryRun {
 			freed := false
 			if err := a.batch(func(a *Archive) (err error) {
-				freed, err = a.free(ctx, h, deletion{recipes: drop})
+				freed, err = a.free(ctx, h, deletion{recipes: drop, why: ReasonPruned})
 				return err
 			}); err != nil {
 				return err
@@ -335,7 +335,7 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 				if size >= aliasCheckpointFrom {
 					g.large = append(g.large, h)
 				}
-				rep.Freed += size
+				rep.Trashed += size
 			}
 			return nil
 		}); err != nil {
@@ -348,14 +348,14 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 		_, dt := a.countTask(ctx, "gc", "deleting", "objects", int64(len(deadRecipes)+len(deadBlobs)))
 		defer dt.End()
 		for _, i := range deadRecipes {
-			if err := a.store.DeleteRecipe(g.targets[i], g.recipes[i]); err != nil {
+			if err := a.store.TrashRecipe(g.targets[i], g.recipes[i], ReasonGC); err != nil {
 				return err
 			}
 			dt.Add(1)
 		}
 		for _, h := range deadBlobs {
-			a.logf("%s: unreferenced, deleted", h)
-			if err := a.store.DeleteBlob(h); err != nil {
+			a.logf("%s: unreferenced, moved to trash", h)
+			if err := a.store.TrashBlob(h, ReasonGC); err != nil {
 				return err
 			}
 			dt.Add(1)

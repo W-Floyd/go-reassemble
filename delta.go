@@ -1107,7 +1107,7 @@ type PackReport struct {
 	// Rechunked is whole deltas diffed again in chunks, now that chunks take them
 	// (WithDeltaChunks), their whole patches left to gc.
 	Rechunked int
-	Freed     int64 // bytes of the blobs deltas replaced
+	Trashed   int64 // bytes of the blobs deltas replaced, moved to trash
 	Added     int64 // bytes of the deltas
 	// MemoryPeak is the most memory searches were budgeted at once (WithDeltaMemory).
 	MemoryPeak int64
@@ -1816,7 +1816,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 			return err
 		}
 		if !a.keepBlobs {
-			if err := a.store.DeleteBlob(h); err != nil {
+			if err := a.store.TrashBlob(h, ReasonPacked); err != nil {
 				return err
 			}
 		}
@@ -1830,7 +1830,7 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 	pk.rep.Deltas++
 	pk.rep.Added += f.size
 	if !a.keepBlobs {
-		pk.rep.Freed += size
+		pk.rep.Trashed += size
 	}
 	return nil
 }

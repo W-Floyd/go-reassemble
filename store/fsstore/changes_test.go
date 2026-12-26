@@ -39,7 +39,7 @@ func TestRecipesChanged(t *testing.T) {
 		return func(s store) error { _, err := s.PutRecipe(r); return err }
 	}
 	del := func(r *reassemble.Recipe) func(store) error {
-		return func(s store) error { return s.DeleteRecipe(r.Target.ID, idOf(r)) }
+		return func(s store) error { return s.TrashRecipe(r.Target.ID, idOf(r), "test") }
 	}
 	fs := func(f func(*Store) error) func(store) error {
 		return func(s store) error {

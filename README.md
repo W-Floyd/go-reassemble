@@ -119,8 +119,8 @@ reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-si
 reassemble --store DIR pack                    # delta blobs against other releases' files
 reassemble --store DIR ref --delete releases/v1 # gc keeps what it named for 30 days (Store.Retention);
                                                # ref --history: every ref moved or deleted, and from what
-reassemble --store DIR gc --dry-run            # what no ref reaches, and would be removed
-reassemble --store DIR gc --prune-recipes      # remove it, after dropping redundant recipes
+reassemble --store DIR gc --dry-run            # what no ref reaches, and would go to trash
+reassemble --store DIR gc --prune-recipes      # move it there, after dropping redundant recipes
 reassemble --store DIR gc --prune-superseded   # or those a newer analyzer version replaced
 reassemble --store DIR export -o x.bundle releases/v1 releases/v2
                                                # all that builds them, once, in one file
@@ -136,6 +136,10 @@ it ends and for 10 minutes after (`WithPinLinger`), time to set its ref, and obj
 for reading. A reader whose plan names a blob that pack or compact has since replaced goes
 on through the recipe that replaced it. An archive renews its pins until `Close`; pins it
 leaves expire on their own, or at once with `ReleasePins` once the refs are set.
+
+Nothing deletes bytes or recipes outright: gc, pack and rescan move them to trash, in the
+store, where no read finds them, and `stats` says what they take. The one exception is the
+copy an ingest keeps of an object until its recipe has rebuilt it exactly.
 
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
 the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). An IV named like the key that

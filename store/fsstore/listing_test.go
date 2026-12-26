@@ -213,7 +213,7 @@ func TestListings(t *testing.T) {
 	check("meta replaced", 3)
 	for i, r := range containers {
 		id, _ := r.ID()
-		if err := s.DeleteRecipe(r.Target.ID, id); err != nil {
+		if err := s.TrashRecipe(r.Target.ID, id, "test"); err != nil {
 			t.Fatal(err)
 		}
 		check("deleted", max(0, 2-i))

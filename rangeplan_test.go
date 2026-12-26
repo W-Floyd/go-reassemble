@@ -155,7 +155,7 @@ func TestRangeLooksUpItsInputs(t *testing.T) {
 					if _, err := st.PutRecipe(spliced(t, st, splice.ID, planNoise(uint64(100+i), 100), reassemble.RefTo(base.ID, 100))); err != nil {
 						return err
 					}
-					return st.DeleteBlob(d.ID)
+					return st.TrashBlob(d.ID, "test")
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -167,7 +167,7 @@ func TestRangeLooksUpItsInputs(t *testing.T) {
 				if _, err := st.PutRecipe(spliced(t, st, splice.ID, body[:64<<10], reassemble.RefTo(d.ID, d.Size), reassemble.RefTo(e.ID, e.Size))); err != nil {
 					return err
 				}
-				return st.DeleteBlob(parts[0].Ref.ID)
+				return st.TrashBlob(parts[0].Ref.ID, "test")
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -265,7 +265,7 @@ func TestRangeFallsBack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.DeleteBlob(d.ID); err != nil {
+			if err := st.TrashBlob(d.ID, "test"); err != nil {
 				t.Fatal(err)
 			}
 			tt.setup(t, st)

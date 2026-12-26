@@ -198,7 +198,11 @@ func (c *buildCheck) found(h Hash) {
 type deletion struct {
 	blob    bool
 	recipes []Hash
+	why     Reason
 	proven  bool // the object's provisional recipe is proven
+	// forProof: the bytes were kept only for that, and are destroyed; else they go to trash,
+	// as everything else does.
+	forProof bool
 	// also is another object whose blob is about to go, and stored one about to be stored.
 	also, stored *Hash
 }
@@ -226,12 +230,16 @@ func (a *Archive) free(ctx context.Context, h Hash, d deletion) (bool, error) {
 		return false, err
 	}
 	for _, id := range d.recipes {
-		if err := a.store.DeleteRecipe(h, id); err != nil {
+		if err := a.store.TrashRecipe(h, id, d.why); err != nil {
 			return false, err
 		}
 	}
-	if d.blob {
-		return true, a.store.DeleteBlob(h)
+	switch {
+	case d.blob && d.forProof:
+		_, err := a.destroyProven(h)
+		return true, err
+	case d.blob:
+		return true, a.store.TrashBlob(h, d.why)
 	}
 	return true, nil
 }

@@ -187,6 +187,7 @@ type aliasResult struct {
 	from              int64 // where hashing began, past what a checkpoint had
 	stored            bool  // all that was hashed is what the store builds h from
 	proven, disproven bool  // a provisional recipe for h, by this build
+	released, trashed int64 // bytes of h that went with it (Proven)
 	err               error
 	ckpt              *aliasCheckpoint // removed once as are committed
 }
@@ -524,9 +525,13 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	if prov != nil && ctx.Err() == nil && (err == nil || !a.inconclusive(ctx, prov, err)) {
 		// Its aliases come from the bytes kept, if the build failed.
 		proven := err == nil
-		if serr := a.settle(prov, proven, err); serr != nil {
+		ev, serr := a.settle(prov, proven, err)
+		if serr != nil {
 			r.err = serr
 			return r
+		}
+		if p, ok := ev.(Proven); ok {
+			r.released, r.trashed = p.Released, p.Trashed
 		}
 		r.proven, r.disproven = proven, !proven
 		if !proven {

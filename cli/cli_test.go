@@ -59,11 +59,11 @@ func TestCLI(t *testing.T) {
 		}
 		for _, r := range rs {
 			id, _ := r.ID()
-			if err := st.DeleteRecipe(h, id); err != nil {
+			if err := st.TrashRecipe(h, id, "test"); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := st.DeleteBlob(h); err != nil {
+		if err := st.TrashBlob(h, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -272,10 +272,10 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"--store", store, "aliases"}, want: "1 objects read (3000 bytes), 15 aliases added, 0 failed, 0 provisional recipes proven"},
 		{args: []string{"--store", store, "aliases"}, want: "0 objects read"},
-		{args: []string{"--store", store, "gc", "--dry-run", "--prune-recipes"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) would be removed"},
-		{args: []string{"--store", store, "gc", "--dry-run", "--prune-superseded"}, want: "0 superseded recipes would be removed"},
+		{args: []string{"--store", store, "gc", "--dry-run", "--prune-recipes"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) would be moved to trash"},
+		{args: []string{"--store", store, "gc", "--dry-run", "--prune-superseded"}, want: "0 superseded recipes would be moved to trash"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, want: "loose "},
-		{args: []string{"--store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) removed"},
+		{args: []string{"--store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) moved to trash"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
 		{args: []string{"--store", store, "verify", "--all", "--aliases"}, want: "ok "},
 		// Read-only, reads work and writes fail, and the store's files stay as they were.

@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS ref_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, name 
 // migrateKeep gives a store of format 1 keepSchema's tables, and this format: an older build,
 // whose deletions are final and whose GC ignores the ref log, then refuses it.
 func migrateKeep(tx *sql.Tx) error {
-	if _, err := tx.Exec(keepSchema); err != nil {
+	if _, err := tx.Exec(keepSchema + trashSchema); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO clock VALUES (1, 0, ?)`, wallNow().UnixNano()); err != nil {

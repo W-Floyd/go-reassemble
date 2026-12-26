@@ -147,7 +147,7 @@ func TestRankflateBuildsPlainWhole(t *testing.T) {
 			if _, err := st.PutRecipe(made); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.DeleteBlob(plain.ID); err != nil {
+			if err := st.TrashBlob(plain.ID, "test"); err != nil {
 				t.Fatal(err)
 			}
 			reg := Registry()

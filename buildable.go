@@ -96,11 +96,21 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 			recipes[h] = rs
 		}
 	}
+	var ask []Hash
+	for h := range blobs {
+		if !c.gone[h] && !c.barred[h] && !c.given[h] {
+			ask = append(ask, h)
+		}
+	}
+	damaged, err := a.damaged(c.ctx, ask)
+	if err != nil {
+		return err
+	}
 	for _, h := range hs {
 		switch {
 		case c.barred[h]:
 			continue
-		case c.given[h] || blobs[h] && !c.gone[h]:
+		case c.given[h] || blobs[h] && !c.gone[h] && !damaged[h]:
 			c.found(h)
 			continue
 		}
@@ -139,6 +149,30 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 		}
 	}
 	return nil
+}
+
+// damaged is those of hs that are blobs only by the store's index (BlobChecker).
+func (a *Archive) damaged(ctx context.Context, hs []Hash) (map[Hash]bool, error) {
+	bc, ok := a.store.(BlobChecker)
+	if !ok || len(hs) == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return bc.DamagedBlobs(ctx, hs)
+}
+
+// storedBlob reports whether h is a blob, and not damaged.
+func (a *Archive) storedBlob(h Hash) (bool, error) {
+	if bc, ok := a.store.(BlobChecker); ok {
+		return bc.StoredBlob(h)
+	}
+	_, err := a.store.BlobSize(h)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // found records that h builds, and what that completes.
@@ -230,8 +264,8 @@ type sessionBuilds struct {
 // that is stored: its blob is to go.
 func (s *session) builds(ctx context.Context, a *Archive, h Hash) (bool, error) {
 	if !s.barred[h] { // most members are blobs: no need to wait for the others' checks
-		if _, err := a.store.BlobSize(h); !errors.Is(err, ErrNotFound) {
-			return err == nil, err
+		if ok, err := a.storedBlob(h); ok || err != nil {
+			return ok, err
 		}
 	}
 	b := &s.checked
@@ -266,9 +300,9 @@ type UnbuildableRef struct {
 
 // Unbuildable finds every object with recipes but no way to be built from what is stored, by
 // the ops registered, and the refs that reach one, through the inputs of any recipe and
-// through views, or whose own object is not stored. It reads the store's index and builds
-// nothing: blobs damaged at rest are Verify's to find. To repair one, ingest a file that
-// holds it again.
+// through views, or whose own object is not stored; and every damaged blob (BlobChecker) that
+// nothing else builds. It reads the store's index, and no blob: bytes changed at rest are
+// Verify's to find. To repair one, ingest a file that holds it again.
 func (a *Archive) Unbuildable(ctx context.Context) (UnbuildableReport, error) {
 	var rep UnbuildableReport
 	ctx, t := a.countTask(ctx, "unbuildable", "store", "recipes", 0)
@@ -288,7 +322,22 @@ func (a *Archive) Unbuildable(ctx context.Context) (UnbuildableReport, error) {
 		}
 		return i
 	}
-	if err := a.eachBlob(ctx, func(h Hash, _ int64) error { idx(h); return nil }); err != nil {
+	var damaged map[Hash]bool
+	if bc, ok := a.store.(BlobChecker); ok {
+		var err error
+		if damaged, err = bc.DamagedBlobs(ctx, nil); err != nil {
+			return rep, err
+		}
+	}
+	lost := map[Hash]int64{}
+	if err := a.eachBlob(ctx, func(h Hash, size int64) error {
+		if damaged[h] {
+			lost[h] = size
+		} else {
+			idx(h)
+		}
+		return nil
+	}); err != nil {
 		return rep, err
 	}
 	blobs := int32(len(hs)) // those numbered below it
@@ -296,6 +345,9 @@ func (a *Archive) Unbuildable(ctx context.Context) (UnbuildableReport, error) {
 	var edges []edge
 	var targets, left []int32 // each recipe's; left -1 if its op cannot build it
 	sizes := map[int32]int64{}
+	for h, size := range lost {
+		sizes[idx(h)] = size
+	}
 	ops := map[string]bool{}
 	if err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
 		t.Add(1)

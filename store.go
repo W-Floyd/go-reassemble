@@ -27,7 +27,7 @@ type Store interface {
 	// pass over them. Reading them back can cost what reading a blob does.
 	CreateBlobTemp() (TempFile, error)
 	// AdoptBlob makes f, whose identity hash and size are d, a blob. f is gone afterwards, whether or not
-	// the store already had it.
+	// the store already had it. One the store has damaged (BlobChecker) is replaced.
 	AdoptBlob(f TempFile, d Digests) error
 	// DeleteBlob removes h's bytes. The caller has checked h can still be built.
 	DeleteBlob(h Hash) error
@@ -256,6 +256,17 @@ func FirstMembers(rs []*Recipe) []Membership {
 		out = append(out, Membership{Container: r.Target.ID, Path: e.Path})
 	}
 	return out
+}
+
+// BlobChecker is a Store whose blobs may be recorded and yet not there, as one with files of
+// its own is: what is about to be deleted, or not stored, for a blob's sake is checked first.
+type BlobChecker interface {
+	// DamagedBlobs returns those of hs, or of every blob if hs is nil, recorded as blobs whose
+	// files are missing or not of the size recorded. It reads none: bytes changed in place are
+	// Verify's to find.
+	DamagedBlobs(ctx context.Context, hs []Hash) (map[Hash]bool, error)
+	// StoredBlob reports whether h is a blob, and not damaged, at the cost of one lookup.
+	StoredBlob(h Hash) (bool, error)
 }
 
 // Generation identifies a state of a store's blobs and recipes: equal generations, equal

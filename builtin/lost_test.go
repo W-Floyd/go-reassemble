@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"slices"
 	"testing"
 
@@ -46,6 +47,17 @@ func tarred(t *testing.T, fs ...file) []byte {
 	return b.Bytes()
 }
 
+func noAnalyzers(t *testing.T) *reassemble.Registry {
+	t.Helper()
+	reg := reassemble.NewRegistry()
+	for _, op := range Ops() {
+		if err := reg.RegisterOp(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reg
+}
+
 func newRing(t *testing.T, st reassemble.Store, n int) ring {
 	t.Helper()
 	ctx := context.Background()
@@ -57,13 +69,7 @@ func newRing(t *testing.T, st reassemble.Store, n int) ring {
 		rnd.Read(b)
 		r.root = append(r.root, file{fmt.Sprint("root", i), b})
 	}
-	reg := reassemble.NewRegistry() // no analyzers
-	for _, op := range Ops() {
-		if err := reg.RegisterOp(op); err != nil {
-			t.Fatal(err)
-		}
-	}
-	a := newArchive(t, st, reg)
+	a := newArchive(t, st, noAnalyzers(t))
 	for i := range n {
 		next := r.root[(i+1)%n].data
 		r.image = append(r.image, file{fmt.Sprint("image", i), tarred(t, file{"root", r.root[i].data}, file{"other", append([]byte{byte(i)}, next...)})})
@@ -198,6 +204,120 @@ func TestRescansAtOnceKeepAllBuilding(t *testing.T) {
 	}
 }
 
+// loss is how a blob is lost.
+type loss string
+
+const (
+	loseRow  loss = ""
+	loseFile loss = "file missing"
+	cutFile  loss = "file cut short"
+)
+
+// needs skips a store with no files to lose.
+func (l loss) needs(t *testing.T, st reassemble.Store) {
+	if _, ok := st.(*fsstore.Store); !ok && l != loseRow {
+		t.Skip("no files")
+	}
+}
+
+// of loses h's blob, if it is one.
+func (l loss) of(t *testing.T, st reassemble.Store, h reassemble.Hash) {
+	t.Helper()
+	if l == loseRow {
+		if err := st.DeleteBlob(h); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	p, _, err := st.(*fsstore.Store).BlobFile(h)
+	if errors.Is(err, reassemble.ErrNotFound) {
+		return
+	}
+	if err != nil || p == "" {
+		t.Fatalf("%s is in no file: %v", h, err)
+	}
+	if l == loseFile {
+		err = os.Remove(p)
+	} else if err = os.Chmod(p, 0o644); err == nil {
+		err = os.Truncate(p, 1000)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDamagedMember stores a member, loses its file but not its row, and has the store open a
+// tar that holds it: the tar's bytes are the last copy, and are kept, or repair the member.
+func TestDamagedMember(t *testing.T) {
+	ctx := context.Background()
+	member := make([]byte, 320<<10)
+	rand.New(rand.NewSource(7)).Read(member)
+	pkg := tarred(t, file{"m", member}, file{"x", []byte("x")})
+	for _, l := range []loss{loseFile, cutFile} {
+		for _, tt := range []struct {
+			name     string
+			rescan   bool // the tar was stored whole, and is opened by a rescan
+			pipe     bool
+			decoding bool // the tar is gzipped
+		}{
+			{name: "ingest"},
+			{name: "ingest through a pipe", pipe: true},
+			{name: "ingest of a gzip", decoding: true},
+			{name: "rescan", rescan: true},
+		} {
+			t.Run(string(l)+", "+tt.name, func(t *testing.T) {
+				st, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { st.Close() })
+				a := newArchive(t, st, Registry())
+				data := pkg
+				if tt.decoding {
+					data = makeGzip(pkg)
+				}
+				if tt.rescan {
+					mustIngest(t, newArchive(t, st, noAnalyzers(t)), data)
+				}
+				m := mustIngest(t, a, member)
+				l.of(t, st, m)
+				if rep, err := a.Unbuildable(ctx); err != nil || len(rep.Objects) != 1 || rep.Objects[0].ID != m || rep.Objects[0].Size != 327680 {
+					t.Errorf("unbuildable: %+v, %v; want the member", rep, err)
+				}
+				if tt.rescan {
+					if rep, err := a.RescanOf(ctx, []reassemble.Hash{ref(data).Ref.ID}); err != nil || rep.Decomposed != 1 {
+						t.Fatalf("rescan: %+v, %v", rep, err)
+					}
+				} else {
+					var in io.Reader = bytes.NewReader(data)
+					if tt.pipe {
+						in = bytes.NewBuffer(data)
+					}
+					if _, err := a.Ingest(ctx, in, reassemble.Hint{Path: "pkg"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				b := newArchive(t, st, Registry())
+				for name, want := range map[string][]byte{"the package": data, "the member": member} {
+					var got bytes.Buffer
+					if err := b.Build(ctx, ref(want).Ref.ID, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+						t.Errorf("%s: built wrong, %v", name, err)
+					}
+				}
+				if rep, err := b.Unbuildable(ctx); err != nil || len(rep.Objects) > 0 {
+					t.Errorf("after: unbuildable: %+v, %v", rep, err)
+				}
+				tot, err := st.Totals()
+				var stored int64
+				st.StoredSizes(func(_ reassemble.Hash, n int64) error { stored += n; return nil })
+				if err != nil || tot.Stored != stored {
+					t.Errorf("totals %+v, %v; stored %d", tot, err, stored)
+				}
+			})
+		}
+	}
+}
+
 // newerTar is tar's analyzer at a later version, which a rescan offers every tar again.
 type newerTar struct{ antar.Analyzer }
 
@@ -213,6 +333,7 @@ func TestRepair(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name string
+		lose loss // "" is loseRow
 		file func(r ring) []byte
 		pipe bool // read once
 		new  bool // the file was not stored before
@@ -222,10 +343,15 @@ func TestRepair(t *testing.T) {
 		{name: "a root", file: func(r ring) []byte { return r.root[1].data }},
 		{name: "through a pipe", file: deep, pipe: true},
 		{name: "a new file", file: deep, new: true},
+		{name: "the image, files missing", lose: loseFile, file: func(r ring) []byte { return r.image[0].data }},
+		{name: "the image, files cut short", lose: cutFile, file: func(r ring) []byte { return r.image[0].data }},
+		{name: "two containers deep, files missing", lose: loseFile, file: deep},
+		{name: "a new file, through a pipe, files cut short", lose: cutFile, file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
 		{name: "a new file, through a pipe", file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			eachStore(t, func(t *testing.T, st reassemble.Store) {
+				tt.lose.needs(t, st)
 				r := newRing(t, st, 2)
 				pkg := tt.file(r)
 				old := pkg
@@ -252,9 +378,7 @@ func TestRepair(t *testing.T) {
 				for _, f := range slices.Concat(r.image, r.root) {
 					h := ref(f.data).Ref.ID
 					lost[h] = true
-					if err := st.DeleteBlob(h); err != nil {
-						t.Fatal(err)
-					}
+					tt.lose.of(t, st, h)
 				}
 				rep, err := a.Unbuildable(ctx)
 				if err != nil {

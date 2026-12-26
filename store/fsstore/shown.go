@@ -22,6 +22,7 @@ const (
 const (
 	recipesIn     = `SELECT target, id, body FROM recipes WHERE target IN ` + idsIn + ` ORDER BY target, id`
 	blobsIn       = `SELECT id, size FROM blobs WHERE id IN ` + idsIn
+	damagedIn     = `SELECT id, zstd, stored FROM blobs WHERE data IS NULL AND id IN ` + idsIn
 	listingsIn    = `SELECT target, size, analyzer, stale FROM listings WHERE target IN ` + idsIn
 	aliasSettings = `SELECT value FROM settings WHERE key IN ('aliases', 'aliases-optional')`
 	// storedIn looks in recipes only for what is no blob.

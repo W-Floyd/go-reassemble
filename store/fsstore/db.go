@@ -714,7 +714,7 @@ func (d *db) check() error {
 var readConns = min(16, runtime.GOMAXPROCS(0))
 
 // keptQueries are asked so often of so few objects that preparing them was much of their cost.
-var keptQueries = []string{recipesOfTarget, recipesIn, blobsIn, listingsIn, aliasSettings, storedIn, aliasesIn, syntheticIn, refsIn, membersOfIn, staleHolders, smallParents}
+var keptQueries = []string{recipesOfTarget, recipesIn, blobsIn, damagedIn, listingsIn, aliasSettings, storedIn, aliasesIn, syntheticIn, refsIn, membersOfIn, staleHolders, smallParents}
 
 // readDB is a DB whose keptQueries stay prepared on each connection. They are prepared as it
 // opens: to do so within a transaction would take a second connection, which readers that

@@ -1237,8 +1237,8 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 // stored reports whether h is stored, and builds.
 func (e *emitter) stored(h Hash) (bool, error) {
 	if e.s == nil || !e.s.barred[h] { // a blob, most often: one query, as Exists
-		if _, err := e.a.store.BlobSize(h); !errors.Is(err, ErrNotFound) {
-			return err == nil, err
+		if ok, err := e.a.storedBlob(h); ok || err != nil {
+			return ok, err
 		}
 	}
 	if rs, err := e.a.store.Recipes(h); err != nil || len(rs) == 0 {

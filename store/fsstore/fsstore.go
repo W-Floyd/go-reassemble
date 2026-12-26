@@ -230,14 +230,15 @@ func (b blob) Size() int64 { return b.size }
 func (s *Store) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
 	var data []byte
 	var z, file bool
-	err := s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL, data FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &data)
+	var stored sql.NullInt64
+	err := s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL, data, stored FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &data, &stored)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
 	case err != nil:
 		return nil, fmt.Errorf("fsstore: blob %s: %w", h, err)
 	case file:
-		return s.openFile(h, z)
+		return s.openFile(h, z, stored)
 	case z:
 		if data, err = zdec.DecodeAll(data, nil); err != nil {
 			return nil, fmt.Errorf("fsstore: blob %s: %w", h, err)
@@ -282,9 +283,88 @@ func (s *Store) BlobFiles(fn func(h reassemble.Hash, path string, zstd bool) err
 	})
 }
 
-// openFile opens the file of blob h. Gone since its row was read (deleted, its row with it,
-// by pack or GC), it is not found.
-func (s *Store) openFile(h reassemble.Hash, z bool) (reassemble.Blob, error) {
+// filePath is where blob h's file is, compressed or not.
+func (s *Store) filePath(h reassemble.Hash, z bool) string {
+	if z {
+		return s.blobPath(h) + zstSuffix
+	}
+	return s.blobPath(h)
+}
+
+// DamagedBlobs is reassemble.BlobChecker's.
+func (s *Store) DamagedBlobs(ctx context.Context, hs []reassemble.Hash) (map[reassemble.Hash]bool, error) {
+	type file struct {
+		h      reassemble.Hash
+		z      bool
+		stored sql.NullInt64
+	}
+	var files []file
+	q, args := `SELECT id, zstd, stored FROM blobs WHERE data IS NULL`, []any(nil)
+	if hs != nil {
+		q, args = damagedIn, []any{idList(hs)}
+	}
+	if err := s.db.read(hs, func(on querier) error {
+		return scanRowsCtx(ctx, on, q, args, func(rows *sql.Rows) error {
+			var b []byte
+			var f file
+			err := rows.Scan(&b, &f.z, &f.stored)
+			if err == nil {
+				f.h, err = hashOf(b)
+			}
+			files = append(files, f)
+			return err
+		})
+	}); err != nil {
+		return nil, err
+	}
+	var out map[reassemble.Hash]bool
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if whole, err := s.wholeFile(f.h, f.z, f.stored); err != nil {
+			return nil, err
+		} else if !whole {
+			if out == nil {
+				out = map[reassemble.Hash]bool{}
+			}
+			out[f.h] = true
+		}
+	}
+	return out, nil
+}
+
+// StoredBlob is reassemble.BlobChecker's.
+func (s *Store) StoredBlob(h reassemble.Hash) (bool, error) {
+	var z, file bool
+	var stored sql.NullInt64
+	err := s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL, stored FROM blobs WHERE id = ?`, []any{h[:]}, &z, &file, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil || !file {
+		return err == nil, err
+	}
+	return s.wholeFile(h, z, stored)
+}
+
+// wholeFile reports whether blob h's file is there, and of stored bytes if that is known.
+func (s *Store) wholeFile(h reassemble.Hash, z bool, stored sql.NullInt64) (bool, error) {
+	fi, err := os.Stat(s.filePath(h, z))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return !stored.Valid || fi.Size() == stored.Int64, nil
+}
+
+// openFile opens the file of blob h, of stored bytes if that is known. Gone since its row was
+// read (deleted, its row with it, by pack or GC), or of another size, it is not found: what
+// reads it goes on by a recipe, if there is one.
+func (s *Store) openFile(h reassemble.Hash, z bool, stored sql.NullInt64) (reassemble.Blob, error) {
+	if fi, err := os.Stat(s.filePath(h, z)); err == nil && stored.Valid && fi.Size() != stored.Int64 {
+		return nil, fmt.Errorf("%w: blob %s: its file is of %d bytes, not %d", reassemble.ErrNotFound, h, fi.Size(), stored.Int64)
+	}
 	b, err := s.openFileOf(h, z)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: blob %s: %w", reassemble.ErrNotFound, h, err)
@@ -593,8 +673,8 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	if size != d.Size {
 		return fmt.Errorf("fsstore: blob %s: %d bytes, want %d", d.ID, size, d.Size)
 	}
-	if _, err := s.BlobSize(d.ID); err == nil {
-		return nil
+	if ok, err := s.StoredBlob(d.ID); ok || err != nil {
+		return err
 	}
 	s.db.cancelRemove(d.ID)
 	if t, ok := tf.(*blobTemp); ok {
@@ -622,6 +702,10 @@ func (s *Store) adoptRaw(path string, d reassemble.Digests) error {
 	}
 	return s.place(src, z, d)
 }
+
+// replaceBlob has a blob's new row replace the one there: of a damaged blob, or one adopted by
+// another since AdoptBlob looked, whose bytes are the same.
+const replaceBlob = ` ON CONFLICT (id) DO UPDATE SET zstd = excluded.zstd, data = excluded.data, stored = excluded.stored`
 
 // place renames the file at src into place as the blob d, compressed or not, and records it.
 func (s *Store) place(src string, z bool, d reassemble.Digests) error {
@@ -651,7 +735,7 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 			return nil
 		}
 		return syncPaths([]string{dst})
-	}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, fi.Size())
+	}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, NULL, ?)`+replaceBlob, d.ID[:], d.Size, z, fi.Size())
 	return err
 }
 
@@ -690,7 +774,7 @@ func (s *Store) adoptSmall(data []byte, d reassemble.Digests) error {
 	if c := zenc.EncodeAll(data, nil); len(data) > 0 && float64(len(c)) <= (1-minSaving)*float64(len(data)) {
 		data, z = c, true
 	}
-	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, d.ID[:], d.Size, z, data, len(data))
+	_, err := s.db.write([]reassemble.Hash{d.ID}, `INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, ?, ?, ?, ?)`+replaceBlob, d.ID[:], d.Size, z, data, len(data))
 	return err
 }
 

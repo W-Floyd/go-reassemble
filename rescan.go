@@ -57,6 +57,18 @@ func (a *Archive) passOver(rep *RescanReport, mu *sync.Mutex, h Hash, err error)
 	return true
 }
 
+// ifLost is err, of reading h, or an UnbuildableError if what was not found is h's: its blob
+// is damaged (BlobChecker), and nothing else builds it.
+func (a *Archive) ifLost(ctx context.Context, h Hash, err error) error {
+	if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if ok, berr := a.buildsNow(ctx, h); berr != nil || ok {
+		return cmp.Or(berr, err)
+	}
+	return &UnbuildableError{h, []string{err.Error()}}
+}
+
 // Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
 // container whose recipe only lists too little is not built and analyzed for it. It opens every blob, largest first,
 // so objects stored before an analyzer existed are decomposed; a blob whose new recipe
@@ -394,7 +406,10 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 					return nil
 				}
 			}
-			if err != nil {
+			err = a.ifLost(ctx, b.h, err)
+			if a.passOver(rep, &mu, b.h, err) {
+				return nil
+			} else if err != nil {
 				return err
 			} else if ok {
 				break
@@ -674,6 +689,7 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 	s := a.newSession(sub)
 	s.idle, s.barred = pool, setOf(h)
 	ok, err := a.decompose(ctx, obj, 0, s, &ancestors{h: h})
+	err = a.ifLost(ctx, h, err)
 	if err == nil && !ok && obj.readFailures() > 0 { // its head may build where the rest does not
 		if b, berr := a.buildsNow(ctx, h); berr != nil {
 			return false, berr

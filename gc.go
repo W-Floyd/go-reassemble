@@ -191,6 +191,8 @@ type recipeGraph struct {
 	recipes []Hash // IDs, if ids
 	inputs  map[Hash][]Hash
 	large   []Hash // targets that may have alias journals, if ids
+	at      Generation
+	known   bool // at is the store's before the recipes were read
 }
 
 func newRecipeGraph(ids bool) *recipeGraph {
@@ -268,39 +270,52 @@ func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []H
 	return live, nil
 }
 
-// sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
-// anything.
-func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
-	g := newRecipeGraph(!dry)
+// readGraph reads g afresh, under a task of ctx's.
+func (a *Archive) readGraph(ctx context.Context, ids bool, dropped map[Hash]bool) (*recipeGraph, error) {
+	g := newRecipeGraph(ids)
+	g.at, g.known = a.committed()
 	_, t := a.countTask(ctx, "gc", "reading recipes", "recipes", 0)
-	err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
+	defer t.End()
+	return g, a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, func(r *RecipeSummary) error {
 		t.Add(1)
 		g.add(r, dropped)
 		return nil
 	})
-	t.End()
+}
+
+// committed is the generation of the store as others see it, whatever batch a writes in; ok
+// is false of a store that does not say.
+func (a *Archive) committed() (gen Generation, ok bool) {
+	if s, is := a.root.(Generationer); is {
+		gen, err := s.Generation()
+		return gen, err == nil
+	}
+	return gen, false
+}
+
+// current reports whether the store's blobs and recipes are those g was read from. It stays
+// so while a holds the write lock.
+func (g *recipeGraph) current(a *Archive) bool {
+	at, ok := a.committed()
+	return ok && g.known && at == g.at
+}
+
+// sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
+// anything.
+func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
+	g, err := a.readGraph(ctx, !dry, dropped)
 	if err != nil {
 		return err
 	}
-	return a.sweepGraph(ctx, dry, g, rep)
+	return a.sweepGraph(ctx, dry, g, dropped, rep)
 }
 
-// sweepGraph is sweep from the recipe graph, read first; then, in the batch that deletes, it
-// reads the refs and pins and what is stored: work that pins an object and then checks it
-// exists (pin) either pinned it before the batch, which keeps it, or finds it gone after. A
-// recipe or blob stored since the graph was read is pinned, with its inputs, by whoever
-// stored it.
-func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep *GCReport) error {
-	inputs := g.inputs
-	if err := a.store.ViewRows(func(v View) error {
-		inputs[v.Of] = append(inputs[v.Of], v.ID)
-		return nil
-	}); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+// sweepGraph is sweep from the recipe graph, read first, and again if the store has changed
+// by the time the batch that deletes has the write lock: an object stored meanwhile may have
+// its ref, and its pins be gone. In that batch it reads the refs, views and pins and what is
+// stored: work that pins an object and then checks it exists (pin) either pinned it before
+// the batch, which keeps it, or finds it gone after.
+func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, dropped map[Hash]bool, rep *GCReport) error {
 	gone := map[Hash]bool{}
 	collect := func(a *Archive) error {
 		now := a.now()
@@ -309,6 +324,22 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 			if err := a.store.DropPins(now); err != nil {
 				return err
 			}
+			if !g.current(a) {
+				var err error
+				if g, err = a.readGraph(ctx, true, dropped); err != nil {
+					return err
+				}
+			}
+		}
+		inputs := g.inputs
+		if err := a.store.ViewRows(func(v View) error {
+			inputs[v.Of] = append(inputs[v.Of], v.ID)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		pinned, err := a.store.Pinned(now)
 		if err != nil {

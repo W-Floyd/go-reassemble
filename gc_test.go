@@ -416,3 +416,47 @@ func TestGC(t *testing.T) {
 		}
 	}
 }
+
+// TestGCBesideIngest stores an object and sets its ref, leaving nothing pinned, after GC has
+// read the recipes and before it collects.
+func TestGCBesideIngest(t *testing.T) {
+	for _, name := range []string{"mem", "fs"} {
+		t.Run(name, func(t *testing.T) {
+			var st reassemble.Store = memstore.New()
+			if name == "fs" {
+				fs, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer fs.Close()
+				st = fs
+			}
+			reg := reassemble.NewRegistry()
+			if err := reg.RegisterOp(catOp{}); err != nil {
+				t.Fatal(err)
+			}
+			var h reassemble.Hash
+			a := newArchive(t, st, reg, reassemble.WithObserver(func(e reassemble.Event) {
+				if te, ok := e.(reassemble.TaskEnded); !ok || te.Status.Name != "reading recipes" || h != (reassemble.Hash{}) {
+					return
+				}
+				in := putBlob(t, st, []byte("aaaaaaaa"))
+				r := catRecipe(t, st, []byte("Haaaaaaaa"), reassemble.InputSpec{Data: []byte("H")}, reassemble.RefTo(in.ID, in.Size))
+				h = r.Target.ID
+				if _, err := st.PutRecipe(r); err != nil {
+					t.Error(err)
+				}
+				if err := st.SetRef("new", h); err != nil {
+					t.Error(err)
+				}
+			}))
+			rep, err := a.GC(context.Background(), reassemble.GCOptions{})
+			if err != nil || rep.Swept != 0 {
+				t.Errorf("swept %+v, %v", rep, err)
+			}
+			if _, err := a.Verify(context.Background(), h, false); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

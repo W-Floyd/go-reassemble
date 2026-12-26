@@ -161,7 +161,7 @@ func run(ctx context.Context, reg *reassemble.Registry, args []string, stdout, s
 	c.global.searchMaxLen = g.Int("search-maxlen", zipcrypto.DefaultSearch.MaxLen, "longest alphanumeric password searched")
 	c.global.searchNumericMaxLen = g.Int("search-numeric-maxlen", zipcrypto.DefaultSearch.NumericMaxLen, "longest numeric password searched")
 	root.AddCommand(c.initCmd(), c.ingest(), c.aliases(), c.lookup(), c.get(), c.export(), c.importCmd(), c.unbundle(), c.verify(), c.doctor(), c.rescan(),
-		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.recipe(), c.views(), c.ref(), c.tree(), c.serve(), c.ops(), c.opBuild(), c.debug(), c.benchmark())
+		c.pack(), c.compact(), c.status(), c.stats(), c.gc(), c.trash(), c.restore(), c.recipe(), c.views(), c.ref(), c.tree(), c.serve(), c.ops(), c.opBuild(), c.debug(), c.benchmark())
 	for _, fn := range c.extra {
 		for _, cmd := range fn(&App{c}) {
 			if slices.ContainsFunc(root.Commands(), func(o *cobra.Command) bool { return o.Name() == cmd.Name() }) {
@@ -833,8 +833,8 @@ func (c *command) doctor() *cobra.Command {
 		Short: "find objects with no way left to be built",
 		Long: `Find objects with no way left to be built from what is stored, and the refs that reach one,
 from the index, and whether blobs' files are there and of the size recorded: nothing is read
-or built, so bytes changed in place are verify's to find. Ingesting a
-file that holds one of them again restores it.`,
+or built, so bytes changed in place are verify's to find. Restore brings one back that was
+deleted, or whose file is in trash (restore --missing); else ingest a file that holds it again.`,
 		RunE: c.run(c.findUnbuildable),
 	}
 }

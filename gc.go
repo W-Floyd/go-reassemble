@@ -231,6 +231,43 @@ func (a *Archive) listsEmpty(live map[Hash]bool) (bool, error) {
 	return slices.ContainsFunc(ms, func(m Membership) bool { return live[m.Container] }), err
 }
 
+// reached is every object that refs, refs logged and Kept, or roots reach through inputs.
+func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []Hash) (map[Hash]bool, error) {
+	refs, err := a.store.Refs()
+	if err != nil {
+		return nil, err
+	}
+	moved, err := a.store.RefLog()
+	if err != nil {
+		return nil, err
+	}
+	live := map[Hash]bool{}
+	stack := slices.Clone(roots)
+	for _, h := range refs {
+		stack = append(stack, h)
+	}
+	for _, c := range moved {
+		if c.Kept {
+			stack = append(stack, c.Old)
+		}
+	}
+	for n := 0; len(stack) > 0; n++ {
+		if n%(1<<16) == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if live[h] {
+			continue
+		}
+		live[h] = true
+		stack = append(stack, inputs[h]...)
+	}
+	return live, nil
+}
+
 // sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
 // anything.
 func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
@@ -273,41 +310,13 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 				return err
 			}
 		}
-		refs, err := a.store.Refs()
-		if err != nil {
-			return err
-		}
 		pinned, err := a.store.Pinned(now)
 		if err != nil {
 			return err
 		}
-		live := map[Hash]bool{}
-		stack := pinned
-		for _, h := range refs {
-			stack = append(stack, h)
-		}
-		moved, err := a.store.RefLog()
+		live, err := a.reached(ctx, inputs, pinned)
 		if err != nil {
 			return err
-		}
-		for _, c := range moved {
-			if c.Kept {
-				stack = append(stack, c.Old)
-			}
-		}
-		for n := 0; len(stack) > 0; n++ {
-			if n%(1<<16) == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			h := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if live[h] {
-				continue
-			}
-			live[h] = true
-			stack = append(stack, inputs[h]...)
 		}
 		if empty := a.id.Sum(nil); !live[empty] {
 			if live[empty], err = a.listsEmpty(live); err != nil {
@@ -348,7 +357,7 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, rep 
 		_, dt := a.countTask(ctx, "gc", "deleting", "objects", int64(len(deadRecipes)+len(deadBlobs)))
 		defer dt.End()
 		for _, i := range deadRecipes {
-			if err := a.store.TrashRecipe(g.targets[i], g.recipes[i], ReasonGC); err != nil {
+			if err := a.trashRecipe(g.targets[i], g.recipes[i], ReasonGC); err != nil {
 				return err
 			}
 			dt.Add(1)

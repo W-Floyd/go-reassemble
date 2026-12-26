@@ -230,7 +230,7 @@ func (a *Archive) free(ctx context.Context, h Hash, d deletion) (bool, error) {
 		return false, err
 	}
 	for _, id := range d.recipes {
-		if err := a.store.TrashRecipe(h, id, d.why); err != nil {
+		if err := a.trashRecipe(h, id, d.why); err != nil {
 			return false, err
 		}
 	}
@@ -242,6 +242,20 @@ func (a *Archive) free(ctx context.Context, h Hash, d deletion) (bool, error) {
 		return true, a.store.TrashBlob(h, d.why)
 	}
 	return true, nil
+}
+
+// trashRecipe is TrashRecipe, its reason ReasonUnproven if the recipe is provisional: what
+// says so may be gone by the time it is restored.
+func (a *Archive) trashRecipe(target, id Hash, why Reason) error {
+	if err := a.loadProvisional(); err != nil {
+		return err
+	}
+	a.provMu.Lock()
+	if prov, ok := a.prov[target]; ok && prov == id {
+		why = ReasonUnproven
+	}
+	a.provMu.Unlock()
+	return a.store.TrashRecipe(target, id, why)
 }
 
 // lockFrees holds off other frees of the batch, and its checkpoints, until unlock. Batches

@@ -83,6 +83,32 @@ func (s *trashStore) undoMove() {
 	s.check(s.exec(`UPDATE trash SET moved = 0`))
 }
 
+// back restores the latest deletion, wanting done or err.
+func (s *trashStore) back(want bool, wantErr error) {
+	s.t.Helper()
+	var seq int64
+	s.check(s.db.row(`SELECT max(seq) FROM trash`, nil, &seq))
+	done, err := s.Restore(seq)
+	if done != want || !errors.Is(err, wantErr) || wantErr == nil && err != nil {
+		s.t.Fatalf("restored: %v, %v; want %v, %v", done, err, want, wantErr)
+	}
+}
+
+// damage cuts short the file at p.
+func (s *trashStore) damage(p string) {
+	s.t.Helper()
+	s.check(errors.Join(os.Chmod(p, 0o644), os.Truncate(p, 10)))
+}
+
+func (s *trashStore) onlyTrashed() string {
+	s.t.Helper()
+	fs := files(s.t, filepath.Join(s.dir, trashDir))
+	if len(fs) != 1 {
+		s.t.Fatalf("files in trash: %v", fs)
+	}
+	return fs[0]
+}
+
 func files(t *testing.T, dir string) (out []string) {
 	t.Helper()
 	err := filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
@@ -177,6 +203,92 @@ func TestTrashBlobs(t *testing.T) {
 				return s.DestroyProven(purge.Grant(), s.d.ID)
 			}))
 		}, false, []string{"test"}, 0, 1},
+		{"restored, empty", nil, func(s *trashStore) { s.put(); s.del(); s.back(true, nil) }, true, nil, 0, 0},
+		{"restored, small", small, func(s *trashStore) { s.put(); s.del(); s.back(true, nil) }, true, nil, 0, 0},
+		{"restored, large", large, func(s *trashStore) { s.put(); s.del(); s.back(true, nil) }, true, nil, 1, 0},
+		{"restored, compressed", words, func(s *trashStore) { s.put(); s.del(); s.back(true, nil) }, true, nil, 1, 0},
+		{"restored, and deleted", large, func(s *trashStore) { s.put(); s.del(); s.back(true, nil); s.del() }, false, []string{"test"}, 0, 1},
+		{"restored in a batch", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.check(s.Batch(func() error { s.back(true, nil); return nil }))
+		}, true, nil, 1, 0},
+		{"restored in a batch rolled back, then again", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			if err := s.Batch(func() error { s.back(true, nil); return failed }); !errors.Is(err, failed) {
+				s.t.Fatal(err)
+			}
+			s.back(true, nil)
+		}, true, nil, 1, 0},
+		{"restored, not yet moved", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.back(true, nil) }, true, nil, 1, 0},
+		{"restored, stored already", large, func(s *trashStore) { s.put(); s.del(); s.put(); s.back(false, nil) }, true, []string{"test"}, 1, 1},
+		{"restored, small, stored already", small, func(s *trashStore) { s.put(); s.del(); s.put(); s.back(false, nil) }, true, []string{"test"}, 0, 0},
+		{"restored, damaged", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.damage(s.onlyTrashed())
+			s.back(false, reassemble.ErrDamaged)
+		}, false, []string{"test!"}, 0, 1},
+		{"restored, small, damaged", small, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.check(s.exec(`UPDATE trash SET data = x'00', zstd = 0`))
+			s.back(false, reassemble.ErrDamaged)
+		}, false, []string{"test!"}, 0, 0},
+		{"restored, lost", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.check(os.Remove(s.onlyTrashed()))
+			s.back(false, reassemble.ErrDamaged)
+		}, false, []string{"test!"}, 0, 0},
+		{"restored over a lost one", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.put()
+			s.check(os.Remove(s.filePath(s.d.ID, false)))
+			s.back(true, nil)
+		}, true, nil, 1, 0},
+		{"restored over a damaged one", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.put()
+			s.damage(s.filePath(s.d.ID, false))
+			s.back(true, nil)
+		}, true, []string{"replaced!"}, 1, 1},
+		{"restored over a damaged one of the other form", words, func(s *trashStore) {
+			s.putAs(true)
+			s.del()
+			s.putAs(false)
+			s.damage(s.filePath(s.d.ID, false))
+			s.back(true, nil)
+		}, true, []string{"replaced!"}, 1, 1},
+		{"restored over a small damaged one", small, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.put()
+			s.check(s.exec(`UPDATE blobs SET data = x'00', zstd = 0`))
+			s.back(true, nil)
+		}, true, []string{"replaced!"}, 0, 0},
+		// As an older store.db put back has it.
+		{"found", large, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.check(s.exec(`DELETE FROM trash`))
+			for _, want := range []int{1, 0} {
+				if n, err := s.FindTrash(context.Background()); err != nil || n != want {
+					s.t.Errorf("found %d, %v; want %d", n, err, want)
+				}
+			}
+		}, false, []string{"test"}, 0, 1},
+		{"found, and restored", words, func(s *trashStore) {
+			s.put()
+			s.del()
+			s.check(s.exec(`DELETE FROM trash`))
+			_, err := s.FindTrash(context.Background())
+			s.check(err)
+			s.back(true, nil)
+		}, true, nil, 1, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

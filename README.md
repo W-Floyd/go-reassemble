@@ -110,7 +110,8 @@ reassemble --store DIR lookup crc32:cbf43926@9 # every object with a digest (and
 reassemble --store DIR aliases                 # take the alias kinds objects lack
 reassemble --store DIR verify --all
 reassemble --store DIR doctor                  # objects nothing stored builds, by the index and blobs' sizes;
-                                               # ingest a file that holds one again to restore it
+                                               # restore brings back what was deleted; else ingest a
+                                               # file that holds one again
 reassemble --store DIR rescan                  # decompose what older versions stored whole
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
 reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1
@@ -122,6 +123,9 @@ reassemble --store DIR ref --delete releases/v1 # gc keeps what it named for 30 
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would go to trash
 reassemble --store DIR gc --prune-recipes      # move it there, after dropping redundant recipes
 reassemble --store DIR gc --prune-superseded   # or those a newer analyzer version replaced
+reassemble --store DIR trash                   # what was deleted, when and why; --retention 720h sets how long it is kept
+reassemble --store DIR restore releases/v1     # bring a deleted object back, with what it is built from; its ref is yours to set
+reassemble --store DIR restore --since 2h      # or all that was deleted since
 reassemble --store DIR export -o x.bundle releases/v1 releases/v2
                                                # all that builds them, once, in one file
 reassemble unbundle -o OUT x.bundle            # rebuild them from it, with no store
@@ -139,7 +143,15 @@ leaves expire on their own, or at once with `ReleasePins` once the refs are set.
 
 Nothing deletes bytes or recipes outright: gc, pack and rescan move them to trash, in the
 store, where no read finds them, and `stats` says what they take. The one exception is the
-copy an ingest keeps of an object until its recipe has rebuilt it exactly.
+copy an ingest keeps of an object until its recipe has rebuilt it exactly. `restore` checks
+each copy against its hash before it stores it, and takes an earlier one if it is damaged.
+What it brings back that no ref reaches it lists: name it with `ref`, or the next gc deletes
+it again. Aliases of a collected object are not kept: take them again with `aliases`.
+
+To put back an older copy of `store.db`, first stop every process that has the store open, and
+remove `store.db-wal` and `store.db-shm`, which belong to the newer one and would corrupt it.
+Then run `restore --missing`: files deleted since that copy was made are in `trash/`, not
+where it says, and are moved back. `doctor` then lists what is still lost.
 
 Encrypted members open with keys from a secrets directory: hex files, an IV's name having
 the word `iv` (`image.dat` and `iv.dat`, or `v2_key.txt` and `v2_iv.txt`). An IV named like the key that

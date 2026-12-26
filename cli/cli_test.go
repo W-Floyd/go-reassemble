@@ -76,6 +76,7 @@ func TestCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	looseSum := md5.Sum(looseData)
+	looseID := reassemble.HashBLAKE3.Sum(looseData).String()
 	// The next release of "noise", stored as a delta of it.
 	noise2Data := slices.Clone(members["noise"])
 	copy(noise2Data[5000:], "a small edit")
@@ -277,6 +278,22 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, want: "loose "},
 		{args: []string{"--store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) moved to trash"},
 		{args: []string{"--store", store, "get", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "not found"},
+		{args: []string{"--store", store, "trash"}, want: "  blob  " + looseID + "  "},
+		{args: []string{"--store", store, "restore"}, wantErr: "restore takes"},
+		{args: []string{"--store", store, "restore", "--missing", "--since", "2h"}, wantErr: "restore takes"},
+		{args: []string{"--store", store, "restore", "--since", "lately"}, wantErr: "want a date"},
+		{args: []string{"--store", store, "restore", "md5:" + hex.EncodeToString(looseSum[:])}, wantErr: "identity hash only"},
+		{args: []string{"--store", store, "restore", strings.Repeat("0", 64)}, want: "lost  ", wantErr: "1 objects still do not build"},
+		{args: []string{"--store", store, "restore", "never"}, wantErr: "not found"},
+		{args: []string{"--store", store, "restore", "gone"}, want: "0 blobs (0 bytes) and 0 recipes restored"},
+		{args: []string{"--store", store, "restore", looseID}, want: "unreached  " + looseID + "\n1 blobs (3000 bytes) and 0 recipes restored"},
+		{args: []string{"--store", store, "get", looseID}, want: "loose "},
+		{args: []string{"--store", store, "gc"}, want: "1 unreferenced objects (0 recipes, 3000 blob bytes) moved to trash"},
+		{args: []string{"--store", store, "restore", "--missing"}, want: "0 blobs"},
+		{args: []string{"--store", store, "trash", "--retention", "-1h"}, wantErr: "want a duration"},
+		{args: []string{"--store", store, "trash", "--retention", "0s"}},
+		{args: []string{"--store", store, "trash"}, want: "  gc  expired\n"},
+		{args: []string{"--store", store, "trash", "--retention", "720h"}},
 		{args: []string{"--store", store, "verify", "--all", "--aliases"}, want: "ok "},
 		// Read-only, reads work and writes fail, and the store's files stay as they were.
 		{args: []string{"--store", store, "--read-only", "get", "-o", out, "rel/1"}, file: out, same: store},
@@ -337,9 +354,14 @@ func TestCLI(t *testing.T) {
 		{args: []string{"unbundle", "-o", unbundled, bundle}, has: map[string][]byte{"unbundled/locked": zb.Bytes()}},
 		{args: []string{"--store", store, "frobnicate"}, wantErr: "unknown command"},
 		{args: []string{"--store", store, "doctor"}, pre: lose, want: "rel/1  does not build", wantErr: "the store is damaged"},
+		{args: []string{"--store", store, "restore", "rel/1"}, want: "1 blobs (102400 bytes)"},
+		{args: []string{"--store", store, "doctor"}, want: "0 objects cannot be built, 0 refs"},
+		{args: []string{"--store", store, "doctor"}, pre: lose, want: "rel/1  does not build", wantErr: "the store is damaged"},
 		{args: []string{"--store", store, "ingest", "--ref", "rel/1", archive}},
 		{args: []string{"--store", store, "doctor"}, want: "0 objects cannot be built, 0 refs"},
 		{args: []string{"--store", store, "verify", "rel/1"}, want: "ok "},
+		{args: []string{"--store", store, "restore", "--since", "1h"}, want: "unreached  " + looseID},
+		{args: []string{"--store", store, "verify", "--all"}, want: "ok "},
 	}
 	for _, s := range steps {
 		if s.pre != nil {

@@ -50,6 +50,11 @@ type Store interface {
 	// done. Nothing else reads trash: not a build, a plan, a Lookup or Totals. fn does not
 	// write to the store.
 	Trash(ctx context.Context, fn func(Trashed) error) error
+	// Restore undoes the deletion seq (Trashed.Seq): what it deleted is stored again, and out
+	// of trash. It reports false, changing nothing, if that is stored already; bytes that are
+	// but damaged are replaced, going to trash themselves. A blob is hashed first, and a
+	// recipe checked: ErrDamaged if either is not what was deleted. See Archive.Restore.
+	Restore(seq int64) (bool, error)
 	// TrashTotals sums it.
 	TrashTotals() (TrashTotals, error)
 	// AllRecipes calls fn for every recipe, in no particular order.
@@ -200,6 +205,7 @@ const (
 	ReasonPacked     Reason = "packed"     // what a delta replaced
 	ReasonRedone     Reason = "redone"     // a recipe a rescan replaced, or did not take
 	ReasonDisproven  Reason = "disproven"  // a recipe that built something else
+	ReasonUnproven   Reason = "unproven"   // a provisional recipe, whatever deleted it
 	ReasonReplaced   Reason = "replaced"   // a file not of its blob's bytes
 )
 
@@ -342,6 +348,12 @@ type BlobChecker interface {
 	DamagedBlobs(ctx context.Context, hs []Hash) (map[Hash]bool, error)
 	// StoredBlob reports whether h is a blob, and not damaged, at the cost of one lookup.
 	StoredBlob(h Hash) (bool, error)
+}
+
+// TrashFinder is a Store whose trash can hold what its index does not know of.
+type TrashFinder interface {
+	// FindTrash adds that to Trash, its retention starting again, and returns how much it was.
+	FindTrash(ctx context.Context) (int, error)
 }
 
 // Generation identifies a state of a store's blobs and recipes: equal generations, equal

@@ -397,6 +397,21 @@ func TestGC(t *testing.T) {
 				if err := a.Build(ctx, s.kept, &got); err != nil || got.String() != "Haaaaaaaa" {
 					t.Fatalf("the referenced object no longer builds: %q (%v)", got.String(), err)
 				}
+				if len(gone) == 0 {
+					return
+				}
+				back, err := a.Restore(ctx, gone)
+				if err != nil || len(back.Lost)+len(back.Damaged)+len(back.Left) > 0 {
+					t.Fatalf("restored: %+v, %v", back, err)
+				}
+				for _, h := range gone {
+					if _, err := a.Verify(ctx, h, false); err != nil {
+						t.Errorf("restored: %v", err)
+					}
+				}
+				if paths, _ := s.st.Paths("b.bin"); !slices.Contains(paths, s.b) {
+					t.Errorf("restored paths: %v", paths)
+				}
 			})
 		}
 	}

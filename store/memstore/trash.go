@@ -3,6 +3,7 @@ package memstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -105,6 +106,45 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 		}
 	}
 	return nil
+}
+
+func (s *Store) Restore(seq int64) (bool, error) {
+	s.mu.Lock()
+	i := slices.IndexFunc(s.trash, func(t trashed) bool { return t.Seq == seq })
+	if i < 0 {
+		s.mu.Unlock()
+		return false, fmt.Errorf("%w: entry %d of trash", reassemble.ErrNotFound, seq)
+	}
+	t := s.trash[i]
+	have := false
+	switch t.Kind {
+	case reassemble.TrashedBlob:
+		if _, have = s.blobs[t.Object]; !have {
+			s.blobs[t.Object] = t.blob
+		}
+	case reassemble.TrashedRecipe:
+		have = s.recipes[t.Object][t.Recipe] != nil
+	}
+	if !have {
+		s.trash = slices.Delete(s.trash, i, i+1)
+	}
+	s.mu.Unlock()
+	defer s.changed(t.Object)
+	if have {
+		return false, nil
+	}
+	if t.recipe != nil {
+		if _, err := s.PutRecipe(t.recipe); err != nil {
+			return false, err
+		}
+	}
+	for _, k := range t.paths {
+		s.AddPath(k, t.Object)
+	}
+	for _, v := range t.views {
+		s.AddView(v)
+	}
+	return true, nil
 }
 
 func (s *Store) TrashTotals() (reassemble.TrashTotals, error) {

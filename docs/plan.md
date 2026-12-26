@@ -728,6 +728,15 @@ it: a wrong deletion must show while it can be undone. Only bytes an ingest kept
 which the store did not have before, are destroyed once the proof has rebuilt them. Destroying
 takes a permit (`internal/purge`) no other pass has.
 
+**Restore** (`Archive.Restore`, `RestoreSince`, `RestoreMissing`) undoes deletions, one commit
+each, so one cut short is run again. A blob is hashed in trash first, and a damaged copy passed
+over for the one before it; a stored copy is hashed too, and if it is bad, changes places. Named
+objects bring back what they need to build. Disproven recipes come back only by name, and they
+and any trashed before their proof (reason `unproven`) come back provisional, with the object's
+bytes, never as proven. `RestoreMissing` is for a `store.db` older than the files: it lists the
+files in `trash/` no row names, by their names, then gives each blob whose file is missing the
+copy there.
+
 ## Deltas between similar objects
 
 Decomposition only shares content that is byte-identical. Most of what differs between
@@ -1089,6 +1098,9 @@ reassemble rescan [--analyzer NAME]       decompose stored blobs with current an
 reassemble verify [HASH|REF... | --all]   rebuild and check every reachable object
 reassemble pack                           delta similar blobs against each other
 reassemble gc [--dry-run]
+reassemble trash [--retention D]          what was deleted and can be restored; how long it is kept
+reassemble restore OBJECT... | --since T | --missing
+                                          undo deletions; put back files an older store.db lacks
 reassemble cache [stats | pin REF | unpin REF | warm REF | evict [HASH]]
                                           what is cached, its value and hit rate; pins and warming
 reassemble stats                          logical vs stored bytes, by op and by ref

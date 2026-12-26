@@ -1,0 +1,196 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/tree"
+)
+
+func (c *command) trash() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "trash [--retention DURATION]",
+		Short: "list what was deleted and can be restored",
+		Long: `List each deletion that restore can undo, oldest first: when, its number, what was deleted (blob,
+recipe, or an object's paths or views), the object, a recipe's own hash, its bytes on disk, and
+why. Those past the store's retention are marked expired. --retention sets that (720h unless
+set), for what is in trash already too, and for what refs named before they were moved.`,
+	}
+	keep := cmd.Flags().String("retention", "", "set how long what is deleted is kept, such as 720h")
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) != 0 {
+			return usageError{"trash takes no arguments"}
+		}
+		if *keep != "" {
+			d, err := time.ParseDuration(*keep)
+			if err != nil || d < 0 {
+				return usageError{fmt.Sprintf("--retention %q: want a duration such as 720h", *keep)}
+			}
+			st, _, err := c.open()
+			if err != nil {
+				return err
+			}
+			return st.SetRetention(d)
+		}
+		return c.listTrash()
+	})
+	return cmd
+}
+
+func (c *command) listTrash() error {
+	st, _, err := c.open()
+	if err != nil {
+		return err
+	}
+	return st.Trash(c.ctx, func(t reassemble.Trashed) error {
+		_, err := fmt.Fprintln(c.stdout, trashLine(t))
+		return err
+	})
+}
+
+func trashLine(t reassemble.Trashed) string {
+	s := fmt.Sprintf("%s  %d  %s  %s", t.At.UTC().Format(time.RFC3339), t.Seq, t.Kind, t.Object)
+	if t.Kind == reassemble.TrashedRecipe {
+		s += "  " + t.Recipe.String()
+	}
+	s += fmt.Sprintf("  %d  %s", t.Stored, t.Why)
+	if t.Expired {
+		s += "  expired"
+	}
+	return s
+}
+
+func (c *command) restore() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "restore OBJECT... | --since TIME | --missing",
+		Short: "bring back what was deleted",
+		Long: `Bring back objects from trash, with what they are built from: each named by its identity hash, or
+by a ref, as it is or as it was before it was deleted. --since brings back all that was deleted
+since TIME: a date, an RFC 3339 time, or a duration ago such as 2h. --missing finds the bytes of
+blobs whose files are not in their place, as when an older store.db is put back. Every copy is
+checked against its hash first. Refs stay as they are: objects brought back that none reaches
+are listed, and the next gc deletes them again.`,
+	}
+	since := cmd.Flags().String("since", "", "bring back all deleted since TIME")
+	missing := cmd.Flags().Bool("missing", false, "bring back the bytes of blobs whose files are gone")
+	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
+	cmd.RunE = c.run(func(args []string) error {
+		ways := 0
+		for _, w := range []bool{len(args) > 0, *since != "", *missing} {
+			if w {
+				ways++
+			}
+		}
+		if ways != 1 {
+			return usageError{"restore takes objects, --since TIME, or --missing"}
+		}
+		var from time.Time
+		if *since != "" {
+			var err error
+			if from, err = parseSince(*since, time.Now()); err != nil {
+				return usageError{err.Error()}
+			}
+		}
+		var opts []reassemble.Option
+		if err := c.addLogger(&opts, *verbose); err != nil {
+			return err
+		}
+		st, a, err := c.open(opts...)
+		if err != nil {
+			return err
+		}
+		var rep reassemble.RestoreReport
+		switch {
+		case *missing:
+			rep, err = a.RestoreMissing(c.ctx)
+		case *since != "":
+			rep, err = a.RestoreSince(c.ctx, from)
+		default:
+			var hs []reassemble.Hash
+			for _, arg := range args {
+				h, err := c.resolveDeleted(st, arg)
+				if err != nil {
+					return err
+				}
+				hs = append(hs, h)
+			}
+			rep, err = a.Restore(c.ctx, hs)
+		}
+		c.printRestored(rep)
+		if err != nil {
+			return err
+		}
+		if err := c.syncTrees(st, a, tree.Storage); err != nil {
+			return err
+		}
+		if len(rep.Lost) > 0 {
+			return fmt.Errorf("%d objects still do not build", len(rep.Lost))
+		}
+		return nil
+	})
+	return cmd
+}
+
+func (c *command) printRestored(rep reassemble.RestoreReport) {
+	for _, t := range rep.Damaged {
+		fmt.Fprintf(c.stdout, "damaged    %s\n", trashLine(t))
+	}
+	for _, t := range rep.Left {
+		fmt.Fprintf(c.stdout, "left       %s\n", trashLine(t))
+	}
+	for _, h := range rep.Unreached {
+		fmt.Fprintf(c.stdout, "unreached  %s\n", h)
+	}
+	for _, h := range rep.Lost {
+		fmt.Fprintf(c.stdout, "lost       %s\n", h)
+	}
+	if rep.Found > 0 {
+		fmt.Fprintf(c.stdout, "%d files in trash were not in its index\n", rep.Found)
+	}
+	fmt.Fprintf(c.stdout, "%d blobs (%d bytes) and %d recipes restored\n", rep.Blobs, rep.Bytes, rep.Recipes)
+	if len(rep.Unreached) > 0 {
+		fmt.Fprintf(c.stdout, "%d objects no ref reaches: name each with ref NAME OBJECT, or the next gc deletes it again\n", len(rep.Unreached))
+	}
+}
+
+// resolveDeleted is resolve for an object that may be in trash, and a ref that may be deleted.
+func (c *command) resolveDeleted(st *fsstore.Store, arg string) (reassemble.Hash, error) {
+	h, err := c.resolve(st, arg)
+	if err == nil || !errors.Is(err, reassemble.ErrNotFound) {
+		return h, err
+	}
+	if d, derr := reassemble.ParseDigest(arg); derr == nil {
+		if !d.IsIdentity(st.Identity()) {
+			return h, fmt.Errorf("%w (trash is by identity hash only: see trash, and ref --history)", err)
+		}
+		return reassemble.ParseHash(d.Hex)
+	}
+	log, lerr := st.RefLog()
+	if lerr != nil {
+		return h, lerr
+	}
+	for _, r := range log { // the last one stands
+		if r.Name == arg {
+			h, err = r.Old, nil
+		}
+	}
+	return h, err
+}
+
+func parseSince(s string, now time.Time) (time.Time, error) {
+	if d, err := time.ParseDuration(s); err == nil && d >= 0 {
+		return now.Add(-d), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.ParseInLocation(time.DateOnly, s, time.Local); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("--since %q: want a date, an RFC 3339 time or a duration", s)
+}

@@ -59,6 +59,8 @@ func TestSettingsWhileInUse(t *testing.T) {
 			a.SetAliasPin(on << 20)
 			a.SetProofHold(on << 20)
 			a.SetProgressEvery(time.Duration(on) * time.Second)
+			a.SetCopies(on << 20)
+			a.SetCopiesMinFree(float64(on) / 8)
 			if err := a.SetBuildCache(on << 20); err != nil {
 				t.Error(err)
 			}

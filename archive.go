@@ -137,6 +137,12 @@ func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, archive: &archive{root: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now,
 		planSlots: make(chan struct{}, planLookups)}}
+	if cs, ok := store.(CopyStore); ok {
+		a.copies.CopyState = cs.CopyState()
+	} else {
+		a.copies.CopyState = new(CopyState)
+	}
+	a.copies.cleared.Store(a.copies.spoiled.Load())
 	a.pins = pins{owner: newPinOwner(), linger: DefaultPinLinger, readers: map[Hash]*reader{}}
 	WithLogger(discardLog)(a)
 	WithConcurrency(runtime.GOMAXPROCS(0))(a)

@@ -196,6 +196,171 @@ func TestCopyReads(t *testing.T) {
 	}
 }
 
+// TestCopiesShared has two archives of a store open, both having looked at its copies, and
+// checks one goes by what the other then does.
+func TestCopiesShared(t *testing.T) {
+	const size = 700_000
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		b    []reassemble.Option // the other's, w.a's beside
+		do   func(w *copyWorld, b *reassemble.Archive, h reassemble.Hash)
+		// built: reading h by b after runs its op; kept: h's copy is there before that
+		built, kept bool
+	}{
+		{"made", nil, func(*copyWorld, *reassemble.Archive, reassemble.Hash) {}, false, true},
+		{"trimmed", []reassemble.Option{reassemble.WithCopies(1)}, func(w *copyWorld, b *reassemble.Archive, _ reassemble.Hash) {
+			w.check(b.TrimCopies())
+			b.SetCopies(0)
+		}, true, false},
+		{"counted", []reassemble.Option{reassemble.WithCopies(size + 1)}, func(w *copyWorld, b *reassemble.Archive, h reassemble.Hash) {
+			w.now = w.now.Add(time.Hour)
+			w.a, b = b, w.a
+			w.pkg(2, size)
+			w.a = b
+		}, true, false},
+		{"none more made", []reassemble.Option{reassemble.WithCopies(0)}, func(w *copyWorld, b *reassemble.Archive, _ reassemble.Hash) {
+			w.a, b = b, w.a
+			w.pkg(2, size) // trims as it ends
+			w.a = b
+			w.check(w.a.TrimCopies())
+		}, false, true},
+		{"set to none", nil, func(w *copyWorld, b *reassemble.Archive, _ reassemble.Hash) {
+			b.SetCopies(0)
+			w.check(b.TrimCopies())
+		}, false, true},
+		{"lowered", nil, func(w *copyWorld, b *reassemble.Archive, _ reassemble.Hash) {
+			b.SetCopies(1)
+			w.check(b.TrimCopies())
+		}, true, false},
+		{"disk full", nil, func(w *copyWorld, b *reassemble.Archive, _ reassemble.Hash) {
+			b.SetCopiesMinFree(1)
+			w.check(b.TrimCopies())
+		}, true, false},
+		{"pinned", nil, func(w *copyWorld, b *reassemble.Archive, h reassemble.Hash) {
+			_, err := w.a.PinCopies(ctx, true, "often read", h)
+			w.check(err)
+			b.SetCopies(1)
+			w.check(b.TrimCopies())
+		}, false, true},
+		{"purged", nil, func(w *copyWorld, b *reassemble.Archive, _ reassemble.Hash) {
+			w.check(w.st.DeleteRef("p1"))
+			w.check(errors.Join(w.st.SetRetention(0), w.a.ReleasePins(), b.ReleasePins()))
+			_, err := b.GC(ctx, reassemble.GCOptions{})
+			w.check(err)
+			_, err = b.Purge(ctx, reassemble.PurgeOptions{})
+			w.check(err)
+		}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newCopyWorld(t)
+			b := newArchive(t, w.st, w.a.Registry(), append([]reassemble.Option{reassemble.WithCopiesMinFree(0), reassemble.WithPinLinger(0),
+				reassemble.WithClock(func() time.Time { return w.now })}, tc.b...)...)
+			if _, err := b.Copies(); err != nil {
+				t.Fatal(err)
+			}
+			h, want := w.pkg(1, size)
+			tc.do(w, b, h)
+			if _, err := os.Stat(w.file(h)); (err == nil) != tc.kept {
+				t.Errorf("its copy: %v, want kept %v", err, tc.kept)
+			}
+			if tc.name == "purged" {
+				return
+			}
+			w.builds.Store(0)
+			var got bytes.Buffer
+			if err := b.Build(ctx, h, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+				t.Errorf("built %d bytes, %v", got.Len(), err)
+			}
+			if built := w.builds.Load() > 0; built != tc.built {
+				t.Errorf("built: %v, want %v", built, tc.built)
+			}
+		})
+	}
+}
+
+// hoardOp inverts its input's bytes, keeping the whole input it read for later ranges.
+type hoardOp struct{ catOp }
+
+func (hoardOp) ID() reassemble.OpID        { return reassemble.OpID{Name: "hoard", Version: 1} }
+func (hoardOp) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1 << 30} }
+func (o hoardOp) Build(ctx context.Context, env reassemble.Env, p json.RawMessage, in []reassemble.Input, size int64, w io.Writer) error {
+	return o.BuildRange(ctx, env, p, in, size, 0, size, w)
+}
+func (hoardOp) BuildRange(_ context.Context, env reassemble.Env, _ json.RawMessage, in []reassemble.Input, size, off, n int64, w io.Writer) error {
+	cache, cached := reassemble.CacheOf(env)
+	var b []byte
+	if cached {
+		v, _ := cache.Get("input")
+		b, _ = v.([]byte)
+	}
+	if b == nil {
+		rc, err := in[0].OpenRange(0, size)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		if b, err = io.ReadAll(rc); err != nil {
+			return err
+		}
+		if cached {
+			cache.Put("input", b, size)
+		}
+	}
+	_, err := w.Write(invert(b[off : off+n]))
+	return err
+}
+
+func invert(b []byte) []byte {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		out[i] = ^c
+	}
+	return out
+}
+
+// TestCopySpoiled has one archive keep, unread, what it built of a damaged copy, and another
+// find and drop the copy: the first does not go on failing by what it keeps.
+func TestCopySpoiled(t *testing.T) {
+	const size, group = 700_000, 256 << 10 // damaged in the second group
+	ctx := context.Background()
+	w := newCopyWorld(t)
+	w.check(w.a.Registry().RegisterOp(hoardOp{}))
+	h, b := w.pkg(1, size)
+	want := invert(b)
+	d, err := w.a.Ingest(ctx, bytes.NewReader(want), reassemble.Hint{})
+	w.check(err)
+	_, err = w.st.PutRecipe(&reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: d.ID, Size: size}, Op: "hoard@1",
+		Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{reassemble.RefTo(h, size)}})
+	w.check(err)
+	w.check(w.st.TrashBlob(d.ID, "test"))
+	w.damage(h)
+	other := newArchive(t, w.st, w.a.Registry(), reassemble.WithCopiesMinFree(0))
+	read := func(a *reassemble.Archive, off, n int64) error {
+		r, err := a.OpenRange(ctx, d.ID, off, n)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		got, err := io.ReadAll(r)
+		if err == nil && !bytes.Equal(got, want[off:off+n]) {
+			t.Errorf("read wrong bytes at %d", off)
+		}
+		return err
+	}
+	w.check(read(w.a, 0, 100)) // keeps the whole of the copy
+	if !w.has(h) {
+		t.Fatal("the copy is gone too soon")
+	}
+	w.check(read(other, group, 100)) // finds it damaged
+	if w.has(h) {
+		t.Fatal("the damaged copy is kept")
+	}
+	if err := read(w.a, group, 100); err != nil {
+		t.Errorf("read after another dropped the copy: %v", err)
+	}
+}
+
 // TestCopyIsNoBlob checks nothing that decides what an object rests on, or proves it builds,
 // takes a copy for it.
 func TestCopyIsNoBlob(t *testing.T) {

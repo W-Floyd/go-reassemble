@@ -60,6 +60,7 @@ type core struct {
 	id      reassemble.HashAlgo
 	written atomic.Int64
 	dropped atomic.Int64
+	copies  reassemble.CopyState
 
 	purgedMu sync.Mutex
 	purged   []string // files under trash/ of rows destroyed, for FlushTrash

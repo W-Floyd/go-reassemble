@@ -37,6 +37,9 @@ type CopyStore interface {
 	Copies(fn func(c StoredCopy) error) error
 	// DiskSpace is what the volume copies are kept on has free, and in all.
 	DiskSpace() (free, total int64, err error)
+	// CopyState is the store's one, the same at every call and for every view of it: its zero
+	// value, for archives of it to share.
+	CopyState() *CopyState
 }
 
 // StoredCopy is a copy as a CopyStore has it.
@@ -107,15 +110,24 @@ func (s SlowRetainer) Retain(b Built) (Retention, string) {
 func WithRetainer(rs ...Retainer) Option { return func(a *Archive) { a.copies.retainers = rs } }
 
 // WithCopies bounds the bytes of copies kept: negative, by the disk alone (the default;
-// WithCopiesMinFree); 0, no more are made, and those there are still read.
-func WithCopies(max int64) Option { return func(a *Archive) { a.copies.max = max } }
+// WithCopiesMinFree); 0, no more are made, and those there are still read, while the disk has
+// room. Copies are the store's: all of them count, but each archive goes by its own bound, so
+// give a store's archives the same.
+func WithCopies(max int64) Option { return func(a *Archive) { a.SetCopies(max) } }
+
+// SetCopies changes WithCopies' bound while the archive is in use. What is past a lower one
+// goes as the next copy is made, the next ingest or pack ends, or by TrimCopies.
+func (a *Archive) SetCopies(max int64) { a.copies.max.Store(max) }
 
 // DefaultCopiesMinFree is WithCopiesMinFree's default.
 const DefaultCopiesMinFree = 0.10
 
 // WithCopiesMinFree sets the share of the disk's space copies leave free: they give way, those
 // worth least first, to anything else that fills it past that.
-func WithCopiesMinFree(share float64) Option { return func(a *Archive) { a.copies.minFree = share } }
+func WithCopiesMinFree(share float64) Option { return func(a *Archive) { a.SetCopiesMinFree(share) } }
+
+// SetCopiesMinFree changes WithCopiesMinFree's share while the archive is in use, as SetCopies.
+func (a *Archive) SetCopiesMinFree(share float64) { a.copies.minFree.Store(math.Float64bits(share)) }
 
 // copyPinNote's values are a pinned copy's object, a space, and why.
 const copyPinNote = "copy-pin"
@@ -123,12 +135,19 @@ const copyPinNote = "copy-pin"
 // ErrNoRoom is a copy there is no room for by WithCopies and WithCopiesMinFree.
 var ErrNoRoom = errors.New("reassemble: no room for a copy")
 
+// copies is an archive's settings, and its store's state.
 type copies struct {
+	*CopyState
 	retainers []Retainer
-	max       int64
-	minFree   float64
+	max       atomic.Int64
+	minFree   atomic.Uint64 // a float64's bits
+	cleared   atomic.Uint64 // spoiled, when the archive last let go of ranges made of copies
+}
 
-	gen atomic.Uint64 // changes with m: plans are cached under it
+// CopyState is what the archives of a CopyStore know of its copies between them.
+type CopyState struct {
+	gen     atomic.Uint64 // changes with m: plans are cached under it
+	spoiled atomic.Uint64 // copies found damaged
 
 	mu     sync.Mutex
 	loaded bool
@@ -141,7 +160,7 @@ type copies struct {
 
 // load reads what copies there are, once: another process's later ones are not seen, and one it
 // evicts is found gone when opened. c.mu is held.
-func (c *copies) load(a *Archive) error {
+func (c *CopyState) load(a *Archive) error {
 	if c.loaded {
 		return nil
 	}
@@ -230,7 +249,7 @@ func (a *Archive) dropCopy(h Hash) error {
 }
 
 // drop deletes h's copy; c.mu is held.
-func (c *copies) drop(h Hash) error {
+func (c *CopyState) drop(h Hash) error {
 	if s := c.m[h]; s != nil {
 		c.bytes -= s.Size
 		delete(c.m, h)
@@ -302,7 +321,7 @@ func (a *Archive) retentionOf(h Hash, path string) (Retention, string, error) {
 
 // keepsCopies is whether copies are made at all.
 func (a *Archive) keepsCopies() bool {
-	if a.copies.max == 0 || len(a.copies.retainers) == 0 {
+	if a.copies.max.Load() == 0 || len(a.copies.retainers) == 0 {
 		return false
 	}
 	_, ok := a.root.(CopyStore)
@@ -468,16 +487,16 @@ func (a *Archive) copyValue(s StoredCopy) float64 {
 // is room. c.mu is held.
 func (c *copies) over(size int64) (int64, error) {
 	n := int64(math.MinInt64)
-	if c.max >= 0 {
-		n = c.bytes + c.coming + size - c.max
+	if max := c.max.Load(); max > 0 { // 0 makes none, and lets go of none
+		n = c.bytes + c.coming + size - max
 	}
-	if c.minFree > 0 {
+	if minFree := math.Float64frombits(c.minFree.Load()); minFree > 0 {
 		free, total, err := c.st.DiskSpace()
 		if err != nil {
 			return 0, err
 		}
 		// What is coming may be on the disk in part: counted whole, it errs to leaving room.
-		n = max(n, int64(c.minFree*float64(total))-(free-c.coming-size))
+		n = max(n, int64(minFree*float64(total))-(free-c.coming-size))
 	}
 	return n, nil
 }
@@ -748,7 +767,7 @@ func (a *Archive) WarmCopies(ctx context.Context, hs ...Hash) (made int, bytes i
 }
 
 func (a *Archive) warm(ctx context.Context, n *node, t *Task) (bool, error) {
-	if a.copies.max == 0 {
+	if a.copies.max.Load() == 0 {
 		return false, fmt.Errorf("%w: none are to be kept", ErrNoRoom)
 	}
 	if want, why := a.retention(n.recipe, ""); want == RetainPin {
@@ -869,7 +888,8 @@ func (t *copyTee) Write(p []byte) (int, error) {
 }
 
 // checkCopies hashes the copies n's plan reads, after a read of it went wrong, and drops those
-// that are not their objects. It reports whether there were any: read again, n builds without.
+// that are not their objects. It reports whether there were any, or another archive has found
+// some: read again, n builds without.
 func (a *Archive) checkCopies(ctx context.Context, n *node) bool {
 	if n == nil || ctx.Err() != nil || !isReading(ctx) {
 		return false
@@ -907,8 +927,14 @@ func (a *Archive) checkCopies(ctx context.Context, n *node) bool {
 		}
 	}
 	walk(n)
+	c := &a.copies
 	if bad {
-		a.cache.clear() // ranges made of them
+		c.spoiled.Add(1)
+	}
+	// By any archive of the store: one may have dropped the copy that ranges kept here were made of.
+	if n := c.spoiled.Load(); c.cleared.Swap(n) != n {
+		a.cache.clear()
+		return true
 	}
 	return bad
 }

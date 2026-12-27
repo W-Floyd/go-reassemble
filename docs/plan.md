@@ -412,15 +412,16 @@ spliced from such streams only the streams are kept, once, whatever packages sha
 whole read builds it. `cache warm` makes what reads of an object would want.
 
 **Room.** Copies are kept while there is room: `--tune copies` caps their bytes (no cap unless
-set), and `copies-min-free` (10%) is the share of the volume left free. When there is not, the
-one worth least a byte goes first:
+set; 0 makes no more, and leaves those there are), and `copies-min-free` (10%) is the share of
+the volume left free. When there is not, the one worth least a byte goes first:
 
 ```
 value(x) = (seconds to build a byte of x) × 2^(-days since last read / 7)
 ```
 
 A copy is not written if only ones worth more could make way for it, nor evicted if its object
-no longer builds without it. Ingest and `pack` trim copies as they end, so copies give way to
+no longer builds without it. What copies there are is known once for a `Store`, by all the
+archives open on it; each goes by its own bounds. Ingest and `pack` trim copies as they end, so copies give way to
 the store's own growth. Reads are not counted, only the last is known: a file's time.
 
 **Pins.** `cache pin OBJECT` has copies of its slow parts never evicted, and with `--whole` of

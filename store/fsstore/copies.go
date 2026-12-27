@@ -111,3 +111,5 @@ func (s *Store) Copies(fn func(c reassemble.StoredCopy) error) error {
 }
 
 func (s *Store) DiskSpace() (free, total int64, err error) { return diskSpace(s.dir) }
+
+func (s *Store) CopyState() *reassemble.CopyState { return &s.copies }

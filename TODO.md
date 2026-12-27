@@ -75,7 +75,8 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
 2. Pack's delta bases and rescans' reads could use them where the result is hashed anyway.
 3. Estimates are the ops' own: `lzma@1` says one core's speed whatever the machine. Measured
    speeds (docs/plan.md, "Measured costs") matter once an op is near the 20 MB/s cut.
-4. A process sees another's new copies only once reopened.
+4. A process sees another's new copies only once reopened, nor counts them in `WithCopies`; the
+   archives of one `Store` share theirs.
 
 ## Ranged builds
 

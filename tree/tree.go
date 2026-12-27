@@ -33,6 +33,10 @@ import (
 // Manifest is the tree's state, at the top of the tree.
 const Manifest = ".reassemble-tree.db"
 
+// partPrefix starts the name of a file being written, at the top of the tree: safeRef keeps
+// refs off it.
+const partPrefix = Manifest + ".part-"
+
 const manifestSchema = `
 CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, root BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, ref TEXT NOT NULL, id BLOB NOT NULL, own INTEGER NOT NULL, name TEXT NOT NULL);
@@ -102,6 +106,9 @@ func Sync(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir str
 		return Report{}, err
 	}
 	defer db.Close()
+	if err := removeParts(dir); err != nil {
+		return Report{}, err
+	}
 	s := &syncer{ctx: ctx, st: st, a: a, dir: dir, log: log, blobs: map[reassemble.Hash]blobFile{},
 		files: map[string]file{}, owned: map[reassemble.Hash]string{}}
 	if err := st.BlobFiles(func(h reassemble.Hash, p string, z bool) error {
@@ -492,14 +499,32 @@ func (s *syncer) link(src, name string) error {
 	return err
 }
 
-// write puts object id at name: from store.db, or built (and verified) from its recipe.
-func (s *syncer) write(id reassemble.Hash, name string) error {
-	dst := filepath.Join(s.dir, name)
-	tmp := dst + ".part"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o444)
+// removeParts removes what interrupted syncs were writing. The manifest is held, so no other
+// sync is writing.
+func removeParts(dir string) error {
+	es, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
+	for _, e := range es {
+		if strings.HasPrefix(e.Name(), partPrefix) {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// write puts object id at name: from store.db, or built (and verified) from its recipe.
+func (s *syncer) write(id reassemble.Hash, name string) error {
+	dst := filepath.Join(s.dir, name)
+	// Never a name a ref can have: a file there may be a link to a store blob.
+	f, err := os.CreateTemp(s.dir, partPrefix+"*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
 	cw := &countWriter{w: f}
 	bw := bufio.NewWriterSize(cw, 1<<20)
 	b, err := s.st.OpenBlob(id)
@@ -514,7 +539,7 @@ func (s *syncer) write(id reassemble.Hash, name string) error {
 		_, err = io.Copy(bw, b)
 		b.Close()
 	}
-	err = errors.Join(err, bw.Flush(), f.Close())
+	err = errors.Join(err, bw.Flush(), f.Chmod(0o444), f.Close())
 	if err == nil {
 		if err = os.RemoveAll(dst); err == nil {
 			err = os.Rename(tmp, dst)

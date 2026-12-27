@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,58 @@ func TestSync(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, tree.Manifest)); err != nil {
 		t.Errorf("manifest: %v", err)
+	}
+}
+
+// A file is written beside whatever refs are named: none is a link to a store blob that the
+// write goes through. What an interrupted sync was writing goes.
+func TestWriteBeside(t *testing.T) {
+	dir := t.TempDir()
+	st, err := fsstore.Init(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	a := reassemble.New(st, reassemble.NewRegistry())
+	defer a.Close()
+	ctx := context.Background()
+	out := filepath.Join(dir, "tree")
+	big := make([]byte, 200<<10) // a file of the store, stored raw
+	rand.NewChaCha8([32]byte{1}).Read(big)
+	left := filepath.Join(out, tree.Manifest+".part-1")
+	var linked reassemble.Hash
+	files := []struct{ ref, data string }{{"dl/film.part", string(big)}, {"dl/film", "small"}}
+	for i, f := range files {
+		d, err := a.Ingest(ctx, strings.NewReader(f.data), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef(f.ref, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			linked = d.ID
+		} else if err := os.WriteFile(left, []byte("cut"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := tree.Sync(ctx, st, a, out, tree.Refs, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && rep.Linked != 1 {
+			t.Fatalf("%s is no link to the store: %+v", f.ref, rep)
+		}
+	}
+	for _, f := range files {
+		if b, err := os.ReadFile(filepath.Join(out, f.ref)); err != nil || string(b) != f.data {
+			t.Errorf("%s: %d bytes, %v, want %d", f.ref, len(b), err, len(f.data))
+		}
+	}
+	if _, err := a.Verify(ctx, linked, false); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Errorf("%s left: %v", left, err)
 	}
 }
 

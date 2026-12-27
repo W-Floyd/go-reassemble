@@ -33,7 +33,8 @@ type destroyer interface {
 
 // proofOpener is a Store that can read a blob for a proof: by no cache.
 type proofOpener interface {
-	// OpenForProof is OpenBlob, and what tells Unchanged how the blob is stored.
+	// OpenForProof is OpenBlob, and what tells Unchanged how the blob is stored, also with
+	// ErrDamaged, for one that does not decode.
 	OpenForProof(h Hash) (Blob, any, error)
 	Unchanged(h Hash, as any) (bool, error)
 }

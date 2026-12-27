@@ -207,7 +207,7 @@ type openedAs struct {
 }
 
 // OpenForProof is OpenBlob reading what is on disk, none of it from frames decoded before,
-// and what Unchanged compares.
+// and what Unchanged compares: given with ErrDamaged too, for a blob that does not decode.
 func (s *Store) OpenForProof(h reassemble.Hash) (reassemble.Blob, any, error) {
 	var r *blobRow
 	if err := s.db.read([]reassemble.Hash{h}, func(on querier) (err error) {
@@ -224,7 +224,7 @@ func (s *Store) OpenForProof(h reassemble.Hash) (reassemble.Blob, any, error) {
 		if r.zstd {
 			var err error
 			if data, err = zdec.DecodeAll(data, nil); err != nil {
-				return nil, nil, fmt.Errorf("fsstore: blob %s: %w", h, err)
+				return nil, openedAs{blobRow: *r}, fmt.Errorf("%w: blob %s: %w", reassemble.ErrDamaged, h, err)
 			}
 		}
 		return smallBlob{bytes.NewReader(data)}, openedAs{blobRow: *r}, nil
@@ -235,6 +235,9 @@ func (s *Store) OpenForProof(h reassemble.Hash) (reassemble.Blob, any, error) {
 		return nil, nil, err
 	}
 	b, err := s.openFile(h, r.zstd, r.stored)
+	if pe := (*fs.PathError)(nil); err != nil && !errors.Is(err, reassemble.ErrNotFound) && !errors.As(err, &pe) {
+		return nil, openedAs{*r, fi}, fmt.Errorf("%w: blob %s: %w", reassemble.ErrDamaged, h, err)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

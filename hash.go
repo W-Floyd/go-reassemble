@@ -343,5 +343,6 @@ func ParseDigest(s string) (Digest, error) {
 // ErrNotFound is returned for an object, recipe or ref the store does not have.
 var ErrNotFound = errors.New("reassemble: not found")
 
-// ErrDamaged is returned for what is in trash but not as it was deleted.
+// ErrDamaged is returned for what is in trash but not as it was deleted, or stored but does
+// not decode.
 var ErrDamaged = errors.New("reassemble: damaged")

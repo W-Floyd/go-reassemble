@@ -5,13 +5,16 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -213,6 +216,7 @@ const (
 	loseRow  loss = ""
 	loseFile loss = "file missing"
 	cutFile  loss = "file cut short"
+	rotFile  loss = "file changed in place, and verified"
 )
 
 // needs skips a store with no files to lose.
@@ -238,12 +242,37 @@ func (l loss) of(t *testing.T, st reassemble.Store, h reassemble.Hash) {
 	if err != nil || p == "" {
 		t.Fatalf("%s is in no file: %v", h, err)
 	}
+	if l == rotFile {
+		rot(t, p)
+		a := reassemble.New(st, Registry())
+		defer a.Close()
+		if _, err := a.Verify(context.Background(), h, false); err == nil {
+			t.Fatalf("%s verifies, its file changed", h)
+		}
+		return
+	}
 	if l == loseFile {
 		err = os.Remove(p)
 	} else if err = os.Chmod(p, 0o644); err == nil {
 		err = os.Truncate(p, 1000)
 	}
 	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rot changes a byte in the middle of file p.
+func rot(t *testing.T, p string) {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 1
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -255,7 +284,7 @@ func TestDamagedMember(t *testing.T) {
 	member := make([]byte, 320<<10)
 	rand.New(rand.NewSource(7)).Read(member)
 	pkg := tarred(t, file{"m", member}, file{"x", []byte("x")})
-	for _, l := range []loss{loseFile, cutFile} {
+	for _, l := range []loss{loseFile, cutFile, rotFile} {
 		for _, tt := range []struct {
 			name     string
 			rescan   bool // the tar was stored whole, and is opened by a rescan
@@ -282,9 +311,16 @@ func TestDamagedMember(t *testing.T) {
 					mustIngest(t, newArchive(t, st, noAnalyzers(t)), data)
 				}
 				m := mustIngest(t, a, member)
+				if err := st.SetRef("m", m); err != nil {
+					t.Fatal(err)
+				}
 				l.of(t, st, m)
-				if rep, err := a.Unbuildable(ctx); err != nil || len(rep.Objects) != 1 || rep.Objects[0].ID != m || rep.Objects[0].Size != 327680 {
-					t.Errorf("unbuildable: %+v, %v; want the member", rep, err)
+				rep, err := a.Unbuildable(ctx)
+				if err != nil || len(rep.Refs) != 1 || rep.Refs[0].ID != m || rep.Refs[0].Builds {
+					t.Errorf("unbuildable: %+v, %v; want the member's ref", rep, err)
+				}
+				if l != rotFile && (len(rep.Objects) != 1 || rep.Objects[0].ID != m || rep.Objects[0].Size != 327680) { // else its row is gone too
+					t.Errorf("unbuildable: %+v; want the member", rep)
 				}
 				if tt.rescan {
 					if rep, err := a.RescanOf(ctx, []reassemble.Hash{ref(data).Ref.ID}); err != nil || rep.Decomposed != 1 {
@@ -347,6 +383,8 @@ func TestRepair(t *testing.T) {
 		{name: "a new file", file: deep, new: true},
 		{name: "the image, files missing", lose: loseFile, file: func(r ring) []byte { return r.image[0].data }},
 		{name: "the image, files cut short", lose: cutFile, file: func(r ring) []byte { return r.image[0].data }},
+		{name: "the image, files changed", lose: rotFile, file: func(r ring) []byte { return r.image[0].data }},
+		{name: "two containers deep, files changed", lose: rotFile, file: deep},
 		{name: "two containers deep, files missing", lose: loseFile, file: deep},
 		{name: "a new file, through a pipe, files cut short", lose: cutFile, file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
 		{name: "a new file, through a pipe", file: func(r ring) []byte { return tarred(t, r.image[0], file{"new", []byte("new")}) }, pipe: true, new: true},
@@ -671,6 +709,99 @@ func TestRescanAtOnce(t *testing.T) {
 				}
 				t.Logf("%d blobs and recipes", len(got))
 			})
+		})
+	}
+}
+
+// TestChangedInPlace changes a byte of a member however it is stored: verifying its package
+// moves it to trash, it alone, and an ingest of it brings both back.
+func TestChangedInPlace(t *testing.T) {
+	ctx := context.Background()
+	random := func(n int) []byte {
+		b := make([]byte, n)
+		rand.New(rand.NewSource(8)).Read(b)
+		return b
+	}
+	text := func(n int) []byte { return bytes.Repeat([]byte("some text "), n/10) }
+	for _, tt := range []struct {
+		name   string
+		member []byte
+		file   bool // else a row
+		zstd   bool
+		at     float64 // how far into what is stored
+	}{
+		{"file", random(200 << 10), true, false, 0.5},
+		{"compressed file, its start", text(300 << 10), true, true, 0},
+		{"compressed file, its middle", text(300 << 10), true, true, 0.5},
+		{"compressed file, its end", text(300 << 10), true, true, 1},
+		{"row", random(1000), false, false, 0.5},
+		{"compressed row, its start", text(20 << 10), false, true, 0},
+		{"compressed row, its middle", text(20 << 10), false, true, 0.5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			pkg := tarred(t, file{"m", tt.member}, file{"other", []byte("other")})
+			id := mustIngest(t, newArchive(t, st, Registry()), pkg)
+			if err := st.SetRef("pkg", id); err != nil {
+				t.Fatal(err)
+			}
+			m := ref(tt.member).Ref.ID
+			p, _, err := st.BlobFile(m)
+			if err != nil || (p != "") != tt.file {
+				t.Fatalf("in file %q, %v; want one %v", p, err, tt.file)
+			}
+			flip := func(b []byte) []byte {
+				b[int(tt.at*float64(len(b)-1))] ^= 0xff
+				return b
+			}
+			if tt.file {
+				b, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(os.Chmod(p, 0o644), os.WriteFile(p, flip(b), 0o644)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "store.db")+"?_pragma=busy_timeout(60000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				var b []byte
+				var z bool
+				if err := db.QueryRow(`SELECT data, zstd FROM blobs WHERE id = ?`, m[:]).Scan(&b, &z); err != nil || z != tt.zstd {
+					t.Fatalf("compressed %v, %v; want %v", z, err, tt.zstd)
+				}
+				if _, err := db.Exec(`UPDATE blobs SET data = ? WHERE id = ?`, flip(b), m[:]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := newArchive(t, st, Registry())
+			if _, err := a.Verify(ctx, id, false); err == nil || !strings.Contains(err.Error(), "moved to trash: "+m.String()) {
+				t.Errorf("verify: %v; want the member named", err)
+			}
+			var trash []string
+			if err := st.Trash(ctx, func(x reassemble.Trashed) error {
+				if x.Why == "damaged" {
+					trash = append(trash, x.Object.String())
+				}
+				return nil
+			}); err != nil || !slices.Equal(trash, []string{m.String()}) {
+				t.Errorf("damaged in trash: %q, %v; want the member alone", trash, err)
+			}
+			if rep, err := a.Unbuildable(ctx); err != nil || len(rep.Refs) != 1 {
+				t.Errorf("unbuildable: %+v, %v; want the package", rep, err)
+			}
+			mustIngest(t, a, tt.member)
+			if _, err := a.Verify(ctx, id, false); err != nil {
+				t.Errorf("after an ingest of the member: %v", err)
+			}
 		})
 	}
 }

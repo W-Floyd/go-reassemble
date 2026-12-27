@@ -67,6 +67,10 @@ func TestVerifyNamesBroken(t *testing.T) {
 					t.Errorf("aliases %v: error %v, want it to name %s", aliases, err, want)
 				}
 			}
+			st.PutBlob([]byte("hello world")) // Verify took the changed one for lost
+			if _, err := a.Verify(context.Background(), top.Target.ID, false); err != nil {
+				t.Errorf("the leaf stored again: %v", err)
+			}
 		})
 	}
 }

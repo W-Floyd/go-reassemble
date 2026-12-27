@@ -833,8 +833,9 @@ func (c *command) doctor() *cobra.Command {
 		Short: "find objects with no way left to be built",
 		Long: `Find objects with no way left to be built from what is stored, and the refs that reach one,
 from the index, and whether blobs' files are there and of the size recorded: nothing is read
-or built, so bytes changed in place are verify's to find. Restore brings one back that was
-deleted, or whose file is in trash (restore --missing); else ingest a file that holds it again.`,
+or built, so bytes changed in place are verify's to find, and move to trash. Restore brings
+one back that was deleted, or whose file is in trash (restore --missing); else ingest a file
+that holds it again.`,
 		RunE: c.run(c.findUnbuildable),
 	}
 }

@@ -207,6 +207,7 @@ const (
 	ReasonDisproven  Reason = "disproven"  // a recipe that built something else
 	ReasonUnproven   Reason = "unproven"   // a provisional recipe, whatever deleted it
 	ReasonReplaced   Reason = "replaced"   // a file not of its blob's bytes
+	ReasonDamaged    Reason = "damaged"    // a blob whose bytes changed in place, found by Verify
 )
 
 // TrashKind is what of an object was deleted.
@@ -345,7 +346,7 @@ func FirstMembers(rs []*Recipe) []Membership {
 type BlobChecker interface {
 	// DamagedBlobs returns those of hs, or of every blob if hs is nil, recorded as blobs whose
 	// files are missing or not of the size recorded. It reads none: bytes changed in place are
-	// Verify's to find.
+	// Verify's to find, which moves them to trash.
 	DamagedBlobs(ctx context.Context, hs []Hash) (map[Hash]bool, error)
 	// StoredBlob reports whether h is a blob, and not damaged, at the cost of one lookup.
 	StoredBlob(h Hash) (bool, error)

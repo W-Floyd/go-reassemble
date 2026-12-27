@@ -1277,7 +1277,8 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 // Verify builds h and checks its identity hash and size; with aliases, also the aliases
 // recorded for it, which only an alias recorded wrong could fail once the identity matches.
 // On a mismatch it builds h again checking every object built on the way, to name the first
-// that is wrong.
+// that is wrong, and moves to trash the blobs it read whose bytes have changed (ReasonDamaged),
+// so that they count as lost, and an ingest of them stores them again.
 // Like every full build, it proves the provisional recipes it builds through.
 func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
 	return a.verify(ctx, h, aliases, nil)
@@ -1320,7 +1321,7 @@ func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task)
 		if _, ierr := a.execPlanned(withInnerChecks(ctx), n, io.Discard, digestID); ierr != nil {
 			err = ierr
 		}
-		return d, err
+		return d, rottenError(err, a.trashRotten(ctx, n))
 	}
 	for i, r := range rows {
 		if !bytes.Equal(r.Digest, got[i].Digest) {

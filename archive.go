@@ -81,7 +81,7 @@ type archive struct {
 	provMu    sync.Mutex
 	prov      map[Hash]Hash
 	objLocks  objLocks            // holdSource against settle
-	provRuns  map[Hash][][2]int64 // groups proven by ranges, loaded as they are added to
+	provRuns  map[Hash][][2]int64 // by recipe, groups proven by ranges, loaded as they are added to
 	provHeld  atomic.Int64
 	proofHold atomic.Int64
 	freeMu    sync.Mutex // lockFrees

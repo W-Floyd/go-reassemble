@@ -21,9 +21,9 @@ import (
 // a note without a recipe (dropped by the next proof pass), never a recipe without bytes.
 const provisionalNote = "provisional"
 
-// provenGroupsNote is the namespace, of a provisional object's identity hash (hex) after
-// it, of the runs "FIRST-END" of its range table's groups that ranges built through its
-// recipe have proven (checkedRange): all of them prove the recipe.
+// provenGroupsNote is the namespace, of a provisional object's identity hash and its
+// recipe's ID (hex) after it, of the runs "FIRST-END" of its range table's groups that ranges
+// built through the recipe have proven (checkedRange): all of them prove it.
 const provenGroupsNote = "proven-groups "
 
 // forProofNote is the namespace, of a provisional object's identity hash (hex) after it, that
@@ -86,7 +86,9 @@ func (a *Archive) readProvisional() error {
 	return nil
 }
 
-// provisionalOf is the provisional recipe for h, if any.
+// provisionalOf is the provisional recipe for h, if any. One not noted is given too: another
+// archive settled it, and proving it again does no harm, or a batch under way stores it
+// again, and passed over it would stay unproven.
 func (a *Archive) provisionalOf(h Hash) (*Recipe, error) {
 	if err := a.loadProvisional(); err != nil {
 		return nil, err
@@ -96,9 +98,6 @@ func (a *Archive) provisionalOf(h Hash) (*Recipe, error) {
 	a.provMu.Unlock()
 	if !ok {
 		return nil, nil
-	}
-	if noted, err := a.noted(h, id); err != nil || !noted { // settled by another archive
-		return nil, err
 	}
 	rs, err := a.store.Recipes(h)
 	if err != nil {
@@ -135,30 +134,14 @@ func (a *Archive) unproven(h, id Hash, blob bool) bool {
 	if a.loadProvisional() != nil {
 		return true
 	}
-	known := func() bool { was, ok := a.prov[h]; return ok && was == id }
 	a.provMu.Lock()
-	ours := known()
+	was, ok := a.prov[h]
 	a.provMu.Unlock()
-	if !ours && !blob {
+	if !blob && !(ok && was == id) {
 		return false
 	}
 	noted, err := a.noted(h, id)
-	if err != nil {
-		return true
-	}
-	if ours && !noted { // settled by another archive
-		a.provMu.Lock()
-		drop := known()
-		if drop {
-			delete(a.prov, h)
-			delete(a.provRuns, h)
-		}
-		a.provMu.Unlock()
-		if size, err := a.Size(h); drop && err == nil {
-			a.releaseHold(size)
-		}
-	}
-	return noted
+	return noted || err != nil
 }
 
 // noted reports whether h's recipe id is noted provisional.
@@ -342,6 +325,7 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	if err != nil {
 		return err
 	}
+	var twin *Hash
 	if proven {
 		p := Proven{ID: h, Recipe: rec.Op}
 		// Before its bytes go: a plan made between would have neither them nor the recipe.
@@ -353,6 +337,14 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 			p.Released, p.Trashed = 0, 0
 			if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
 				return err
+			}
+			var err error
+			if twin, err = a.otherProvisional(h, id); err != nil {
+				return err
+			}
+			if twin != nil {
+				a.logf("%s: %s proven, but keeping the blob: another recipe is yet to be", h, rec.Op)
+				return nil
 			}
 			if a.keepBlobs || size <= 0 {
 				return nil
@@ -390,42 +382,93 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {
 			return err
 		}
+		if twin, err = a.otherProvisional(h, id); err != nil {
+			return err
+		}
+		if twin == nil && !a.keepBlobs && size > 0 { // kept past another's proof, for this one
+			if err := a.batch(func(a *Archive) error {
+				_, err := a.free(context.Background(), h, deletion{blob: true, why: ReasonDecomposed, forProof: len(forProof) > 0})
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if twin != nil { // the bytes, and why they are kept, are its now
+		forProof = nil
 	}
 	for _, v := range forProof {
 		if err := a.store.DeleteNote(forProofNote+h.String(), v); err != nil {
 			return err
 		}
 	}
-	runs, err := a.store.Note(provenGroupsNote + h.String())
-	if err != nil {
-		return err
-	}
-	for _, r := range runs {
-		if err := a.store.DeleteNote(provenGroupsNote+h.String(), r); err != nil {
+	for _, ns := range []string{provenGroupsOf(h, id), provenGroupsNote + h.String()} { // the second as once recorded
+		runs, err := a.store.Note(ns)
+		if err != nil {
 			return err
+		}
+		for _, r := range runs {
+			if err := a.store.DeleteNote(ns, r); err != nil {
+				return err
+			}
 		}
 	}
 	a.provMu.Lock()
+	delete(a.provRuns, id)
 	delete(a.prov, h)
-	delete(a.provRuns, h)
+	if twin != nil && a.prov != nil {
+		a.prov[h] = *twin
+	}
 	a.provMu.Unlock()
-	if counted {
-		a.releaseHold(size)
+	switch {
+	case twin == nil && counted:
+		a.releaseHold(rec.Target.Size) // its blob may be gone, settled by another archive
+	case twin != nil && !counted:
+		a.provHeld.Add(size)
 	}
 	return nil
 }
 
+// otherProvisional is a provisional recipe of h's other than id, if any: two processes
+// ingesting h at once may each have stored one, both to be checked against the bytes kept.
+func (a *Archive) otherProvisional(h, id Hash) (*Hash, error) {
+	rs, err := a.store.Recipes(h)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rs {
+		x, err := r.ID()
+		if err != nil {
+			return nil, err
+		}
+		if x == id {
+			continue
+		}
+		if noted, err := a.noted(h, x); err != nil {
+			return nil, err
+		} else if noted {
+			return &x, nil
+		}
+	}
+	return nil, nil
+}
+
+func provenGroupsOf(h, id Hash) string { return provenGroupsNote + h.String() + " " + id.String() }
+
 // proveGroup records group g of n, an object with a provisional recipe, as proven by a range
 // built through it, and settles the recipe once every group is.
 func (a *Archive) proveGroup(n *node, g int64) error {
-	h := n.hash
-	ns := provenGroupsNote + h.String()
+	id, err := n.recipeID()
+	if err != nil {
+		return err
+	}
+	ns := provenGroupsOf(n.hash, id)
 	a.provMu.Lock()
 	defer a.provMu.Unlock()
 	if a.provRuns == nil {
 		a.provRuns = map[Hash][][2]int64{}
 	}
-	runs, ok := a.provRuns[h]
+	runs, ok := a.provRuns[id]
 	if !ok {
 		vals, err := a.store.Note(ns)
 		if err != nil {
@@ -458,13 +501,13 @@ func (a *Archive) proveGroup(n *node, g int64) error {
 			}
 		}
 	}
-	a.provRuns[h] = merged
+	a.provRuns[id] = merged
 	if len(merged) != 1 || merged[0] != [2]int64{0, chunktree.Groups(n.size)} {
 		return nil
 	}
 	a.provMu.Unlock()
 	defer a.provMu.Lock()
-	_, err := a.settle(n.recipe, true, nil)
+	_, err = a.settle(n.recipe, true, nil)
 	return err
 }
 

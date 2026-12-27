@@ -51,3 +51,8 @@ func (a *Archive) HoldBytes(h Hash, r io.ReaderAt, size int64) (release func()) 
 func (a *Archive) FreeBlob(h Hash) (bool, error) {
 	return a.free(context.Background(), h, deletion{blob: true, why: ReasonDecomposed})
 }
+
+// FreeRecipe is FreeBlob, of h's recipe id.
+func (a *Archive) FreeRecipe(h, id Hash) (bool, error) {
+	return a.free(context.Background(), h, deletion{recipes: []Hash{id}, why: ReasonPruned})
+}

@@ -579,8 +579,8 @@ func TestProvisionalOfAnother(t *testing.T) {
 		wrong bool // it builds something else
 		want  reassemble.ProveReport
 	}{
-		{"proven after, fsstore", fs, false, false, reassemble.ProveReport{}},
-		{"proven after, memstore", memstore.New(), false, false, reassemble.ProveReport{}},
+		{"proven after, fsstore", fs, false, false, reassemble.ProveReport{Proven: 1}},
+		{"proven after, memstore", memstore.New(), false, false, reassemble.ProveReport{Proven: 1}},
 		{"stored after, fsstore", nil, true, false, reassemble.ProveReport{Proven: 1, Released: 409600}},
 		{"stored after, memstore", memstore.New(), true, false, reassemble.ProveReport{Proven: 1, Released: 409600}},
 		{"stored after and wrong", memstore.New(), true, true, reassemble.ProveReport{Disproven: 1}},
@@ -654,5 +654,199 @@ func TestProvisionalOfAnother(t *testing.T) {
 				t.Errorf("stats: %d provisional, %d bytes held, %v", s.Provisional, s.ProvisionalHeld, err)
 			}
 		})
+	}
+}
+
+// TestProvisionalPair has two processes ingest an object at once, each storing a provisional
+// recipe of its own: each recipe is proven by its own builds, against the bytes kept.
+func TestProvisionalPair(t *testing.T) {
+	obj := bytes.Repeat([]byte("OBJ "), 100<<10) // two range table groups
+	id := reassemble.HashBLAKE3.Sum(obj)
+	parts := func(cut int, wrong bool) [][]byte { // wrong in the second group
+		tail := slices.Clone(obj[cut:])
+		if wrong {
+			tail[len(tail)-1]++
+		}
+		return [][]byte{obj[:cut], tail}
+	}
+	params := func(ps [][]byte) splice.Params {
+		return splice.Params{Segments: []splice.Segment{{0, 0, int64(len(ps[0]))}, {1, 0, int64(len(ps[1]))}}}
+	}
+	recipeID := func(ps [][]byte) reassemble.Hash {
+		p, _ := json.Marshal(params(ps))
+		r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.Target{ID: id, Size: int64(len(obj))}, Op: splice.ID.String(), Params: p}
+		for _, b := range ps {
+			r.Inputs = append(r.Inputs, reassemble.RefTo(reassemble.HashBLAKE3.Sum(b), int64(len(b))))
+		}
+		h, err := r.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	for _, tt := range []struct {
+		name   string
+		wrong  [2]bool
+		ranges bool // the first's second group is proven before the second is stored
+		builds bool // from recipes alone, once all are settled
+	}{
+		{"both right", [2]bool{false, false}, false, true},
+		{"second wrong", [2]bool{false, true}, false, true},
+		{"both wrong", [2]bool{true, true}, false, false},
+		{"both right, by ranges", [2]bool{false, false}, true, true},
+		{"second wrong, by ranges", [2]bool{false, true}, true, true},
+	} {
+		for _, after := range []bool{false, true} { // whether the second's ID, which orders them, is
+			t.Run(fmt.Sprint(tt.name, ", listed after ", after), func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				dir := t.TempDir()
+				st, err := fsstore.Init(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { st.Close() })
+				ps := [2][][]byte{parts(300000, tt.wrong[0])}
+				first := recipeID(ps[0])
+				for cut := 300001; ; cut++ {
+					ps[1] = parts(cut, tt.wrong[1])
+					if x := recipeID(ps[1]); (bytes.Compare(x[:], first[:]) > 0) == after {
+						break
+					}
+				}
+				var met sync.WaitGroup
+				met.Add(2)
+				turn := make(chan struct{}) // the second's to store
+				open := func(i int) *reassemble.Archive {
+					st, err := fsstore.Open(dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { st.Close() })
+					reg := reassemble.NewRegistry()
+					reg.RegisterOp(splice.Op{})
+					if err := reg.RegisterAnalyzer(proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+						if o.Size() != int64(len(obj)) || !emit.HoldForProof(o.Size()) {
+							return nil, errors.New("not it")
+						}
+						met.Done()
+						met.Wait() // neither finds it stored
+						if i == 1 {
+							<-turn
+						}
+						var ins []reassemble.InputSpec
+						for _, b := range ps[i] {
+							in, err := emit.Child(bytes.NewReader(b), reassemble.Hint{})
+							if err != nil {
+								return nil, err
+							}
+							ins = append(ins, in)
+						}
+						return &reassemble.Proposal{Op: splice.ID, Params: params(ps[i]), Inputs: ins, Provisional: true}, nil
+					}}, 0); err != nil {
+						t.Fatal(err)
+					}
+					return newArchive(t, st, reg, reassemble.WithIngestProofs(false))
+				}
+				as := [2]*reassemble.Archive{open(0), open(1)}
+				done := [2]chan error{make(chan error, 1), make(chan error, 1)}
+				for i, a := range as {
+					go func() {
+						_, err := a.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{})
+						done[i] <- err
+					}()
+				}
+				rng := func(a *reassemble.Archive, off, n int64) {
+					t.Helper()
+					r, err := a.OpenRange(ctx, id, off, n)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer r.Close()
+					if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, obj[off:off+n]) {
+						t.Errorf("range %d+%d: %d bytes, %v", off, n, len(got), err)
+					}
+				}
+				const group = 256 << 10
+				size := int64(len(obj))
+				if err := <-done[0]; err != nil {
+					t.Fatal(err)
+				}
+				if tt.ranges {
+					rng(as[0], group, size-group)
+				}
+				close(turn)
+				if err := <-done[1]; err != nil {
+					t.Fatal(err)
+				}
+				if notes, _ := st.Note("provisional"); len(notes) != 2 {
+					t.Fatalf("provisional notes %v, want two", notes)
+				}
+				check := func(when string) {
+					t.Helper()
+					for i, a := range as {
+						if got := new(bytes.Buffer); a.Build(ctx, id, got) != nil || !bytes.Equal(got.Bytes(), obj) {
+							t.Errorf("%s: archive %d does not build it", when, i)
+						}
+					}
+				}
+				if tt.ranges {
+					rng(as[1], 0, group) // through the second
+					if notes, _ := st.Note("provisional"); len(notes) != 2 {
+						t.Errorf("a recipe settled by one group of its two: %v left", notes)
+					}
+				} else if _, err := as[0].Prove(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// With one still to prove, what is proven does not go for it.
+				notes, _ := st.Note("provisional")
+				if len(notes) == 1 {
+					rs, _ := st.Recipes(id)
+					for _, r := range rs {
+						x, _ := r.ID()
+						if notes[0] == id.String()+" "+x.String() {
+							continue
+						}
+						if _, err := st.BlobSize(id); err != nil {
+							t.Errorf("the bytes went with a recipe to prove: %v", err)
+							if ok, err := as[0].FreeRecipe(id, x); ok || err != nil {
+								t.Errorf("and the proven recipe could: %v", err)
+							}
+						}
+					}
+				}
+				check("one settled") // each a whole read, which proves one
+				for range 2 {
+					if _, err := as[1].Prove(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check("all settled")
+				want := 0
+				for i := range ps {
+					if !tt.wrong[i] {
+						want++
+					}
+				}
+				rs, _ := st.Recipes(id)
+				if len(rs) != want {
+					t.Errorf("%d recipes left, want %d", len(rs), want)
+				}
+				for _, r := range rs {
+					x, _ := r.ID()
+					if x != first && tt.wrong[1] {
+						t.Error("the wrong recipe stands")
+					}
+				}
+				if _, err := st.BlobSize(id); (err != nil) != tt.builds {
+					t.Errorf("bytes kept: %v", err == nil)
+				}
+				for _, ns := range []string{"provisional", "kept-for-proof " + id.String(), "proven-groups " + id.String() + " " + first.String(), "proven-groups " + id.String() + " " + recipeID(ps[1]).String()} {
+					if notes, _ := st.Note(ns); len(notes) != 0 {
+						t.Errorf("%s notes left: %v", ns, notes)
+					}
+				}
+			})
+		}
 	}
 }

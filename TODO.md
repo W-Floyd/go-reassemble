@@ -98,9 +98,11 @@ scoped by recipe ID. Left:
 
 ## Do later
 
-- Two processes ingesting one object at once may each store a provisional recipe for it
-  (`holdSource` looks for a held one in its own memory only): if the two differ, proving one
-  leaves the other's note without the bytes to check it against. Untested.
+- `TestRescanAtOnce` fails 7 runs of 160 ("92 blobs and recipes, unlike the 91"): perhaps
+  `holdSource`, finding an object held, stores its bytes whole after the holder's proof let them
+  go. They are a blob nothing needs; nothing is lost.
+- An archive goes on counting against `WithProofHold` the bytes of a recipe another process
+  disproved, until reopened: its entry cannot be told from one of a batch not yet committed.
 - Upstream the HDiffPatch fork's search speedup (dd68b3a), after the over-read fix lands
   (sisong/HDiffPatch#460). Branches on the fork, based on that fix: `lower-bounds-batched`
   (e28790b, with the batched path's over-read fix) and `range3-table` (cee8ef5). hdiffz -m on

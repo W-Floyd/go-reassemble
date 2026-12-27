@@ -201,7 +201,7 @@ func (p *idlePool) addProof(d Digests, synthetic bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.seen[d.ID] || p.closed {
+	if p.closed { // seen or not: stored again since it was proven, it is to be proven again
 		return
 	}
 	p.seen[d.ID] = true

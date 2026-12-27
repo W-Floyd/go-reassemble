@@ -199,8 +199,9 @@ scoped by recipe ID. Left:
   zip (15,077 files, 43 MB; little shared): opened 96 MB (store.db 78, blobs/ 18), 124 with
   aliases; whole (`--effort store`) 41. Of the 78, 21 are the small files' own bytes; the rest is
   3.8 KB a file, 5.6 with aliases, where a file takes 2.9 zipped.
-  a. An option to leave a zip inside a zip whole, noted on the object so that a later
-     full-effort compact or rescan leaves it too.
+  a. Parked: an option, per ingest and not per store (releases that share files want opening),
+     to leave a zip inside a zip whole, noted on the object so that a later full-effort compact
+     or rescan leaves it too. The outer zip is still opened, so equal inner ones are kept once.
   b. For every store: `analyzed` repeats the ~260-byte list of analyzers tried an object (4.6 MB:
      intern the lists); `paths` holds each key three times (10.4 MB: `paths_key` nearly repeats
      the unique index); `aliases` and `aliases_id` each hold every digest and 32-byte hash (28 MB

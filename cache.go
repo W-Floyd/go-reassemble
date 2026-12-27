@@ -81,6 +81,13 @@ func (c *lru) Put(key string, v any, size int64) {
 	}
 }
 
+func (c *lru) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m, c.bytes = nil, 0
+	c.order.Init()
+}
+
 // scoped is a Cache under a prefix: one recipe's share of the archive's.
 type scoped struct {
 	c      *lru

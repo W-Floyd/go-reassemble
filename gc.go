@@ -48,7 +48,10 @@ func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 			return rep, err
 		}
 	}
-	return rep, a.sweep(ctx, opts.DryRun, dropped, &rep)
+	if err := a.sweep(ctx, opts.DryRun, dropped, &rep); err != nil || opts.DryRun {
+		return rep, err
+	}
+	return rep, a.sweepCopies()
 }
 
 // pruneRecipes drops, for each object with more than one recipe, every recipe another

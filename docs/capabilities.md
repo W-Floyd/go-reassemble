@@ -130,8 +130,9 @@ these optional interfaces when its store has them.
 - **Summaries**: walks its recipes without decoding each whole, stopping when asked.
 - **Counts**: counts Stats' per-object figures in a few queries.
 - **Lacks**: finds the objects lacking alias kinds in a query, for the alias step.
+- **Copies**: keeps copies of objects too slow to rebuild as they are read, apart from its blobs.
 
-| Store | What | Batches | Checkpoints | Generations | Plan changes | Plan lookup | Stored size | Walks | Summaries | Counts | Lacks |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `fsstore` | A reassemble.Store on disk, in a directory that several processes may share. | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `memstore` | A reassemble.Store in memory, for tests and fixtures. |  |  | ✓ | ✓ | ✓ |  |  |  |  |  |
+| Store | What | Batches | Checkpoints | Generations | Plan changes | Plan lookup | Stored size | Walks | Summaries | Counts | Lacks | Copies |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fsstore` | A reassemble.Store on disk, in a directory that several processes may share. | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `memstore` | A reassemble.Store in memory, for tests and fixtures. |  |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |

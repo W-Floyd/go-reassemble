@@ -1130,6 +1130,7 @@ const triedDelta = "#delta"
 // searched again until they change.
 func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 	defer a.writing()()
+	defer a.trimCopies()
 	start := time.Now()
 	pk := &packer{a: a, set: a.packing(), age: map[Hash]int{}, keys: map[Hash][]string{}, byKey: map[string][]Hash{}, similar: map[Hash][]Hash{}, via: map[Hash]map[Hash]string{}}
 	if a.reg.Differ() == nil {

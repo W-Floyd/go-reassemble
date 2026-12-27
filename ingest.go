@@ -107,6 +107,7 @@ func (a *Archive) checkpoints(failed func(error)) (stop func() error) {
 // SHA-256, one core's work) overlaps the next one's read rather than holding it up.
 func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d Digests, wait func() error, err error) {
 	defer a.writing()()
+	defer a.trimCopies()
 	actx, cancel := context.WithCancel(ctx)
 	var pool *idlePool
 	var src *source
@@ -236,15 +237,22 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 		return nil
 	}
 	a.logf("%s %s: opened on a second try", o.h, o.hint.Path)
-	return a.freeOpened(ctx, o.h, nil)
+	return a.freeOpened(ctx, o.h, o.hint.Path, nil)
 }
 
 // freeOpened deletes h's blob, now that it has a recipe, unless something it is built from
 // needs it. freed, if set, is told whether it did.
-func (a *Archive) freeOpened(ctx context.Context, h Hash, freed *bool) error {
+func (a *Archive) freeOpened(ctx context.Context, h Hash, path string, freed *bool) error {
+	b := a.openToRetain(h, path)
+	if b != nil {
+		defer b.Close()
+	}
 	ok, err := a.free(ctx, h, deletion{blob: true, why: ReasonDecomposed})
 	if err == nil && !ok {
 		a.logf("%s: decomposed, but keeping the blob: it does not build without it", h)
+	}
+	if err == nil && ok && b != nil {
+		err = a.retain(ctx, h, b.Size(), path, b)
 	}
 	if freed != nil {
 		*freed = ok
@@ -629,6 +637,9 @@ func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src 
 		return a.adoptSource(src, d, hint, depth, s)
 	}
 	if err := a.recordHead(src, d); err != nil {
+		return d, nil, err
+	}
+	if err := a.retain(ctx, d.ID, d.Size, hint.Path, src); err != nil {
 		return d, nil, err
 	}
 	if hint.Synthetic {

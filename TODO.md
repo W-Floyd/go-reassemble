@@ -61,12 +61,27 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
    database, built from its recipe, ~25 GB a release, and a verify's time on every ref
    set). Placeholders by default with an opt-in to build, follow --effort, or a FUSE tree.
 9. The aliases step rebuilds a large preflate object to read it: the 40.8 GB tar.gz's took
-   667+ s, the step's whole tail. The cache pin (docs/plan.md) would make it a file read.
+   667+ s, the step's whole tail. A copy (copies.go) would make it a file read, but the step
+   also proves what it builds, so it plans without them: only objects already proven may.
 10. A streaming zipvfs analyzer (page map, then slots in file order) so tar members need no
    scratch copy: ~25 GB of scratch writes and reads a release.
 11. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
+12. An archive reads the `provisional` notes once (`loadProvisional`), so one open while another
+    process proves a recipe goes on refusing it, its kept bytes gone: `Build` fails ("cannot be
+    built: … provisional") until reopened. `TestRescanOfBeside` fails on it, mostly ("left
+    unbuildable"). The other way round, one that read them before another ingested takes an
+    unproven recipe as proven, perhaps in `free` too: untested.
+
+## Copies
+
+1. Fill them from trash: what was decomposed before copies were kept is there for the
+   retention, and `cache warm` rebuilds it instead (27 core-minutes for 1.77 GB of LZMA).
+2. Pack's delta bases and rescans' reads could use them where the result is hashed anyway.
+3. Estimates are the ops' own: `lzma@1` says one core's speed whatever the machine. Measured
+   speeds (docs/plan.md, "Measured costs") matter once an op is near the 20 MB/s cut.
+4. A process sees another's new copies only once reopened.
 
 ## Ranged builds
 

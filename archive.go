@@ -67,6 +67,7 @@ type archive struct {
 	pins    pins   // what GC must keep for this archive's work in progress (pins.go)
 	cache   lru    // kept between range reads (WithRangeCache)
 	builds  builds // built for random reads (WithBuildCache)
+	copies  copies // WithCopies
 	settled rescanSettled
 	// planSlots bounds the plans looking up in the store at once (planLookups).
 	planSlots chan struct{}
@@ -154,6 +155,9 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithRangeCache(DefaultRangeCache)(a)
 	WithBuildCache(DefaultBuildCache)(a)
 	WithIngestProofs(true)(a)
+	WithRetainer(DefaultRetainer)(a)
+	WithCopies(-1)(a)
+	WithCopiesMinFree(DefaultCopiesMinFree)(a)
 	for _, o := range opts {
 		o(a)
 	}
@@ -190,6 +194,7 @@ type node struct {
 	hash    Hash
 	size    int64
 	blob    bool
+	copy    bool              // a copy's, beside a recipe (copies.go)
 	held    *io.SectionReader // bytes in memory
 	holding *holding          // bytes an ingest in progress already has
 	recipe  *Recipe
@@ -236,7 +241,8 @@ type planner struct {
 	ctx     context.Context
 	looks   *lookCache // the archive's, or its work's
 	epoch   uint64     // looks', when the plan began
-	heldGen uint64     // the archive's held bytes', then
+	heldGen uint64     // the archive's held bytes' and copies', then
+	copies  bool       // copies may be read
 	cached  bool       // whether looks serves this plan
 	begun   bool
 }
@@ -245,7 +251,7 @@ type planner struct {
 func (p *planner) begin() {
 	if !p.begun {
 		p.begun = true
-		p.heldGen = p.a.heldGen.Load() // before the store's: a plan cached is never newer than its key
+		p.heldGen = p.a.heldGen.Load() + p.a.copies.gen.Load() // before the store's: a plan cached is never newer than its key
 		p.looks = &p.a.looks
 		if p.a.uncommitted() { // seen by this work alone
 			if p.a.work == nil {
@@ -387,7 +393,7 @@ type lookCache struct {
 	// plans are objects' own plans (planned from nothing, not beneath another), made with held
 	// bytes at plansHeld: a node is immutable once planned, so concurrent builds share them.
 	// Counted in bytes, a node a few hundred.
-	plans      map[Hash]*cachedPlan
+	plans      map[planKey]*cachedPlan
 	plansHeld  uint64
 	plansBytes int64
 }
@@ -396,6 +402,12 @@ type lookEntry struct {
 	h     Hash
 	l     looked
 	bytes int64
+}
+
+// planKey is an object, and whether its plan may read copies.
+type planKey struct {
+	h      Hash
+	copies bool
 }
 
 type cachedPlan struct {
@@ -490,20 +502,20 @@ func (c *lookCache) dropPlans() {
 	c.plans, c.plansBytes = nil, 0
 }
 
-// plan is h's cached plan, made with held bytes at held.
-func (c *lookCache) plan(held uint64, h Hash) (*node, bool) {
+// plan is h's cached plan, made with held bytes, and if copies those, at held.
+func (c *lookCache) plan(held uint64, copies bool, h Hash) (*node, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.valid || c.plansHeld != held {
 		return nil, false
 	}
-	if p, ok := c.plans[h]; ok {
+	if p, ok := c.plans[planKey{h, copies}]; ok {
 		return p.n, true
 	}
 	return nil, false
 }
 
-func (c *lookCache) putPlan(epoch, held uint64, n *node) {
+func (c *lookCache) putPlan(epoch, held uint64, copies bool, n *node) {
 	of := map[Hash]struct{}{}
 	k := int64(0)
 	countNodes(n, map[*node]bool{}, of, &k)
@@ -522,16 +534,16 @@ func (c *lookCache) putPlan(epoch, held uint64, n *node) {
 		c.plansHeld = held
 	}
 	if c.plans == nil {
-		c.plans = map[Hash]*cachedPlan{}
+		c.plans = map[planKey]*cachedPlan{}
 	}
-	if _, dup := c.plans[n.hash]; dup {
+	if _, dup := c.plans[planKey{n.hash, copies}]; dup {
 		return
 	}
 	if c.bytes+k > c.max {
 		c.dropPlans() // lookups, which plans are made from, are worth more
 		return
 	}
-	c.plans[n.hash] = &cachedPlan{n, of, k}
+	c.plans[planKey{n.hash, copies}] = &cachedPlan{n, of, k}
 	c.plansBytes += k
 	c.bytes += k
 }
@@ -604,7 +616,7 @@ func countNodes(n *node, seen map[*node]bool, of map[Hash]struct{}, k *int64) {
 // does not plan from the store. Without a cache, or with a store that does not report its
 // generation, it only checks they can be built.
 func (a *Archive) Preload(ctx context.Context, hs ...Hash) error {
-	p := a.plannerFor(ctx)
+	p := a.plannerFor(reading(ctx))
 	for _, h := range hs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -646,7 +658,7 @@ func (a *Archive) planner() *planner { return a.plannerFor(context.Background())
 
 // plannerFor is a planner that stops looking up in the store once ctx ends.
 func (a *Archive) plannerFor(ctx context.Context) *planner {
-	return &planner{a: a, ctx: ctx, memo: map[Hash]*node{}, path: map[Hash]bool{}}
+	return &planner{a: a, ctx: ctx, copies: isReading(ctx), memo: map[Hash]*node{}, path: map[Hash]bool{}}
 }
 
 func (a *Archive) planWhole(ctx context.Context, h Hash) (*node, error) {
@@ -679,7 +691,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 	// may lead back to them.
 	top := len(p.path) == 0 && p.plansCached()
 	if top {
-		if n, ok := p.looks.plan(p.heldGen, h); ok {
+		if n, ok := p.looks.plan(p.heldGen, p.copies, h); ok {
 			p.memo[h] = n
 			return n, nil
 		}
@@ -718,6 +730,8 @@ func (p *planner) plan(h Hash) (*node, error) {
 		best = &node{hash: h, size: hd.size, holding: hd, cost: float64(hd.size) / diskSpeed}
 	} else if size >= 0 {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed, replans: p.replans}
+	} else if n := p.copyNode(h); n != nil && len(recipes) > 0 {
+		best = n
 	}
 	for _, r := range recipes {
 		if p.a.isProvisional(r) {
@@ -741,9 +755,21 @@ func (p *planner) plan(h Hash) (*node, error) {
 	}
 	p.memo[h] = best
 	if top {
-		p.looks.putPlan(p.epoch, p.heldGen, best)
+		p.looks.putPlan(p.epoch, p.heldGen, p.copies, best)
 	}
 	return best, nil
+}
+
+// copyNode is h read from its copy, nil if it has none or p is not to read it.
+func (p *planner) copyNode(h Hash) *node {
+	if !p.copies || p.gone[h] {
+		return nil
+	}
+	size, ok := p.a.copyOf(h)
+	if !ok {
+		return nil
+	}
+	return &node{hash: h, size: size, copy: true, cost: float64(size) / diskSpeed, replans: p.replans}
 }
 
 // checkOp is r's op, r checked by it.
@@ -791,13 +817,15 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 	return n, nil
 }
 
-func (n *node) isHeld() bool { return n.held != nil || n.holding != nil }
+// isHeld is whether n's bytes are at hand, not in a blob.
+func (n *node) isHeld() bool { return n.held != nil || n.holding != nil || n.copy }
 
 // PlanStep is one object of a build plan (Plan).
 type PlanStep struct {
 	ID   Hash
 	Size int64
-	// Source is how it is had: "blob" or "held" (read as stored, or as an ingest holds it),
+	// Source is how it is had: "blob", "copy" or "held" (read as stored, from a copy kept
+	// beside its recipe, or as an ingest holds it),
 	// "recipe" (built by Recipe from Inputs), or "provisional" (built so, checked against
 	// bytes kept until a full read proves it).
 	Source string
@@ -809,7 +837,7 @@ type PlanStep struct {
 // Plan is how Build would build h now: the recipe chosen for each object, by estimated cost,
 // down to what is stored.
 func (a *Archive) Plan(h Hash) (*PlanStep, error) {
-	n, err := a.planner().plan(h)
+	n, err := a.plannerFor(reading(context.Background())).plan(h)
 	if err != nil {
 		return nil, err
 	}
@@ -826,6 +854,8 @@ func (a *Archive) Plan(h Hash) (*PlanStep, error) {
 			s.Source = "provisional"
 		case n.blob:
 			s.Source = "blob"
+		case n.copy:
+			s.Source = "copy"
 		case n.isHeld():
 			s.Source = "held"
 		default:
@@ -847,6 +877,7 @@ func (a *Archive) Plan(h Hash) (*PlanStep, error) {
 // Build writes object h to w, verifying what it built against h, the identity hash.
 // On a mismatch w has already received bytes, and Build returns an error.
 func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
+	ctx = reading(ctx)
 	release, err := a.pinRead(h)
 	if err != nil {
 		return err
@@ -859,7 +890,12 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 	p, ctx := a.startStream(ctx, "build", h.String(), n.size, nil)
 	p.arm()
 	defer p.stop()
-	_, err = a.runPlanned(ctx, n, &progressWriter{w: w, p: p})
+	out, end := a.copying(ctx, n, &progressWriter{w: w, p: p})
+	_, err = a.runPlanned(ctx, n, out)
+	end(err)
+	if err != nil {
+		a.checkCopies(ctx, n)
+	}
 	return err
 }
 
@@ -878,6 +914,7 @@ func (a *Archive) BuildRecipe(ctx context.Context, r *Recipe, w io.Writer) (Dige
 
 // Open streams object h, verified as Build verifies it: a mismatch is a read error.
 func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error) {
+	ctx = reading(ctx)
 	release, err := a.pinRead(h)
 	if err != nil {
 		return nil, 0, err
@@ -901,7 +938,10 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 		}
 		return r, nil
 	}
-	return &releasing{&resuming{open: reopen, r: a.pipe(ctx, n), end: n.size}, release}, n.size, nil
+	r := &resuming{open: reopen, r: a.pipe(ctx, n), end: n.size, dg: a.newDigester(-1)}
+	r.check = func(d Digests) error { return built(n, d) }
+	r.failed = func() { a.checkCopies(ctx, n) }
+	return &releasing{r, release}, n.size, nil
 }
 
 // resuming reads [off, end) of an object through open, and opens it again from where it
@@ -914,6 +954,12 @@ type resuming struct {
 	off, end int64
 	resumed  int
 	gone     error // the first read that found a planned blob gone: why, if nothing builds without it
+
+	// Of a whole read: check has the digests of all it served, as its last bytes are, and failed
+	// is called once it fails.
+	dg     *Digester
+	check  func(Digests) error
+	failed func()
 }
 
 // maxResumes bounds the reopenings of one reader: a store missing what it says it has fails
@@ -921,6 +967,28 @@ type resuming struct {
 const maxResumes = 3
 
 func (r *resuming) Read(p []byte) (int, error) {
+	n, err := r.read(p)
+	if r.dg == nil {
+		return n, err
+	}
+	r.dg.Write(p[:n])
+	if r.off >= r.end && (err == nil || err == io.EOF) {
+		if cerr := r.check(r.dg.Sum()); cerr != nil {
+			err = cerr
+		}
+	}
+	if r.off >= r.end || err != nil {
+		r.dg = nil
+		if err != nil && err != io.EOF {
+			r.failed()
+			r.r.Close()
+			r.r, r.resumed = io.NopCloser(&failing{err}), maxResumes
+		}
+	}
+	return n, err
+}
+
+func (r *resuming) read(p []byte) (int, error) {
 	for {
 		n, err := r.r.Read(p)
 		r.off += int64(n)
@@ -978,6 +1046,7 @@ func (r *releasing) Close() error {
 // identity hash. An object without a table (stored before tables were recorded, until
 // Verify gives it one) is built whole once, and checked, to take it.
 func (a *Archive) OpenRange(ctx context.Context, h Hash, off, n int64) (io.ReadCloser, error) {
+	ctx = reading(ctx)
 	if off < 0 || n < 0 {
 		return nil, fmt.Errorf("reassemble: %s: negative range [%d, +%d)", h, off, n)
 	}
@@ -1561,6 +1630,8 @@ func (a *Archive) openStored(ctx context.Context, n *node) (Blob, error) {
 			return nil, fmt.Errorf("%s: held bytes let go since planned: %w", n.hash, err)
 		}
 		return b, nil
+	case n.copy:
+		return a.openCopy(n.hash, n.size)
 	}
 	return a.openBlob(n.hash)
 }
@@ -1668,7 +1739,10 @@ func (a *Archive) pipe(ctx context.Context, n *node) *pipeReader {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pw.CloseWithError(a.retrying(ctx, n, 0, n.size, pw, false, func(ctx context.Context, w io.Writer) error { return a.runInner(ctx, n, w) }))
+		w, end := a.copying(ctx, n, pw)
+		err := a.retrying(ctx, n, 0, n.size, w, false, func(ctx context.Context, w io.Writer) error { return a.runInner(ctx, n, w) })
+		end(err)
+		pw.CloseWithError(err)
 	}()
 	return &pipeReader{pr, done}
 }

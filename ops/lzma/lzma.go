@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/W-Floyd/go-lzma/lzma"
 
@@ -84,6 +85,15 @@ func (Op) Encodes() {}
 
 func (Op) RangeCost() string {
 	return "the stretches owning it (two dictionaries of plain text, at least 16 MiB, 5-40 s each), stretches cached; without an index, from the start"
+}
+
+// FirstByte is a stretch's time: a range waits for the one it begins in, whole.
+func (o Op) FirstByte(params json.RawMessage, inputs []int64, size int64) time.Duration {
+	stretch := size
+	if s, err := parse(params); err == nil && len(inputs) == 2 {
+		stretch = min(size, Spacing(s.props)) // of plain text: at most as much compressed
+	}
+	return time.Duration(o.Estimate().Seconds(stretch) * float64(time.Second))
 }
 
 // Estimate: one core of a busy server, a 1 GiB image to 423 MB.

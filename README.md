@@ -129,6 +129,8 @@ reassemble --store DIR restore releases/v1     # bring a deleted object back, wi
 reassemble --store DIR restore --since 2h      # or all that was deleted since
 reassemble --store DIR purge --dry-run         # what has been in trash for longer than that, and would be destroyed
 reassemble --store DIR purge                   # destroy it, each object rebuilt without it first
+reassemble --store DIR cache                   # copies kept of what is slow to rebuild (LZMA streams), and why
+reassemble --store DIR cache pin releases/v1   # make those v1 wants, and never evict them; warm: make, unpin: let go
 reassemble --store DIR export -o x.bundle releases/v1 releases/v2
                                                # all that builds them, once, in one file
 reassemble unbundle -o OUT x.bundle            # rebuild them from it, with no store

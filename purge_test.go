@@ -389,6 +389,7 @@ func TestOnlyPurgeDestroys(t *testing.T) {
 		"store/fsstore/blobtemp.go Discard: Remove",
 		"store/fsstore/blobtemp.go adoptBlobTemp: Remove",
 		"store/fsstore/blobtemp.go unpack: Remove",
+		"store/fsstore/copies.go DropCopy: Remove", // which no object rests on
 		"store/fsstore/fsstore.go Close: RemoveAll",
 		"store/fsstore/fsstore.go Discard: Remove",
 		"store/fsstore/fsstore.go adoptRaw: Remove",

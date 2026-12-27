@@ -216,9 +216,10 @@ these optional interfaces when its store has them.
 - **Summaries**: walks its recipes without decoding each whole, stopping when asked.
 - **Counts**: counts Stats' per-object figures in a few queries.
 - **Lacks**: finds the objects lacking alias kinds in a query, for the alias step.
+- **Copies**: keeps copies of objects too slow to rebuild as they are read, apart from its blobs.
 
 `)
-	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan changes", "Plan lookup", "Stored size", "Walks", "Summaries", "Counts", "Lacks")
+	head("Store", "What", "Batches", "Checkpoints", "Generations", "Plan changes", "Plan lookup", "Stored size", "Walks", "Summaries", "Counts", "Lacks", "Copies")
 	names := make([]string, 0, len(stores))
 	for n := range stores {
 		names = append(names, n)
@@ -236,7 +237,8 @@ these optional interfaces when its store has them.
 		_, sums := st.(reassemble.RecipeSummarizer)
 		_, counts := st.(reassemble.StatsCounter)
 		_, lacks := st.(reassemble.AliasLacker)
-		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(changes), mark(plan), mark(sized), mark(walks), mark(sums), mark(counts), mark(lacks))
+		_, copies := st.(reassemble.CopyStore)
+		row("`"+n+"`", synopsis(st, storeLead), mark(batch), mark(cp), mark(gen), mark(changes), mark(plan), mark(sized), mark(walks), mark(sums), mark(counts), mark(lacks), mark(copies))
 	}
 	return b.Bytes(), undeclared
 }

@@ -295,7 +295,7 @@ STORE/
                            placed     planner@N that last placed each object, and its cost estimate
                            costs      measured build speed per op@N; access history per object
   blobs/9f/9f2c…[.zst]   blobs of 64 KiB or more, raw or seekable zstd
-  cache/9f/9f2c…         built copies kept for speed, evictable (see below)
+  cache/9f/9f2c…         copies of what is slow to build, evictable (see below)
   tmp/                   files on their way in
 ```
 
@@ -393,70 +393,54 @@ Time to first byte is kept separately from throughput. An op that must read all 
 input before writing (preflate rebuilds a whole stream) has high time to first byte
 even when its throughput is good, and a caller streaming a download cares about that.
 
-**The cache.** A built copy of any object, whether a requested package or an
-intermediate, can be kept under `cache/`, addressed by its hash like a blob. To the resolver
-it is one more option for that hash, costing a disk read. It is never the only copy of
-anything: everything in `cache/` can be rebuilt, so evicting it is always safe.
+**Copies.** The bytes of an object a recipe also builds can be kept under `cache/`, addressed
+by its hash like a blob (`copies.go`, `CopyStore`). To a read it is one more option for that
+hash, costing a disk read. It is a convenience, never what an object rests on: `store.db` does
+not know of copies, and only reads for a caller (`Build`, `Open`, `OpenRange`, `Preload`) see
+them. Were a copy taken for a blob, gc or pack could let go of what the object is built from,
+and evicting the copy would lose it. So `verify`, proofs, `pack`, `gc` and `purge` plan without
+them. A copy is hashed as it is written. One that reads wrong is dropped: a range is read again
+without it, a whole read fails and the next is right.
 
-**Keep while there is space, cull when there is not.** Every built copy is admitted: the
-packages and archives a read rebuilt, and the intermediates built on the way. An ingested
-original that is not chosen as an anchor also goes to the cache, instead of being deleted. So until space runs short, anything ingested or read recently is served
-straight from disk. Only when the budget below is reached does the cache cull, lowest value
-first:
+**What is kept.** What is slow by its own op, not all that is built: a `splice` of blobs saves
+nothing, and copies of everything would fill the disk. An op's estimate gives its rate, and
+`FirstByter` how long a range may wait to begin. `DefaultRetainer` keeps what is built slower than 20
+MB/s or may take over 1 s to begin: today that is `lzma@1`, about 1 MB/s a core. Of a package
+spliced from such streams only the streams are kept, once, whatever packages share them.
+
+**When.** As ingest, a rescan or a proof lets go of an object's bytes for a recipe, and as a
+whole read builds it. `cache warm` makes what reads of an object would want.
+
+**Room.** Copies are kept while there is room: `--tune copies` caps their bytes (no cap unless
+set), and `copies-min-free` (10%) is the share of the volume left free. When there is not, the
+one worth least a byte goes first:
 
 ```
-value(x) = (expected reads of x per day) × (build time saved per read) / size(x)
+value(x) = (seconds to build a byte of x) × 2^(-days since last read / 7)
 ```
 
-- *Expected reads* combine access frequency and age: each read adds one to a count that
-  decays with a half-life (proposed: 7 days). An object read often but not lately loses
-  value, and so does one read once long ago. Reading a package counts as a read of every
-  intermediate object built to serve it. An original that was just ingested starts with one
-  read.
-- *Build time saved* is the resolver's cost without the cache minus a disk read. A
-  `splice` of blobs saves almost nothing; a long delta chain or a preflate stream saves a
-  lot.
-- *Size* is the space culling frees. Dividing by it means one 2 GB image is culled before
-  a thousand hot 2 MB files that are worth more together.
+A copy is not written if only ones worth more could make way for it, nor evicted if its object
+no longer builds without it. Ingest and `pack` trim copies as they end, so copies give way to
+the store's own growth. Reads are not counted, only the last is known: a file's time.
 
-This is GreedyDual-Size-Frequency, a standard web-cache policy that weighs miss cost,
-frequency and size. There is no admission filter while space remains; value only orders
-the cull.
-
-**Intermediates are cached, not just results.** Under pressure, the entry most worth
-keeping is often not the requested package but something under it: the base of a hot delta
-chain, or a deflate stream shared by every release. A read touches a whole tree, and the
-value formula keeps the right nodes: those that are expensive to build and shared by much
-of what is read. A cheap parent (a `splice` of cached or stored parts) is culled before
-its expensive children.
-
-**Disk budget.** The cache is bounded by the smallest of three limits:
-- `--cache-max`: a byte cap.
-- `--min-free`: the cache stops growing when the volume's free space falls below this
-  watermark (proposed: 10% of the volume), and evicts down to a higher watermark when free
-  space falls further because of anything else on the disk.
-- The store's own growth: ingests and `pack` have priority over the cache, which yields
-  space to them.
-
-Free space is read from the filesystem (`statfs`) when the cache admits an entry, and at
-least once a minute while builds run.
-
-**Pins.** `reassemble cache pin REF` holds a ref's built copy regardless of value, for a
-release that must be served instantly. Pins count against the budget, and when pins alone
-exceed it the CLI says so instead of evicting other pins. Consumers can also pin as ingest
-meets an object ([below](#consumer-hooks-pinning-in-the-cache-at-ingest)).
+**Pins.** `cache pin OBJECT` has copies of its slow parts never evicted, and with `--whole` of
+itself. Pins count against the bounds, which they do not override: one without room is listed
+as missing until `cache warm` finds some.
 
 **Concurrency.** Concurrent requests for the same hash share one build. The first caller
 streams it and the rest read its output as it is written to the cache.
 
-### Consumer hooks: pinning in the cache at ingest
+### Consumer hooks: keeping copies
 
-The cache learns what is worth keeping only from reads, after they have happened. A consumer
-often knows earlier. A map gzip that is identical across releases and served on every
-install costs a 12-minute preflate rebuild per read if only its recipe is kept. Its
-decomposition saves nothing, because the gzip itself dedups whole across releases.
-Consumers can therefore register hooks that classify objects as ingest meets them, and pin
-the ones they will serve often.
+A consumer often knows what will be read often before it is. A `Retainer` (`WithRetainer`) is
+asked of each object once its recipe is known, with the op, its rate and its time to first byte,
+and answers drop, keep or pin. It takes the default's place; name `DefaultRetainer` too to add
+to it. A read makes copies by it but pins nothing, which would wait for the store's write lock.
+
+The rest of this section is not built: a policy asked *before* analysis, to skip an analyzer.
+A map gzip that is identical across releases and served on every install costs a 12-minute
+preflate rebuild per read if only its recipe is kept. Its decomposition saves nothing, because
+the gzip itself dedups whole across releases.
 
 Terms:
 - A **stored blob** is the only way to get an object's bytes. It is never evicted.
@@ -466,8 +450,8 @@ Terms:
 - A copy **pinned in the cache** is never evicted. It is pinned by `cache pin`, or by a hook.
 
 ```go
-// CachePolicy classifies what ingest, rescan and compact meet. Several compose: any Pin
-// pins, any Defer defers. Policies are deployment choices, so they go on the Archive, not
+// CachePolicy classifies what ingest, rescan and compact meet. Several compose: any Defer
+// defers. Policies are deployment choices, so they go on the Archive, not
 // the Registry.
 type CachePolicy interface {
 	// Classify is asked once per object with Analyzer zero, then once per analyzer that
@@ -487,9 +471,8 @@ type Candidate struct {
 }
 
 type Verdict struct {
-	Pin    bool   // keep the object's bytes in the cache, never evicted (per-object ask)
 	Defer  bool   // skip this analyzer for now; compact or a rescan tries it later
-	Reason string // stored with the pin; shown by cache ls and in the Pinned event
+	Reason string
 }
 
 func WithCachePolicy(p ...CachePolicy) Option
@@ -533,12 +516,10 @@ an object changes, the new release stores it whole again: too large for pack's d
 Pins count against the cache budget like `cache pin`'s.
 
 **Order of work.**
-1. `CachePolicy` with Pin and Defer, Effort as a policy, pin records, `cache ls/pin/unpin`.
-   A minimal `cache/`: pinned copies only, no eviction.
+1. `CachePolicy` with Defer, Effort as a policy.
 2. Ingest records the parent-to-child recipes for children of pinned parents, keeping the
    index from its decode (`inflate@1` takes one, and an `inflate@1` view gets it already).
 3. `compact` computes deferred forward recipes; `cache unpin` checks buildability.
-4. Value-based eviction of unpinned copies, as above.
 
 ## Choosing what to store
 
@@ -1125,8 +1106,8 @@ reassemble trash [--retention D]          what was deleted and can be restored; 
 reassemble restore OBJECT... | --since T | --missing
                                           undo deletions; put back files an older store.db lacks
 reassemble purge [--dry-run]              destroy what is past the retention, once proven unneeded
-reassemble cache [stats | pin REF | unpin REF | warm REF | evict [HASH]]
-                                          what is cached, its value and hit rate; pins and warming
+reassemble cache [ls | warm OBJECT... | pin [--whole] OBJECT... | unpin OBJECT...]
+                                          what copies are kept and why; pins and warming
 reassemble stats                          logical vs stored bytes, by op and by ref
 reassemble ops                            registered ops and analyzers, with versions
 reassemble doctor                         objects that cannot be built with this registry

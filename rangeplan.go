@@ -63,7 +63,7 @@ func isLazy(err error) bool {
 func (a *Archive) planRange(ctx context.Context, h Hash) (*node, error) {
 	p := a.plannerFor(ctx)
 	if p.begin(); p.plansCached() {
-		if n, ok := p.looks.plan(p.heldGen, h); ok {
+		if n, ok := p.looks.plan(p.heldGen, p.copies, h); ok {
 			return n, nil
 		}
 	}
@@ -124,6 +124,9 @@ func (l *lazyPlan) choose(ctx context.Context, h Hash, at *trail, skip []*Recipe
 	}
 	if lk.size >= 0 {
 		return &node{hash: h, size: lk.size, blob: true, cost: float64(lk.size) / diskSpeed}, nil
+	}
+	if n := l.p.copyNode(h); n != nil && len(lk.recipes) > 0 {
+		return n, nil
 	}
 	switch {
 	case best != nil:

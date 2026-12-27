@@ -91,6 +91,22 @@ var tunables = []tunable{
 			n, err := sizeOrZero(v)
 			return reassemble.WithBuildCache(n), err
 		}},
+	{"copies", "disk for copies of objects too slow to rebuild as they are read, such as LZMA streams (see cache --help), within copies-min-free; 0: no more are made, all: no bound but that", "all",
+		func(v string) (reassemble.Option, error) {
+			if v == "all" {
+				return reassemble.WithCopies(-1), nil
+			}
+			n, err := sizeOrZero(v)
+			return reassemble.WithCopies(n), err
+		}},
+	{"copies-min-free", "share of the disk's space copies leave free, giving way to whatever else fills it", "0.1",
+		func(v string) (reassemble.Option, error) {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || f < 0 || f > 1 {
+				return nil, fmt.Errorf("copies-min-free %q: want a share from 0 to 1", v)
+			}
+			return reassemble.WithCopiesMinFree(f), nil
+		}},
 	{"build-ahead", "memory the next inputs of a file built from parts may fill, built while the current one is read; 0: each built only when read", "256M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

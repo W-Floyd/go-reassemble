@@ -441,7 +441,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 		rep.Decomposed++
 		if !a.keepBlobs {
 			freed := false
-			if err := a.freeOpened(ctx, b.h, &freed); err != nil {
+			if err := a.freeOpened(ctx, b.h, "", &freed); err != nil {
 				return err
 			}
 			if freed {

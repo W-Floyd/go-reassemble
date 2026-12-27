@@ -194,6 +194,9 @@ func (c *checkedRange) next() error {
 			}
 		}
 	}
+	if !ok && c.a.checkCopies(c.ctx, c.node) { // none of it served: read again without them
+		return &goneError{c.node.hash, fmt.Errorf("%w: a copy it was read from", ErrNotFound)}
+	}
 	if err != nil {
 		return err
 	}

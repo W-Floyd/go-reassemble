@@ -22,7 +22,7 @@ const maxPaths = 3
 type PlanNode struct {
 	ID       string  `json:"id"`
 	Size     int64   `json:"size"`
-	Source   string  `json:"source" enum:"blob,held,recipe,provisional" doc:"read as stored, or built by its recipe"`
+	Source   string  `json:"source" enum:"blob,copy,held,recipe,provisional" doc:"read as stored, or built by its recipe"`
 	Op       string  `json:"op,omitempty"`
 	Analyzer string  `json:"analyzer,omitempty"`
 	Params   string  `json:"params,omitempty" doc:"the recipe's params, cut at 2 KiB"`

@@ -118,6 +118,9 @@ func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, er
 		err = p.purgeUnreached(ctx)
 	}
 	if !opts.DryRun {
+		if cerr := a.sweepCopies(); err == nil {
+			err = cerr
+		}
 		// What is committed is gone from trash, cancelled or not.
 		if ferr := d.FlushTrash(purge.Grant()); err == nil {
 			err = ferr

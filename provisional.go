@@ -246,8 +246,20 @@ func (a *Archive) storeHeld(src *source, d Digests, rec *Recipe, id Hash) error 
 // WithKeepBlobs); disproven, the recipe goes and the bytes stay.
 func (a *Archive) settle(rec *Recipe, proven bool, why error) (Event, error) {
 	var ev Event
+	h := rec.Target.ID
+	var b Blob
+	if proven {
+		if b = a.openToRetain(h, ""); b != nil {
+			defer b.Close()
+		}
+	}
 	if err := a.settleLocked(rec, proven, why, &ev); err != nil {
 		return nil, err
+	}
+	if p, ok := ev.(Proven); ok && b != nil && p.Released+p.Trashed > 0 {
+		if err := a.retain(context.Background(), h, b.Size(), "", b); err != nil {
+			return nil, err
+		}
 	}
 	a.observe(ev)
 	return ev, nil

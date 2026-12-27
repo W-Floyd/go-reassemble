@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -633,10 +634,15 @@ func claimObject(a *Archive, h Hash) objClaim {
 	}}
 }
 
-// concurrently runs fn on items, in the order given, a.jobs at a time in one batch per
-// group: a batch holds the store to itself, so separate ones would run one after another,
-// and a commit per group keeps an interrupted rescan's work. With WithIngestAliases, the
-// objects a group stores get their aliases as ingest's do, read while they are at hand.
+// concurrently runs fn on items, in the order given, always a.jobs at a time while any are
+// left. They go in groups of a.jobs, each with a batch and an idle pool of its own, so that
+// what those hold (pins, claims, files deleted, alias work queued) is let go of throughout a
+// long pass; the next group opens once this one's last item has started, whatever still runs.
+// Only a store with one batch for everyone (a Batcher, not a ScopedBatcher) has each group
+// end before the next. The first failure starts nothing more, and is returned once what runs
+// has ended: its own group's writes since their last checkpoint are lost, the others' kept.
+// With WithIngestAliases, the objects a group stores get their aliases as ingest's do, read
+// while they are at hand.
 func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T, id func(T) Hash, sizes map[Hash]int64, kindOf func(Hash) string, fn func(*Archive, T, *progress, *idlePool) error) error {
 	if len(items) == 0 {
 		return ctx.Err()
@@ -649,52 +655,134 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 	prog.mix = newMixEstimator(ids, a.jobs, sizes, kindOf)
 	prog.estimateBy(prog.mix.estimate)
 	defer prog.stop()
-	for len(items) > 0 {
-		group := items[:min(a.jobs, len(items))]
-		items = items[len(group):]
-		err := a.batch(func(a *Archive) (err error) {
-			stop := a.checkpoints()
-			defer func() {
-				if cerr := stop(); err == nil {
-					err = cerr
-				}
-			}()
-			actx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			pool, err := a.startIdle(actx, verb)
-			if err != nil {
-				return err
+	_, scoped := a.store.(ScopedBatcher)
+	_, batcher := a.store.(Batcher)
+	overlap := scoped || !batcher || a.work != nil
+
+	going, halt := context.WithCancel(ctx) // what runs is not cancelled by it, alias work is
+	defer halt()
+	var once sync.Once
+	var first error
+	fail := func(err error) {
+		once.Do(func() { first = err })
+		halt()
+	}
+	slots := make(chan struct{}, a.jobs)
+	slot := func() bool {
+		select {
+		case slots <- struct{}{}:
+			return going.Err() == nil
+		case <-going.Done():
+			return false
+		}
+	}
+	takes := make(chan struct{}, a.jobs) // each has the memory of a build
+	var ending poolsEnding
+	run := func(a *Archive, group []T, started func()) (err error) {
+		stop := a.checkpoints(fail)
+		defer func() {
+			if cerr := stop(); err == nil {
+				err = cerr
 			}
-			g, gctx := errgroup.WithContext(ctx)
-			for _, it := range group {
-				g.Go(func() error {
-					if err := gctx.Err(); err != nil {
-						return err
-					}
-					prog.begin(id(it))
-					prog.mix.begin(id(it))
-					defer prog.end(id(it))
-					defer prog.mix.end(id(it))
-					return fn(a, it, prog, pool)
-				})
-			}
-			err = g.Wait()
-			if err != nil {
-				cancel()
-			}
-			if pool != nil {
-				pool.ownWorkEnded()
-				a.gateIngestEnded()
-				pool.finish(nil, nil)
-			}
-			return err
-		})
+		}()
+		pool, err := a.startIdle(going, verb, takes)
 		if err != nil {
 			return err
 		}
+		var g errgroup.Group
+		for i, it := range group {
+			if i > 0 && !slot() { // the first has its slot already
+				break
+			}
+			h := id(it)
+			prog.begin(h)
+			prog.mix.begin(h)
+			g.Go(func() error {
+				defer func() { <-slots }()
+				defer prog.end(h)
+				defer prog.mix.end(h)
+				err := fn(a, it, prog, pool)
+				if err != nil {
+					fail(err)
+				}
+				return err
+			})
+		}
+		started()
+		err = g.Wait()
+		if pool != nil {
+			pool.ownWorkEnded()
+			ending.add(pool)
+			a.gateIngestEnded()
+			pool.finish(nil, nil)
+			ending.remove(pool)
+		}
+		return err
 	}
-	return ctx.Err()
+	var groups sync.WaitGroup
+	for len(items) > 0 && ending.wait(going, a.jobs) && slot() {
+		group := items[:min(a.jobs, len(items))]
+		items = items[len(group):]
+		started := make(chan struct{})
+		groups.Go(func() {
+			start := sync.OnceFunc(func() { close(started) })
+			defer start()
+			if err := a.batch(func(a *Archive) error { return run(a, group, start) }); err != nil {
+				fail(err)
+			}
+		})
+		<-started
+		if !overlap {
+			groups.Wait()
+		}
+	}
+	groups.Wait()
+	return cmp.Or(first, ctx.Err())
 }
+
+// poolsEnding are the pools of a pass's groups whose own work has ended. While other groups
+// work, theirs gets only the cores left idle, so a pass that never waited for it could pile
+// it up to its end.
+type poolsEnding struct {
+	mu sync.Mutex
+	ps map[*idlePool]struct{}
+}
+
+func (e *poolsEnding) add(p *idlePool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ps == nil {
+		e.ps = map[*idlePool]struct{}{}
+	}
+	e.ps[p] = struct{}{}
+}
+
+func (e *poolsEnding) remove(p *idlePool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.ps, p)
+}
+
+func (e *poolsEnding) owed() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for p := range e.ps {
+		n += p.owed()
+	}
+	return n
+}
+
+// wait waits until they owe fewer than most objects between them, so that a few slow ones
+// hold nothing up; it is false once ctx is done.
+func (e *poolsEnding) wait(ctx context.Context, most int) bool {
+	for e.owed() >= most && ctx.Err() == nil {
+		time.Sleep(endingPoll)
+	}
+	return ctx.Err() == nil
+}
+
+const endingPoll = 10 * time.Millisecond
 
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
 // recipe they propose beside the ones it already has.

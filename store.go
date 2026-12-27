@@ -442,6 +442,13 @@ type SoonPinner interface {
 	PinSoon(owner string, hs []Hash, until time.Time)
 }
 
+// Yielder is a Checkpointer that says when its open batch holds up another writer, which a
+// Checkpoint then lets in.
+type Yielder interface {
+	Checkpointer
+	Wanted() <-chan struct{}
+}
+
 // Checkpointer is a Batcher that can commit an open batch's writes so far, keeping it open.
 type Checkpointer interface {
 	Checkpoint() error

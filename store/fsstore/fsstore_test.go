@@ -1453,3 +1453,49 @@ func TestPlanChanges(t *testing.T) {
 		})
 	}
 }
+
+// TestWanted: an open batch is told when it holds up another writer,
+// and not again of one its commit let in.
+func TestWanted(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	told := func(v *Store) bool {
+		select {
+		case <-v.Wanted():
+			return true
+		case <-time.After(100 * time.Millisecond):
+			return false
+		}
+	}
+	add := func(v reassemble.Store, key string) {
+		if err := v.AddPath(key, reassemble.Hash{1}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := s.BatchScope(func(v reassemble.Store) error {
+		b := v.(*Store)
+		add(b, "a")
+		if told(b) {
+			t.Error("told with no one waiting")
+		}
+		done := make(chan struct{})
+		go func() { add(s, "b"); close(done) }()
+		if !told(b) {
+			t.Error("not told of a writer that waits")
+		}
+		if err := b.Checkpoint(); err != nil {
+			return err
+		}
+		<-done
+		add(b, "c")
+		if told(b) {
+			t.Error("told of a writer that is done")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

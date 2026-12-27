@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -607,6 +608,69 @@ func TestRescanBroughtBack(t *testing.T) {
 			if err != nil || rep.Decomposed+rep.Revised != 1 || len(rep.Unbuildable) > 0 || st.times.Load() >= 0 {
 				t.Errorf("%+v, %v", rep, err)
 			}
+		})
+	}
+}
+
+// TestRescanAtOnce: a rescan leaves the same store however many objects it opens at once,
+// with the aliases and proofs of all it stores, and no work of its own behind.
+func TestRescanAtOnce(t *testing.T) {
+	ctx := context.Background()
+	old := reassemble.NewRegistry()
+	for _, op := range Ops() {
+		old.RegisterOp(op)
+	}
+	var files [][]byte
+	for seed := range uint64(6) {
+		files = append(files, makeGzip(makeTar(corpus(seed))), makeZip(corpus(seed+10), zip.Deflate), makeTar(corpus(seed+20)), corpus(seed + 30)[1].data)
+	}
+	files = append(files, sysGzip(t, largeText(1, 4<<20))) // slower than the rest together
+	var want []string
+	for _, jobs := range []int{1, 2, 8} {
+		t.Run(fmt.Sprint(jobs), func(t *testing.T) {
+			eachStore(t, func(t *testing.T, st reassemble.Store) {
+				if err := st.SetOptionalAliasKinds(nil); err != nil { // given up as a group's own work ends
+					t.Fatal(err)
+				}
+				first := newArchive(t, st, old, reassemble.WithIngestAliases(true))
+				for _, f := range files {
+					mustIngest(t, first, f)
+				}
+				a := newArchive(t, st, Registry(), reassemble.WithConcurrency(jobs), reassemble.WithIngestAliases(true), reassemble.WithIngestProofs(true), reassemble.WithProofHold(1<<30))
+				if rep, err := a.Rescan(ctx); err != nil || rep.Decomposed != 19 {
+					t.Fatalf("%+v, %v", rep, err)
+				}
+				if ts := a.Tasks(); len(ts) > 0 {
+					t.Errorf("still running: %+v", ts)
+				}
+				if ns, err := st.Note("provisional"); err != nil || len(ns) > 0 {
+					t.Errorf("unproven: %v, %v", ns, err)
+				}
+				var got []string
+				if err := st.Blobs(func(h reassemble.Hash, _ int64) error {
+					got = append(got, "blob "+h.String())
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.AllRecipes(func(r *reassemble.Recipe) error {
+					id, err := r.ID()
+					got = append(got, "recipe "+id.String())
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if rep, err := a.Aliases(ctx); err != nil || rep.Objects+rep.Failed > 0 {
+					t.Errorf("aliases left to take: %+v, %v", rep, err)
+				}
+				slices.Sort(got)
+				if want == nil {
+					want = got
+				} else if !slices.Equal(got, want) {
+					t.Errorf("%d blobs and recipes, unlike the %d of the first", len(got), len(want))
+				}
+				t.Logf("%d blobs and recipes", len(got))
+			})
 		})
 	}
 }

@@ -78,7 +78,7 @@ func TestPackSettle(t *testing.T) {
 	}
 }
 
-// A rescan's estimate: groups of -j run in turn, each as long as its slowest; what blobs of
+// A rescan's estimate: the work left shared out among -j, or the slowest; what blobs of
 // a kind cost is learned from those finished, or running longer than was expected.
 func TestRescanEstimate(t *testing.T) {
 	const gb = 1e9
@@ -93,14 +93,19 @@ func TestRescanEstimate(t *testing.T) {
 		name    string
 		sizes   [4]int64
 		kinds   [4]string
-		group   int
+		jobs    int
 		mixes   map[string]mix
 		running time.Duration // the first, so far
 		want    time.Duration
 	}{
-		// {a, b}: a's 2 GB, ~20 s; {c, d}: c's 1 GB, ~10 s
+		// 20, 10 and 10 s
 		{"all decomposed", [4]int64{2 * gb, gb, gb, 1}, [4]string{}, 2,
+			map[string]mix{quick: {decompBytes: 1e12, seenBytes: 1e12, decompTook: 10000 * time.Second, rejects: refused(1, 0, 0)}}, 0, 20 * time.Second},
+		{"one longer than its share", [4]int64{3 * gb, gb, gb, 1}, [4]string{}, 2,
 			map[string]mix{quick: {decompBytes: 1e12, seenBytes: 1e12, decompTook: 10000 * time.Second, rejects: refused(1, 0, 0)}}, 0, 30 * time.Second},
+		// The first has 10 of its 60 s left; 60 s more in all.
+		{"a slow one part done", [4]int64{6 * gb, 3 * gb, 2 * gb, gb}, [4]string{}, 2,
+			map[string]mix{quick: {decompBytes: 1e12, seenBytes: 1e12, decompTook: 10000 * time.Second, rejects: refused(1, 0, 0)}}, 50 * time.Second, 35 * time.Second},
 		{"all refused by their heads", [4]int64{2 * gb, gb, gb, 1}, [4]string{}, 4,
 			map[string]mix{quick: {seenBytes: 1e15, rejects: refused(1000, gb, 0.001)}}, 0, 2 * time.Millisecond},
 		{"one kind read whole to refuse it", [4]int64{gb, gb, gb, gb}, [4]string{slow, slow, quick, quick}, 1,
@@ -116,7 +121,7 @@ func TestRescanEstimate(t *testing.T) {
 				kinds[h] = fmt.Sprintf(slow, i)
 			}
 		}
-		e := newMixEstimator(ids, tt.group, sizes, func(h Hash) string { return kinds[h] })
+		e := newMixEstimator(ids, tt.jobs, sizes, func(h Hash) string { return kinds[h] })
 		for c, m := range tt.mixes {
 			if e.mixes[c] == nil {
 				t.Fatalf("%s: no kind %q", tt.name, c)

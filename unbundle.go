@@ -135,7 +135,7 @@ func (a *Archive) Import(ctx context.Context, b *Bundle, trust bool) (ImportRepo
 	}
 	defer a.writing()()
 	err := a.batch(func(a *Archive) error {
-		stop := a.checkpoints()
+		stop := a.checkpoints(nil)
 		err := a.importBundle(ctx, b, trust, &rep)
 		if cerr := stop(); err == nil {
 			err = cerr

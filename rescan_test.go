@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -600,4 +601,212 @@ func (opaqueAna) Sniff([]byte, int64, reassemble.Hint) bool { return true }
 func (opaqueAna) Analyze(_ context.Context, obj reassemble.Object, _ reassemble.Emitter) (*reassemble.Proposal, error) {
 	_, err := obj.ReadAt(make([]byte, 1), obj.Size()-1)
 	return nil, fmt.Errorf("no superblock: %v", err)
+}
+
+// watchedAna is pkgAna, on called with the size of each object as its analysis begins, and
+// what that returns as it ends.
+type watchedAna struct {
+	pkgAna
+	on func(ctx context.Context, size int64, emit reassemble.Emitter) (end func())
+}
+
+func (w watchedAna) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	defer w.on(ctx, obj.Size(), emit)()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return w.pkgAna.Analyze(ctx, obj, emit)
+}
+
+func watched(on func(ctx context.Context, size int64, emit reassemble.Emitter) func()) *reassemble.Registry {
+	reg := reassemble.NewRegistry()
+	reg.RegisterOp(catOp{})
+	reg.RegisterAnalyzer(watchedAna{pkgAna{1, 2}, on}, 1)
+	return reg
+}
+
+// ingestSized stores n objects whole for watchedAna, the i'th of 1000-i bytes.
+func ingestSized(t *testing.T, st reassemble.Store, n int) (hs []reassemble.Hash) {
+	t.Helper()
+	a := reassemble.New(st, reassemble.NewRegistry())
+	defer a.Close()
+	for i := range n {
+		b := append([]byte("PKG"), bytes.Repeat([]byte{byte(i)}, 997-i)...)
+		d, err := a.Ingest(context.Background(), bytes.NewReader(b), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs = append(hs, d.ID)
+	}
+	return hs
+}
+
+// TestRescanBesideSlow: one object that writes, and then lasts until all others are done,
+// holds none of them up, and they start in order, never more at once than asked for.
+func TestRescanBesideSlow(t *testing.T) {
+	defer reassemble.SetCheckpointEvery(time.Hour)() // no commit but for one that waits
+	for _, tt := range []struct {
+		store string
+		jobs  int
+	}{{"memstore", 2}, {"memstore", 8}, {"fsstore", 2}, {"fsstore", 8}} {
+		t.Run(fmt.Sprintf("%s, %d at once", tt.store, tt.jobs), func(t *testing.T) {
+			var st reassemble.Store = memstore.New()
+			if tt.store == "fsstore" {
+				fs, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer fs.Close()
+				st = fs
+			}
+			n := 3*tt.jobs + 2
+			ingestSized(t, st, n)
+			var mu sync.Mutex
+			started, running := 0, 0
+			var others sync.WaitGroup
+			others.Add(n - 1)
+			a := reassemble.New(st, watched(func(_ context.Context, size int64, emit reassemble.Emitter) func() {
+				i := int(1000 - size)
+				mu.Lock()
+				if i >= started+tt.jobs {
+					t.Errorf("object %d started after only %d", i, started)
+				}
+				started++
+				if running++; running > tt.jobs {
+					t.Errorf("%d at once", running)
+				}
+				mu.Unlock()
+				if i == 0 {
+					if _, err := emit.Child(bytes.NewReader([]byte("written first")), reassemble.Hint{}); err != nil {
+						t.Error(err)
+					}
+					done := make(chan struct{})
+					go func() { others.Wait(); close(done) }()
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+						t.Error("the others wait for the slow one")
+					}
+				}
+				return func() {
+					mu.Lock()
+					running--
+					mu.Unlock()
+					if i > 0 {
+						others.Done()
+					}
+				}
+			}), reassemble.WithConcurrency(tt.jobs))
+			defer a.Close()
+			if rep, err := a.Rescan(context.Background()); err != nil || rep.Decomposed != n {
+				t.Errorf("%+v, %v; want %d decomposed", rep, err, n)
+			}
+		})
+	}
+}
+
+// failsOn calls on before each lookup of h's recipes, in a batch or not, and fails it with
+// what that returns.
+type failsOn struct {
+	*fsstore.Store
+	h  reassemble.Hash
+	on func() error
+}
+
+func (s failsOn) BatchScope(fn func(reassemble.Store) error) error {
+	return s.Store.BatchScope(func(v reassemble.Store) error { return fn(failsOn{v.(*fsstore.Store), s.h, s.on}) })
+}
+
+func (s failsOn) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
+	if h == s.h {
+		if err := s.on(); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.Recipes(h)
+}
+
+// TestRescanStopped stops a rescan at its last object, the first still running and the rest
+// committed: those stay decomposed, and the next rescan leaves them alone.
+func TestRescanStopped(t *testing.T) {
+	defer reassemble.SetCheckpointEvery(10 * time.Millisecond)()
+	const n = 8
+	broken := errors.New("broken")
+	for _, tt := range []struct {
+		name string
+		fail error // of the last object; else the rescan is cancelled
+		want error
+		left []int64 // sizes of the objects the next rescan opens
+	}{
+		{"cancelled", nil, context.Canceled, []int64{1000, 993}},
+		{"the last fails", broken, broken, []int64{993}}, // the first ends, and is kept
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs := ingestSized(t, st, n)
+			beside, err := fsstore.Open(dir) // sees what is committed
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer beside.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var armed atomic.Bool
+			stopped := make(chan struct{})
+			on := func() error {
+				if !armed.CompareAndSwap(true, false) {
+					return nil
+				}
+				defer close(stopped)
+				for _, h := range hs[1 : n-1] {
+					for at := time.Now(); ; time.Sleep(time.Millisecond) {
+						if rs, err := beside.Recipes(h); err != nil || len(rs) > 0 {
+							break
+						} else if time.Since(at) > 10*time.Second {
+							t.Errorf("%s is not committed", h)
+							break
+						}
+					}
+				}
+				if tt.fail == nil {
+					cancel()
+				}
+				return tt.fail
+			}
+			a := reassemble.New(failsOn{st, hs[n-1], on}, watched(func(_ context.Context, size int64, _ reassemble.Emitter) func() {
+				if size == 1000 {
+					armed.Store(true)
+					select {
+					case <-stopped:
+					case <-time.After(20 * time.Second):
+						t.Error("the last did not start")
+					}
+				}
+				return func() {}
+			}), reassemble.WithConcurrency(2))
+			if _, err := a.Rescan(ctx); !errors.Is(err, tt.want) {
+				t.Errorf("%v, want %v", err, tt.want)
+			}
+			a.Close()
+			st.Close()
+
+			if st, err = fsstore.Open(dir); err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			var got []int64
+			b := reassemble.New(st, watched(func(_ context.Context, size int64, _ reassemble.Emitter) func() {
+				got = append(got, size)
+				return func() {}
+			}), reassemble.WithConcurrency(1))
+			defer b.Close()
+			if _, err := b.Rescan(context.Background()); err != nil || !slices.Equal(got, tt.left) {
+				t.Errorf("the next opened %d, %v; want %d", got, err, tt.left)
+			}
+		})
+	}
 }

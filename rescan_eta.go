@@ -13,13 +13,13 @@ import (
 // decomposed, the time a decomposed byte takes, a rejection's by size) from assumptions it
 // lets go of quickly. It does so for each kind of blob apart: most are turned away by their
 // heads in milliseconds, but an encrypted member may be read whole for each password. Blobs
-// run in groups of -j, largest first, each group waiting for its slowest (one batch each): the
-// time left is the sum of each group's slowest expected blob, a group in flight counting what
-// its blobs have yet to do.
+// run -j at a time, the next as soon as one ends: the time left is all the blobs' shared out
+// among -j, or the slowest blob's if that is longer, those in flight counting what they have
+// yet to do.
 type mixEstimator struct {
 	mu      sync.Mutex
-	items   []Hash // in the order run
-	group   int
+	items   []Hash
+	jobs    int
 	sizes   map[Hash]int64
 	class   map[Hash]string
 	started map[Hash]time.Time
@@ -70,8 +70,8 @@ const (
 )
 
 // newMixEstimator estimates items, of the hint kinds kindOf gives.
-func newMixEstimator(items []Hash, group int, sizes map[Hash]int64, kindOf func(Hash) string) *mixEstimator {
-	e := &mixEstimator{items: items, group: max(group, 1), sizes: sizes, class: map[Hash]string{}, started: map[Hash]time.Time{}, done: map[Hash]bool{}, opened: map[Hash]bool{}, mixes: map[string]*mix{}}
+func newMixEstimator(items []Hash, jobs int, sizes map[Hash]int64, kindOf func(Hash) string) *mixEstimator {
+	e := &mixEstimator{items: items, jobs: max(jobs, 1), sizes: sizes, class: map[Hash]string{}, started: map[Hash]time.Time{}, done: map[Hash]bool{}, opened: map[Hash]bool{}, mixes: map[string]*mix{}}
 	for _, h := range items {
 		c := kindClass(kindOf(h))
 		e.class[h] = c
@@ -152,27 +152,25 @@ func (e *mixEstimator) estimate() (time.Duration, []slog.Attr) {
 			mixes[c].rejects.add(size, in.Seconds(), 1)
 		}
 	}
-	var eta time.Duration
 	var decomp, seen float64
 	for _, m := range e.mixes {
 		decomp += m.decompBytes
 		seen += m.seenBytes
 	}
-	for g := 0; g < len(e.items); g += e.group {
-		var slowest time.Duration
-		for _, h := range e.items[g:min(g+e.group, len(e.items))] {
-			if e.done[h] {
-				continue
-			}
-			c := mixes[e.class[h]].expect(float64(e.sizes[h]))
-			if t, ok := e.started[h]; ok {
-				in := now.Sub(t)
-				c = max(c-in, c/10) // overrun: it is not done yet
-			}
-			slowest = max(slowest, c)
+	var all, slowest time.Duration
+	for _, h := range e.items {
+		if e.done[h] {
+			continue
 		}
-		eta += slowest
+		c := mixes[e.class[h]].expect(float64(e.sizes[h]))
+		if t, ok := e.started[h]; ok {
+			in := now.Sub(t)
+			c = max(c-in, c/10) // overrun: it is not done yet
+		}
+		all += c
+		slowest = max(slowest, c)
 	}
+	eta := max(all/time.Duration(e.jobs), slowest)
 	share := (decomp + priorShare*mixWeightBytes) / (seen + mixWeightBytes)
 	return eta, []slog.Attr{slog.Float64("decomposed_share", float64(int(share*100))/100)}
 }

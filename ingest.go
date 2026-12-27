@@ -46,36 +46,52 @@ func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, 
 // commits the store's write lock is free for other processes' writes.
 var checkpointEvery = time.Second
 
+// yieldAfter is how long a batch goes on after a commit before one more for another writer
+// that waits for it (Yielder). Left to checkpointEvery, one slow object that writes takes
+// nearly all the time of every other batch. At 5 ms it still took two thirds, at 1 ms little.
+const yieldAfter = time.Millisecond
+
 // checkpoints commits the open batch every checkpointEvery until stop, which returns the
-// first failure.
-func (a *Archive) checkpoints() (stop func() error) {
+// first failure; failed, if not nil, is told of it at once.
+func (a *Archive) checkpoints(failed func(error)) (stop func() error) {
 	c, ok := a.store.(Checkpointer)
 	if !ok {
 		return func() error { return nil }
 	}
 	done := make(chan struct{})
 	errc := make(chan error, 1)
+	var wanted <-chan struct{}
+	if y, ok := a.store.(Yielder); ok {
+		wanted = y.Wanted()
+	}
 	go func() {
 		t := time.NewTicker(checkpointEvery)
 		defer t.Stop()
+		last := time.Now()
 		for {
 			select {
 			case <-done:
 				errc <- nil
 				return
+			case <-wanted:
+				time.Sleep(yieldAfter - time.Since(last))
 			case <-t.C:
-				var cl []func()
-				if a.work != nil {
-					cl = a.work.takeClaims() // before the commit: their writes are in it
+			}
+			var cl []func()
+			if a.work != nil {
+				cl = a.work.takeClaims() // before the commit: their writes are in it
+			}
+			unlock := a.lockFrees()
+			err := c.Checkpoint()
+			unlock()
+			last = time.Now()
+			releaseClaims(cl)
+			if err != nil {
+				if failed != nil {
+					failed(err)
 				}
-				unlock := a.lockFrees()
-				err := c.Checkpoint()
-				unlock()
-				releaseClaims(cl)
-				if err != nil {
-					errc <- err
-					return
-				}
+				errc <- err
+				return
 			}
 		}
 	}()
@@ -96,7 +112,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 	var src *source
 	err = a.batch(func(a *Archive) error {
 		var err error
-		if pool, err = a.startIdle(actx, hint.Path); err != nil {
+		if pool, err = a.startIdle(actx, hint.Path, nil); err != nil {
 			return err
 		}
 		s := a.newSession(a.analyzers())
@@ -118,7 +134,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 			ictx, t = a.withTask(ctx, "ingest", hint.Path, 0)
 			defer t.End()
 		}
-		stop := a.checkpoints()
+		stop := a.checkpoints(nil)
 		d, src, err = a.ingest(ictx, r, hint, 0, s, nil)
 		if cerr := stop(); err == nil {
 			err = cerr

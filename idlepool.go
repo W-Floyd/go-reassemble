@@ -46,6 +46,7 @@ type idlePool struct {
 	drop   *aliasDrop
 	task   *Task // the pool's: bytes queued, and taken
 	gate   *idleGate
+	takes  chan struct{} // shared with other pools: one held for each object being taken; may be nil
 	wg     sync.WaitGroup
 
 	mu      sync.Mutex
@@ -57,6 +58,7 @@ type idlePool struct {
 	rep     AliasReport
 	proved  ProveReport
 	left    int // queued when ingest's own work ended
+	owes    int // queued or being taken
 
 	top *earlyRead
 }
@@ -135,8 +137,9 @@ type aliasItem struct {
 
 // startIdle starts s's alias workers, if the archive takes aliases at ingest and the
 // store has kinds to take. Their task, a top one named name, lasts until finish: it may
-// outlast the ingest's.
-func (a *Archive) startIdle(ctx context.Context, name string) (*idlePool, error) {
+// outlast the ingest's. Pools given the same takes work on no more objects at once between
+// them than it holds.
+func (a *Archive) startIdle(ctx context.Context, name string, takes chan struct{}) (*idlePool, error) {
 	proofs := a.ingestProofs && a.proofHold.Load() > 0
 	var kinds, optional []DigestKind
 	if a.ingestAliases {
@@ -152,7 +155,7 @@ func (a *Archive) startIdle(ctx context.Context, name string) (*idlePool, error)
 	for _, k := range optional {
 		drop.optional[k] = true
 	}
-	p := &idlePool{a: a, kinds: append(kinds, optional...), proofs: proofs, drop: drop, gate: a.gateStart(), seen: map[Hash]bool{}}
+	p := &idlePool{a: a, kinds: append(kinds, optional...), proofs: proofs, drop: drop, gate: a.gateStart(), takes: takes, seen: map[Hash]bool{}}
 	p.ctx, p.task = a.withTask(context.WithValue(ctx, taskKey{}, nil), "aliases", name, 0)
 	p.cond = sync.NewCond(&p.mu)
 	for range a.jobs {
@@ -186,6 +189,7 @@ func (p *idlePool) add(d Digests, known io.ReaderAt, pin *source) {
 		p.a.aliasPinned.Add(-d.Size)
 	}
 	p.queue = append(p.queue, it)
+	p.owes++
 	p.cond.Signal()
 }
 
@@ -203,6 +207,7 @@ func (p *idlePool) addProof(d Digests, synthetic bool) {
 	p.seen[d.ID] = true
 	p.task.grow(d.Size)
 	p.queue = append(p.queue, aliasItem{h: d.ID, size: d.Size, proof: true, synthetic: synthetic})
+	p.owes++
 	p.cond.Signal()
 }
 
@@ -219,8 +224,25 @@ func (p *idlePool) work() {
 		it := p.queue[0]
 		p.queue = p.queue[1:]
 		p.mu.Unlock()
-		p.record(p.take(it))
+		if p.takes != nil {
+			p.takes <- struct{}{}
+		}
+		r := p.take(it)
+		if p.takes != nil {
+			<-p.takes
+		}
+		p.record(r)
+		p.mu.Lock()
+		p.owes--
+		p.mu.Unlock()
 	}
+}
+
+// owed is how many objects are queued or being taken.
+func (p *idlePool) owed() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.owes
 }
 
 // ownWorkEnded gives up the optional kinds: what is hashing them stops, and nothing more

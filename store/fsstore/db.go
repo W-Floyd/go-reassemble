@@ -358,7 +358,8 @@ type batch struct {
 	// cancels such a statement's rows).
 	stmtMu sync.RWMutex
 	tx     atomic.Pointer[sql.Tx]
-	done   atomic.Bool // ended: later writes through its handle are the store's own
+	wanted chan struct{} // sent to while its transaction holds up another writer
+	done   atomic.Bool   // ended: later writes through its handle are the store's own
 	// dirty are the objects whose blob or recipe rows the batch has written: their reads
 	// stay on its transaction, to see its writes; every other object's rows read the same on
 	// rd, so builds within an ingest read on rd too.
@@ -384,6 +385,7 @@ type fairLock struct {
 	mu   sync.Mutex
 	held bool
 	q    []chan struct{}
+	want chan<- struct{} // the holder's, sent to while others wait
 }
 
 func (l *fairLock) Lock() {
@@ -395,13 +397,33 @@ func (l *fairLock) Lock() {
 	}
 	c := make(chan struct{})
 	l.q = append(l.q, c)
+	l.tell()
 	l.mu.Unlock()
 	<-c
+}
+
+// tell has the holder know that others wait. mu is held.
+func (l *fairLock) tell() {
+	if l.want != nil && len(l.q) > 0 {
+		select {
+		case l.want <- struct{}{}:
+		default: // it has yet to take the last
+		}
+	}
+}
+
+// tellOn has the holder told on want, until it unlocks.
+func (l *fairLock) tellOn(want chan<- struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.want = want
+	l.tell()
 }
 
 func (l *fairLock) Unlock() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.want = nil
 	if len(l.q) == 0 {
 		l.held = false
 		return
@@ -412,7 +434,7 @@ func (l *fairLock) Unlock() {
 
 var batchSeq atomic.Uint64
 
-func newBatch() *batch { return &batch{id: batchSeq.Add(1)} }
+func newBatch() *batch { return &batch{id: batchSeq.Add(1), wanted: make(chan struct{}, 1)} }
 
 // cur is the batch d's writes belong to, if any.
 func (d *db) cur() *batch {
@@ -1050,6 +1072,7 @@ func (d *db) begin(b *batch) error {
 	b.stmtMu.Lock()
 	b.tx.Store(tx)
 	b.stmtMu.Unlock()
+	d.wlock.tellOn(b.wanted)
 	return nil
 }
 
@@ -1207,6 +1230,14 @@ func (s *Store) Checkpoint() error {
 	d.wlock.Unlock()
 	b.clean() // committed, or, failed, rolled back: either way rd's view is the store's
 	return err
+}
+
+// Wanted is sent to while the open batch's transaction holds up another writer of this process.
+func (s *Store) Wanted() <-chan struct{} {
+	if b := s.db.cur(); b != nil {
+		return b.wanted
+	}
+	return nil
 }
 
 func (s *Store) exec(q string, args ...any) error { return s.db.exec(q, args...) }

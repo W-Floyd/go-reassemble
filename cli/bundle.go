@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path"
@@ -238,6 +239,29 @@ func (c *command) importBundle(args []string, prefix string, noRef, verbose bool
 	return c.syncTrees(st, a, tree.Refs)
 }
 
+// distinctNames fails if two of ts cannot both be on root's disk: one file to it, as it may
+// ignore case or how a letter is composed, or a file and a directory. It asks the disk, making them all, empty, in scratch.
+func distinctNames(root *os.Root, scratch string, ts []reassemble.BundleItem) error {
+	defer root.RemoveAll(scratch)
+	for _, t := range ts {
+		name := filepath.Join(scratch, filepath.FromSlash(t.Name))
+		err := root.MkdirAll(filepath.Dir(name), 0o755)
+		if err == nil {
+			var f *os.File
+			if f, err = root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+				err = f.Close()
+			}
+		}
+		if errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR) {
+			return fmt.Errorf("%s: no room for it beside another file of the bundle on this disk, which may ignore case; nothing is written", t.Name)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", t.Name, err)
+		}
+	}
+	return nil
+}
+
 func (c *command) unbundle() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "unbundle [-o DIR] [--have FILE]... BUNDLE",
@@ -286,6 +310,9 @@ func (c *command) unbundleFiles(args []string, dir string, have []string, verbos
 		return err
 	}
 	defer os.RemoveAll(tmp)
+	if err := distinctNames(root, filepath.Join(filepath.Base(tmp), "names"), b.Targets); err != nil {
+		return err
+	}
 	none := []reassemble.DigestKind{}
 	st, err := fsstore.InitWith(filepath.Join(tmp, "store"), fsstore.Settings{Hash: b.Hash, Aliases: none, OptionalAliases: none})
 	if err != nil {
@@ -334,6 +361,11 @@ func (c *command) unbundleFiles(args []string, dir string, have []string, verbos
 		}
 		if err == nil {
 			err = root.MkdirAll(filepath.Dir(name), 0o755)
+		}
+		if err == nil { // since the names were checked
+			if _, serr := root.Lstat(name); serr == nil {
+				err = fs.ErrExist
+			}
 		}
 		if err == nil {
 			err = root.Rename(scratch, name)

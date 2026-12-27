@@ -164,7 +164,9 @@ type Emitter interface {
 	// Its bytes are not kept: it is decoded again when read. Without (a zero OpID), r is the
 	// view, its bytes are stored, and it is the analyzer's word, recorded with its ID.
 	// Views are found by Lookup like any object and kept while their object is. An analyzer
-	// may give views and a proposal, or views and leave the object opaque.
+	// may give views and a proposal, or views and leave the object opaque. Once it succeeds,
+	// its views replace those any version of it gave the object before; if it fails, those of
+	// another version stay, and its own are recorded only if there are none.
 	View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, error)
 	// Data returns an inline input; b must be at most MaxInline bytes. Not for a file: a
 	// proposal that lists or decodes to one inline is refused.

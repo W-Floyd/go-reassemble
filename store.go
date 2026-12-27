@@ -153,6 +153,9 @@ type Store interface {
 
 	// AddView records v; recording one already there changes nothing.
 	AddView(v View) error
+	// ReplaceViews makes vs, each of object of, the views of it that any version of the
+	// analyzer named has given: together, the others go and those not recorded are added.
+	ReplaceViews(of Hash, analyzer string, vs []View) error
 	// Views returns the views of h.
 	Views(h Hash) ([]View, error)
 	// ViewsOf returns the records of h as a view, of whatever objects.
@@ -482,6 +485,12 @@ type Blob interface {
 type View struct {
 	Of, ID   Hash
 	Name, By string
+}
+
+// ByAny reports whether some version of the analyzer named gave v.
+func (v View) ByAny(analyzer string) bool {
+	id, err := ParseOpID(v.By)
+	return err == nil && id.Name == analyzer
 }
 
 // ValidRefName reports why name cannot be a ref, or nil. A ref is a slash-separated path

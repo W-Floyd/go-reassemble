@@ -16,7 +16,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "elfsym", Version: 1}
+var ID = reassemble.OpID{Name: "elfsym", Version: 2}
 
 const (
 	// minSize is the least symbol given: a module's own tables are nearly all smaller.

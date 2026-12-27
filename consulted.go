@@ -82,11 +82,11 @@ func (a *Archive) consultedSets() (map[string][]string, error) {
 }
 
 // since is analyzer i for an object of kind tried by tried: narrowed, if it is a Consulter
-// that left the object opaque before others it consults were registered.
-func (ans analyzers) since(i int, kind string, tried []string) Analyzer {
+// that left the object opaque before others it consults were registered, and whether it is.
+func (ans analyzers) since(i int, kind string, tried []string) (an Analyzer, narrowed bool) {
 	c, ok := ans.list[i].(Consulter)
 	if !ok || !c.Consults(kind) {
-		return ans.list[i]
+		return ans.list[i], false
 	}
 	var befores [][]string
 	for _, t := range tried {
@@ -97,10 +97,10 @@ func (ans analyzers) since(i int, kind string, tried []string) Analyzer {
 	slices.SortFunc(befores, func(x, y []string) int { return len(y) - len(x) }) // the least left to try
 	for _, b := range befores {
 		if n, ok := c.Since(b); ok {
-			return n
+			return n, true
 		}
 	}
-	return ans.list[i]
+	return ans.list[i], false
 }
 
 // maxRegisteredSince is how many of the analyzers now consulted a migrated fingerprint may

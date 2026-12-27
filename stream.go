@@ -272,7 +272,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	if v, ok := an.(Viewer); ok {
 		em := &emitter{a: a, depth: depth + 1, s: s, anc: &ancestors{h: d.ID, up: anc, src: src}, noHold: true}
 		defer em.release()
-		if err := a.views(ctx, an, v, &fileObject{src: src, d: d, hint: hint}, em, rec); err != nil {
+		if err := a.views(ctx, an, v, &fileObject{src: src, d: d, hint: hint}, em, rec, viewsWhole); err != nil {
 			return d, true, err
 		}
 	}

@@ -276,7 +276,8 @@ decode wrote (`inflate@1`'s lets a range read start near it); its bytes are not 
 read decodes it again. With none, r is the view and its bytes are stored. Should `compact`
 later decompose the object into a recipe that reads the view, the view's bytes are kept then:
 each would otherwise need the other. An analyzer that decomposes its object and also has views of it implements `Viewer`,
-called once its recipe is stored: a streamed container's views come after its one pass.
+called once its recipe is stored: a streamed container's views come after its one pass. A newer
+version of an analyzer that runs on an object again (`rescan`) replaces the views the older gave it.
 
 ## Compatibility
 

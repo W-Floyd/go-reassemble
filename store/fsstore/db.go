@@ -1693,11 +1693,48 @@ func (s *Store) Aliases(h reassemble.Hash) ([]reassemble.Alias, error) {
 }
 
 func (s *Store) AddView(v reassemble.View) error {
-	return s.exec(`INSERT INTO views VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, v.Of[:], v.ID[:], v.Name, v.By)
+	return s.exec(insertView, v.Of[:], v.ID[:], v.Name, v.By)
+}
+
+const (
+	insertView = `INSERT INTO views VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`
+	viewsOfObj = `SELECT of, id, name, by FROM views WHERE of = ?`
+)
+
+func (s *Store) ReplaceViews(of reassemble.Hash, analyzer string, vs []reassemble.View) error {
+	// Most often there is nothing to change, which needs no write lock.
+	old, err := s.Views(of)
+	if err != nil {
+		return err
+	}
+	stale := func(v reassemble.View) bool { return v.ByAny(analyzer) && !slices.Contains(vs, v) }
+	if !slices.ContainsFunc(old, stale) && !slices.ContainsFunc(vs, func(v reassemble.View) bool { return !slices.Contains(old, v) }) {
+		return nil
+	}
+	return s.db.writeAll(nil, func(on querier, _ *batch) (int64, error) {
+		old, err := scanViews(func(fn func(*sql.Rows) error) error { return scanRows(on, viewsOfObj, []any{of[:]}, fn) })
+		if err != nil {
+			return 0, err
+		}
+		for _, v := range old {
+			if !stale(v) {
+				continue
+			}
+			if _, err := on.ExecContext(ctx, `DELETE FROM views WHERE of = ? AND id = ? AND name = ? AND by = ?`, v.Of[:], v.ID[:], v.Name, v.By); err != nil {
+				return 0, err
+			}
+		}
+		for _, v := range vs {
+			if _, err := on.ExecContext(ctx, insertView, v.Of[:], v.ID[:], v.Name, v.By); err != nil {
+				return 0, err
+			}
+		}
+		return 0, nil
+	})
 }
 
 func (s *Store) Views(h reassemble.Hash) ([]reassemble.View, error) {
-	return s.views(`SELECT of, id, name, by FROM views WHERE of = ?`, h[:])
+	return s.views(viewsOfObj, h[:])
 }
 
 func (s *Store) ViewsOf(h reassemble.Hash) ([]reassemble.View, error) {
@@ -1718,8 +1755,13 @@ func (s *Store) ViewRows(fn func(reassemble.View) error) error {
 }
 
 func (s *Store) views(q string, args ...any) ([]reassemble.View, error) {
+	return scanViews(func(fn func(*sql.Rows) error) error { return s.db.rows(q, args, fn) })
+}
+
+// scanViews are the views in the rows each calls its argument with.
+func scanViews(each func(func(*sql.Rows) error) error) ([]reassemble.View, error) {
 	var out []reassemble.View
-	err := s.db.rows(q, args, func(rows *sql.Rows) error {
+	err := each(func(rows *sql.Rows) error {
 		var of, id []byte
 		var v reassemble.View
 		if err := rows.Scan(&of, &id, &v.Name, &v.By); err != nil {

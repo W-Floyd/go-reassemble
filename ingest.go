@@ -787,7 +787,8 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		if slices.Contains(tried, key) {
 			continue
 		}
-		an = s.since(i, hint.Kind, tried)
+		var narrowed bool
+		an, narrowed = s.since(i, hint.Kind, tried)
 		if !an.Sniff(head, size, hint) {
 			keys = append(keys, key)
 			continue
@@ -809,6 +810,18 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		}
 		if err == nil || !notVerdict(err) {
 			keys = append(keys, key)
+		}
+		end := viewsWhole
+		if err != nil {
+			end = viewsFailed
+		} else if narrowed {
+			end = viewsAdded
+		}
+		viewer, _ := an.(Viewer)
+		if rec == nil || viewer == nil { // else once it has given the rest
+			if err := em.recordViews(an, end); err != nil {
+				return false, err
+			}
 		}
 		if err != nil {
 			if pendingObject(obj) {
@@ -838,8 +851,8 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		d := obj.Digests()
 		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op, Provisional: prov})
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
-		if v, ok := an.(Viewer); ok {
-			return true, a.views(ctx, an, v, obj, em, rec)
+		if viewer != nil {
+			return true, a.views(ctx, an, viewer, obj, em, rec, end)
 		}
 		return true, em.dropDecoded(rec)
 	}
@@ -1199,6 +1212,7 @@ type emitter struct {
 	obj    Object // the object it is analyzing, which views are of
 	// decoded are views given a recipe from obj, whose blobs go once obj's analysis ends.
 	decoded []Hash
+	given   []View // the analyzer's so far, recorded once it ends (recordViews)
 	// reserved is the proof hold granted the analyzer running (HoldForProof).
 	reserved int64
 
@@ -1365,7 +1379,49 @@ func (e *emitter) View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, 
 		e.decoded = append(e.decoded, d.ID)
 		e.mu.Unlock()
 	}
-	return RefTo(d.ID, d.Size), e.a.store.AddView(View{Of: e.obj.Digests().ID, ID: d.ID, Name: hint.Path, By: e.by})
+	v := View{Of: e.obj.Digests().ID, ID: d.ID, Name: hint.Path, By: e.by}
+	e.mu.Lock()
+	e.given = append(e.given, v)
+	e.mu.Unlock()
+	return RefTo(d.ID, d.Size), nil
+}
+
+// viewsEnd is how an analyzer that may have given views ended.
+type viewsEnd int
+
+const (
+	viewsWhole  viewsEnd = iota // it gave all it has
+	viewsAdded                  // it looked only for what an earlier run had not (Consulter)
+	viewsFailed                 // it may have more
+)
+
+// recordViews records the views an gave of the object, once it has ended: whole, in place of
+// those any version of it gave before; failed, only if no other version gave any, which stay.
+func (e *emitter) recordViews(an Analyzer, end viewsEnd) error {
+	given := e.given
+	e.given = nil
+	if end != viewsWhole && len(given) == 0 {
+		return nil // without waiting for a pending object's hash
+	}
+	of, id := e.obj.Digests().ID, an.ID()
+	if end == viewsWhole {
+		return e.a.store.ReplaceViews(of, id.Name, given)
+	}
+	if end == viewsFailed {
+		old, err := e.a.store.Views(of)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(old, func(v View) bool { return v.ByAny(id.Name) && v.By != id.String() }) {
+			return nil
+		}
+	}
+	for _, v := range given {
+		if err := e.a.store.AddView(v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // decode ingests op(params) of the object being analyzed, as op's Decode writes it, and
@@ -1442,14 +1498,23 @@ func (e *emitter) decode(hint Hint, op OpID, params any) (Digests, error) {
 }
 
 // views has v give its views of obj, whose recipe rec it has stored. A view that fails is
-// logged, not an error: the object is stored whole either way.
-func (a *Archive) views(ctx context.Context, an Analyzer, v Viewer, obj Object, em *emitter, rec *Recipe) error {
+// logged, not an error: the object is stored whole either way. end is how Analyze ended.
+func (a *Archive) views(ctx context.Context, an Analyzer, v Viewer, obj Object, em *emitter, rec *Recipe, end viewsEnd) error {
 	vctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	em.ctx, em.by, em.obj = vctx, an.ID().String(), obj
 	err := v.Views(vctx, obj, em)
 	em.wait()
 	em.ctx = nil
+	if err := em.s.unchanged(); err != nil {
+		return err
+	}
+	if err != nil {
+		end = viewsFailed
+	}
+	if err := em.recordViews(an, end); err != nil {
+		return err
+	}
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr

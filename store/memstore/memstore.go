@@ -863,6 +863,20 @@ func (s *Store) AddView(v reassemble.View) error {
 	return nil
 }
 
+func (s *Store) ReplaceViews(of reassemble.Hash, analyzer string, vs []reassemble.View) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool {
+		return v.Of == of && v.ByAny(analyzer) && !slices.Contains(vs, v)
+	})
+	for _, v := range vs {
+		if !slices.Contains(s.views, v) {
+			s.views = append(s.views, v)
+		}
+	}
+	return nil
+}
+
 func (s *Store) Views(h reassemble.Hash) ([]reassemble.View, error) {
 	return s.viewsWhere(func(v reassemble.View) bool { return v.Of == h }), nil
 }

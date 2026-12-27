@@ -177,6 +177,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{"--store", store, "--tune", "wide-hash", "ref"}, wantErr: "want NAME=VALUE"},
 		{args: []string{"--store", store, "--tune", "wide-hash=lots", "ref"}, wantErr: "not a size"},
 		{args: []string{"--store", store, "--tune", "zlib-upto=lots", "ref"}, wantErr: "not a size"},
+		{args: []string{"--store", store, "--tune", "lzma-workers=-1", "ref"}, wantErr: "want a count"},
+		{args: []string{"--store", store, "--tune", "lzma-workers=2", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--tune", "alias-pin=64G,rebuild-sequential=1M,zlib-upto=256K,zipvfs-hold=1G", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--effort", "lots", "ref"}, wantErr: "--effort"},
 		{args: []string{"--store", store, "--log-format", "xml", "ref"}, wantErr: "want text or json"},

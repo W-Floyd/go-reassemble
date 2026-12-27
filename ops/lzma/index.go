@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -46,6 +47,18 @@ func (c *counted) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// DefaultWorkers is SetWorkers' default: 40 MiB takes 7.0 s with none, 3.4 s with 2, 3.2 s with 4.
+const DefaultWorkers = 2
+
+var workers atomic.Int64
+
+func init() { workers.Store(DefaultWorkers) }
+
+// SetWorkers sets how many goroutines search for matches ahead of each encoder that BuildIndex
+// runs, for some 100 MB more memory each encoder; 0: none. 1 slows the fast mode with hash chains. What it writes is the same. Builds
+// have none: they compress a stretch on every core already.
+func SetWorkers(n int) { workers.Store(int64(n)) }
+
 // BuildIndex compresses plain, all a stream's plain text with its prefix, by s to w, and
 // returns an index with a point about every spacing bytes: nil if there are none.
 func BuildIndex(ctx context.Context, p Props, s Settings, plain io.Reader, spacing int64, w io.Writer) ([]byte, error) {
@@ -53,6 +66,7 @@ func BuildIndex(ctx context.Context, p Props, s Settings, plain io.Reader, spaci
 	if err != nil {
 		return nil, err
 	}
+	enc.Workers = int(workers.Load())
 	out := &counted{w: w}
 	e, err := enc.NewEncoder(out)
 	if err != nil {

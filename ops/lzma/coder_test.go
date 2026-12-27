@@ -28,6 +28,7 @@ func sample() []byte {
 func TestEncoder(t *testing.T) {
 	small, large := Props{3, 0, 2, 1 << 16}, Props{0, 3, 1, 0x600000}
 	plain := sample()
+	defer SetWorkers(DefaultWorkers)
 	for _, tt := range []struct {
 		name string
 		p    Props
@@ -43,11 +44,22 @@ func TestEncoder(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
-			if _, err := BuildIndex(t.Context(), tt.p, tt.s, bytes.NewReader(plain), 50_000, &out); err != nil {
-				t.Fatal(err)
-			}
-			if got := sha256.Sum256(out.Bytes()); hex.EncodeToString(got[:]) != tt.want {
-				t.Errorf("%d bytes, %x", out.Len(), got)
+			var index []byte
+			for _, n := range []int{0, 1, 2, 5} {
+				SetWorkers(n)
+				out.Reset()
+				x, err := BuildIndex(t.Context(), tt.p, tt.s, bytes.NewReader(plain), 50_000, &out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sha256.Sum256(out.Bytes()); hex.EncodeToString(got[:]) != tt.want {
+					t.Errorf("%d workers: %d bytes, %x", n, out.Len(), got)
+				}
+				if n == 0 {
+					index = x
+				} else if !bytes.Equal(x, index) {
+					t.Errorf("%d workers: another index than with none", n)
+				}
 			}
 			size := int64(out.Len())
 			out.WriteString("after")

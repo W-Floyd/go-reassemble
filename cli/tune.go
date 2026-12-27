@@ -144,6 +144,15 @@ var tunables = []tunable{
 			}
 			return nil, err
 		}},
+	{"lzma-workers", "goroutines that search for matches ahead of each LZMA encoder at ingest, some 100 MB more an encoder; over 4 hardly help; 0: none", strconv.Itoa(lzma.DefaultWorkers),
+		func(v string) (reassemble.Option, error) {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("lzma-workers %q: want a count", v)
+			}
+			lzma.SetWorkers(n)
+			return nil, nil
+		}},
 	{"preflate-group", "plain text a group spans, about: it ends at the first block boundary past this; streams smaller than this are analyzed in order", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := parseSize(v)

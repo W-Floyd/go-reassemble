@@ -317,8 +317,9 @@ func (s *Store) syncMembers(target reassemble.Hash) error {
 	if l != nil {
 		analyzer = l.Analyzer
 	}
-	// What another writer has changed since is left counted.
-	return s.exec(`INSERT INTO listings (target, size, analyzer, stale, unnamed) VALUES (?1, ?2, ?3, 0, 0) ON CONFLICT (target) DO UPDATE SET size = ?2, analyzer = ?3, stale = stale - ?4, unnamed = unnamed - ?4`,
+	// What another writer has changed since is left counted. So is all of unnamed if names were
+	// left to fillNames: back at the count it began from, it would not see that rows changed.
+	return s.exec(`INSERT INTO listings (target, size, analyzer, stale, unnamed) VALUES (?1, ?2, ?3, 0, 0) ON CONFLICT (target) DO UPDATE SET size = ?2, analyzer = ?3, stale = stale - ?4, unnamed = iif(unnamed > ?4, unnamed, 0)`,
 		target[:], rs[0].Target.Size, analyzer, stale)
 }
 

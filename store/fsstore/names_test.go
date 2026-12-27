@@ -92,6 +92,16 @@ func TestFillNames(t *testing.T) {
 				}
 			}
 		}},
+		{"replaced", func(t *testing.T, s *Store, _ func()) { // the new put first: the listing stays
+			for _, c := range containers {
+				if _, err := s.PutRecipe(changed[c.Target.ID[0]]); err != nil {
+					t.Error(err)
+				}
+				if err := s.TrashRecipe(c.Target.ID, id(c), "test"); err != nil {
+					t.Error(err)
+				}
+			}
+		}},
 		{"deleted", func(t *testing.T, s *Store, _ func()) {
 			if err := s.TrashRecipe(containers[1].Target.ID, id(containers[1]), "test"); err != nil {
 				t.Error(err)

@@ -443,33 +443,46 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 		}
 		return true
 	}
+	// Candidates are gathered, then looked up: searches that each held a read open while they
+	// wanted another could all wait for one.
 	for _, sub := range subs {
 		going := true
 		if refsToo {
+			var refs [][]Step
 			if err := w.mi.RefsMatching(sub, func(name string, h reassemble.Hash) bool {
 				if going = more(); going {
-					add([]Step{{h.String(), name}})
-					going = !full
+					refs = append(refs, []Step{{h.String(), name}})
 				}
 				return going
 			}); err != nil {
 				return nil, err
 			}
-			if !going {
+			for _, r := range refs {
+				if add(r); full {
+					break
+				}
+			}
+			if !going || full {
 				break
 			}
 		}
+		var members []reassemble.Membership
 		if err := w.mi.MembersMatching(reassemble.MemberQuery{Sub: sub, MinSize: q.min, MaxSize: q.max}, func(m reassemble.Membership) bool {
 			if going = more(); !going {
 				return false
 			}
-			if !q.owns(m.Path, m.Size) {
-				return true // judged by its own name and size: no path from a ref would pass
+			if q.owns(m.Path, m.Size) { // else no path from a ref would pass
+				members = append(members, m)
 			}
+			return true
+		}); err != nil {
+			return nil, err
+		}
+		for _, m := range members {
 			// An object taken already, distinct, is not walked again.
 			id := idOf(m.Member)
 			if in.Distinct && seen[id] {
-				return true
+				continue
 			}
 			for _, y := range w.holdersOf(m.Container) {
 				if in.Distinct && seen[id] {
@@ -477,15 +490,14 @@ func (s *server) search(_ context.Context, in *searchInput) (*searchOutput, erro
 				}
 				w.up(y, []Step{{id, m.Path}}, 0, map[reassemble.Hash]bool{}, take)
 				if full {
-					going = false
-					return false
+					break
 				}
 			}
-			return true
-		}); err != nil {
-			return nil, err
+			if full {
+				break
+			}
 		}
-		if !going {
+		if !going || full {
 			break
 		}
 	}

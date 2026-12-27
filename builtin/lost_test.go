@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sync/errgroup"
@@ -560,6 +561,52 @@ func TestReadsBesidePasses(t *testing.T) {
 					t.Error(err)
 				}
 			})
+		})
+	}
+}
+
+// flickering does not find a blob the next times times it is opened, though it has it, as if
+// it had been lost and another object of the rescan had brought it back since.
+type flickering struct {
+	reassemble.Store
+	times atomic.Int32
+}
+
+func (s *flickering) OpenBlob(h reassemble.Hash) (reassemble.Blob, error) {
+	if s.times.Add(-1) >= 0 {
+		return nil, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+	}
+	return s.Store.OpenBlob(h)
+}
+
+// TestRescanBroughtBack: a rescan reads again an object that builds after all.
+func TestRescanBroughtBack(t *testing.T) {
+	ctx := context.Background()
+	for name, analyzer := range map[string]reassemble.Analyzer{
+		"a blob": nil, "a decomposed object": newerTar{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := &flickering{Store: memstore.New()}
+			pkg := tarred(t, file{"x", []byte("x")})
+			first, reg := reassemble.NewRegistry(), Registry()
+			if analyzer != nil {
+				first = Registry()
+				if err := reg.RegisterAnalyzer(analyzer, 1000); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := reassemble.New(st, first)
+			defer a.Close()
+			if err := st.SetRef("pkg", mustIngest(t, a, pkg)); err != nil {
+				t.Fatal(err)
+			}
+			b := reassemble.New(st, reg, reassemble.WithConcurrency(1))
+			defer b.Close()
+			st.times.Store(1)
+			rep, err := b.Rescan(ctx)
+			if err != nil || rep.Decomposed+rep.Revised != 1 || len(rep.Unbuildable) > 0 || st.times.Load() >= 0 {
+				t.Errorf("%+v, %v", rep, err)
+			}
 		})
 	}
 }

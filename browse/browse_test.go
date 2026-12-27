@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -86,7 +87,48 @@ func newStore(t *testing.T, kind string) reassemble.Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	return s
+	return &apart{Store: s, t: t}
+}
+
+// apart fails a read made while a search of the index is open: on as many cores as there are
+// such searches, each waits for a connection another holds.
+type apart struct {
+	*fsstore.Store
+	t    *testing.T
+	open atomic.Bool
+}
+
+func (s *apart) check(what string) {
+	if s.open.Load() {
+		s.t.Errorf("%s within a search of the index", what)
+	}
+}
+
+func (s *apart) MembersMatching(q reassemble.MemberQuery, fn func(reassemble.Membership) bool) error {
+	s.open.Store(true)
+	defer s.open.Store(false)
+	return s.Store.MembersMatching(q, fn)
+}
+
+func (s *apart) RefsMatching(sub string, fn func(string, reassemble.Hash) bool) error {
+	s.open.Store(true)
+	defer s.open.Store(false)
+	return s.Store.RefsMatching(sub, fn)
+}
+
+func (s *apart) Parents(h reassemble.Hash) ([]reassemble.Hash, error) {
+	s.check("Parents")
+	return s.Store.Parents(h)
+}
+
+func (s *apart) Recipes(h reassemble.Hash) ([]*reassemble.Recipe, error) {
+	s.check("Recipes")
+	return s.Store.Recipes(h)
+}
+
+func (s *apart) BlobSize(h reassemble.Hash) (int64, error) {
+	s.check("BlobSize")
+	return s.Store.BlobSize(h)
 }
 
 func browseOne(t *testing.T, st reassemble.Store, archive, later, data []byte) {

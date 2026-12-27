@@ -271,7 +271,8 @@ func (q MemberQuery) Holds(m Membership) bool {
 }
 
 // MemberIndex is a Store that indexes containers' members and refs' names for search,
-// rather than having them walked from the refs.
+// rather than having them walked from the refs. No fn reads the store: each call holds one of
+// its Readers, which enough of them at once would wait for forever.
 type MemberIndex interface {
 	// MembersMatching calls fn with each membership q selects until fn returns false: largest
 	// first when q.Sub is empty, else in no order.

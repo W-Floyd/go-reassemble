@@ -69,6 +69,16 @@ func (a *Archive) ifLost(ctx context.Context, h Hash, err error) error {
 	return &UnbuildableError{h, []string{err.Error()}}
 }
 
+// readAgain is ifLost of read, which reads h, done once more if h builds after all: another
+// object of the rescan has brought back what was not found.
+func (a *Archive) readAgain(ctx context.Context, h Hash, read func() error) error {
+	err := a.ifLost(ctx, h, read())
+	if errors.Is(err, ErrNotFound) {
+		err = a.ifLost(ctx, h, read())
+	}
+	return err
+}
+
 // Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
 // container whose recipe only lists too little is not built and analyzed for it. It opens every blob, largest first,
 // so objects stored before an analyzer existed are decomposed; a blob whose new recipe
@@ -394,19 +404,24 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 		prog.track(b.h, t)
 		ok := false
 		for _, hint := range b.hints {
-			s := a.newSession(ans)
-			s.idle, s.barred = pool, setOf(b.h)
-			var err error
-			ok, err = a.rescanBlob(octx, b.h, hint, s, prog)
-			if errors.Is(err, ErrNotFound) {
-				if _, berr := a.store.BlobSize(b.h); errors.Is(berr, ErrNotFound) { // no longer a blob
-					mu.Lock()
-					rep.Skipped++
-					mu.Unlock()
-					return nil
+			gone := false // no longer a blob
+			err := a.readAgain(ctx, b.h, func() (err error) {
+				s := a.newSession(ans)
+				s.idle, s.barred = pool, setOf(b.h)
+				if ok, err = a.rescanBlob(octx, b.h, hint, s, prog); errors.Is(err, ErrNotFound) {
+					if _, berr := a.store.BlobSize(b.h); errors.Is(berr, ErrNotFound) {
+						gone = true
+						return nil
+					}
 				}
+				return err
+			})
+			if gone {
+				mu.Lock()
+				rep.Skipped++
+				mu.Unlock()
+				return nil
 			}
-			err = a.ifLost(ctx, b.h, err)
 			if a.passOver(rep, &mu, b.h, err) {
 				return nil
 			} else if err != nil {
@@ -684,13 +699,18 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
 // recipe they propose beside the ones it already has.
 func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *idlePool) (bool, error) {
-	obj := &builtObject{a: a, ctx: ctx, h: h, d: target.Digests(), hint: hint, prog: prog}
-	defer obj.discard()
-	s := a.newSession(sub)
-	s.idle, s.barred = pool, setOf(h)
-	ok, err := a.decompose(ctx, obj, 0, s, &ancestors{h: h})
-	err = a.ifLost(ctx, h, err)
-	if err == nil && !ok && obj.readFailures() > 0 { // its head may build where the rest does not
+	var ok bool
+	var failures int64
+	err := a.readAgain(ctx, h, func() (err error) {
+		obj := &builtObject{a: a, ctx: ctx, h: h, d: target.Digests(), hint: hint, prog: prog}
+		defer obj.discard()
+		s := a.newSession(sub)
+		s.idle, s.barred = pool, setOf(h)
+		ok, err = a.decompose(ctx, obj, 0, s, &ancestors{h: h})
+		failures = obj.readFailures()
+		return err
+	})
+	if err == nil && !ok && failures > 0 { // its head may build where the rest does not
 		if b, berr := a.buildsNow(ctx, h); berr != nil {
 			return false, berr
 		} else if !b {

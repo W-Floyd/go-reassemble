@@ -68,6 +68,31 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
 11. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
+## Data loss
+
+What the review of 2026-12-26 found and left, most urgent first. Only 1 needs no failure or
+mistake to happen.
+
+1. `unbundle` onto a case-insensitive disk (macOS's default) writes `d/A` and `d/a` to one file,
+   the second over the first, and exits 0 (`cli/bundle.go`, `root.Rename(scratch, name)`). The
+   bundle still has both, unless deleted on the strength of that exit. Refuse a name that is
+   there already.
+2. A power loss on macOS: SQLite syncs by plain fsync (`fullfsync` and `checkpoint_fullfsync`
+   are both off), which the disk's cache may reorder, though blobs' files get F_FULLFSYNC. The
+   index could be damaged, or lose a commit whose files were destroyed after it. Time ingest
+   with `checkpoint_fullfsync` first: the commits themselves need not be durable.
+3. A power loss just after a store's first blob under a new prefix: `place` makes the directory
+   in `blobs/`, and only the directory itself is synced, not `blobs/`, so the row could outlast
+   the file. At most once a prefix, so early in a store's life. Sync the parent when made.
+4. Both a provisional recipe and the bytes kept for it wrong: reads fail, both are kept, and an
+   ingest of the file finds it stored, so repairs nothing. Have Verify move both to trash. Takes
+   two faults in one object.
+5. Library callers only: a reader ingested in place without a `Stat` is not checked for changes
+   meanwhile, and a recipe of the changed bytes may be stored. The CLI passes files. Closing it
+   means hashing the members' bytes against the container's.
+6. A tree's files are hard links to store blobs, 0444: root, or a chmod, edits the blob through
+   one. Verify finds it. Copies or reflinks would close it, at the cost of space or portability.
+
 ## Copies
 
 1. Fill them from trash: what was decomposed before copies were kept is there for the

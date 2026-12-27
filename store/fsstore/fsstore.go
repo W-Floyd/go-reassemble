@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -806,30 +807,34 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 	if len(hs) == 0 {
 		return sizes, recipes, nil
 	}
-	in := strings.Repeat("?,", len(hs)-1) + "?"
-	args := make([]any, len(hs))
-	for i, h := range hs {
-		args[i] = h[:]
-	}
 	// At one snapshot: an object turned from a recipe into a blob between two has neither.
 	err := s.db.snapshot(hs, func(on querier) error {
-		if err := scanRows(on, `SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
-			var b []byte
-			var n int64
-			if err := rows.Scan(&b, &n); err != nil {
+		for c := range slices.Chunk(hs, 1000) { // SQLite takes 32,766 variables; a zip can have more members
+			in, args := placeholders(len(c)), make([]any, len(c))
+			for i := range c {
+				args[i] = c[i][:]
+			}
+			if err := scanRows(on, `SELECT id, size FROM blobs WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
+				var b []byte
+				var n int64
+				if err := rows.Scan(&b, &n); err != nil {
+					return err
+				}
+				h, err := hashOf(b)
+				sizes[h] = n
+				return err
+			}); err != nil {
 				return err
 			}
-			h, err := hashOf(b)
-			sizes[h] = n
-			return err
-		}); err != nil {
-			return err
+			rs, err := scanRecipes(on, `SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args)
+			if err != nil {
+				return err
+			}
+			for _, r := range rs {
+				recipes[r.Target.ID] = append(recipes[r.Target.ID], r)
+			}
 		}
-		rs, err := scanRecipes(on, `SELECT target, id, body FROM recipes WHERE target IN (`+in+`) ORDER BY target, id`, args)
-		for _, r := range rs {
-			recipes[r.Target.ID] = append(recipes[r.Target.ID], r)
-		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, nil, err

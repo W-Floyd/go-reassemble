@@ -466,6 +466,40 @@ func TestCheckpoint(t *testing.T) {
 	s.Close()
 }
 
+// TestLookupForPlanMany looks up more objects than SQLite takes variables, as a zip's members.
+func TestLookupForPlanMany(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	hs := make([]reassemble.Hash, 40_000)
+	for i := range hs {
+		hs[i] = reassemble.Hash(sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
+	}
+	if err := s.Batch(func() error { // the first, one past the limit, and the last
+		for _, i := range []int{0, 32_766, 39_999} {
+			if err := s.exec(`INSERT INTO blobs (id, size, zstd, data) VALUES (?, ?, 0, x'00')`, hs[i][:], i+1); err != nil {
+				return err
+			}
+		}
+		_, err := s.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.Target{ID: hs[35_000], Size: 1}, Op: "cat@1", Params: []byte("{}"), Inputs: []reassemble.InputSpec{}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sizes, recipes, err := s.LookupForPlan(hs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[reassemble.Hash]int64{hs[0]: 1, hs[32_766]: 32_767, hs[39_999]: 40_000}; !maps.Equal(sizes, want) {
+		t.Errorf("sizes of %d, want 3", len(sizes))
+	}
+	if len(recipes) != 1 || len(recipes[hs[35_000]]) != 1 {
+		t.Errorf("recipes of %d, want 1", len(recipes))
+	}
+}
+
 // TestWALCheckpoints: no commit folds the write-ahead log into store.db, which takes the
 // write lock through an fsync of store.db; the background checkpoint does.
 func TestWALCheckpoints(t *testing.T) {

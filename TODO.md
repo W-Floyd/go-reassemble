@@ -195,8 +195,16 @@ scoped by recipe ID. Left:
   already read at offsets. Count how often a deflated child meets a non-streaming analyzer
   in the full archive before building it.
 - Many small streams cost much index: a 381 MB zip of 171 members, mostly zips, 45k files in
-  all, gave 133k blobs and 127k recipes, a 704 MB store.db. An option to leave a zip inside a
-  zip whole, noted on the object so that a later full-effort compact or rescan leaves it too.
+  all, gave 133k blobs and 127k recipes, a 704 MB store.db. Measured on 77 Go module zips in a
+  zip (15,077 files, 43 MB; little shared): opened 96 MB (store.db 78, blobs/ 18), 124 with
+  aliases; whole (`--effort store`) 41. Of the 78, 21 are the small files' own bytes; the rest is
+  3.8 KB a file, 5.6 with aliases, where a file takes 2.9 zipped.
+  a. An option to leave a zip inside a zip whole, noted on the object so that a later
+     full-effort compact or rescan leaves it too.
+  b. For every store: `analyzed` repeats the ~260-byte list of analyzers tried an object (4.6 MB:
+     intern the lists); `paths` holds each key three times (10.4 MB: `paths_key` nearly repeats
+     the unique index); `aliases` and `aliases_id` each hold every digest and 32-byte hash (28 MB
+     for 15 kinds: integer object ids would shrink these and `recipe_inputs`, a large migration).
 - That ingest peaked at 14 GB of memory on 16 cores. Not looked into.
 - Tune the cascade's constants (delta.go: `contentSimilar`, `sizeRatio`, `deltaWorth`)
   on the ground-truth pairs as that set grows. `contentSimilar` 0.02 only turns away a

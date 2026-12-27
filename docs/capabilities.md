@@ -98,6 +98,7 @@ order ingest tries them.
 | `zlib-stream@1` | Decomposes files of zlib streams (RFC 1950) back to back, such as a package's parts compressed a block at a time, into a splice@1 of their headers and Adler-32 trailers and each stream's raw deflate stream, which the deflate analyzer decomposes in turn. | Expose |  |  |  | streams analyzed at once (ChildAsync) |
 | `deflate@1` | Decomposes a raw deflate stream, which a container (zip, gzip) emits with Hint.Kind "deflate", into its plain content and preflate corrections. | Expose |  |  | by kind | a stream of SetParallelGroup's size or more: groups analyzed at once (SetParallelWorkers) |
 | `zipcrypto@1` | Lets the archive store a password-protected zip member in decomposed form and rebuild it byte-for-byte, when the member's own password is available. | Expose |  |  | refreshed | password search on every core |
+| `cpio-scan@1` | Decomposes files that carry cpio archives in the newc format partway in, such as a bare-metal image with a RAM disk after its code, into the archives, which the cpio analyzer decomposes in turn, and the bytes around them, as a splice@1 of the two. | Expose |  |  |  | archives analyzed at once (ChildAsync) |
 
 ## Differ
 

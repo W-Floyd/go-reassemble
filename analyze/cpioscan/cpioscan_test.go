@@ -1,0 +1,202 @@
+package cpioscan_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/cpioscan"
+	"github.com/W-Floyd/go-reassemble/builtin"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+func noise(seed byte, n int) []byte {
+	b := make([]byte, n)
+	rand.NewChaCha8([32]byte{seed}).Read(b)
+	return b
+}
+
+func pad(b []byte, to int) []byte { return append(b, make([]byte, (to-len(b)%to)%to)...) }
+
+// entry is a member with its header, which says it holds size bytes.
+func entry(name string, mode, size int, data []byte) []byte {
+	b := fmt.Appendf(nil, "070701%08x%08x%08x%08x%08x%08X%08x%08x%08x%08x%08x%08x%08x", 1, mode, 0, 0, 1, 0x6789ABCD, size, 0, 0, 0, 0, len(name)+1, 0)
+	return append(pad(append(b, name+"\x00"...), 4), pad(slices.Clone(data), 4)...)
+}
+
+func regular(name string, data []byte) []byte { return entry(name, 0o100644, len(data), data) }
+
+var end = entry("TRAILER!!!", 0, 0, nil)
+
+func archive(es ...[]byte) []byte { return slices.Concat(append(es, end)...) }
+
+func TestCpioScan(t *testing.T) {
+	const window = 1 << 20 // read at once
+	join := slices.Concat[[]byte]
+	x, y := noise(1, 9001), noise(2, 300)
+	code := noise(3, 50_000)
+	a := pad(archive(entry(".", 0o040755, 0, nil), regular("x", x), regular("y", y)), 512)
+	b := pad(archive(regular("z", x[:777])), 512)
+	bare := archive(regular("x", x)) // not padded
+	cut := bytes.TrimSuffix(archive(regular("x", x)), end)
+	flip := func(b []byte, at int, v byte) []byte { b = slices.Clone(b); b[at] = v; return b }
+	type tcase struct {
+		name string
+		data []byte
+		want [][]byte // the archives found
+	}
+	tests := []tcase{
+		{"after code", join(code, a), [][]byte{a}},
+		{"zeros after it, past its padding", join(code, a, make([]byte, 1000)), [][]byte{a}},
+		{"bytes after it", join(code, a, code), [][]byte{a}},
+		{"not padded, bytes after it", join(code, bare, code), [][]byte{bare}},
+		{"not padded, at the end", join(code, bare), [][]byte{bare}},
+		{"one byte before it", join(code[:1], a), [][]byte{a}},
+		{"checksummed", join(code, bytes.ReplaceAll(a, []byte("070701"), []byte("070702"))), [][]byte{bytes.ReplaceAll(a, []byte("070701"), []byte("070702"))}},
+		{"the magic as a string before it", join(code, []byte("070701\x00070702\x000707010707010"), code, a), [][]byte{a}},
+		{"the magic run into it", join(code, []byte("070701"), a), [][]byte{a}},
+		{"offset 1 mod 4", join(code[:4001], a), [][]byte{a}},
+		{"offset 2 mod 4", join(code[:4002], a), [][]byte{a}},
+		{"offset 3 mod 4", join(code[:4003], a, code), [][]byte{a}},
+		{"two, bytes between", join(code, a, code[:99], b, code), [][]byte{a, b}},
+		{"two, nothing between", join(code, a, b), [][]byte{a, b}},
+		{"two of the same", join(code, a, code, a), [][]byte{a, a}},
+		{"a false header before it, past the end", join(code, entry("f", 0o100644, 1<<30, nil), a), [][]byte{a}},
+		{"a false header whose data ends within it", join(code, entry("f", 0o100644, 4001, nil), a), [][]byte{a}},
+		{"cut short, then another", join(code, cut, code, b), [][]byte{b}},
+		{"one in a member", join(code, archive(regular("in.cpio", a), regular("y", y))), [][]byte{archive(regular("in.cpio", a), regular("y", y))}},
+		{"one in a member of one cut short", join(code, regular("in", join(y, a, y)), code), [][]byte{a}},
+
+		{"at the start: cpio's", a, nil},
+		{"no archive", code, nil},
+		{"runs past the end", join(code, a[:len(a)/2]), nil},
+		{"data one byte past the end", join(code, regular("x", x)[:112+len(x)-1]), nil},
+		{"no trailer", join(code, cut), nil},
+		{"a trailer alone", join(code, end, code), nil},
+		{"no regular file", join(code, archive(entry("d", 0o040755, 0, nil))), nil},
+		{"a field not hex", join(code, flip(bare, 6+8*12+7, 'g')), nil},
+		{"a field with a sign", join(code, flip(bare, 6+8*12, '+')), nil},
+		{"a name not ended", join(code, flip(bare, 111, 'x')), nil},
+		{"a name of no length", join(code, flip(bare, 6+8*11+7, '0')), nil},
+		{"another format", join(code, bytes.ReplaceAll(bare, []byte("070701"), []byte("070707"))), nil},
+	}
+	for _, d := range []int{0, 1, 5, 6, 109, 110, 111, 112, 113} { // cuts of the first header and name
+		tests = append(tests, tcase{fmt.Sprintf("a header %d bytes before a read ends", d), join(noise(4, window-d), a, code), [][]byte{a}})
+	}
+	at := len(a) - 512 // within its last headers
+	for d := range 8 {
+		tests = append(tests, tcase{fmt.Sprintf("later headers %d into a read", d*64), join(noise(4, window-at-d*64), a, code), [][]byte{a}})
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := memstore.New()
+			ar := reassemble.New(st, builtin.Registry(), reassemble.WithRebuildAll(true))
+			t.Cleanup(func() { ar.Close() })
+			d, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "image"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			build := func(h reassemble.Hash) []byte {
+				var b bytes.Buffer
+				if err := ar.Build(ctx, h, &b); err != nil {
+					t.Fatal(err)
+				}
+				return b.Bytes()
+			}
+			if !bytes.Equal(build(d.ID), tt.data) {
+				t.Error("rebuilt otherwise")
+			}
+			rs, err := st.Recipes(d.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got [][]byte
+			for _, r := range rs {
+				if r.Meta.Analyzer != "cpio-scan@1" {
+					continue
+				}
+				for _, e := range r.Meta.Entries {
+					if e.Kind != "cpio" {
+						continue
+					}
+					h := r.Inputs[e.Input].Ref.ID
+					got = append(got, build(h))
+					if in, err := st.Recipes(h); err != nil || len(in) != 1 || !strings.HasPrefix(in[0].Meta.Analyzer, "cpio@") {
+						t.Errorf("%s: not decomposed by cpio: %v", e.Path, err)
+					}
+				}
+			}
+			if !slices.EqualFunc(got, tt.want, bytes.Equal) {
+				t.Errorf("found %d archives of %v bytes, want %d of %v", len(got), lens(got), len(tt.want), lens(tt.want))
+			}
+		})
+	}
+}
+
+func lens(bs [][]byte) (n []int) {
+	for _, b := range bs {
+		n = append(n, len(b))
+	}
+	return n
+}
+
+// object counts what is read of it.
+type object struct {
+	reassemble.Object
+	b    []byte
+	read int
+}
+
+func (o *object) Size() int64 { return int64(len(o.b)) }
+func (o *object) ReadAt(p []byte, off int64) (int, error) {
+	n, err := bytes.NewReader(o.b).ReadAt(p, off)
+	o.read += n
+	return n, err
+}
+
+// TestFalseHits: none leads to a second read of anything but where two reads meet.
+func TestFalseHits(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		unit []byte
+	}{
+		{"the magic", []byte("070701")},
+		{"headers in one chain, no trailer", entry("f", 0o100644, 0, nil)},
+		{"headers past the end", entry("f", 0o100644, 1<<31, nil)},
+		{"headers leading far ahead", entry("f", 0o100644, 4<<20, nil)},
+		{"trailers", end},
+	} {
+		o := &object{b: bytes.Repeat(tt.unit, 16<<20/len(tt.unit))}
+		if p, err := (cpioscan.Analyzer{}).Analyze(context.Background(), o, nil); p != nil || err != nil {
+			t.Errorf("%s: %v, %v", tt.name, p, err)
+		}
+		if most := len(o.b) + len(o.b)/100; o.read > most {
+			t.Errorf("%s: read %d bytes of %d", tt.name, o.read, len(o.b))
+		}
+	}
+}
+
+func BenchmarkScan(b *testing.B) {
+	for name, data := range map[string][]byte{
+		"noise":   noise(1, 64<<20),
+		"zeros":   make([]byte, 64<<20),
+		"digits":  bytes.Repeat([]byte("0707 0070 "), 64<<20/10),
+		"headers": bytes.Repeat(entry("f", 0o100644, 0, nil), 64<<20/112),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				if _, err := (cpioscan.Analyzer{}).Analyze(context.Background(), &object{b: data}, nil); err != nil && err != io.EOF {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

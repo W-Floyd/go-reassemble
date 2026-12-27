@@ -177,6 +177,8 @@ scoped by recipe ID. Left:
 - `Archive.plan` falls back to the next cheapest option only before building; a build that
   fails verification mid-stream is an error. Materializing small objects would allow retry.
 - `cpio` analyzer reads padding between concatenated archives 4 bytes per `ReadAt`.
+- `cpio-scan` leaves an archive after other bytes in a file that starts with one: `cpio` takes
+  the file and keeps the rest as its own bytes.
 - A streamed zip member with a data descriptor is read ahead until its descriptor, and falls
   back to random access past 64 MiB (`maxDescribed`, and the pass's `maxPending`), or if the
   descriptor has no signature. Go's `zip.Writer` describes every member it compresses itself:

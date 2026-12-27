@@ -172,13 +172,28 @@ var IndexSpacing = lzma.Spacing
 
 // index compresses the image again beside its analysis, from a decoder of its own so that
 // neither waits for the other, and returns what lets later builds do it at once in stretches.
-func index(ctx context.Context, obj reassemble.Object, p lzma.Props, s lzma.Settings) ([]byte, error) {
+// It is a task of its own, over the plain bytes of the stream: on one core, it ends last.
+func index(ctx context.Context, obj reassemble.Object, p lzma.Props, s lzma.Settings, plain int64) ([]byte, error) {
+	ctx, t := reassemble.StartTask(ctx, "index", obj.Hint().Path, plain)
+	defer t.End()
 	d, err := lzma.NewDecoder(io.NewSectionReader(obj, lzma.PropsLen, obj.Size()-lzma.PropsLen), p)
 	if err != nil {
 		return nil, err
 	}
 	c := compare{obj: obj, at: lzma.PropsLen, size: obj.Size()}
-	return lzma.BuildIndex(ctx, p, s, d, IndexSpacing(p), &c)
+	return lzma.BuildIndex(ctx, p, s, &counted{d, t}, IndexSpacing(p), &c)
+}
+
+// counted is r, what is read of it being t's progress.
+type counted struct {
+	r io.Reader
+	t *reassemble.Task
+}
+
+func (c *counted) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.t.Add(int64(n))
+	return n, err
 }
 
 func (Stream) Sniff(head []byte, _ int64, hint reassemble.Hint) bool {
@@ -295,8 +310,8 @@ func (Stream) Analyze(ctx context.Context, obj reassemble.Object, emit reassembl
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g, gctx := errgroup.WithContext(cctx)
-	if int64(len(prefix))+size > IndexSpacing(p) {
-		g.Go(func() (err error) { x, err = index(gctx, obj, p, s); return })
+	if n := int64(len(prefix)) + size; n > IndexSpacing(p) {
+		g.Go(func() (err error) { x, err = index(gctx, obj, p, s, n); return })
 	}
 	in, err := emit.Child(&exactly{ctx: gctx, r: r, left: size}, reassemble.Hint{Path: name})
 	if err != nil {

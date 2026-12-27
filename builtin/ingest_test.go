@@ -1345,12 +1345,17 @@ func TestObserver(t *testing.T) {
 	v1 := makeGzip(makeTar(corpus(1)))
 	small := corpus(1)[1].data
 	edited := slices.Concat(small[:30_000], []byte("a small edit"), small[30_100:])
+	defer func(f func(lzma.Props) int64) { efd.IndexSpacing = f }(efd.IndexSpacing)
+	efd.IndexSpacing = func(lzma.Props) int64 { return 64 << 10 }
+	image := makeTar(corpus(1))
 	for _, tt := range []struct {
-		name   string
-		inputs [][]byte // ingested in turn, each at the same path
-		run    string   // then: "verify" or "pack"
-		deltas int
+		name    string
+		inputs  [][]byte // ingested in turn, each at the same path
+		run     string   // then: "verify" or "pack"
+		deltas  int
+		indexed int64 // bytes an "index" task counts to its end
 	}{
+		{name: "an efd's stream indexed", inputs: [][]byte{makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, image)}, run: "verify", indexed: int64(len(image)) + 14},
 		{name: "ingest, verify", inputs: [][]byte{v1}, run: "verify"},
 		{name: "ingest twice, pack", inputs: [][]byte{makeTar([]file{{"tool", small}}), makeTar([]file{{"tool", edited}})}, run: "pack", deltas: 1},
 	} {
@@ -1458,6 +1463,15 @@ func TestObserver(t *testing.T) {
 				if !ended[id] {
 					t.Errorf("task %d started, never ended", id)
 				}
+			}
+			var indexed int64
+			for _, ts := range endedOf["index"] {
+				if indexed += ts.Done; ts.Done != ts.Total || ts.Parent == 0 {
+					t.Errorf("index task ended at %d of %d, under %d", ts.Done, ts.Total, ts.Parent)
+				}
+			}
+			if indexed != tt.indexed {
+				t.Errorf("%d bytes indexed, want %d", indexed, tt.indexed)
 			}
 			phases, finished := map[string]bool{}, map[string]bool{}
 			stored := map[reassemble.Hash]string{}

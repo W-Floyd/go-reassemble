@@ -128,7 +128,7 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 					continue
 				}
 			}
-			if a.isProvisional(r) && !(c.proven && c.gone[h]) {
+			if !(c.proven && c.gone[h]) && a.isProvisional(r, blobs[h]) {
 				continue
 			}
 			if _, err := a.checkOp(r); err != nil {
@@ -251,14 +251,9 @@ func (a *Archive) free(ctx context.Context, h Hash, d deletion) (bool, error) {
 // trashRecipe is TrashRecipe, its reason ReasonUnproven if the recipe is provisional: what
 // says so may be gone by the time it is restored.
 func (a *Archive) trashRecipe(target, id Hash, why Reason) error {
-	if err := a.loadProvisional(); err != nil {
-		return err
-	}
-	a.provMu.Lock()
-	if prov, ok := a.prov[target]; ok && prov == id {
+	if a.unproven(target, id, true) {
 		why = ReasonUnproven
 	}
-	a.provMu.Unlock()
 	return a.store.TrashRecipe(target, id, why)
 }
 
@@ -394,10 +389,8 @@ func (a *Archive) Unbuildable(ctx context.Context) (UnbuildableReport, error) {
 		}
 		if target >= blobs {
 			sizes[target] = r.Target.Size
-			a.provMu.Lock()
-			id, prov := a.prov[r.Target.ID]
-			a.provMu.Unlock()
-			usable = usable && !(prov && id == r.ID)
+			_, damaged := lost[r.Target.ID]
+			usable = usable && !a.unproven(r.Target.ID, r.ID, damaged)
 		}
 		if !usable {
 			k = -1

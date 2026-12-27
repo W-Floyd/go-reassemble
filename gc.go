@@ -150,12 +150,12 @@ func (a *Archive) superseded(ctx context.Context, h Hash, rs []*Recipe) ([]Hash,
 	var out []Hash
 	builds := map[*Recipe]bool{}
 	for _, o := range rs {
-		if _, err := a.checkOp(o); err != nil || a.isProvisional(o) {
+		if _, err := a.checkOp(o); err != nil || a.isProvisional(o, true) {
 			continue
 		}
 		names, _ := namesFiles(o)
 		for _, r := range rs {
-			if !supersedes(r, o) || slices.ContainsFunc(rs, func(x *Recipe) bool { return supersedes(x, r) }) || a.isProvisional(r) {
+			if !supersedes(r, o) || slices.ContainsFunc(rs, func(x *Recipe) bool { return supersedes(x, r) }) || a.isProvisional(r, true) {
 				continue
 			}
 			if now, _ := namesFiles(r); names && !now {

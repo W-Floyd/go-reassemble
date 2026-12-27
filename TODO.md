@@ -68,12 +68,6 @@ verify's pooled frame buffers. A third release's ingest (2026-12-17) was 427 s, 
 11. Hand sqliteblob zipvfs's plain database in memory rather than spooled (~580 MB a
    UFI_MD, ~4.6 GB at -j 8): ~30 GB of scratch I/O a release, partly absorbed by the page
    cache.
-12. An archive reads the `provisional` notes once (`loadProvisional`), so one open while another
-    process proves a recipe goes on refusing it, its kept bytes gone: `Build` fails ("cannot be
-    built: … provisional") until reopened. `TestRescanOfBeside` fails on it, mostly ("left
-    unbuildable"). The other way round, one that read them before another ingested takes an
-    unproven recipe as proven, perhaps in `free` too: untested.
-
 ## Copies
 
 1. Fill them from trash: what was decomposed before copies were kept is there for the
@@ -104,6 +98,9 @@ scoped by recipe ID. Left:
 
 ## Do later
 
+- Two processes ingesting one object at once may each store a provisional recipe for it
+  (`holdSource` looks for a held one in its own memory only): if the two differ, proving one
+  leaves the other's note without the bytes to check it against. Untested.
 - Upstream the HDiffPatch fork's search speedup (dd68b3a), after the over-read fix lands
   (sisong/HDiffPatch#460). Branches on the fork, based on that fix: `lower-bounds-batched`
   (e28790b, with the batched path's over-read fix) and `range3-table` (cee8ef5). hdiffz -m on

@@ -706,13 +706,14 @@ func (p *planner) plan(h Hash) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
+	stored := size >= 0
 	if p.gone[h] {
 		size = -1
 	}
 	// Read through its provisional recipe, which a full read proves, while its bytes are kept.
 	if size >= 0 && (p.without == nil || *p.without != h) {
 		for _, r := range recipes {
-			if !p.a.isProvisional(r) {
+			if !p.a.isProvisional(r, true) {
 				continue
 			}
 			if n, err := p.planRecipe(r); err == nil {
@@ -734,7 +735,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 		best = n
 	}
 	for _, r := range recipes {
-		if p.a.isProvisional(r) {
+		if p.a.isProvisional(r, stored) {
 			reasons = append(reasons, r.Op+": provisional")
 			continue
 		}

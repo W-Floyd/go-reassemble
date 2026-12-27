@@ -15,6 +15,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -559,5 +560,99 @@ func TestProvisionalProvenLate(t *testing.T) {
 				t.Errorf("turned %v: %v", turned, err)
 			}
 		}
+	}
+}
+
+// TestProvisionalOfAnother has one archive of a store read the provisional notes, and another
+// store or prove a provisional recipe after: the first goes by what the store says now.
+func TestProvisionalOfAnother(t *testing.T) {
+	obj := bytes.Repeat([]byte("OBJ "), 100<<10)
+	fs, err := fsstore.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fs.Close() })
+	for _, tt := range []struct {
+		name  string
+		st    reassemble.Store
+		late  bool // the recipe is stored after the reader read the notes; else proven after
+		wrong bool // it builds something else
+		want  reassemble.ProveReport
+	}{
+		{"proven after, fsstore", fs, false, false, reassemble.ProveReport{}},
+		{"proven after, memstore", memstore.New(), false, false, reassemble.ProveReport{}},
+		{"stored after, fsstore", nil, true, false, reassemble.ProveReport{Proven: 1, Released: 409600}},
+		{"stored after, memstore", memstore.New(), true, false, reassemble.ProveReport{Proven: 1, Released: 409600}},
+		{"stored after and wrong", memstore.New(), true, true, reassemble.ProveReport{Disproven: 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tt.st == nil {
+				st, err := fsstore.Init(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { st.Close() })
+				tt.st = st
+			}
+			reg := reassemble.NewRegistry()
+			reg.RegisterOp(splice.Op{})
+			if err := reg.RegisterAnalyzer(proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+				if o.Size() != int64(len(obj)) || !emit.HoldForProof(o.Size()) {
+					return nil, errors.New("not it")
+				}
+				half := slices.Clone(obj[:len(obj)/2])
+				if tt.wrong {
+					half[9]++
+				}
+				in, err := emit.Child(bytes.NewReader(half), reassemble.Hint{})
+				n := int64(len(half))
+				return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: []splice.Segment{{0, 0, n}, {0, 0, n}}},
+					Inputs: []reassemble.InputSpec{in}, Provisional: true}, err
+			}}, 0); err != nil {
+				t.Fatal(err)
+			}
+			reader := newArchive(t, tt.st, reg)
+			load := func() {
+				if _, err := reader.Stats(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.late {
+				load()
+			}
+			writer := newArchive(t, tt.st, reg, reassemble.WithIngestProofs(false))
+			d, err := writer.Ingest(ctx, bytes.NewReader(obj), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if notes, _ := tt.st.Note("provisional"); len(notes) != 1 {
+				t.Fatalf("notes %v, want one", notes)
+			}
+			if tt.late {
+				if freed, err := reader.FreeBlob(d.ID); freed || err != nil {
+					t.Errorf("freed the bytes on an unproven recipe: %v, %v", freed, err)
+				}
+			} else {
+				load()
+				if rep, err := writer.Prove(ctx); err != nil || rep.Proven != 1 {
+					t.Fatalf("writer's Prove: %+v, %v", rep, err)
+				}
+				if rep, err := reader.Unbuildable(ctx); err != nil || len(rep.Objects) != 0 {
+					t.Errorf("unbuildable: %+v, %v", rep, err)
+				}
+			}
+			rep, err := reader.Prove(ctx)
+			if rep.Elapsed = 0; err != nil || rep != tt.want {
+				t.Errorf("Prove: %+v, %v; want %+v", rep, err, tt.want)
+			}
+			var got bytes.Buffer
+			if err := reader.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), obj) {
+				t.Errorf("built %d bytes, %v", got.Len(), err)
+			}
+			if s, err := reader.Stats(ctx); err != nil || s.Provisional != 0 || s.ProvisionalHeld != 0 {
+				t.Errorf("stats: %d provisional, %d bytes held, %v", s.Provisional, s.ProvisionalHeld, err)
+			}
+		})
 	}
 }

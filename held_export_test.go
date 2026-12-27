@@ -46,3 +46,8 @@ func (a *Archive) HoldBytes(h Hash, r io.ReaderAt, size int64) (release func()) 
 	c := a.hold(h, &source{ReaderAt: r, size: size}, size)
 	return func() { a.release(c) }
 }
+
+// FreeBlob deletes h's blob if h builds without it, and says whether it did.
+func (a *Archive) FreeBlob(h Hash) (bool, error) {
+	return a.free(context.Background(), h, deletion{blob: true, why: ReasonDecomposed})
+}

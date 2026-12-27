@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -42,13 +43,19 @@ func WithProofHold(n int64) Option { return func(a *Archive) { a.SetProofHold(n)
 // already begun leaves its provisional recipes to Prove or an alias pass.
 func (a *Archive) SetProofHold(n int64) { a.proofHold.Store(n) }
 
-// loadProvisional reads the notes once, and what their objects hold.
+// loadProvisional reads the notes once, and what their objects hold. Another archive of the
+// store may since have settled some and added others: unproven asks the store.
 func (a *Archive) loadProvisional() error {
 	a.provMu.Lock()
 	defer a.provMu.Unlock()
 	if a.prov != nil {
 		return nil
 	}
+	return a.readProvisional()
+}
+
+// readProvisional adds to a.prov what is noted and not in it; provMu is held.
+func (a *Archive) readProvisional() error {
 	vals, err := a.store.Note(provisionalNote)
 	if err != nil {
 		return err
@@ -62,12 +69,19 @@ func (a *Archive) loadProvisional() error {
 		if !ok || err1 != nil || err2 != nil {
 			return fmt.Errorf("reassemble: provisional note %q", v)
 		}
+		if _, ok := a.prov[th]; ok {
+			continue
+		}
 		prov[th] = rh
 		if n, err := a.store.BlobSize(th); err == nil {
 			held += n
 		}
 	}
-	a.prov = prov
+	if a.prov == nil {
+		a.prov = prov
+	} else {
+		maps.Copy(a.prov, prov)
+	}
 	a.provHeld.Add(held)
 	return nil
 }
@@ -83,6 +97,9 @@ func (a *Archive) provisionalOf(h Hash) (*Recipe, error) {
 	if !ok {
 		return nil, nil
 	}
+	if noted, err := a.noted(h, id); err != nil || !noted { // settled by another archive
+		return nil, err
+	}
 	rs, err := a.store.Recipes(h)
 	if err != nil {
 		return nil, err
@@ -96,19 +113,62 @@ func (a *Archive) provisionalOf(h Hash) (*Recipe, error) {
 }
 
 // isProvisional says whether r is a provisional recipe, which plans take only while its
-// object's bytes are kept, comparing with them (execProvisional).
-func (a *Archive) isProvisional(r *Recipe) bool {
+// object's bytes are kept, comparing with them (execProvisional). blob is as unproven's.
+func (a *Archive) isProvisional(r *Recipe, blob bool) bool {
 	if a.loadProvisional() != nil {
 		return true // unknown: treated as unproven
 	}
 	a.provMu.Lock()
-	id, ok := a.prov[r.Target.ID]
+	_, ok := a.prov[r.Target.ID]
 	a.provMu.Unlock()
-	if !ok {
+	if !ok && !blob {
 		return false
 	}
-	rid, err := r.ID()
-	return err != nil || rid == id
+	id, err := r.ID()
+	return err != nil || a.unproven(r.Target.ID, id, blob)
+}
+
+// unproven says whether h's recipe id is provisional, by the store's note: a.prov only saves
+// asking. blob is whether h may be stored as one, as every object with a provisional recipe
+// is: the bytes go in the commit the note does.
+func (a *Archive) unproven(h, id Hash, blob bool) bool {
+	if a.loadProvisional() != nil {
+		return true
+	}
+	known := func() bool { was, ok := a.prov[h]; return ok && was == id }
+	a.provMu.Lock()
+	ours := known()
+	a.provMu.Unlock()
+	if !ours && !blob {
+		return false
+	}
+	noted, err := a.noted(h, id)
+	if err != nil {
+		return true
+	}
+	if ours && !noted { // settled by another archive
+		a.provMu.Lock()
+		drop := known()
+		if drop {
+			delete(a.prov, h)
+			delete(a.provRuns, h)
+		}
+		a.provMu.Unlock()
+		if size, err := a.Size(h); drop && err == nil {
+			a.releaseHold(size)
+		}
+	}
+	return noted
+}
+
+// noted reports whether h's recipe id is noted provisional.
+func (a *Archive) noted(h, id Hash) (bool, error) {
+	v := provisionalValue(h, id)
+	if nc, ok := a.store.(NoteChecker); ok {
+		return nc.HasNote(provisionalNote, v)
+	}
+	vals, err := a.store.Note(provisionalNote)
+	return slices.Contains(vals, v), err
 }
 
 // reserveHold takes n bytes of the proof hold, if they fit.
@@ -274,6 +334,9 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	h := rec.Target.ID
 	unlock := a.objLocks.lock(h) // against holdSource
 	defer unlock()
+	a.provMu.Lock()
+	_, counted := a.prov[h] // in provHeld: not if another archive stored it
+	a.provMu.Unlock()
 	size, _ := a.store.BlobSize(h)
 	forProof, err := a.store.Note(forProofNote + h.String())
 	if err != nil {
@@ -346,7 +409,9 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	delete(a.prov, h)
 	delete(a.provRuns, h)
 	a.provMu.Unlock()
-	a.releaseHold(size)
+	if counted {
+		a.releaseHold(size)
+	}
 	return nil
 }
 
@@ -456,6 +521,10 @@ func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
 		return ProveReport{}, err
 	}
 	a.provMu.Lock()
+	if err := a.readProvisional(); err != nil { // what others stored since
+		a.provMu.Unlock()
+		return ProveReport{}, err
+	}
 	sizes := map[Hash]int64{}
 	var gone []Hash
 	for h := range a.prov {
@@ -481,6 +550,13 @@ func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
 	for _, h := range gone {
 		a.provMu.Lock()
 		id := a.prov[h]
+		a.provMu.Unlock()
+		if noted, err := a.noted(h, id); err != nil {
+			return ProveReport{}, err
+		} else if !noted { // settled by another archive, or of an ingest under way
+			continue
+		}
+		a.provMu.Lock()
 		delete(a.prov, h)
 		a.provMu.Unlock()
 		if err := a.store.DeleteNote(provisionalNote, provisionalValue(h, id)); err != nil {

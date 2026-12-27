@@ -236,13 +236,13 @@ func (e *exporter) unpack(have []BundleItem) error {
 		}
 		c := queue[0]
 		queue = queue[1:]
-		_, recipes, err := e.p.lookup(c.ID)
+		size, recipes, err := e.p.lookup(c.ID)
 		if err != nil {
 			return err
 		}
 		for _, r := range recipes {
 			op := e.op(r)
-			if op == nil || e.a.isProvisional(r) {
+			if op == nil || e.a.isProvisional(r, size >= 0) {
 				continue
 			}
 			if _, ok := op.(DeltaOp); ok || r.Meta != nil && r.Meta.Analyzer == metaChunks {
@@ -411,7 +411,7 @@ func (e *exporter) choose(h Hash) (*pick, error) {
 			reasons = append(reasons, r.Op+": not registered")
 			continue
 		}
-		if e.a.isProvisional(r) {
+		if e.a.isProvisional(r, size >= 0) {
 			reasons = append(reasons, r.Op+": provisional")
 			continue
 		}

@@ -94,7 +94,7 @@ func (l *lazyPlan) choose(ctx context.Context, h Hash, at *trail, skip []*Recipe
 	var best *node
 	bestRanged := false
 	for _, r := range lk.recipes {
-		prov := a.isProvisional(r)
+		prov := a.isProvisional(r, false)
 		if slices.Contains(skip, r) || prov && lk.size < 0 {
 			reasons = append(reasons, r.Op+": given up, or provisional")
 			continue

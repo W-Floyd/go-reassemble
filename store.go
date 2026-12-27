@@ -421,6 +421,12 @@ type PlanLookup interface {
 	LookupForPlan(hs []Hash) (sizes map[Hash]int64, recipes map[Hash][]*Recipe, err error)
 }
 
+// NoteChecker is a Store that looks one note up without reading its namespace.
+type NoteChecker interface {
+	// HasNote is whether value is recorded under ns.
+	HasNote(ns, value string) (bool, error)
+}
+
 // Batcher is a Store that can commit a group of writes at once, which is much cheaper than
 // one commit each. Archive batches each ingest, and each object a rescan or pack handles.
 // Reads inside fn see its writes; if fn fails, none of them is kept.

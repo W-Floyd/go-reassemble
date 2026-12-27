@@ -1545,6 +1545,12 @@ func (s *Store) Note(ns string) ([]string, error) {
 	return out, err
 }
 
+// HasNote is whether v is among Note(ns).
+func (s *Store) HasNote(ns, v string) (has bool, err error) {
+	err = s.db.row(`SELECT EXISTS (SELECT 1 FROM notes WHERE ns = ? AND val = ?)`, []any{ns, v}, &has)
+	return has, err
+}
+
 func (s *Store) AddNote(ns string, values []string) error {
 	for _, v := range values {
 		if err := s.exec(`INSERT INTO notes VALUES (?, ?) ON CONFLICT DO NOTHING`, ns, v); err != nil {

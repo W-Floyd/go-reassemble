@@ -231,6 +231,9 @@ func printStats(w io.Writer, s reassemble.Stats) {
 		fmt.Fprintf(w, ", since %s", t.Oldest.Format(time.DateOnly))
 	}
 	fmt.Fprintln(w)
+	if s.Left > 0 {
+		fmt.Fprintf(w, "left        %s on disk in %d files of no record, for sweep\n", gb(s.LeftBytes), s.Left)
+	}
 	fmt.Fprintf(w, "backlog     %d blobs pack has not been through, %d objects lacking aliases, %d provisional recipes (%s kept for them)\n",
 		s.Unpacked, s.NoAliases, s.Provisional, gb(s.ProvisionalHeld))
 	ops := make([]string, 0, len(s.Recipes))

@@ -287,6 +287,7 @@ func TestKilledChild(t *testing.T) {
 			}
 			t.Logf("purged %+v", rep)
 		}},
+		{"sweep", 2, func() { _, err := a.Sweep(ctx, reassemble.SweepOptions{}); check("sweep", err) }},
 		{"restore", 1, func() {
 			var hs []reassemble.Hash
 			check("trash", st.Trash(ctx, func(x reassemble.Trashed) error { hs = append(hs, x.Object); return nil }))

@@ -174,8 +174,9 @@ func open(dir string, create *Settings, ro bool) (s *Store, err error) {
 		return nil, fmt.Errorf("fsstore: %s: %w", dir, err)
 	}
 	if !ro {
-		db.bg.Add(1)
+		db.bg.Add(2)
 		go s.fillInBackground()
+		go s.settleInBackground()
 	}
 	return s, nil
 }

@@ -26,6 +26,7 @@ const trashSchema = `
 CREATE TABLE IF NOT EXISTS trash (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, object BLOB NOT NULL, recipe BLOB, size INTEGER NOT NULL, stored INTEGER, zstd INTEGER NOT NULL, why TEXT NOT NULL, wall INTEGER NOT NULL, aged INTEGER NOT NULL, file TEXT, moved INTEGER NOT NULL, data BLOB); -- file: under trash/, but in blobs/ until moved; data last, which scans skip
 CREATE INDEX IF NOT EXISTS trash_object ON trash (object);
 CREATE INDEX IF NOT EXISTS trash_unmoved ON trash (seq) WHERE moved = 0;
+CREATE TABLE IF NOT EXISTS destroying (id BLOB NOT NULL, zstd INTEGER NOT NULL, PRIMARY KEY (id, zstd)) WITHOUT ROWID; -- files under blobs/ to unlink (settleFiles)
 `
 
 const trashDir = "trash"
@@ -115,9 +116,9 @@ func (s *Store) TrashBlob(h reassemble.Hash, why reassemble.Reason) error {
 	if err := checkReason(why); err != nil {
 		return err
 	}
-	return s.deleteBlob(h, func(on querier, row blobRow) (*form, error) {
+	return s.deleteBlob(h, func(on querier, row blobRow) error {
 		_, err := trashBlobRow(on, h, row, why, false)
-		return nil, err
+		return err
 	})
 }
 
@@ -125,55 +126,71 @@ func (s *Store) TrashBlob(h reassemble.Hash, why reassemble.Reason) error {
 // just built them.
 func (s *Store) DestroyProven(p purge.Permit, h reassemble.Hash) error {
 	p.Check()
-	return s.deleteBlob(h, func(_ querier, row blobRow) (*form, error) {
-		if row.file {
-			return &form{h, row.zstd}, nil
+	return s.deleteBlob(h, func(on querier, row blobRow) error {
+		if !row.file {
+			return nil
 		}
-		return nil, nil
+		return destroyLater(on, form{h, row.zstd})
 	})
 }
 
-// deleteBlob deletes h's row and calls put with it; then, once that is durable, its file goes
-// to trash, or if put returns it, is destroyed.
-func (s *Store) deleteBlob(h reassemble.Hash, put func(querier, blobRow) (*form, error)) error {
+// destroyLater records that f's file is to go, once this is durable: kept only in memory, it
+// was forgotten whenever a reader held back the checkpoint, and the file left for good.
+func destroyLater(on querier, f form) error {
+	_, err := on.ExecContext(ctx, `INSERT OR IGNORE INTO destroying (id, zstd) VALUES (?, ?)`, f.h[:], f.zstd)
+	return err
+}
+
+// deleteBlob deletes h's row and calls put with it, which says where its file goes once that is
+// durable: to trash, or nowhere (destroyLater).
+func (s *Store) deleteBlob(h reassemble.Hash, put func(querier, blobRow) error) error {
 	var alone, file bool
-	var destroy []form
 	err := s.db.writeAll([]reassemble.Hash{h}, func(on querier, b *batch) (int64, error) {
 		row, ok, err := takeBlobRow(on, h)
 		if err != nil || !ok {
 			return 0, err
 		}
-		f, err := put(on, row)
-		if err != nil {
+		if err := put(on, row); err != nil {
 			return 0, err
 		}
 		if alone, file = b == nil, row.file; b != nil && file {
-			b.deferFile(f)
-		} else if f != nil {
-			destroy = append(destroy, *f)
+			b.deferFiles()
 		}
 		return 1, nil
 	})
 	if err != nil || !alone || !file {
 		return err
 	}
-	return s.settleFiles(destroy)
+	return s.settleFiles()
 }
 
-// deferFile has the batch's end settle the file of a row it deleted, destroying f if set.
-// stmtMu is held, which the batch's end waits for.
-func (b *batch) deferFile(f *form) {
+// deferFiles has the batch's end settle the files of rows it deleted. stmtMu is held, which
+// the batch's end waits for.
+func (b *batch) deferFiles() {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	b.files = true
-	if f != nil {
-		b.toDestroy = append(b.toDestroy, *f)
+}
+
+// settleInBackground settles files every checkpointEvery: those of a batch still open, whose
+// end could be hours away, and those a reader held back when last tried.
+func (s *Store) settleInBackground() {
+	defer s.db.bg.Done()
+	t := time.NewTicker(checkpointEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.db.stop:
+			return
+		case <-t.C:
+			s.settleFiles() // failed, it is tried again
+		}
 	}
 }
 
-// settleFiles moves the files of blobs in trash there, whoever deleted them, and destroys
-// those given, once the deletions of their rows are durable.
-func (s *Store) settleFiles(destroy []form) error {
+// settleFiles moves the files of blobs in trash there, and unlinks those to be destroyed,
+// whoever deleted them, once the deletions of their rows are durable.
+func (s *Store) settleFiles() error {
 	// Before the checkpoint, which makes these durable, and none after.
 	var seqs []int64
 	if err := scanRows(s.db.rd, `SELECT seq FROM trash WHERE moved = 0 ORDER BY seq`, nil, func(rows *sql.Rows) error {
@@ -181,12 +198,25 @@ func (s *Store) settleFiles(destroy []form) error {
 		err := rows.Scan(&n)
 		seqs = append(seqs, n)
 		return err
+	}); err != nil {
+		return err
+	}
+	var destroy []form
+	if err := scanRows(s.db.rd, `SELECT id, zstd FROM destroying`, nil, func(rows *sql.Rows) error {
+		var b []byte
+		var f form
+		err := rows.Scan(&b, &f.zstd)
+		if err == nil {
+			f.h, err = hashOf(b)
+		}
+		destroy = append(destroy, f)
+		return err
 	}); err != nil || len(seqs)+len(destroy) == 0 {
 		return err
 	}
 	// A checkpoint syncs the log first: with synchronous=NORMAL, a commit alone is not
 	// yet durable. One another process's reader holds back is not complete, and the files
-	// stay where they are, for the next to move.
+	// stay where they are, for the next to settle.
 	var busy, logged, done int
 	s.db.ckMu.Lock()
 	err := s.db.rowMain(`PRAGMA wal_checkpoint(PASSIVE)`, nil, &busy, &logged, &done)
@@ -206,6 +236,9 @@ func (s *Store) settleFiles(destroy []form) error {
 		if err := s.db.alone(func(on querier) error {
 			for _, f := range c {
 				if err := s.destroyRowless(on, f); err != nil {
+					return err
+				}
+				if _, err := on.ExecContext(ctx, `DELETE FROM destroying WHERE id = ? AND zstd = ?`, f.h[:], f.zstd); err != nil {
 					return err
 				}
 			}

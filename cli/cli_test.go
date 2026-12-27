@@ -188,6 +188,7 @@ func TestCLI(t *testing.T) {
 		{args: []string{"status", logFile}, wantErr: "no progress"},
 		{args: []string{"--store", store, "stats"}, want: "refs        1"},
 		{args: []string{"--store", store, "stats", "--json"}, want: `"Refs": 1`},
+		{args: []string{"--store", store, "sweep", "--dry-run"}, want: "0 files (0 bytes) would be destroyed; 0 (0 bytes) kept"},
 		{args: []string{"--store", store, "--effort", "expose", "ref"}, want: "rel/1"},
 		{args: []string{"--store", store, "--tune", "wide-hash=1", "get", "-o", out, "rel/1"}, file: out},
 		{args: []string{"benchmark"}, wantErr: "benchmark takes a tunable"},

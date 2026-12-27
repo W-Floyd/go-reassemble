@@ -170,7 +170,7 @@ func TestTrashBlobs(t *testing.T) {
 				s.t.Fatal(err)
 			}
 		}, true, nil, 1, 1},
-		{"not yet moved", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.check(s.settleFiles(nil)) }, false, []string{"test"}, 0, 1},
+		{"not yet moved", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.check(s.settleFiles()) }, false, []string{"test"}, 0, 1},
 		{"not yet moved, reopened", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.reopen(); s.db.stopBackground() }, false, []string{"test"}, 0, 1},
 		{"not yet moved, stored again", large, func(s *trashStore) { s.put(); s.del(); s.undoMove(); s.put() }, true, []string{"test"}, 1, 1},
 		{"not yet moved, damaged, stored again", large, func(s *trashStore) {
@@ -401,9 +401,67 @@ func TestTrashDurable(t *testing.T) {
 		t.Errorf("beside a reader, files in blobs and trash: %s, want 1 0", got)
 	}
 	s.check(tx.Rollback())
-	s.check(s.settleFiles(nil))
+	s.check(s.settleFiles())
 	if got := count(); got != "0 1" {
 		t.Errorf("after it: %s, want 0 1", got)
+	}
+}
+
+// TestDestroyDurable: a file whose row DestroyProven deleted stays while a reader holds back the
+// checkpoint, and goes after, whoever it is that settles files then; not one stored again.
+func TestDestroyDurable(t *testing.T) {
+	defer func(d time.Duration) { checkpointEvery = d }(checkpointEvery)
+	for _, tt := range []struct {
+		name  string
+		every time.Duration
+		batch bool
+		then  func(s *trashStore)
+		want  int // files left
+	}{
+		{"settled again", time.Hour, false, func(s *trashStore) { s.check(s.settleFiles()) }, 0},
+		{"deleted in a batch", time.Hour, true, func(s *trashStore) { s.check(s.settleFiles()) }, 0},
+		{"reopened", time.Hour, false, (*trashStore).reopen, 0},
+		{"in the background", 20 * time.Millisecond, false, func(s *trashStore) {}, 0},
+		{"stored again", time.Hour, false, func(s *trashStore) { s.put(); s.check(s.settleFiles()) }, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			checkpointEvery = tt.every
+			st, err := Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := stream(2, LargeBlob)
+			s := &trashStore{st, t, data, reassemble.DefaultHash.Digests(data)}
+			defer func() { s.Close() }()
+			s.put()
+			tx, err := s.db.rd.DB.Begin()
+			s.check(err)
+			var n int
+			s.check(tx.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n))
+			del := func() error { return s.DestroyProven(purge.Grant(), s.d.ID) }
+			if tt.batch {
+				s.check(s.Batch(del))
+			} else {
+				s.check(del())
+			}
+			left := func() int { return len(files(t, filepath.Join(s.dir, "blobs"))) }
+			time.Sleep(3 * tt.every % time.Second)
+			if left() != 1 {
+				t.Error("destroyed before its deletion was durable")
+			}
+			s.check(tx.Rollback())
+			tt.then(s)
+			var waiting int
+			for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				s.check(s.db.row(`SELECT count(*) FROM destroying`, nil, &waiting))
+				if waiting == 0 || time.Now().After(end) {
+					break
+				}
+			}
+			if waiting != 0 || left() != tt.want {
+				t.Errorf("%d waiting, %d files left; want 0, %d", waiting, left(), tt.want)
+			}
+		})
 	}
 }
 

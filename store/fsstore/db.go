@@ -374,8 +374,7 @@ type batch struct {
 
 	pendingMu sync.Mutex
 	toSync    []string
-	files     bool   // it deleted the rows of files (settleFiles)
-	toDestroy []form // of those, the ones not for trash
+	files     bool // it deleted the rows of files (settleFiles)
 	purged    []string
 }
 
@@ -455,13 +454,13 @@ func (b *batch) deferSync(p string) {
 }
 
 // end marks b ended for statements, and takes what it deferred.
-func (b *batch) end() (sync []string, files bool, destroy []form) {
+func (b *batch) end() (sync []string, files bool) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	b.done.Store(true)
-	sync, files, destroy = b.toSync, b.files, b.toDestroy
-	b.toSync, b.files, b.toDestroy = nil, false, nil
-	return sync, files, destroy
+	sync, files = b.toSync, b.files
+	b.toSync, b.files = nil, false
+	return sync, files
 }
 
 func openDB(dir string, create *Settings, ro bool) (*db, error) {
@@ -1157,7 +1156,7 @@ func (s *Store) finish(b *batch, err error) error {
 	if err != nil && n > 0 {
 		d.rollbacks.Add(1) // before Uncommitted says no: a plan made of them is not kept
 	}
-	toSync, files, destroy := b.end()
+	toSync, files := b.end()
 	if broken := b.broken.Load(); err == nil && broken != nil {
 		err = *broken
 	}
@@ -1187,7 +1186,7 @@ func (s *Store) finish(b *batch, err error) error {
 	if err != nil || !files {
 		return err
 	}
-	return s.settleFiles(destroy)
+	return s.settleFiles()
 }
 
 // Checkpoint commits the open batch's writes so far and frees the write lock until the
@@ -1212,8 +1211,8 @@ func (s *Store) Checkpoint() error {
 	if broken := b.broken.Load(); broken != nil {
 		return *broken
 	}
-	// The files of rows deleted wait for the batch's end: moving them waits on a WAL
-	// checkpoint, which a transaction of the batch's would hold up.
+	// The files of rows deleted wait for the batch's end, or settleInBackground: moving them
+	// waits on a WAL checkpoint, which a transaction of the batch's would hold up.
 	b.pendingMu.Lock()
 	toSync := b.toSync
 	b.toSync = nil

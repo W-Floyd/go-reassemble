@@ -149,7 +149,9 @@ leaves expire on their own, or at once with `ReleasePins` once the refs are set.
 
 Only `purge` deletes bytes or recipes for good, and only you run it: gc, pack and rescan move them to trash, in the
 store, where no read finds them, and `stats` says what they take. The one exception is the
-copy an ingest keeps of an object until its recipe has rebuilt it exactly. `restore` checks
+copy an ingest keeps of an object until its recipe has rebuilt it exactly. `sweep` destroys files
+under `blobs/` the store has no record of, left by a process that died, whose objects build
+without them (`stats` counts them; try `--dry-run`). `restore` checks
 each copy against its hash before it stores it, and takes an earlier one if it is damaged.
 What it brings back that no ref reaches it lists: name it with `ref`, or the next gc deletes
 it again. Aliases of a collected object are not kept: take them again with `aliases`.

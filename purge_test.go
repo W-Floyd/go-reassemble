@@ -371,6 +371,7 @@ func TestOnlyPurgeDestroys(t *testing.T) {
 	rows := regexp.MustCompile(`DELETE FROM (blobs|recipes|trash|ref_log|clock)\b|DELETE FROM ` + "`")
 	want := []string{
 		// Whoever takes a permit.
+		"left.go Sweep: Grant",
 		"purge.go destroyProven: Grant",
 		"purge.go purgeObject: Grant",
 		"purge.go purgeReached: Grant",

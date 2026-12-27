@@ -200,7 +200,7 @@ func (c *command) purge() *cobra.Command {
 		Use:   "purge [--dry-run] [-v]",
 		Short: "destroy what has been in trash past the retention, once proven unneeded",
 		Long: `Destroy what has been in trash for longer than the store's retention (see trash). This is final,
-and the only command that destroys what a store holds. First all that a ref reaches is checked to
+and the only command that destroys what a store has record of. First all that a ref reaches is checked to
 build, by the index; then each such object with something in trash is rebuilt from the disk
 without it, and its hash checked, before that goes. The first that does not build stops the purge,
 with what is left in trash kept, and is named with the refs that reach it. Interrupted, it can be
@@ -235,6 +235,40 @@ run again. --dry-run does the first check, and says what would be rebuilt and de
 		}
 		fmt.Fprintf(c.stdout, "%d objects (%d bytes) %s; %d blobs, %d recipes, %d bytes on disk, %s; %d deletions still needed, %s\n",
 			rep.Proven, rep.ProvenBytes, built, rep.Blobs, rep.Recipes, rep.Freed, gone, rep.Waiting, time.Since(start).Round(time.Millisecond))
+		return err
+	})
+	return cmd
+}
+
+func (c *command) sweep() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "sweep [--dry-run]",
+		Short: "destroy files the store has no record of, whose objects build without them",
+		Long: `Destroy the files under the store's blobs/ that its index has no record of: once left behind
+by ingests, and by processes that died; gc does not see them. This is final. Only the files of
+objects that build without them go, by the index: nothing is rebuilt. A file of any other may
+be its last copy: it is kept, and listed. The store may be in use meanwhile. stats counts these
+files; --dry-run says which would go, and their bytes.`,
+	}
+	dry := cmd.Flags().Bool("dry-run", false, "destroy nothing, report what would be")
+	cmd.RunE = c.run(func(args []string) error {
+		if len(args) != 0 {
+			return usageError{"sweep takes no arguments"}
+		}
+		_, a, err := c.open()
+		if err != nil {
+			return err
+		}
+		rep, err := a.Sweep(c.ctx, reassemble.SweepOptions{DryRun: *dry})
+		for _, l := range rep.Kept {
+			fmt.Fprintf(c.stdout, "kept  %s  %d\n", l.ID, l.Stored)
+		}
+		gone := "destroyed"
+		if *dry {
+			gone = "would be destroyed"
+		}
+		fmt.Fprintf(c.stdout, "%d files (%d bytes) %s; %d (%d bytes) kept, their objects not building without them\n",
+			rep.Files, rep.Bytes, gone, len(rep.Kept), rep.KeptBytes)
 		return err
 	})
 	return cmd

@@ -262,7 +262,7 @@ func (s *Store) fillInBackground() {
 	}()
 	for {
 		// Names do not wait for listings that fail.
-		err := errors.Join(s.fillListings(ctx), s.fillEmpty(ctx), s.fillNames(ctx), s.settleFiles(nil))
+		err := errors.Join(s.fillListings(ctx), s.fillEmpty(ctx), s.fillNames(ctx), s.settleFiles())
 		if err == nil || ctx.Err() != nil {
 			return
 		}

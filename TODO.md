@@ -194,9 +194,10 @@ scoped by recipe ID. Left:
   the plain text; a piped parent would spool its compressed bytes instead. AES plaintext is
   already read at offsets. Count how often a deflated child meets a non-streaming analyzer
   in the full archive before building it.
-- fsstore leaves a large blob's file behind when its adoption never commits, or a busy
-  checkpoint defers removing a deleted one: rowless garbage until the same content returns.
-  Sweep it, ruling out another process's uncommitted adoption first.
+- Many small streams cost much index: a 381 MB zip of 171 members, mostly zips, 45k files in
+  all, gave 133k blobs and 127k recipes, a 704 MB store.db. An option to leave a zip inside a
+  zip whole, noted on the object so that a later full-effort compact or rescan leaves it too.
+- That ingest peaked at 14 GB of memory on 16 cores. Not looked into.
 - Tune the cascade's constants (delta.go: `contentSimilar`, `sizeRatio`, `deltaWorth`)
   on the ground-truth pairs as that set grows. `contentSimilar` 0.02 only turns away a
   base found by content with exactly two minima in common in one band (2/128): one band

@@ -707,8 +707,15 @@ or the recipe's body, and once that is durable a large blob's file is renamed to
 and the next deletion or open moves it. Each deletion is an entry of its own, so an object
 deleted twice, in either form, is there twice. Nothing reads trash but what undoes or purges
 it: a wrong deletion must show while it can be undone. Only bytes an ingest kept for a proof,
-which the store did not have before, are destroyed once the proof has rebuilt them. Destroying
-takes a permit (`internal/purge`) no other pass has.
+which the store did not have before, are destroyed once the proof has rebuilt them: the commit
+that deletes their row notes the file in `destroying`, and it goes once that is durable, tried
+again every 30 s while a reader holds the checkpoint back. Destroying takes a permit
+(`internal/purge`) few passes have.
+
+**Sweep** (`Archive.Sweep`) destroys files under `blobs/` that are no row's, `destroying` being
+once kept in memory only, and an adoption cut short leaving its file. It judges each under the
+write lock, which an adoption holds from its rename to its commit, and keeps those of objects
+that do not build, by the index, from proven recipes.
 
 **Restore** (`Archive.Restore`, `RestoreSince`, `RestoreMissing`) undoes deletions, one commit
 each, so one cut short is run again. A blob is hashed in trash first, and a damaged copy passed
@@ -719,7 +726,7 @@ bytes, never as proven. `RestoreMissing` is for a `store.db` older than the file
 files in `trash/` no row names, by their names, then gives each blob whose file is missing the
 copy there.
 
-**Purge** (`Archive.Purge`) is the only thing that destroys, and nothing calls it but its user;
+**Purge** (`Archive.Purge`) is the only thing that destroys what is in trash, and nothing calls it but its user;
 a test reads the source for any other that could. It works on what is past the retention:
 
 1. All that refs, and logged refs still kept, reach must build by the index, files' sizes

@@ -3665,7 +3665,8 @@ func TestAnalyzerRegisteredSince(t *testing.T) {
 		}
 		w.Write(data)
 	}
-	marked, other := plain("MARKED FORMAT", 1), plain("some other thing", 2)
+	// A rescan uses at once the passwords it finds: other, the larger, goes before there are any.
+	marked, other := plain("MARKED FORMAT", 1), append(plain("some other thing", 2), "larger"...)
 	add("marked", zip.Store, marked)
 	add("other", zip.Store, other)
 	add("deflated, of another CRC", zip.Deflate, []byte("text"))
@@ -3689,7 +3690,7 @@ func TestAnalyzerRegisteredSince(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return newArchive(t, st, reg)
+		return newArchive(t, st, reg, reassemble.WithConcurrency(1))
 	}
 	a := archive(false)
 	for name, b := range map[string][]byte{"z.zip": z.Bytes(), "a.enc": aesOf(lockedAES)} {

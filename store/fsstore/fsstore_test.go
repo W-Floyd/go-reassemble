@@ -1321,6 +1321,9 @@ func TestBesideAnother(t *testing.T) {
 	}
 }
 
+// Tests hold a read open beside others, which on one core has the only connection.
+func init() { readConns = max(readConns, 4) }
+
 // TestCloseBesideReader checks that another process's open read does not hold up Close.
 func TestCloseBesideReader(t *testing.T) {
 	dir := t.TempDir()

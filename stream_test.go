@@ -207,6 +207,7 @@ func TestEarlyFollows(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer p.finish(nil, nil)
+				p.gate.open() // with few cores it admits nothing before ingest's own work ends
 				if err := p.early(r, top); err != nil {
 					t.Fatal(err)
 				}

@@ -1,6 +1,6 @@
 // Package tree keeps a directory in step with a store's refs, for browsing: each ref at its
 // name, a container as a directory of its members, empty files included, decoded content under
-// the encoded member's name. A blob the store keeps as a file is hard-linked to it, so the tree costs
+// the encoded member's name, a view of an object beside it as "object#view". A blob the store keeps as a file is hard-linked to it, so the tree costs
 // no space for it; anything else (a blob held in store.db, a delta) is written once and its
 // repeats linked to that copy. The tree's state is a manifest inside it (Manifest), so a
 // sync touches only what changed.
@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -269,8 +270,10 @@ type walker struct {
 	files   map[string]reassemble.Hash
 	dirs    map[string]bool
 	clashes int
+	within  []reassemble.Hash // the objects whose views are being placed
 }
 
+// place puts h's content at path, and its views beside it.
 func (w *walker) place(h reassemble.Hash, path string) error {
 	rs, err := w.st.Recipes(h)
 	if err != nil {
@@ -281,6 +284,28 @@ func (w *walker) place(h reassemble.Hash, path string) error {
 			return w.place(content, path)
 		}
 	}
+	if err := w.placeContent(h, rs, path); err != nil {
+		return err
+	}
+	if slices.Contains(w.within, h) { // a view may hold what it is a view of
+		return nil
+	}
+	vs, err := w.st.Views(h)
+	if err != nil {
+		return err
+	}
+	w.within = append(w.within, h)
+	defer func() { w.within = w.within[:len(w.within)-1] }()
+	for _, v := range vs {
+		if err := w.place(v.ID, path+"#"+strings.TrimPrefix(memberName(v.Name), "#")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// placeContent puts h, of recipes rs, at path: a file, or a container's directory.
+func (w *walker) placeContent(h reassemble.Hash, rs []*reassemble.Recipe, path string) error {
 	container := reassemble.ListedRecipe(rs)
 	if container == nil {
 		if w.taken(path, false) {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -194,4 +195,100 @@ func TestEmptyFiles(t *testing.T) {
 			}
 		}
 	}
+}
+
+// viewer gives a view of an object that starts "VIEWS", of each name on its first line, and
+// leaves it whole.
+type viewer struct{}
+
+func (viewer) ID() reassemble.OpID { return reassemble.OpID{Name: "viewer", Version: 1} }
+func (viewer) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	return bytes.HasPrefix(head, []byte("VIEWS "))
+}
+func (viewer) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	b, err := io.ReadAll(io.NewSectionReader(obj, 0, obj.Size()))
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range strings.Fields(string(b))[1:] {
+		if _, err := emit.View(strings.NewReader("view "+name), reassemble.Hint{Path: name}, reassemble.OpID{}, nil); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+// TestSyncViews lays an object's views beside it, in a container and out of one, and no
+// name takes one out of the tree. They go with the object.
+func TestSyncViews(t *testing.T) {
+	const whole = "VIEWS image part#two ../../../up"
+	var z bytes.Buffer
+	zw := zip.NewWriter(&z)
+	f, err := zw.Create("lib/driver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(f, whole); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	st, err := fsstore.Init(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	reg := builtin.Registry()
+	if err := reg.RegisterAnalyzer(viewer{}, 500); err != nil {
+		t.Fatal(err)
+	}
+	a := reassemble.New(st, reg)
+	defer a.Close()
+	ctx := context.Background()
+	for ref, data := range map[string]string{"pkg.zip": z.String(), "driver": whole} {
+		d, err := a.Ingest(ctx, strings.NewReader(data), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef(ref, d.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(dir, "tree")
+	check := func(want map[string]string) {
+		t.Helper()
+		rep, err := tree.Sync(ctx, st, a, out, tree.Full, io.Discard)
+		if err != nil || rep.Clashes != 0 {
+			t.Fatalf("%v, %v", rep, err)
+		}
+		got := map[string]string{}
+		if err := filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+			if err != nil || e.IsDir() || strings.HasPrefix(p, filepath.Join(dir, "store")) || strings.HasPrefix(e.Name(), tree.Manifest) {
+				return err
+			}
+			b, err := os.ReadFile(p)
+			rel, _ := filepath.Rel(out, p)
+			got[filepath.ToSlash(rel)] = string(b)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("the tree holds %q; want %q", got, want)
+		}
+	}
+	alone := map[string]string{
+		"driver": whole, "driver#image": "view image", "driver#two": "view part#two", "driver#up": "view ../../../up",
+	}
+	both := maps.Clone(alone)
+	for p, b := range alone {
+		both["pkg.zip/lib/"+p] = b
+	}
+	check(both)
+	if err := st.DeleteRef("pkg.zip"); err != nil {
+		t.Fatal(err)
+	}
+	check(alone)
 }

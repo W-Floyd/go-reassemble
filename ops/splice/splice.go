@@ -100,6 +100,26 @@ func (o Op) Build(ctx context.Context, env reassemble.Env, params json.RawMessag
 	return reassemble.CopySegments(ctx, env, inputs, segs, w)
 }
 
+// Decode builds a view of the object: the segments say its size.
+func (o Op) Decode(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, w io.Writer) ([]byte, error) {
+	p, err := parse(params)
+	if err != nil {
+		return nil, err
+	}
+	sizes := make([]int64, len(inputs))
+	for i, in := range inputs {
+		sizes[i] = in.Size()
+	}
+	var total int64
+	for _, s := range p.Segments {
+		total += s[2]
+	}
+	if err := o.Check(params, sizes, total); err != nil {
+		return nil, err
+	}
+	return nil, o.Build(ctx, env, params, inputs, total, w)
+}
+
 // BuildRange writes [off, off+n) of the target, reading each piece it overlaps from its
 // input's range: the same bytes Build writes there.
 func (o Op) BuildRange(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {

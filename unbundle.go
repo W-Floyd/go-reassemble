@@ -343,9 +343,10 @@ func (a *Archive) importRecipes(ctx context.Context, p *planner, brs []*bundleRe
 	g.SetLimit(max(1, a.jobs))
 	for i, n := range nodes {
 		// Without its index, each of a thousand members cut from what n decompresses would
-		// decompress it from the start; the bundle leaves it to be made here.
+		// decompress it from the start; the bundle leaves it to be made here. A layout has none.
 		dec, ok := n.op.(Decoder)
-		if ok = ok && len(n.inputs) == 1; trust && !ok {
+		_, layout := n.op.(Layout)
+		if ok = ok && !layout && len(n.inputs) == 1; trust && !ok {
 			continue
 		}
 		g.Go(func() error {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -38,7 +39,7 @@ import (
 //     commit, holding the write lock through its fsync of store.db; checkpoints runs them.
 //   - a 256 MB page cache: digest keys are random, so every insert lands on a different page.
 //   - journal_size_limit=256 MB: what a WAL grew to under readers is cut back to that when
-//     it next starts over, not kept.
+//     it next starts over, not kept. Writers that leave it no pause are cutWAL's.
 const dsnPragmas = "?_pragma=busy_timeout(600000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
 	"&_pragma=wal_autocheckpoint(0)&_pragma=cache_size(-262144)&_pragma=journal_size_limit(268435456)&_txlock=immediate"
 
@@ -327,7 +328,8 @@ type base struct {
 	// end, so with several open they take turns at each commit, rather than the one that
 	// commits taking it again before the others, polling SQLite's busy handler, can.
 	wlock fairLock
-	ro    bool // OpenReadOnly's: both connections are read-only, and writes fail before them
+	wal   string // the write-ahead log's path
+	ro    bool   // OpenReadOnly's: both connections are read-only, and writes fail before them
 	// ambient is the batch Store.Batch opened: writes through the store's own handle join it.
 	ambient atomic.Pointer[batch]
 	batchMu sync.Mutex // one ambient batch at a time
@@ -473,7 +475,7 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 		return nil, err
 	}
 	// A connection for each open batch's transaction, and for a lone write.
-	d := &db{base: &base{DB: conn, ro: ro}}
+	d := &db{base: &base{DB: conn, ro: ro, wal: filepath.Join(dir, "store.db-wal")}}
 	if ro {
 		if err = d.check(); err == nil {
 			var n int
@@ -506,8 +508,9 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 	d.stop = make(chan struct{})
 	if !ro {
 		d.soon.kick = make(chan struct{}, 1)
-		d.bg.Add(3)
+		d.bg.Add(4)
 		go d.checkpoints()
+		go d.cutWAL()
 		go d.ticks()
 		go d.flushPins()
 	}
@@ -516,6 +519,59 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 
 // checkpointEvery is how often checkpoints folds the write-ahead log into store.db.
 var checkpointEvery = 30 * time.Second
+
+// walMax is how long the write-ahead log may grow before it is cut, checked every walEvery;
+// a reader in the way is waited for no longer than cutWait, writers waiting too.
+var (
+	walMax   int64 = 256 << 20
+	walEvery       = time.Second
+	cutWait        = 250 * time.Millisecond
+)
+
+// cutWAL cuts the log once it is past walMax. SQLite begins it again only when a write finds
+// all of it copied and no reader in it, which writers one after another never leave time for:
+// one ingest's grew to 6.4 GB, checkpoints copying it all the while.
+func (d *db) cutWAL() {
+	defer d.bg.Done()
+	wait := walEvery
+	for {
+		select {
+		case <-d.stop:
+			return
+		case <-time.After(wait):
+		}
+		if fi, err := os.Stat(d.wal); err != nil || fi.Size() <= walMax {
+			wait = walEvery
+		} else if cut, err := d.truncateWAL(); err == nil && cut {
+			wait = walEvery
+		} else {
+			wait = min(2*wait, max(checkpointEvery, walEvery))
+		}
+	}
+}
+
+func (d *db) truncateWAL() (cut bool, err error) {
+	d.ckMu.Lock()
+	defer d.ckMu.Unlock()
+	// Most of it, while writers go on.
+	if _, err := d.DB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		return false, err
+	}
+	c, err := d.DB.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, cutWait.Milliseconds())); err != nil {
+		return false, err
+	}
+	defer c.ExecContext(ctx, `PRAGMA busy_timeout=600000`) // dsnPragmas'
+	d.wlock.Lock()
+	defer d.wlock.Unlock()
+	var busy, logged, done int
+	err = c.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logged, &done)
+	return busy == 0, err
+}
 
 // checkpoints runs a PASSIVE checkpoint every checkpointEvery that has had writes, on a
 // connection of its own: SQLite's write lock stays free, so writers go on meanwhile.

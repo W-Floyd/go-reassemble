@@ -543,6 +543,89 @@ func TestWALCheckpoints(t *testing.T) {
 	}
 }
 
+// TestWALCut: writes that never pause do not have the log grow on and on, though there is
+// always some reader, and one that stays holds up no write for long.
+func TestWALCut(t *testing.T) {
+	defer func(m int64, e time.Duration) { walMax, walEvery = m, e }(walMax, walEvery)
+	walMax, walEvery = 1<<20, 5*time.Millisecond
+	for _, reader := range []string{"none", "one after another", "stays"} {
+		t.Run("reader: "+reader, func(t *testing.T) {
+			s, err := Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			hold := func() *sql.Tx {
+				tx, err := s.db.rd.DB.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var n int
+				if err := tx.QueryRow(`SELECT count(*) FROM notes`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return tx
+			}
+			switch reader {
+			case "stays":
+				defer hold().Rollback()
+			case "one after another": // overlapping
+				stop := make(chan struct{})
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				defer close(stop)
+				for range 3 {
+					wg.Go(func() {
+						for {
+							select {
+							case <-stop:
+								return
+							default:
+							}
+							tx, err := s.db.rd.DB.Begin()
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							var n int
+							if err := tx.QueryRow(`SELECT count(*) FROM settings`).Scan(&n); err != nil {
+								t.Error(err)
+							}
+							time.Sleep(3 * time.Millisecond)
+							tx.Rollback()
+						}
+					})
+				}
+			}
+			var written, peak int64
+			var slowest time.Duration
+			val := strings.Repeat("x", 100<<10)
+			for i := 0; written < 64<<20; i++ {
+				start := time.Now()
+				if err := s.AddNote("test", []string{fmt.Sprint(i, val)}); err != nil {
+					t.Fatal(err)
+				}
+				slowest = max(slowest, time.Since(start))
+				written += int64(len(val))
+				if fi, err := os.Stat(s.db.wal); err == nil {
+					peak = max(peak, fi.Size())
+				}
+			}
+			t.Logf("log's peak %d MB, slowest write %v", peak>>20, slowest)
+			if reader != "stays" && peak > 32<<20 {
+				t.Errorf("the log grew to %d MB of %d written", peak>>20, written>>20)
+			}
+			if slowest > 5*time.Second {
+				t.Errorf("a write took %v", slowest)
+			}
+			var n int
+			if err := s.db.row(`SELECT count(*) FROM notes WHERE ns = 'test'`, nil, &n); err != nil || n != int(written/int64(len(val))) {
+				t.Errorf("%d notes, %v", n, err)
+			}
+		})
+	}
+}
+
 // TestSmallBlobsScale reads and compresses many small blobs (an ext4 image's files) from
 // several goroutines at once: the process's zstd coders must not take them in turn.
 func TestSmallBlobsScale(t *testing.T) {

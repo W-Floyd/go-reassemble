@@ -1,5 +1,5 @@
 // Package elfsym gives the large data symbols of a Linux kernel module, such as an image its
-// driver loads into a device, each as a view named after it. The module itself stays whole.
+// driver loads into a device, each as a view named "module.symbol". The module itself stays whole.
 package elfsym
 
 import (
@@ -8,6 +8,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -22,6 +23,8 @@ const (
 	minSize = 16 << 10
 	// maxName leaves a file name room for the module's own before the symbol's.
 	maxName = 128
+	// maxInfo is the largest .modinfo read.
+	maxInfo = 1 << 20
 )
 
 type Analyzer struct{}
@@ -49,14 +52,21 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if err != nil {
 		return nil, err
 	}
-	if f.Section(".modinfo") == nil {
+	info := f.Section(".modinfo")
+	if info == nil {
 		return nil, nil // an object file, not a module
 	}
-	syms, err := symbols(f, obj.Size())
-	if err != nil {
+	table, err := f.Symbols()
+	if errors.Is(err, elf.ErrNoSymbols) {
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
-	for _, s := range syms {
+	module := moduleName(info, table)
+	for _, s := range symbols(f, table, obj.Size()) {
+		if full := module + "." + s.name; module != "" && len(full) <= maxName {
+			s.name = full
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -68,16 +78,40 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	return nil, nil
 }
 
+// moduleName is what the module's build called it, "" if it does not say: its file may be
+// named otherwise, and a symbol's name alone may say little.
+func moduleName(info *elf.Section, table []elf.Symbol) string {
+	var name string
+	if info.Flags&elf.SHF_COMPRESSED == 0 && info.FileSize <= maxInfo {
+		b, _ := info.Data() // since Linux 4.13
+		for _, kv := range strings.Split(string(b), "\x00") {
+			if v, ok := strings.CutPrefix(kv, "name="); ok {
+				name = v
+				break
+			}
+		}
+	}
+	for _, s := range table {
+		if name != "" {
+			break
+		}
+		if elf.ST_TYPE(s.Info) == elf.STT_FILE { // of the source modpost writes
+			if v, ok := strings.CutSuffix(path.Base(s.Name), ".mod.c"); ok {
+				name = v
+			}
+		}
+	}
+	name = strings.ReplaceAll(name, "-", "_") // as the kernel does
+	if !validName(name) {
+		return ""
+	}
+	return name
+}
+
 // symbols are f's data symbols of minSize or more, by offset. None overlaps another, so that
 // what a hostile table lists is no more than the file: of those that do, the first and
 // longest is kept.
-func symbols(f *elf.File, size int64) ([]symbol, error) {
-	table, err := f.Symbols()
-	if errors.Is(err, elf.ErrNoSymbols) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
+func symbols(f *elf.File, table []elf.Symbol, size int64) []symbol {
 	var all []symbol
 	for _, s := range table {
 		if elf.ST_TYPE(s.Info) != elf.STT_OBJECT || s.Size < minSize || !validName(s.Name) ||
@@ -110,7 +144,7 @@ func symbols(f *elf.File, size int64) ([]symbol, error) {
 		}
 		out = append(out, s)
 	}
-	return out, nil
+	return out
 }
 
 // validName reports whether name can be a file's: a C identifier, or one a compiler derived.

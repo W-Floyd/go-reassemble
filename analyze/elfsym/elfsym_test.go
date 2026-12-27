@@ -38,6 +38,7 @@ type module struct {
 	wide   bool // 64-bit
 	typ    elf.Type
 	info   bool   // has .modinfo
+	name   string // .modinfo's name=, if not ""
 	claims uint64 // .rodata's size as its header says, if not its own
 	syms   []sym
 }
@@ -64,6 +65,10 @@ func (m module) build(data []byte) []byte {
 			put(table, elf.Sym32{Name: name(&strs, s.name), Info: info, Shndx: uint16(s.shndx), Value: uint32(s.off), Size: uint32(s.size)})
 		}
 	}
+	modinfo := "license=GPL\x00filename=no\x00"
+	if m.name != "" {
+		modinfo += "name=" + m.name + "\x00"
+	}
 	info := ".modinfo"
 	if !m.info {
 		info = ".comment"
@@ -79,7 +84,7 @@ func (m module) build(data []byte) []byte {
 	}
 	zpacked := append(make([]byte, 24), data...) // a compression header of no known type
 	body := make([]byte, 64)
-	for i, b := range [][]byte{nil, data, nil, zpacked, []byte("license=GPL\x00"), table.Bytes(), strs, names} {
+	for i, b := range [][]byte{nil, data, nil, zpacked, []byte(modinfo), table.Bytes(), strs, names} {
 		hdrs[i].Off, hdrs[i].Size = uint64(len(body)), uint64(len(b))
 		body = append(body, b...)
 	}
@@ -127,18 +132,26 @@ func TestSymbols(t *testing.T) {
 		m    module
 		want []view
 	}{
-		{"64-bit", module{le, true, elf.ET_REL, true, 0, two}, twoViews},
-		{"32-bit", module{le, false, elf.ET_REL, true, 0, two}, twoViews},
-		{"32-bit, big-endian", module{be, false, elf.ET_REL, true, 0, two}, twoViews},
-		{"64-bit, big-endian", module{be, true, elf.ET_REL, true, 0, two}, twoViews},
-		{"an object file", module{le, true, elf.ET_REL, false, 0, one}, nil},
-		{"a shared library", module{le, true, elf.ET_DYN, true, 0, one}, nil},
-		{"no symbols", module{le, true, elf.ET_REL, true, 0, nil}, nil},
-		{"one name twice", module{le, true, elf.ET_REL, true, 0, []sym{{"tab", obj, rodata, 0, 16 * k}, {"tab", obj, rodata, 20 * k, 17 * k}}},
+		{"64-bit", module{le, true, elf.ET_REL, true, "", 0, two}, twoViews},
+		{"32-bit", module{le, false, elf.ET_REL, true, "", 0, two}, twoViews},
+		{"32-bit, big-endian", module{be, false, elf.ET_REL, true, "", 0, two}, twoViews},
+		{"64-bit, big-endian", module{be, true, elf.ET_REL, true, "", 0, two}, twoViews},
+		{"an object file", module{le, true, elf.ET_REL, false, "", 0, one}, nil},
+		{"a shared library", module{le, true, elf.ET_DYN, true, "", 0, one}, nil},
+		{"no symbols", module{le, true, elf.ET_REL, true, "", 0, nil}, nil},
+		{"named by .modinfo", module{le, true, elf.ET_REL, true, "drv", 0, append([]sym{{"other.mod.c", elf.STT_FILE, elf.SHN_ABS, 0, 0}}, two...)},
+			[]view{{"drv.image_a", 0, 16 * k}, {"drv.image_b", 40*k + 3, 20 * k}}},
+		{"named by its source", module{le, false, elf.ET_REL, true, "", 0, append([]sym{{"drv.c", elf.STT_FILE, elf.SHN_ABS, 0, 0}, {"drivers/a/my-drv.mod.c", elf.STT_FILE, elf.SHN_ABS, 0, 0}}, one...)},
+			[]view{{"my_drv.image", k, 16 * k}}},
+		{"a module name no file has", module{le, true, elf.ET_REL, true, "../../up", 0, one}, []view{{"image", k, 16 * k}}},
+		{"a module name of dots", module{le, true, elf.ET_REL, true, "..", 0, one}, []view{{"image", k, 16 * k}}},
+		{"a module name too long beside a symbol's", module{le, true, elf.ET_REL, true, strings.Repeat("m", 123), 0, one}, []view{{"image", k, 16 * k}}},
+		{"a module name that just fits", module{le, true, elf.ET_REL, true, strings.Repeat("m", 122), 0, one}, []view{{strings.Repeat("m", 122) + ".image", k, 16 * k}}},
+		{"one name twice", module{le, true, elf.ET_REL, true, "", 0, []sym{{"tab", obj, rodata, 0, 16 * k}, {"tab", obj, rodata, 20 * k, 17 * k}}},
 			[]view{{"tab", 0, 16 * k}, {"tab-2", 20 * k, 17 * k}}},
-		{"overlapping", module{le, true, elf.ET_REL, true, 0, []sym{{"short", obj, rodata, 0, 16 * k}, {"long", obj, rodata, 0, 32 * k}, {"inner", obj, rodata, 8 * k, 80 * k}, {"alias", obj, rodata, 0, 32 * k}, {"next", obj, rodata, 32 * k, 16 * k}}},
+		{"overlapping", module{le, true, elf.ET_REL, true, "", 0, []sym{{"short", obj, rodata, 0, 16 * k}, {"long", obj, rodata, 0, 32 * k}, {"inner", obj, rodata, 8 * k, 80 * k}, {"alias", obj, rodata, 0, 32 * k}, {"next", obj, rodata, 32 * k, 16 * k}}},
 			[]view{{"long", 0, 32 * k}, {"next", 32 * k, 16 * k}}},
-		{"not data in the file", module{le, true, elf.ET_REL, true, 0, []sym{
+		{"not data in the file", module{le, true, elf.ET_REL, true, "", 0, []sym{
 			{"small", obj, rodata, 0, 16*k - 1},
 			{"code", elf.STT_FUNC, rodata, 0, 16 * k},
 			{"tls", elf.STT_TLS, rodata, 0, 16 * k},
@@ -149,14 +162,14 @@ func TestSymbols(t *testing.T) {
 			{"common", obj, elf.SHN_COMMON, 0, 16 * k},
 			{"no_section", obj, sections, 0, 16 * k},
 		}}, nil},
-		{"out of its section", module{le, true, elf.ET_REL, true, 0, []sym{
+		{"out of its section", module{le, true, elf.ET_REL, true, "", 0, []sym{
 			{"over", obj, rodata, 90 * k, 16 * k},
 			{"past", obj, rodata, 101 * k, 16 * k},
 			{"huge", obj, rodata, 0, 1 << 63},
 			{"wraps", obj, rodata, 1<<64 - 16*k, 32 * k},
 		}}, nil},
-		{"a section past the file", module{le, true, elf.ET_REL, true, 1 << 40, []sym{{"far", obj, rodata, 1 << 30, 16 * k}}}, nil},
-		{"names no file has", module{le, true, elf.ET_REL, true, 0, []sym{
+		{"a section past the file", module{le, true, elf.ET_REL, true, "", 1 << 40, []sym{{"far", obj, rodata, 1 << 30, 16 * k}}}, nil},
+		{"names no file has", module{le, true, elf.ET_REL, true, "", 0, []sym{
 			{"", obj, rodata, 0, 16 * k},
 			{"..", obj, rodata, 16 * k, 16 * k},
 			{"../up", obj, rodata, 32 * k, 16 * k},

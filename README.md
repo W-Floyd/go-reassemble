@@ -38,7 +38,7 @@ putting the container back together lets that content be shared. The design is i
 | update files of tagged records (`Key=Value;` tags, each before its data) | `splice@1`: each file whole, however many records carry it, decomposed in turn, and the records' headers and tags | working |
 | other block-aligned filesystem images | `blockmap@1` and an `hdiffpatch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
-| Linux kernel modules (`.ko`) | kept whole; each data symbol of 16 KiB or more, such as an image the driver loads into a device, is a view by `splice@1` | working (not compressed sections) |
+| Linux kernel modules (`.ko`) | kept whole; each data symbol of 16 KiB or more, such as an image the driver loads into a device, is a view, `module.symbol`, by `splice@1` | working (not compressed sections) |
 | files of zlib streams back to back | `splice@1` of each stream's 2-byte header and Adler-32 around its deflate stream, decomposed as gzip's | working |
 | deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack` | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |

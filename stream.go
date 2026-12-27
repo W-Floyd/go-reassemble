@@ -261,6 +261,9 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 		a.observe(Rejected{Analyzer: an.ID().String(), ID: d.ID, Path: hint.Path, Err: err, Retry: notVerdict(err)})
 		return d, false, nil
 	}
+	if err := s.unchanged(); err != nil {
+		return d, false, err
+	}
 	if _, err := a.putRecipe(rec); err != nil {
 		return d, false, err
 	}
@@ -689,7 +692,7 @@ func (a *Archive) reread(src *source, m *passMember) (TempFile, error) {
 	_, err = io.CopyBuffer(io.MultiWriter(f, dg), io.NewSectionReader(src, m.off, m.len), make([]byte, min(m.len, passBuffer)+1))
 	if err == nil {
 		if dg.Sum().ID != m.h {
-			err = fmt.Errorf("reassemble: %s changed during ingest", m.entry.Path)
+			err = fmt.Errorf("reassemble: %s %w", m.entry.Path, errChanged)
 		}
 	}
 	if err != nil {

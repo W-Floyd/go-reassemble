@@ -31,6 +31,10 @@ const headSize = 64 << 10
 // Children are stored as they are found, so a proposal that then fails verification leaves
 // them behind, unreferenced, until a GC.
 //
+// r must not change while it is read. One read in place that has a Stat, as an *os.File, is
+// checked for it, by size and modification time, and Ingest fails; of any other, what is
+// stored may not build.
+//
 // Ingest reads r once for its identity hash: aliases are computed by Aliases or AliasesFrom,
 // or WithIngestAliases on cores ingest leaves idle as it stores each object.
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, error) {
@@ -120,6 +124,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		s.idle = pool
 		ictx := ctx
 		if sec, ok := inPlace(r); ok {
+			s.changed = watch(r)
 			r = sec // inPlace leaves r at its end
 			if s.top, ictx = a.startStream(ctx, "ingest", hint.Path, sec.Size(), &s.stored); s.top != nil {
 				defer s.top.stop()
@@ -314,6 +319,8 @@ type session struct {
 
 	idle *idlePool // nil without WithIngestAliases
 
+	changed func() error // an error once the file read in place has changed; may be nil
+
 	top    *streamProgress // the top object's, if its size is known
 	topRaw io.ReaderAt     // its bytes, read without counting as progress
 	stored atomic.Int64    // objects recorded
@@ -322,6 +329,49 @@ type session struct {
 type opaqueObject struct {
 	h    Hash
 	hint Hint
+}
+
+// errChanged is returned by an ingest whose file changed while it was read.
+var errChanged = errors.New("changed during ingest")
+
+// watch returns what reports whether r's file has been written since, or nil if r has no
+// Stat. A recipe is made from other reads of the file than its hash was, so none is stored
+// after one: it could be of bytes that are not the hash's.
+func watch(r io.Reader) func() error {
+	var in any = r
+	for {
+		sec, ok := in.(*io.SectionReader)
+		if !ok {
+			break
+		}
+		in, _, _ = sec.Outer()
+	}
+	f, ok := in.(interface{ Stat() (fs.FileInfo, error) })
+	if !ok {
+		return nil
+	}
+	was, err := f.Stat()
+	return func() error {
+		if err != nil {
+			return err
+		}
+		now, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if now.Size() != was.Size() || !now.ModTime().Equal(was.ModTime()) {
+			return fmt.Errorf("reassemble: %s: %w", now.Name(), errChanged)
+		}
+		return nil
+	}
+}
+
+// unchanged is changed, if there is a file to have done so.
+func (s *session) unchanged() error {
+	if s == nil || s.changed == nil {
+		return nil
+	}
+	return s.changed()
 }
 
 func (a *Archive) newSession(an analyzers) *session {
@@ -750,6 +800,9 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		}
 		rec, err := a.propose(actx, an, obj, em)
 		at.End()
+		if err := s.unchanged(); err != nil {
+			return false, err
+		}
 		// Its reads of the object failing, it said nothing of the object, however it put it.
 		if err != nil && rf != nil && rf.readFailures() > failed {
 			err = &unreadError{err}
@@ -796,6 +849,9 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 	if len(keys) == 0 {
 		return false, nil
 	}
+	if err := s.unchanged(); err != nil {
+		return false, err
+	}
 	return false, a.store.AddTried(obj.Digests().ID, hint.Kind, keys)
 }
 
@@ -806,7 +862,7 @@ func notVerdict(err error) bool {
 	var pe *fs.PathError
 	var ue *unreadError
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, os.ErrClosed) || errors.Is(err, ErrNotFound) || errors.As(err, &pe) || errors.As(err, &ue)
+		errors.Is(err, os.ErrClosed) || errors.Is(err, errChanged) || errors.Is(err, ErrNotFound) || errors.As(err, &pe) || errors.As(err, &ue)
 }
 
 // unreadError is an analyzer's error after a read of its object failed.
@@ -1050,7 +1106,7 @@ func (a *Archive) adopt(src *source, d Digests) error {
 	dg := a.newDigester(src.size)
 	_, err = io.Copy(io.MultiWriter(f, dg), io.NewSectionReader(src, 0, src.size))
 	if err == nil && dg.Sum() != d {
-		err = fmt.Errorf("reassemble: %s changed during ingest", d.ID)
+		err = fmt.Errorf("reassemble: %s %w", d.ID, errChanged)
 	}
 	if err != nil {
 		f.Discard()
@@ -1369,6 +1425,9 @@ func (e *emitter) decode(hint Hint, op OpID, params any) (Digests, error) {
 		inputs, sizes = append(inputs, aux), append(sizes, int64(len(res.aux)))
 	}
 	if err := o.Check(p, sizes, d.Size); err != nil {
+		return d, err
+	}
+	if err := e.s.unchanged(); err != nil {
 		return d, err
 	}
 	_, err = e.a.putRecipe(&Recipe{

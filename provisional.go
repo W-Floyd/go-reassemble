@@ -628,9 +628,10 @@ func (a *Archive) Prove(ctx context.Context) (ProveReport, error) {
 var errDiverged = errors.New("reassemble: differs from the bytes kept for it")
 
 // execProvisional builds n through its provisional recipe, each chunk compared with the bytes
-// kept for it before it is passed on: what is written is always n's bytes. Built whole and
-// alike, with n's identity, the recipe is proven and the bytes go; unlike, or failing, the
-// rest is served from them and the recipe is dropped. A reader stopping early settles
+// kept for it before it is passed on. Built whole and alike, with n's identity, the recipe is
+// proven and the bytes go; unlike, or failing, the rest is served from them and the recipe is
+// dropped, if they are still n's: if not, the recipe is judged by n's identity alone, and what
+// is written is n's bytes only if no error is returned. A reader stopping early settles
 // nothing.
 func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mode digestMode) (Digests, error) {
 	plain := *n
@@ -669,6 +670,27 @@ func (a *Archive) execProvisional(ctx context.Context, n *node, w io.Writer, mod
 	if err == nil {
 		err = fmt.Errorf("built %d bytes, want %d", kw.off, n.size)
 	}
+	// Unlike, either may be wrong: the bytes may have changed on disk since they were kept.
+	if good, _, cerr := a.checkBlob(ctx, n.hash); ctx.Err() != nil {
+		return Digests{}, ctx.Err()
+	} else if cerr != nil || !good {
+		if cerr == nil {
+			cerr = errors.New("they have changed")
+		}
+		a.logf("%s: the bytes kept for %s cannot judge it: %v", n.hash, n.recipe.Op, cerr)
+		sw := &skipWriter{out: kw.out, skip: kw.off}
+		d, err := a.exec(ctx, &plain, sw, digestID)
+		if err == nil {
+			err = built(n, d)
+		}
+		if err != nil {
+			return Digests{}, fmt.Errorf("%w; the bytes kept for it are no use: %w", err, cerr)
+		}
+		if _, serr := a.settle(n.recipe, true, nil); serr != nil {
+			return Digests{}, serr
+		}
+		return dg.Sum(), nil
+	}
 	if _, cerr := io.Copy(kw.out, io.NewSectionReader(kept, kw.off, n.size-kw.off)); cerr != nil {
 		return Digests{}, cerr
 	}
@@ -705,6 +727,22 @@ func (k *keptWriter) Write(p []byte) (int, error) {
 	}
 	k.off += int64(len(p))
 	return len(p), nil
+}
+
+// skipWriter passes on what is written past the first skip bytes.
+type skipWriter struct {
+	out  io.Writer
+	skip int64
+}
+
+func (s *skipWriter) Write(p []byte) (int, error) {
+	k := min(s.skip, int64(len(p)))
+	s.skip -= k
+	if int(k) == len(p) {
+		return len(p), nil
+	}
+	n, err := s.out.Write(p[k:])
+	return int(k) + n, err
 }
 
 // objLocks orders work on one object that must not interleave, by its hash.

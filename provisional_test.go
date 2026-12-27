@@ -57,24 +57,29 @@ func TestProvisional(t *testing.T) {
 		by           string // what proves it: Prove, Verify, a whole read (Build), or ranges
 		early        bool   // disproven by the first range, its first group wrong
 		had          bool   // the bytes were stored before they were kept for the proof
+		rot          bool   // the bytes kept change in the last group before the proof
 	}{
-		{"held, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, false},
-		{"held, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true, false},
-		{"held, then proven by verify", 1 << 20, propose("OBJ head", b, true, false), true, true, "verify", false, false},
-		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "verify", true, false},
-		{"held, then proven by a read", 1 << 20, propose("OBJ head", b, true, false), true, true, "read", false, false},
-		{"held, then disproven by a read", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "read", true, false},
-		{"held, then disproven at its end", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "prove", false, false},
-		{"held, then disproven at its end by verify", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "verify", false, false},
-		{"held, then proven by ranges", 1 << 20, propose("OBJ head", b, true, false), true, true, "ranges", false, false},
-		{"held, then disproven by a range", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "ranges", false, false},
-		{"held, then disproven partway by a read", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "read", false, false},
-		{"no hold: checked at ingest", 0, propose("OBJ head", b, true, false), false, true, "prove", false, false},
-		{"no hold: refused at ingest", 0, propose("OBJ HEAD", b, true, false), false, false, "prove", false, false},
-		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", b, true, false), false, false, "prove", false, false},
-		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", b, false, true), false, false, "prove", false, false},
-		{"held, stored before, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, true},
-		{"held, stored before, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true, true},
+		{"held, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, false, false},
+		{"held, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true, false, false},
+		{"held, then proven by verify", 1 << 20, propose("OBJ head", b, true, false), true, true, "verify", false, false, false},
+		{"held, then disproven by verify", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "verify", true, false, false},
+		{"held, then proven by a read", 1 << 20, propose("OBJ head", b, true, false), true, true, "read", false, false, false},
+		{"held, then disproven by a read", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "read", true, false, false},
+		{"held, then disproven at its end", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "prove", false, false, false},
+		{"held, then disproven at its end by verify", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "verify", false, false, false},
+		{"held, then proven by ranges", 1 << 20, propose("OBJ head", b, true, false), true, true, "ranges", false, false, false},
+		{"held, then disproven by a range", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "ranges", false, false, false},
+		{"held, then disproven partway by a read", 1 << 20, propose("OBJ head", slices.Concat(b[:len(b)-1], []byte("c")), true, false), true, false, "read", false, false, false},
+		{"no hold: checked at ingest", 0, propose("OBJ head", b, true, false), false, true, "prove", false, false, false},
+		{"no hold: refused at ingest", 0, propose("OBJ HEAD", b, true, false), false, false, "prove", false, false, false},
+		{"over the hold: refused at ingest", 100, propose("OBJ HEAD", b, true, false), false, false, "prove", false, false, false},
+		{"provisional without asking: refused at ingest", 1 << 20, propose("OBJ HEAD", b, false, true), false, false, "prove", false, false, false},
+		{"held, stored before, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, true, false},
+		{"held, stored before, then disproven", 1 << 20, propose("OBJ HEAD", b, true, false), true, false, "prove", true, true, false},
+		{"held, its bytes changed, then proven", 1 << 20, propose("OBJ head", b, true, false), true, true, "prove", false, false, true},
+		{"held, its bytes changed, then proven by verify", 1 << 20, propose("OBJ head", b, true, false), true, true, "verify", false, false, true},
+		{"held, its bytes changed, then proven by a read", 1 << 20, propose("OBJ head", b, true, false), true, true, "read", false, false, true},
+		{"held, its bytes changed, then proven by ranges", 1 << 20, propose("OBJ head", b, true, false), true, true, "ranges", false, false, true},
 	} {
 		// The range table's leaves prove themselves in a BLAKE3 store, and are trusted as
 		// recorded in a SHA-256 one: ranges prove recipes in both.
@@ -159,6 +164,9 @@ func TestProvisional(t *testing.T) {
 				} else if !tt.early && (r2 != recipes || b2 != blob) {
 					t.Errorf("after a range: %d recipes, blob %v; want them unchanged", r2, b2)
 				}
+				if tt.rot {
+					spoil(t, st, d, obj, len(obj)-20)
+				}
 				switch tt.by {
 				case "ranges": // the rest, in two ranges over the last two groups
 					readRange(group+5, group)
@@ -236,6 +244,89 @@ func TestProvisional(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// spoil has st hold obj as d with its byte at changed.
+func spoil(t *testing.T, st reassemble.Store, d reassemble.Digests, obj []byte, at int) {
+	t.Helper()
+	bad := bytes.Clone(obj)
+	bad[at] ^= 1
+	f, err := st.CreateBlobTemp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AdoptBlob(f, d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With both the recipe wrong and the bytes kept for it changed, neither is dropped, and no
+// read passes for the object.
+func TestProvisionalBothWrong(t *testing.T) {
+	obj := append([]byte("OBJ "), bytes.Repeat([]byte("0123456789abcdef"), 40<<10)...) // three groups
+	wrong := bytes.Clone(obj)
+	wrong[0], wrong[len(wrong)-1] = 'o', 'x'
+	for _, by := range []struct {
+		name string
+		read func(*reassemble.Archive, reassemble.Hash) error
+	}{
+		{"build", func(a *reassemble.Archive, h reassemble.Hash) error {
+			return a.Build(context.Background(), h, io.Discard)
+		}},
+		{"verify", func(a *reassemble.Archive, h reassemble.Hash) error {
+			_, err := a.Verify(context.Background(), h, false)
+			return err
+		}},
+		{"range", func(a *reassemble.Archive, h reassemble.Hash) error {
+			r, err := a.OpenRange(context.Background(), h, 512<<10, 128<<10)
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			_, err = io.Copy(io.Discard, r)
+			return err
+		}},
+	} {
+		t.Run(by.name, func(t *testing.T) {
+			reg := reassemble.NewRegistry()
+			reg.RegisterOp(splice.Op{})
+			if err := reg.RegisterAnalyzer(proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+				held := emit.HoldForProof(o.Size())
+				head, err := emit.Data([]byte("OBJ "))
+				if err != nil {
+					return nil, err
+				}
+				in, err := emit.Child(bytes.NewReader(wrong), reassemble.Hint{})
+				if err != nil {
+					return nil, err
+				}
+				return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: []splice.Segment{{0, 0, 4}, {1, 4, int64(len(obj)) - 4}}},
+					Inputs: []reassemble.InputSpec{head, in}, Provisional: held}, nil
+			}}, 0); err != nil {
+				t.Fatal(err)
+			}
+			st := memstore.New()
+			a := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithProofHold(1<<20), reassemble.WithIngestProofs(false))
+			d, err := a.Ingest(context.Background(), bytes.NewReader(obj), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spoil(t, st, d, obj, len(obj)-20)
+			if err := by.read(a, d.ID); err == nil {
+				t.Error("read, though neither gives the object")
+			}
+			rs, err := st.Recipes(d.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.BlobSize(d.ID); err != nil || len(rs) != 1 {
+				t.Errorf("%d recipes, blob: %v; want both kept", len(rs), err)
+			}
+		})
 	}
 }
 

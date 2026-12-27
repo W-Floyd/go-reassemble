@@ -172,19 +172,20 @@ func (c *checkedRange) next() error {
 			if err == nil {
 				err = fmt.Errorf("bytes [%d, %d) fail its range table", start, start+size)
 			}
-			if !c.a.inconclusive(c.ctx, c.node.recipe, err) {
-				if _, serr := c.a.settle(c.node.recipe, false, err); serr != nil {
-					return serr
-				}
-			}
+			why := err
 			c.r.Close()
 			end := min(c.node.size, ((start+c.skip+c.left-1)/chunktree.GroupSize+1)*chunktree.GroupSize)
 			c.r = io.NopCloser(io.NewSectionReader(c.kept, start, end-start))
 			if _, err = io.ReadFull(c.r, b); err == nil && !c.check(b) {
 				err = fmt.Errorf("reassemble: %s: the bytes kept for it fail its range table at %d", c.node.hash, start)
 			}
-			if err != nil {
-				return err
+			if err != nil { // changed on disk since: no judge of the recipe
+				return errors.Join(err, why)
+			}
+			if !c.a.inconclusive(c.ctx, c.node.recipe, why) {
+				if _, serr := c.a.settle(c.node.recipe, false, why); serr != nil {
+					return serr
+				}
 			}
 			c.kept = nil
 			ok = true

@@ -162,6 +162,16 @@ scoped by recipe ID. Left:
   writes against the encoder on whole streams, then retry the tracker. Only matters if ranges
   inside compressed ELF sections are read; one chunk per section (0.3-3 MB) costs ~0.
   The spike's numbers are in spike/courgette/REPORT.md.
+- Option, parked: whole-file scanners (cpio-scan; `zlibseq`'s, if built) skip files that are one
+  media file from start to end: `internal/terminal`'s `Whole(r, size)`, called beside cpio-scan's
+  `random(head)`, which passes most media (of a Mac's files over 64 KiB, 2,414 of 2,458 PNGs and
+  all 1,124 .jpg were still read whole). It must prove the format reaches the end, or an archive
+  appended to a PNG is missed: RIFF by its length, MP4 by its boxes, PNG by its chunks to `IEND`.
+  Not JSON or JPEG, whose proof reads the whole file. A skip is an ordinary tried key, no flag on
+  the object: a PNG's IDAT is zlib, which an analyzer may yet open. Head sniffs, pack, aliases and
+  verify do not skip. It saves one read a file per scanner version, less for packed files, which
+  are built to be read. First count the store's undecomposed bytes over 64 KiB by format: if those
+  three are a few percent, wait for a second scanner.
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.

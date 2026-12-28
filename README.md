@@ -33,7 +33,7 @@ putting the container back together lets that content be shared. The design is i
 | partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |
 | Android sparse images | `splice@1`: the raw image they expand to, decomposed in turn, and the chunk headers; a part of a split image gives only its own span | working |
 | UBI images (raw NAND) | `splice@1`: each volume, its eraseblocks in order, decomposed in turn, and the headers and free blocks | working |
-| UBIFS image | `lzoblocks@1`: the files, their blocks compressed again by LZO1X-999 as `mkfs.ubifs` does, and the rest in one metadata object | working (blocks of the kernel's LZO, zlib and zstd are read, but kept twice; not encrypted) |
+| UBIFS image | `lzoblocks@2`: the files, their blocks compressed again by LZO as `mkfs.ubifs` and the kernel do, and the rest in one metadata object | working (zlib and zstd blocks, and a few of kernels up to 3.8, are read, but kept twice; not encrypted) |
 | squashfs image (4.0, zlib) | `zlibblocks@1`: the files, their blocks compressed again as `mksquashfs` does, and the rest in one metadata object | working (not other compressors or versions; a block another strategy or encoder made is read, but kept twice) |
 | QNX FFS3 (f3s) flash filesystem image | `splice@1`: the files, each its extents in order, decomposed in turn, and the rest in one metadata object | working (version 3.0, big-endian; not images with superseded extents) |
 | update files of tagged records (`Key=Value;` tags, each before its data) | `splice@1`: each file whole, however many records carry it, decomposed in turn, and the records' headers and tags | working |

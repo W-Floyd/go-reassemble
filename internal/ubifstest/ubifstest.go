@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"slices"
 
+	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 	"github.com/klauspost/compress/flate"
 	"github.com/klauspost/compress/zstd"
@@ -102,7 +103,12 @@ func LZO(level int) Packer {
 	return func(b []byte) ([]byte, uint16) { return lzo1x.Compress(nil, b, level), 1 }
 }
 
-// Literals is LZO1X no compressor writes: b, of 4 to 238 bytes, as it is.
+// LZOBy is as e packs: Variant1v15 is the kernel's since 3.9, Variant1 of BuildOld before.
+func LZOBy(e lzo.Encoder) Packer {
+	return func(b []byte) ([]byte, uint16) { return e.Compress(nil, b), 1 }
+}
+
+// Literals is LZO1X no compressor writes, if b repeats: b, of 4 to 238 bytes, as it is.
 func Literals(b []byte) ([]byte, uint16) {
 	return slices.Concat([]byte{byte(17 + len(b))}, b, []byte{0x11, 0, 0}), 1
 }

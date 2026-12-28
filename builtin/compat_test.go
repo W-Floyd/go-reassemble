@@ -31,6 +31,7 @@ import (
 
 	golz4 "github.com/W-Floyd/go-lz4/lz4"
 	"github.com/W-Floyd/go-lz4/lz4frame"
+	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -130,6 +131,8 @@ func synthetic() optest.Source {
 		_, inputs := lzoFixture(level)
 		gens = append(gens, inputs...)
 	}
+	_, inputs := lzoFixture2()
+	gens = append(gens, inputs...)
 	for _, p := range zlibBlocksParams {
 		_, inputs := zlibBlocksFixture(p)
 		gens = append(gens, inputs...)
@@ -403,6 +406,8 @@ func fixtures(t *testing.T) []fixture {
 		}
 		fs = append(fs, fixture{fmt.Sprintf("level-%d", level), recipe(ID("lzoblocks", 1), lzoblocks.Params{Level: level}, specs...), inputs, file, false})
 	}
+	lzFile, lzInputs := lzoFixture2()
+	fs = append(fs, fixture{"encoders", recipe(ID("lzoblocks", 2), lzoblocks.Params2{Encoders: lzoEncoders()}, ref(lzInputs[0]), ref(lzInputs[1]), ref(lzInputs[2]), ref(lzInputs[3])), lzInputs, lzFile, false})
 	for _, p := range zlibBlocksParams {
 		file, inputs := zlibBlocksFixture(p)
 		specs := make([]reassemble.InputSpec, len(inputs))
@@ -882,6 +887,46 @@ func lzoFixture(level int) (file []byte, inputs [][]byte) {
 	pack(0, len(plain))
 	between(len(left))
 	return file, [][]byte{residue, lzoblocks.EncodeRuns(runs), plain, noise}
+}
+
+// lzoEncoders are all lzoblocks@2 took when it was made.
+func lzoEncoders() (es []lzoblocks.Encoder) {
+	builds := []lzo.Build{lzo.BuildCurrent, lzo.BuildOld, lzo.Build205AMD64, lzo.Build205I386, lzo.Build205PPC, lzo.Build206I386, lzo.Build206PPC, lzo.Build207BigEndian, lzo.BuildGeneric}
+	for level := 1; level <= 9; level++ {
+		for _, f := range []lzo.Format{lzo.LZO1X, lzo.LZO1Y, lzo.LZO1Z} {
+			es = append(es, lzoblocks.Encoder{Format: f, Level: level})
+		}
+		if level >= 7 {
+			es = append(es, lzoblocks.Encoder{Level: level, Optimized: true})
+		}
+	}
+	for _, b := range builds {
+		for _, v := range []lzo.Variant{lzo.Variant1, lzo.Variant1v11, lzo.Variant1v12, lzo.Variant1v15} {
+			es = append(es, lzoblocks.Encoder{Variant: v, Build: b})
+		}
+		es = append(es, lzoblocks.Encoder{Format: lzo.LZO1Y, Variant: lzo.Variant1, Build: b})
+	}
+	return append(es, lzoblocks.Encoder{Format: lzo.LZORLE, Variant: lzo.Variant1})
+}
+
+// lzoFixture2 is lzoFixture with a block of 4 KiB and one of 30,000 bytes by each of
+// lzoEncoders, half text and half noise of two symbols both.
+func lzoFixture2() (file []byte, inputs [][]byte) {
+	_, in := lzoFixture(1)
+	residue, plain, noise := in[0], in[2], in[3]
+	var runs []lzoblocks.Run
+	file = append(file, residue[:100]...)
+	for i, e := range lzoEncoders() {
+		by := lzo.Encoder{Format: e.Format, Variant: e.Variant, Level: e.Level, Build: e.Build, Optimized: e.Optimized}
+		for _, n := range []int{4096, 30_000} {
+			at, off := len(file), 30_000-n/2-i
+			file = by.Compress(file, plain[off:off+n])
+			runs = append(runs, lzoblocks.Run{Off: int64(at), InputOff: int64(off), Input: 2, Len: uint32(n), Packed: uint32(len(file) - at), Encoder: uint32(i)})
+		}
+	}
+	runs = append(runs, lzoblocks.Run{Off: int64(len(file)), InputOff: 1, Input: 3, Len: 8999})
+	file = append(append(file, noise[1:]...), residue[100:]...)
+	return file, [][]byte{residue, lzoblocks.EncodeRuns2(runs), plain, noise}
 }
 
 // zlibBlocksParams are every level, and one other each of the rest.

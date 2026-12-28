@@ -166,7 +166,7 @@ func plan(inputs []reassemble.Input, size int64) (*blockpack.Plan, error) {
 			return nil, err
 		}
 		if packed > 0 {
-			p.Block(int(packed), from...)
+			p.Block(int(packed), 0, from...)
 			continue
 		}
 		for _, s := range from {
@@ -178,8 +178,8 @@ func plan(inputs []reassemble.Input, size int64) (*blockpack.Plan, error) {
 
 type packer struct{ d *zlib.Deflater }
 
-func (p packer) Pack(dst, plain []byte) ([]byte, error) { return p.d.Deflate(dst, plain) }
-func (p packer) Close()                                 { p.d.Close() }
+func (p packer) Pack(dst, plain []byte, _ int) ([]byte, error) { return p.d.Deflate(dst, plain) }
+func (p packer) Close()                                        { p.d.Close() }
 
 func packers(p Params) func() (blockpack.Packer, error) {
 	return func() (blockpack.Packer, error) {

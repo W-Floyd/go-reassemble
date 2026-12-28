@@ -718,7 +718,7 @@ func TestIngestRebuild(t *testing.T) {
 		t.Log("no zip: Info-ZIP rows skipped")
 	}
 	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
-	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@1", members: 3})
+	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@2", members: 3})
 	sq, tr, f3 := makeSquashFS(files), makeTagrec(files), makeF3S(files)
 	ef := makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, makeTar(files), corpus(9)[1].data)
 	tests = append(tests,

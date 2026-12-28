@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/W-Floyd/go-lzo"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	. "github.com/W-Floyd/go-reassemble/internal/ubifstest"
@@ -38,6 +40,9 @@ const (
 
 func TestUBIFS(t *testing.T) {
 	a, b, c := prose(1, 50_000), prose(2, 3*Block), noise(3, 10_000)
+	kernel := LZOBy(lzo.Encoder{Variant: lzo.Variant1v15})
+	older := LZOBy(lzo.Encoder{Variant: lzo.Variant1, Build: lzo.BuildOld})
+	lits := bytes.Repeat([]byte("ab"), 100)
 	zeros := func(n int) []byte { return make([]byte, n) }
 	type want map[string][]byte
 	for _, tt := range []struct {
@@ -66,10 +71,29 @@ func TestUBIFS(t *testing.T) {
 			m.Entry(1, "link", 11)
 			m.Entry(1, "twin", 9)
 		}, want: want{"etc/init/b": b, "twin": b, "etc/none": nil}, packed: 3},
-		{name: "a block no level packs so", make: func(m *Image) {
+		{name: "a block no compressor packs so", make: func(m *Image) {
 			m.File(1, "b", 9, b, LZO(8))
-			m.File(1, "lits", 10, a[:200], Literals)
-		}, want: want{"b": b, "lits": a[:200]}, packed: 3},
+			m.File(1, "lits", 10, lits, Literals)
+		}, want: want{"b": b, "lits": lits}, packed: 3},
+		{name: "by the kernel", make: func(m *Image) { m.File(1, "a", 9, a, kernel) }, want: want{"a": a}, packed: 13},
+		{name: "by an older kernel", make: func(m *Image) { m.File(1, "a", 9, a, older) }, want: want{"a": a}, packed: 13},
+		{name: "made at level 9, then written by two kernels", make: func(m *Image) {
+			for i := range byte(30) {
+				m.File(1, string('a'+rune(i)), 100+uint32(i), prose(i, 9*Block), LZO(9))
+			}
+			m.File(1, "A", 9, a, kernel)
+			m.File(1, "B", 10, b, older)
+			m.File(1, "C", 11, lits, Literals)
+			m.File(1, "D", 12, c, Stored)
+			m.Data(100, 4, b[:Block], kernel)
+		}, want: func() want {
+			w := want{"A": a, "B": b, "C": lits, "D": c}
+			for i := range byte(30) {
+				w[string('a'+rune(i))] = prose(i, 9*Block)
+			}
+			copy(w["a"][4*Block:], b[:Block])
+			return w
+		}(), packed: 270 + 13 + 3, copied: 3},
 		{name: "zlib and zstd", make: func(m *Image) {
 			m.File(1, "a", 9, a, Zlib)
 			m.File(1, "b", 10, b, Zstd)
@@ -177,11 +201,11 @@ func TestUBIFS(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || l.Analyzer != "ubifs@1" {
+			if err != nil || l.Analyzer != "ubifs@2" {
 				t.Fatalf("lists %+v, %v", l, err)
 			}
 			rs, err := st.Recipes(d.ID)
-			if err != nil || len(rs) != 1 || rs[0].Op != "lzoblocks@1" {
+			if err != nil || len(rs) != 1 || rs[0].Op != "lzoblocks@2" {
 				t.Fatalf("recipes %+v, %v", rs, err)
 			}
 			got := map[string][]byte{}
@@ -208,8 +232,8 @@ func TestUBIFS(t *testing.T) {
 				runs = build(in.ID)
 			}
 			packed, copied := 0, 0
-			for r := range slices.Chunk(runs, 28) {
-				if bytes.Equal(r[24:], zeros(4)) {
+			for r := range slices.Chunk(runs, 32) {
+				if bytes.Equal(r[24:28], zeros(4)) {
 					copied++
 				} else {
 					packed++

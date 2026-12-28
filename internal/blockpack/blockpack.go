@@ -1,5 +1,5 @@
-// Package blockpack builds files of blocks compressed one by one: what lzoblocks@1 and
-// zlibblocks@1 share, which is all but the compressor and how a recipe says what the blocks
+// Package blockpack builds files of blocks compressed one by one: what lzoblocks and
+// zlibblocks share, which is all but the compressor and how a recipe says what the blocks
 // hold.
 package blockpack
 
@@ -16,11 +16,12 @@ import (
 )
 
 // piece is a run of the output from off on: what segs[seg:] up to the next piece's hold, n
-// bytes, compressed to packed bytes if that is not 0.
+// bytes, compressed to packed bytes, as how says, if that is not 0.
 type piece struct {
 	off, n int64
 	seg    int
 	packed int
+	how    int
 }
 
 func (p piece) size() int64 {
@@ -56,9 +57,9 @@ func (p *Plan) Copy(s reassemble.Segment) {
 	p.pos += s.Len
 }
 
-// Block lays out what segs hold, end to end, compressed to packed bytes.
-func (p *Plan) Block(packed int, segs ...reassemble.Segment) {
-	pc := piece{off: p.pos, seg: len(p.segs), packed: packed}
+// Block lays out what segs hold, end to end, compressed to packed bytes: how is for the Packer.
+func (p *Plan) Block(packed, how int, segs ...reassemble.Segment) {
+	pc := piece{off: p.pos, seg: len(p.segs), packed: packed, how: how}
 	for _, s := range segs {
 		pc.n += s.Len
 	}
@@ -79,7 +80,7 @@ func (p *Plan) Finish(size, residue int64) error {
 }
 
 // Mem is about what p holds in memory.
-func (p *Plan) Mem() int64 { return int64(len(p.pieces))*32 + int64(len(p.segs))*24 }
+func (p *Plan) Mem() int64 { return int64(len(p.pieces))*40 + int64(len(p.segs))*24 }
 
 // Cached is the plan make gives, kept in env's Cache if it has one.
 func Cached(env reassemble.Env, make func() (*Plan, error)) (*Plan, error) {
@@ -98,8 +99,8 @@ func Cached(env reassemble.Env, make func() (*Plan, error)) (*Plan, error) {
 
 // Packer compresses blocks, one at a time.
 type Packer interface {
-	// Pack appends plain, compressed, to dst.
-	Pack(dst, plain []byte) ([]byte, error)
+	// Pack appends plain, compressed as its Block's how says, to dst.
+	Pack(dst, plain []byte, how int) ([]byte, error)
 	Close()
 }
 
@@ -169,10 +170,10 @@ func (w *window) Write(p []byte) (int, error) {
 // as much as compressing them.
 const batchLen = 256 << 10
 
-// part is len bytes of a batch, compressed to packed bytes if that is not 0.
+// part is len bytes of a batch, compressed to packed bytes, as how says, if that is not 0.
 type part struct {
-	len, packed int
-	off         int64
+	len, packed, how int
+	off              int64
 }
 
 type batch struct {
@@ -190,7 +191,7 @@ func (b *batch) pack(p Packer) {
 			b.out = append(b.out, in[:q.len]...)
 		} else {
 			n := len(b.out)
-			if b.out, b.err = p.Pack(b.out, in[:q.len]); b.err != nil {
+			if b.out, b.err = p.Pack(b.out, in[:q.len], q.how); b.err != nil {
 				return
 			}
 			if got := len(b.out) - n; got != q.packed {
@@ -296,7 +297,7 @@ func (f *feeder) Write(p []byte) (int, error) {
 		}
 		if f.got == pc.n {
 			if pc.packed > 0 {
-				f.b.parts = append(f.b.parts, part{int(pc.n), pc.packed, pc.off})
+				f.b.parts = append(f.b.parts, part{int(pc.n), pc.packed, pc.how, pc.off})
 			}
 			f.ps, f.got = f.ps[1:], 0
 		} else if pc.packed > 0 {

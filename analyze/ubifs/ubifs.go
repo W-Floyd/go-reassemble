@@ -1,8 +1,8 @@
 // Package ubifs decomposes UBIFS images (a UBI volume's, or what mkfs.ubifs writes) into their
-// regular files, as an lzoblocks@1 of the files' blocks and the rest of the image: its nodes'
-// headers, inodes, directories and index, and every block LZO1X-999 does not compress to the
-// same bytes (zlib and zstd blocks, those the kernel wrote, those written again since), go
-// into one metadata child.
+// regular files, as an lzoblocks@2 of the files' blocks and the rest of the image: its nodes'
+// headers, inodes, directories and index, blocks written again since, and every block no LZO
+// compressor gives to the byte (zlib and zstd blocks, a few of kernels up to 3.8), go into one
+// metadata child.
 package ubifs
 
 import (
@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 	"github.com/klauspost/compress/flate"
 	"github.com/klauspost/compress/zstd"
@@ -32,7 +33,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 )
 
-var ID = reassemble.OpID{Name: "ubifs", Version: 1}
+var ID = reassemble.OpID{Name: "ubifs", Version: 2}
 
 // KindMetadata marks the child holding what of an image is no file's, as ext4's does.
 const KindMetadata = "ubifs-metadata"
@@ -107,8 +108,9 @@ type block struct {
 	packed int
 	n      int
 	how    uint16
-	// same says the op makes its payload of what it holds.
-	same bool
+	// same says the op makes its payload of what it holds, by encoder if lzoed.
+	same    bool
+	encoder int
 }
 
 type truncation struct {
@@ -134,7 +136,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if len(files) == 0 && len(empty) == 0 {
 		return nil, errors.New("no regular files")
 	}
-	level, err := compare(ctx, obj, files)
+	encoders, err := compare(ctx, obj, files)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +158,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			}
 			r := lzoblocks.Run{Off: b.at, InputOff: int64(n) * blockSize, Input: uint32(in), Len: uint32(b.n)}
 			if b.how == lzoed {
-				r.Packed = uint32(b.packed)
+				r.Packed, r.Encoder = uint32(b.packed), uint32(b.encoder)
 			}
 			runs = append(runs, r)
 		}
@@ -183,10 +185,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, err
 	}
 	entries = append(entries, reassemble.Entry{Input: 0, Path: hint.Path, Kind: hint.Kind})
-	if inputs[1], err = emit.Raw(bytes.NewReader(lzoblocks.EncodeRuns(runs))); err != nil {
+	if inputs[1], err = emit.Raw(bytes.NewReader(lzoblocks.EncodeRuns2(runs))); err != nil {
 		return nil, err
 	}
-	return &reassemble.Proposal{Op: lzoblocks.ID, Params: lzoblocks.Params{Level: level}, Inputs: inputs, Entries: entries, Empty: empty}, nil
+	params := lzoblocks.Params2{Encoders: []lzoblocks.Encoder{}}
+	for _, e := range encoders {
+		params.Encoders = append(params.Encoders, lzoblocks.EncoderOf(e))
+	}
+	return &reassemble.Proposal{Op: lzoblocks.ID2, Params: params, Inputs: inputs, Entries: entries, Empty: empty}, nil
 }
 
 // scan reads every node of an image, keeping the latest of each inode, name and block, as the
@@ -348,63 +354,90 @@ func (img *image) files(imageSize int64) (fs []*file, empty []reassemble.EmptyFi
 	return fs, empty, walk(rootInode, "")
 }
 
-// levels are LZO1X-999's, mkfs.ubifs's first.
-var levels = []int{8, 9, 7, 6, 5, 4, 3, 2, 1}
+const (
+	// sample is the blocks a compressor is sought by, of those none gives yet.
+	sample = 64
+	// maxEncoders bounds the compressors sought: mkfs.ubifs's, and that of each kernel the
+	// image was written by since.
+	maxEncoders = 8
+)
 
-// compare finds which of the files' blocks the op makes to the byte, and at which level.
-func compare(ctx context.Context, obj io.ReaderAt, files []*file) (level int, _ error) {
-	var all, packed []*block
+// compare finds which of the files' blocks the op makes to the byte, and the compressors it
+// needs: each the one that gives most of a sample of the blocks those before it do not.
+func compare(ctx context.Context, obj io.ReaderAt, files []*file) (encoders []lzo.Encoder, _ error) {
+	var all, left []*block
 	for _, f := range files {
 		for n, b := range f.blocks {
-			switch {
-			case int64(n)*blockSize+int64(b.n) > f.size:
-				// Cut short without being written again: the file has less than it holds.
-			case b.how == lzoed:
-				packed = append(packed, b)
-				all = append(all, b)
-			default:
-				all = append(all, b)
+			if int64(n)*blockSize+int64(b.n) > f.size {
+				continue // Cut short without being written again: the file has less than it holds.
 			}
+			all = append(all, b)
 		}
 	}
-	slices.SortFunc(packed, func(a, b *block) int { return cmp.Compare(a.at, b.at) })
 	slices.SortFunc(all, func(a, b *block) int { return cmp.Compare(a.at, b.at) })
-
-	// The level most of a sample was packed at.
-	const sample = 64
-	var some []*block
-	for i := range min(sample, len(packed)) {
-		some = append(some, packed[i*len(packed)/min(sample, len(packed))])
+	err := each(ctx, all, func(b *block, bufs *buffers) error { // each is read, so that all can be
+		_, err := b.read(obj, bufs.payload[:], bufs.plain[:])
+		b.same = b.how == stored
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	level, most := levels[0], int64(0)
-	for _, l := range levels {
-		if len(some) == 0 {
+	for _, b := range all {
+		if b.how == lzoed {
+			left = append(left, b)
+		}
+	}
+	for len(left) > 0 && len(encoders) < maxEncoders {
+		some := make([]lzo.Pair, min(sample, len(left)))
+		for i := range some {
+			plain := make([]byte, blockSize)
+			b := left[i*len(left)/len(some)]
+			payload, err := b.read(obj, nil, plain)
+			if err != nil {
+				return nil, err
+			}
+			some[i] = lzo.Pair{Packed: payload, Plain: plain[:b.n]}
+		}
+		best, err := lzo.Search{}.Rank(ctx, some...)
+		if errors.Is(err, lzo.ErrNotFound) {
 			break
 		}
-		same, err := match(ctx, obj, some, l)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		if same > most {
-			level, most = l, same
+		e, which := best[0].Encoder, len(encoders)
+		encoders = append(encoders, e)
+		err = each(ctx, left, func(b *block, bufs *buffers) error {
+			payload, err := b.read(obj, bufs.payload[:], bufs.plain[:])
+			if err != nil {
+				return err
+			}
+			bufs.again = e.Compress(bufs.again[:0], bufs.plain[:b.n])
+			b.same, b.encoder = bytes.Equal(bufs.again, payload), which
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		if same == int64(len(some)) {
-			break
-		}
+		left = slices.DeleteFunc(left, func(b *block) bool { return b.same })
 	}
-	_, err := match(ctx, obj, all, level)
-	return level, err
+	return encoders, nil
 }
 
-// match sets same of each of bs at level, and counts them.
-func match(ctx context.Context, obj io.ReaderAt, bs []*block, level int) (int64, error) {
-	var next, same atomic.Int64
+type buffers struct {
+	payload, plain [blockSize]byte
+	again          []byte
+}
+
+// each calls f for each of bs, on every core.
+func each(ctx context.Context, bs []*block, f func(*block, *buffers) error) error {
+	var next atomic.Int64
 	const batch = 64
 	g, ctx := errgroup.WithContext(ctx)
 	for range min(runtime.GOMAXPROCS(0), len(bs)/batch+1) {
 		g.Go(func() error {
-			var payload, again []byte
-			plain := make([]byte, blockSize)
+			var bufs buffers
 			for {
 				i := int(next.Add(batch)) - batch
 				if i >= len(bs) {
@@ -414,24 +447,14 @@ func match(ctx context.Context, obj io.ReaderAt, bs []*block, level int) (int64,
 					return err
 				}
 				for _, b := range bs[i:min(i+batch, len(bs))] {
-					var err error
-					if payload, err = b.read(obj, payload, plain); err != nil {
+					if err := f(b, &bufs); err != nil {
 						return err
-					}
-					b.same = b.how == stored
-					if b.how == lzoed {
-						again = lzo1x.Compress(again[:0], plain[:b.n], level)
-						b.same = bytes.Equal(again, payload)
-					}
-					if b.same {
-						same.Add(1)
 					}
 				}
 			}
 		})
 	}
-	err := g.Wait()
-	return same.Load(), err
+	return g.Wait()
 }
 
 var unzstd = sync.OnceValue(func() *zstd.Decoder {

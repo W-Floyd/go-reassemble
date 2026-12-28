@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"testing"
 
+	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -20,46 +22,69 @@ func TestRuns(t *testing.T) {
 	big := lzo1x.Compress(nil, plain[:lzoblocks.MaxBlock], 8)
 	one, two := lzo1x.Compress(nil, plain[:4096], 8), lzo1x.Compress(nil, plain[4096:4196], 8)
 	n1, n2, nb := uint32(len(one)), uint32(len(two)), uint32(len(big))
+	kernel, older := lzo1x.CompressLinux(nil, plain[:4096]), lzo1x.CompressLinuxOld(nil, plain[:4096])
+	nk, no := uint32(len(kernel)), uint32(len(older))
+	encs := []lzoblocks.Encoder{{Level: 8}, {Variant: lzo.Variant1v15}, {Variant: lzo.Variant1, Build: lzo.BuildOld}}
 	type runs = []lzoblocks.Run
 	size := int64(len(plain))
 	for _, tt := range []struct {
 		name    string
 		level   int
+		by      []lzoblocks.Encoder // @2's, nil for @1
 		residue string
 		runs    runs
 		want    []byte // nil if it fails
 	}{
-		{"no runs", 8, "only this", nil, []byte("only this")},
-		{"between residue", 8, "abc", runs{{1, 0, 2, 4096, n1}, {2 + int64(n1), 4096, 2, 100, n2}}, slices.Concat([]byte("a"), one, []byte("b"), two, []byte("c"))},
-		{"no residue", 8, "", runs{{0, 4096, 2, 100, n2}, {int64(n2), 0, 2, 4096, n1}}, slices.Concat(two, one)},
-		{"copied, and used twice", 8, "ab", runs{{1, 7, 2, uint32(size - 7), 0}, {1 + size - 7, 0, 2, 9, 0}}, slices.Concat([]byte("a"), plain[7:], plain[:9], []byte("b"))},
-		{"the largest block", 8, "", runs{{0, 0, 2, lzoblocks.MaxBlock, nb}}, big},
-		{"larger", 8, "", runs{{0, 0, 2, lzoblocks.MaxBlock + 1, nb}}, nil},
-		{"another length", 8, "", runs{{0, 0, 2, 4096, n1 + 1}}, nil},
-		{"level 0", 0, "", runs{{0, 0, 2, 4096, n1}}, nil},
-		{"level 10", 10, "", runs{{0, 0, 2, 4096, n1}}, nil},
-		{"overlapping", 8, "", runs{{0, 0, 2, 100, 0}, {50, 0, 2, 100, 0}}, nil},
-		{"out of order", 8, "", runs{{100, 0, 2, 100, 0}, {0, 0, 2, 100, 0}}, nil},
-		{"negative", 8, "", runs{{-5, 0, 2, 100, 0}}, nil},
-		{"past its input", 8, "", runs{{0, size - 99, 2, 100, 0}}, nil},
-		{"before its input", 8, "", runs{{0, -1, 2, 100, 0}}, nil},
-		{"far past its input", 8, "", runs{{0, 1<<63 - 1, 2, 100, 0}}, nil},
-		{"empty", 8, "a", runs{{0, 0, 2, 0, 0}}, nil},
-		{"of the residue", 8, "a", runs{{1, 0, 0, 1, 0}}, nil},
-		{"of no input", 8, "a", runs{{1, 0, 3, 1, 0}}, nil},
+		{"no runs", 8, nil, "only this", nil, []byte("only this")},
+		{"between residue", 8, nil, "abc", runs{{1, 0, 2, 4096, n1, 0}, {2 + int64(n1), 4096, 2, 100, n2, 0}}, slices.Concat([]byte("a"), one, []byte("b"), two, []byte("c"))},
+		{"no residue", 8, nil, "", runs{{0, 4096, 2, 100, n2, 0}, {int64(n2), 0, 2, 4096, n1, 0}}, slices.Concat(two, one)},
+		{"copied, and used twice", 8, nil, "ab", runs{{1, 7, 2, uint32(size - 7), 0, 0}, {1 + size - 7, 0, 2, 9, 0, 0}}, slices.Concat([]byte("a"), plain[7:], plain[:9], []byte("b"))},
+		{"the largest block", 8, nil, "", runs{{0, 0, 2, lzoblocks.MaxBlock, nb, 0}}, big},
+		{"larger", 8, nil, "", runs{{0, 0, 2, lzoblocks.MaxBlock + 1, nb, 0}}, nil},
+		{"another length", 8, nil, "", runs{{0, 0, 2, 4096, n1 + 1, 0}}, nil},
+		{"level 0", 0, nil, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"level 10", 10, nil, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"overlapping", 8, nil, "", runs{{0, 0, 2, 100, 0, 0}, {50, 0, 2, 100, 0, 0}}, nil},
+		{"out of order", 8, nil, "", runs{{100, 0, 2, 100, 0, 0}, {0, 0, 2, 100, 0, 0}}, nil},
+		{"negative", 8, nil, "", runs{{-5, 0, 2, 100, 0, 0}}, nil},
+		{"past its input", 8, nil, "", runs{{0, size - 99, 2, 100, 0, 0}}, nil},
+		{"before its input", 8, nil, "", runs{{0, -1, 2, 100, 0, 0}}, nil},
+		{"far past its input", 8, nil, "", runs{{0, 1<<63 - 1, 2, 100, 0, 0}}, nil},
+		{"empty", 8, nil, "a", runs{{0, 0, 2, 0, 0, 0}}, nil},
+		{"of the residue", 8, nil, "a", runs{{1, 0, 0, 1, 0, 0}}, nil},
+		{"of no input", 8, nil, "a", runs{{1, 0, 3, 1, 0, 0}}, nil},
+
+		{"@2: compressors apart", 0, encs, "ab", runs{{1, 0, 2, 4096, n1, 0}, {1 + int64(n1), 0, 2, 4096, nk, 1}, {2 + int64(n1+nk), 0, 2, 4096, no, 2}},
+			slices.Concat([]byte("a"), one, kernel, []byte("b"), older)},
+		{"@2: copied", 0, []lzoblocks.Encoder{}, "a", runs{{1, 7, 2, 90, 0, 0}}, slices.Concat([]byte("a"), plain[7:97])},
+		{"@2: copied, by a compressor", 0, encs, "a", runs{{1, 7, 2, 90, 0, 1}}, nil},
+		{"@2: no such compressor", 0, encs, "", runs{{0, 0, 2, 4096, n1, 3}}, nil},
+		{"@2: none", 0, []lzoblocks.Encoder{}, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"@2: another compressor's length", 0, encs, "", runs{{0, 0, 2, 4096, n1, 1}}, nil},
+		{"@2: level 0", 0, []lzoblocks.Encoder{{}}, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"@2: level 10", 0, []lzoblocks.Encoder{{Level: 10}}, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"@2: no such format", 0, []lzoblocks.Encoder{{Format: 4, Level: 8}}, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"@2: no such build", 0, []lzoblocks.Encoder{{Variant: 1, Build: 99}}, "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"@2: one that is not, unused", 0, append(encs[:3:3], lzoblocks.Encoder{Variant: 9}), "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
+		{"@2: too many", 0, slices.Repeat(encs[:1], 257), "", runs{{0, 0, 2, 4096, n1, 0}}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			st := memstore.New()
 			reg := reassemble.NewRegistry()
-			if err := reg.RegisterOp(lzoblocks.Op{}); err != nil {
+			if err := errors.Join(reg.RegisterOp(lzoblocks.Op{}), reg.RegisterOp(lzoblocks.Op2{})); err != nil {
 				t.Fatal(err)
 			}
 			ar := reassemble.New(st, reg)
 			defer ar.Close()
 			r := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Op: lzoblocks.ID.String()}
 			r.Params, _ = json.Marshal(lzoblocks.Params{Level: tt.level})
-			for _, b := range [][]byte{[]byte(tt.residue), lzoblocks.EncodeRuns(tt.runs), plain} {
+			encoded := lzoblocks.EncodeRuns(tt.runs)
+			if tt.by != nil {
+				r.Op, encoded = "lzoblocks@2", lzoblocks.EncodeRuns2(tt.runs)
+				r.Params, _ = json.Marshal(lzoblocks.Params2{Encoders: tt.by})
+			}
+			for _, b := range [][]byte{[]byte(tt.residue), encoded, plain} {
 				r.Inputs = append(r.Inputs, reassemble.RefTo(st.PutBlob(b).ID, int64(len(b))))
 			}
 			r.Target.Size = int64(len(tt.want))

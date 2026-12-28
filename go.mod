@@ -6,7 +6,7 @@ require (
 	github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de
 	github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874
 	github.com/W-Floyd/go-lzma v0.0.0-20261227014138-90ed7ec8d883
-	github.com/W-Floyd/go-lzo v0.0.0-20261223223130-4246ae7dff8a
+	github.com/W-Floyd/go-lzo v0.0.0-20261228211025-310fd398780c
 	github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb
 	github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366
 	github.com/cespare/xxhash/v2 v2.3.0

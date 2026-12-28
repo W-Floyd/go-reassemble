@@ -1246,11 +1246,15 @@ hold their own ops to the same rules.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found: an analyzer sees
    one object, and joining the parts needs them all.
-   UBI images are built: a splice of the volumes. So is UBIFS (`lzoblocks@1`): each file's
+   UBI images are built: a splice of the volumes. So is UBIFS (`lzoblocks@2`): each file's
    4 KiB blocks compressed again by LZO1X-999, level 8 in the three images seen first, to the
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.
-   A block compressed otherwise (the kernel's LZO1X-1, zlib, zstd) stays in the metadata child
-   too: ops for those would only save space.
+   An image written to since has blocks of its kernels' LZO too, so the recipe lists the
+   compressors and each block names one: found by trying all go-lzo has on 64 of the blocks
+   none gives yet, and again on what the best leaves. Tried only on images made for it, none
+   a kernel wrote. zlib and zstd blocks, and the few that kernels up to 3.8
+   packed with a table left by another block, stay in the metadata child too: ops for those
+   would only save space.
    squashfs 4.0 images of zlib blocks are built (`zlibblocks@1`): one op, not a splice of a
    `zlib@1` object for each block, whose plain text would be an object too. A block of many
    files' ends is a run of as many sources. The pinned zlib gives every block of the four

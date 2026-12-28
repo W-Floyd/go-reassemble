@@ -55,12 +55,13 @@ func (a *Archive) checkBlob(ctx context.Context, h Hash) (good bool, unchanged f
 // are execProvisional's to judge.
 func (a *Archive) trashRotten(ctx context.Context, n *node) []Hash {
 	var out []Hash
-	seen := map[Hash]bool{}
+	seen, walked := map[Hash]bool{}, map[*node]bool{}
 	var walk func(n *node)
 	walk = func(n *node) {
-		if n == nil || ctx.Err() != nil {
+		if n == nil || walked[n] || ctx.Err() != nil {
 			return
 		}
+		walked[n] = true
 		for _, in := range n.inputs {
 			walk(in)
 		}

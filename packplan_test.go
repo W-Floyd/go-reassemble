@@ -135,6 +135,42 @@ func TestPackPlanning(t *testing.T) {
 	}
 }
 
+// A search cut short is not recorded as one in vain: the next pack searches again.
+func TestPackCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st, reg := memstore.New(), reassemble.NewRegistry()
+	if err := reg.RegisterOp(splice.Op{}); err != nil {
+		t.Fatal(err)
+	}
+	reg.SetDiffer(cancelDiffer{cancel: cancel})
+	base := planNoise(1, 4<<10)
+	for i := range 2 {
+		d := st.PutBlob(append(slices.Clone(base), planNoise(uint64(i+2), 64)...))
+		if err := st.AddPath("dir/f", d.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newArchive(t, st, reg, reassemble.WithConcurrency(1), reassemble.WithDeltaMin(1))
+	if rep, err := a.Pack(ctx); !errors.Is(err, context.Canceled) || rep.Tried != 1 || rep.Deltas != 0 {
+		t.Fatalf("cancelled: %+v, %v", rep, err)
+	}
+	if rep, err := a.Pack(context.Background()); err != nil || rep.Deltas != 1 || rep.Skipped != 0 {
+		t.Errorf("packed again: %+v, %v; want 1 delta, none skipped", rep, err)
+	}
+}
+
+// cancelDiffer is a spliceDiffer during whose diffs the pack is cancelled.
+type cancelDiffer struct {
+	spliceDiffer
+	cancel func()
+}
+
+func (c cancelDiffer) Diff(base, target []byte) ([]byte, any, error) {
+	c.cancel()
+	return c.spliceDiffer.Diff(base, target)
+}
+
 // TestPackPlanOrder: the plan is the same whatever the number of workers. Two blobs at one
 // path are ordered if either is small enough to have bases by path, or one between them is,
 // in edges few to a blob.

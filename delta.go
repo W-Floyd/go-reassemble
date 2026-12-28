@@ -203,22 +203,28 @@ func (a *Archive) deltaOp(op string) (DeltaOp, bool) {
 
 // buildMemory is about what building n holds at its peak. Only deltas are counted: one
 // that holds its base whole, built while it is read, holds every base in a chain of them.
-// Other ops stream, or spool to the store's temporary files.
-func (a *Archive) buildMemory(n *node) int64 {
+// Other ops stream, or spool to the store's temporary files. Each node is counted once: every
+// chunk of a chunked delta names its base, so a chain of them has chunks^depth paths.
+func (a *Archive) buildMemory(n *node) int64 { return a.buildMemoryOf(n, map[*node]int64{}) }
+
+func (a *Archive) buildMemoryOf(n *node, known map[*node]int64) (m int64) {
 	if n.recipe == nil {
 		return 0
 	}
+	if m, ok := known[n]; ok {
+		return m
+	}
+	defer func() { known[n] = m }()
 	if d, ok := a.deltaOp(n.recipe.Op); ok && len(n.inputs) > 0 && n.inputs[0] != nil {
 		b := n.inputs[0]
 		if d.HoldsBase(b.blob || b.isHeld()) {
-			return max(b.size+a.buildMemory(b), d.DecodeMemory(b.size, n.size))
+			return max(b.size+a.buildMemoryOf(b, known), d.DecodeMemory(b.size, n.size))
 		}
-		return a.buildMemory(b) + d.DecodeMemory(b.size, n.size) // the base builds as it is read
+		return a.buildMemoryOf(b, known) + d.DecodeMemory(b.size, n.size) // the base builds as it is read
 	}
-	var m int64
 	for _, c := range n.inputs {
 		if c != nil {
-			m = max(m, a.buildMemory(c))
+			m = max(m, a.buildMemoryOf(c, known))
 		}
 	}
 	return m
@@ -1711,6 +1717,9 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	start := time.Now()
 	r, err := a.searchDelta(ctx, &blobObject{bl, Digests{ID: h, Size: size}, Hint{}}, peers, similar, pk.via[h], pk.atPathOf(h), p, pk.set)
 	bl.Close()
+	if err == nil && r.found == nil {
+		err = ctx.Err() // cut short, it may have found nothing for that
+	}
 	if r.found != nil {
 		r.found.via, r.found.took = pk.via[h][r.found.base], time.Since(start)
 	}

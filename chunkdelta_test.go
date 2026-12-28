@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"testing"
+	"time"
 )
 
 // A delta's depth counts its base's, through deltas whole and chunked, whatever form a
@@ -110,6 +111,46 @@ func TestChunkable(t *testing.T) {
 		if got := a.chunkable(packSettings{chunkMin: tt.chunkMin}, tt.d, tt.base); got != tt.want {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
 		}
+	}
+}
+
+// Walks of a plan see each node once: a chunked delta names its base once a chunk, so that
+// walking a chain of them by its edges takes chunks^depth steps.
+func TestWalkChunkedChain(t *testing.T) {
+	const chunks = 500
+	reg := NewRegistry()
+	reg.RegisterOp(depthDeltaOp{})
+	reg.RegisterOp(depthSpliceOp{})
+	a := &Archive{store: depthStore{}, archive: &archive{reg: reg}}
+	delta, splice := depthDeltaOp{}.ID().String(), spliceOp.String()
+	held := func(id byte) *node { return &node{hash: Hash{id}, size: 1, held: io.NewSectionReader(nil, 0, 1)} }
+	n := held(1)
+	for d := range maxDeltaChain {
+		top := &node{hash: Hash{2, byte(d)}, size: 1 << 30, recipe: &Recipe{Op: splice, Meta: &Meta{Analyzer: metaChunks}}, op: depthSpliceOp{}}
+		for i := range chunks {
+			at := [2]byte{byte(i), byte(i >> 8)}
+			win := &node{hash: Hash{3, byte(d), at[0], at[1]}, size: deltaChunk, recipe: &Recipe{Op: splice, Meta: &Meta{Analyzer: metaWindow}}, op: depthSpliceOp{}, inputs: []*node{n}}
+			top.inputs = append(top.inputs, &node{hash: Hash{4, byte(d), at[0], at[1]}, size: deltaChunk, recipe: &Recipe{Op: delta, Meta: &Meta{Analyzer: metaChunk}}, op: depthDeltaOp{}, inputs: []*node{win, held(5)}})
+		}
+		n = top
+	}
+	for name, walk := range map[string]func() bool{
+		"rangeCheap":  func() bool { return rangeCheap(n) },
+		"buildMemory": func() bool { return a.buildMemory(n) == maxDeltaChain*deltaChunk }, // a window held at each depth
+		"trashRotten": func() bool { return a.trashRotten(context.Background(), n) == nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			done := make(chan bool, 1)
+			go func() { done <- walk() }()
+			select {
+			case ok := <-done:
+				if !ok {
+					t.Error("wrong answer")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("still walking")
+			}
+		})
 	}
 }
 

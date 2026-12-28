@@ -119,7 +119,14 @@ func (a *Archive) chunkSized(set packSettings, d Digests, windowBase func(Hash) 
 
 // rangeCheap is whether n's ranges are read without building it whole. A chunk of a chunked
 // delta is built whole, but it is a chunk at most, from its window.
-func rangeCheap(n *node) bool {
+func rangeCheap(n *node) bool { return rangeCheapBut(n, map[*node]bool{}) }
+
+// rangeCheapBut is rangeCheap, taking those in seen to be: one that is not ends the walk.
+func rangeCheapBut(n *node, seen map[*node]bool) bool {
+	if seen[n] {
+		return true
+	}
+	seen[n] = true
 	if n.blob || n.isHeld() || n.provisional {
 		return true
 	}
@@ -131,7 +138,7 @@ func rangeCheap(n *node) bool {
 		return false
 	}
 	for _, c := range n.inputs {
-		if c != nil && !rangeCheap(c) {
+		if c != nil && !rangeCheapBut(c, seen) {
 			return false
 		}
 	}

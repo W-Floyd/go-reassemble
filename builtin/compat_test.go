@@ -51,6 +51,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
 	"github.com/W-Floyd/go-reassemble/ops/zlibblocks"
+	"github.com/W-Floyd/go-reassemble/ops/zlibseq"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -131,6 +132,10 @@ func synthetic() optest.Source {
 	}
 	for _, p := range zlibBlocksParams {
 		_, inputs := zlibBlocksFixture(p)
+		gens = append(gens, inputs...)
+	}
+	for _, p := range zlibSeqParams {
+		_, inputs := zlibSeqFixture(p)
 		gens = append(gens, inputs...)
 	}
 	for _, f := range storeFiles() {
@@ -403,6 +408,10 @@ func fixtures(t *testing.T) []fixture {
 			specs[i] = ref(b)
 		}
 		fs = append(fs, fixture{fmt.Sprintf("blocks-%d-%d-%d-%d", p.Level, p.WindowBits, p.MemLevel, p.Strategy), recipe(ID("zlibblocks", 1), p, specs...), inputs, file, false})
+	}
+	for _, p := range zlibSeqParams {
+		file, inputs := zlibSeqFixture(p)
+		fs = append(fs, fixture{fmt.Sprintf("streams-%d-%d-%d-%d", p.Level, p.WindowBits, p.MemLevel, p.Strategy), recipe(ID("zlibseq", 1), p, ref(inputs[0]), ref(inputs[1]), ref(inputs[2])), inputs, file, false})
 	}
 	// lz4: a case for each set of releases that write the same bytes, as a change to go-lz4 may
 	// change one alone. want is from its frame writer, which the op does not use.
@@ -920,6 +929,36 @@ func zlibBlocksFixture(p izlib.Params) (file []byte, inputs [][]byte) {
 	pack(zlibblocks.Source{Input: 2, Len: uint32(len(plain))})
 	between(len(left))
 	return file, [][]byte{residue, zlibblocks.EncodeRuns(runs), plain, noise}
+}
+
+var zlibSeqParams = []izlib.Params{{Level: 6, WindowBits: 15, MemLevel: 8}, {Level: 1, WindowBits: 15, MemLevel: 8}, {Level: 9, WindowBits: 12, MemLevel: 9}}
+
+// zlibSeqFixture is a file of streams by p of no, few and many bytes, one of them kept in the
+// residue, with gaps of 0 to 300 bytes, and more after the last.
+func zlibSeqFixture(p izlib.Params) (file []byte, inputs [][]byte) {
+	plain := text(80, 400_000)
+	var residue, index []byte
+	gap := 0
+	between := func(n int) {
+		b := rnd(uint64(len(file)), n)
+		file, residue, gap = append(file, b...), append(residue, b...), gap+n
+	}
+	at := 0
+	for i, n := range []int{3000, 0, 1, 200_000, 4096, 4096, 100_000, 70_000} {
+		between([]int{40, 0, 3, 8, 300}[i%5])
+		z, err := izlib.Deflate(nil, plain[at:at+n], p)
+		if err != nil {
+			panic(err)
+		}
+		s := zlibseq.Stream{Gap: int64(gap), Plain: int64(n), Len: int64(len(z))}
+		file, at, gap = append(file, z...), at+n, 0
+		if i == 4 {
+			residue, s.Len, gap = append(residue, z...), 0, len(z)
+		}
+		index = zlibseq.AppendStream(index, s)
+	}
+	between(77)
+	return file, [][]byte{plain[:at], residue, index}
 }
 
 func TestGenerateFixtures(t *testing.T) {

@@ -41,6 +41,7 @@ putting the container back together lets that content be shared. The design is i
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
 | Linux kernel modules (`.ko`) | kept whole; each data symbol of 16 KiB or more, such as an image the driver loads into a device, is a view, `module.symbol`, by `splice@1` | working (not compressed sections) |
 | files of zlib streams back to back | `splice@1` of each stream's 2-byte header and Adler-32 around its deflate stream, decomposed as gzip's | working |
+| `HAFZ` files: one file, compressed a block at a time by zlib behind an index of the blocks | `zlibseq@1`: the file, decomposed in turn, its blocks compressed again, and the header and index | working (a block another encoder made is kept twice) |
 | deltas between similar files | `hdiffpatch@1` (HDiffPatch, vendored C/C++), against the same path in other releases or similar content anywhere (MinHash band index), made by `pack` | working |
 | AES-encrypted members | `aes-cbc@1`: key and IV kept in the recipe, found in a `--secrets` directory | working (CBC, ECB, IV in front) |
 | AES-CTR containers | `aes-ctr@1`: key, IV and counter offset kept in the recipe; the container's head and tail are its frame input | op only: an embedder's analyzer finds the key |

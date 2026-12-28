@@ -125,6 +125,26 @@ static void zi_each(z_stream *s, unsigned char *dst, const unsigned char *src,
 	}
 }
 
+// zi_prefix inflates the zlib stream src begins with into dst (cap bytes), reusing s, and
+// sets *used to its length. It returns the length written; -1 if src does not begin with a
+// stream, -3 if the stream runs past src, -4 if it holds more than cap bytes.
+static long zi_prefix(z_stream *s, unsigned char *dst, unsigned long cap, const unsigned char *src,
+		unsigned long n, unsigned long *used) {
+	if (inflateReset(s) != Z_OK) return -1;
+	s->next_in = (unsigned char *)src;
+	s->avail_in = n;
+	s->next_out = dst;
+	s->avail_out = cap;
+	int r = inflate(s, Z_FINISH);
+	if (r == Z_STREAM_END) {
+		*used = n - s->avail_in;
+		return (long)s->total_out;
+	}
+	if (r == Z_NEED_DICT || r == Z_DATA_ERROR || r == Z_STREAM_ERROR || r == Z_MEM_ERROR) return -1;
+	if (s->avail_out == 0) return -4;
+	return -3;
+}
+
 static void zi_free(z_stream *s) {
 	inflateEnd(s);
 	free(s);
@@ -150,6 +170,7 @@ import "C"
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"unsafe"
@@ -376,6 +397,41 @@ func (f *Inflater) Inflate(dst, src []byte, max int) ([]byte, bool) {
 }
 
 func (f *Inflater) Close() { C.zi_free(f.s) }
+
+var (
+	// ErrShort is InflatePrefix's for a stream that runs past its src.
+	ErrShort = errors.New("zlib: stream runs past the input")
+	// ErrNotStream is InflatePrefix's for a src that does not begin with a zlib stream, or
+	// one of more than max bytes.
+	ErrNotStream = errors.New("zlib: not a zlib stream")
+)
+
+// InflatePrefix inflates the zlib stream src begins with, of at most max bytes, appending
+// it to dst, and returns how many bytes of src it took.
+func (f *Inflater) InflatePrefix(dst, src []byte, max int) ([]byte, int, error) {
+	if max < 0 {
+		return dst, 0, ErrNotStream
+	}
+	if len(src) == 0 {
+		return dst, 0, ErrShort
+	}
+	off := len(dst)
+	// Output room doubles from a guess: reinflating costs less than holding max for each.
+	for room := min(max+1, 4*len(src)+4096); ; room = min(2*room, max+1) {
+		dst = slices.Grow(dst[:off], room)[:off+room]
+		var used C.ulong
+		n := C.zi_prefix(f.s, (*C.uchar)(unsafe.Pointer(&dst[off])), C.ulong(room), (*C.uchar)(unsafe.Pointer(&src[0])), C.ulong(len(src)), &used)
+		switch {
+		case n >= 0 && int(n) <= max:
+			return dst[:off+int(n)], int(used), nil
+		case n == -3:
+			return dst[:off], 0, ErrShort
+		case n == -4 && room <= max:
+			continue
+		}
+		return dst[:off], 0, ErrNotStream
+	}
+}
 
 // DeflateEach compresses inputs lying end to end in src, input i ending at ends[i], each as
 // a stream of its own, appending them end to end to dst; it returns dst and where each

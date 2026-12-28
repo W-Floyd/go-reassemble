@@ -87,17 +87,23 @@ func TestDeflate(t *testing.T) {
 			defer f.Close()
 			n := text.Len()
 			for _, c := range []struct {
-				src  []byte
-				max  int
-				want bool
+				src    []byte
+				max    int
+				want   bool
+				prefix error // InflatePrefix's, which takes bytes after the stream
 			}{
-				{out, n, true},
-				{out, n - 1, false}, // longer than max
-				{out, -1, false},    // a negative max holds nothing
-				{append(out[:len(out):len(out)], 0), n, false}, // bytes after it
-				{out[:len(out)-1], n, false},                   // cut short
-				{out, n, true},                                 // reused after failing
+				{out, n, true, nil},
+				{out, n - 1, false, ErrNotStream},                   // longer than max
+				{out, -1, false, ErrNotStream},                      // a negative max holds nothing
+				{append(out[:len(out):len(out)], 0), n, false, nil}, // bytes after it
+				{out[:len(out)-1], n, false, ErrShort},              // cut short
+				{out[1:], n, false, ErrNotStream},                   // no header
+				{out, n, true, nil},                                 // reused after failing
 			} {
+				back, used, err := f.InflatePrefix([]byte("x"), c.src, c.max)
+				if err != c.prefix || err == nil && (used != len(out) || !bytes.Equal(back[1:], text.Bytes())) || string(back) != "x" && err != nil {
+					t.Errorf("InflatePrefix(%d of %d bytes, max %d): took %d, %v; want %v", len(c.src), len(out), c.max, used, err, c.prefix)
+				}
 				back, ok := f.Inflate([]byte("x"), c.src, c.max)
 				if ok != c.want || ok && !bytes.Equal(back[1:], text.Bytes()) || string(back[:1]) != "x" {
 					t.Errorf("Inflate(%d of %d bytes, max %d): ok %v, want %v", len(c.src), len(out), c.max, ok, c.want)

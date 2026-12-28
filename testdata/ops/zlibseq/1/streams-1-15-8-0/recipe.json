@@ -1,0 +1,28 @@
+{
+  "inputs": [
+    {
+      "id": "cd8348cc4717c3252650c7781a9d53b0700db9d3734940ca20f8fdd39c91c63a",
+      "size": 381193
+    },
+    {
+      "id": "be1c64037449cac918c552f855b3a7b15a4d4739d83b658029904915ea565b6c",
+      "size": 1380
+    },
+    {
+      "id": "30a0c428041049cfb2cf643d8f4640bd21d56b0a780e7519bde862d798be99ce",
+      "size": 42
+    }
+  ],
+  "op": "zlibseq@1",
+  "params": {
+    "level": 1,
+    "memLevel": 8,
+    "strategy": 0,
+    "windowBits": 15
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "3931483ca691f2093078c7d5bb1dbf53db09153e2b8e5d1e86dc96a7d0b90144",
+    "size": 76873
+  }
+}

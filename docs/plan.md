@@ -1237,6 +1237,11 @@ hold their own ops to the same rules.
    The gain is what images share: the four, 1.92 GB, take 1.00 GB, and 0.47 GB packed, where
    kept whole they pack to 0.68 GB. Not yet: xz, lzo, lz4 and zstd blocks, versions before
    4.0, and strategies other than the default, whose blocks stay in the metadata child.
+   `HAFZ` files are built (`zlibseq@1`): one file compressed 4 or 32 KiB at a time behind an
+   index of the blocks, which is read, not scanned for, and refused if anything in it is not
+   so to the last byte. The plain file is its one member. A block the pinned zlib does not
+   give back has its plain text there and its stream in the residue. A 1.7 GB one of 835,798
+   blocks takes 11 s to ingest on 16 cores, and its residue and index are 10 MB.
    QNX FFS3 (f3s) images are built: a splice of the files' extents and a metadata child, mostly
    free space. The format was worked out from images as they are flashed. Not yet: little-endian
    ones, and ones written to since, whose extents supersede others: these are kept whole.

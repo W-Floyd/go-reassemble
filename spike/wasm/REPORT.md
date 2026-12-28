@@ -51,6 +51,55 @@ Without preflate, streams under `deflate.SetRankflateFrom` stay whole. At 1 (eve
 They would be modules of their own beside Go's, called through `syscall/js` (`go:wasmimport` on
 wasip1), with frames copied between the two memories.
 
+## Decomposing in the browser, to upload
+
+A sender's browser decomposes a file, asks the receiver which objects it holds, and sends a bundle of the
+rest; the receiver imports it, which proves each recipe by building it, the file by its BLAKE3. `upload/`
+is that loop, over `Export` and `Import` as they are: `Have` is the held objects.
+
+**It works.** Two consecutive releases of a source tree, the receiver holding the first (2026-12-26,
+M4 Max, node; the receiver native, one run each):
+
+| | file | sent | decompose, wasm | receiver proves it |
+|---|---|---|---|---|
+| tar | 142.3 MB | 1.75 MB | 6.4 s | 0.6 s |
+| tar.gz, level 6 | 33.1 MB | 1.76 MB | 21.4 s | 1.2 s |
+| the same, AES-CBC, sender has the key | 33.1 MB | 1.76 MB | 22.6 s | 1.4 s |
+| the same, no key | 33.1 MB | 33.1 MB | 0.1 s | |
+
+These ran three or four at a time. Memory reached 1.0-1.6 GB.
+
+**BLAKE3 is not the limit** (`blake3/`, the Rust crate with `wasm32_simd`, 51 KB). A file splits into
+16 MiB subtrees, each hashed by any worker from its own `File.slice`, joined by chaining value; no
+`SharedArrayBuffer`, so no cross-origin isolation. The hash equals native's.
+
+| MB/s | 1 worker | 4 | 8 |
+|---|---|---|---|
+| zeebo/blake3 in Go's wasm | 733 | | |
+| Rust, node, shared memory | 2073 | 7989 | 15716 |
+| Rust, Firefox, `File.slice` | 1030 | 2355 | 2594 |
+
+Others, MB/s: AES-CBC in Go's wasm 154, WebCrypto 7344 (CTR 5177), `DecompressionStream` 603 of output (all
+node); an OPFS sync access handle in Firefox 680 written, 100k random 4 KiB reads a second (cached).
+
+**Deflate parameters are.** The tar.gz took 15 s longer than its tar, about 9.5 MB/s of plain text on
+Go's one core.
+
+**Missing, in order:**
+
+1. A store that spills to OPFS. `memstore` keeps every inflated image on a heap that ends at 4 GiB.
+   Firefox gives an origin 10 GB by default.
+2. Asking on the way down. `upload/` decomposes everything, then asks. If ingest could ask, by batch, whether
+   the receiver holds an object it has just named, it would not open what is held, nor look for the
+   parameters of a stream it will not need to rebuild.
+3. A transfer in pieces. A bundle is one zstd stream, neither resumable nor sent before decomposing ends.
+   Blobs could go one by one as found, each checked against its name on arrival; recipes last.
+4. preflate as a module beside Go's (above), and one instance per worker for deflate.
+5. The receiver takes recipes from someone it may not trust: it needs limits on output size, depth, memory
+   and build time, and pins on what the sender was told is held until the import ends.
+6. A choice about keys. `upload/` exports with `Keys`, so the recipes the receiver gets hold the sender's
+   AES keys. Without it, what only those recipes build is sent whole, still encrypted. The sender should choose.
+
 ## Next, if wanted
 
 1. The preflate-rs line, and a `js` backend for `ops/preflate`: makes stores' `preflate@1` recipes
@@ -66,6 +115,14 @@ From the repository's root, `OUT` a directory outside it:
 GOOS=js GOARCH=wasm go build -trimpath -ldflags='-s -w' -o $OUT/wasm.wasm ./spike/wasm
 $(go env GOROOT)/lib/wasm/go_js_wasm_exec $OUT/wasm.wasm FILE...
 cp spike/wasm/index.html $(go env GOROOT)/lib/wasm/wasm_exec.js $OUT && python3 -m http.server -d $OUT
+```
+
+The upload loop, `K` a directory of hex keys or left out; and the hash, whose `index.html` wants `big.bin`, a
+power of two of 16 MiB pieces, beside it and runs from the console as `await go()`:
+
+```
+upload have OLD have.txt K; upload send NEW have.txt out.bundle K; upload recv OLD out.bundle NEW K
+RUSTFLAGS='-C target-feature=+simd128' cargo build --release --target wasm32-unknown-unknown
 ```
 
 `preflate.mjs` takes the FFI crate built as a `cdylib` with the line above changed.

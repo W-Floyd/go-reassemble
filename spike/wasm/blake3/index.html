@@ -1,0 +1,6 @@
+<!doctype html><script>
+const ask=(w,m)=>new Promise(r=>{w.onmessage=e=>r(e.data);w.postMessage(m)});
+async function go(){const out={iso:crossOriginIsolated,cores:navigator.hardwareConcurrency};const mod=await WebAssembly.compileStreaming(fetch('rshash.wasm'));const f=new File([await(await fetch('big.bin')).blob()],'big');const x=(await WebAssembly.instantiate(mod,{})).exports,o=x.alloc(64);const SEG=16<<20,K=f.size/SEG;let ref;
+for(const n of[1,4,8]){const ws=Array.from({length:n},()=>new Worker('w.js'));await Promise.all(ws.map(w=>ask(w,{mod})));const cv=[];let nx=0;const t=performance.now();await Promise.all(ws.map(async w=>{while(nx<K){const i=nx++;const r=await ask(w,{f,i,off:i*SEG,len:SEG,root:0});if(r.err)throw r.err;cv[i]=r.c}}));let c=cv;while(c.length>1){const q=[];for(let i=0;i<c.length;i+=2){const m=new Uint8Array(x.memory.buffer);m.set(c[i],o);m.set(c[i+1],o+32);x.join(o,o+32,c.length==2?1:0);q.push(new Uint8Array(x.memory.buffer,o,32).slice())}c=q}out[n+' workers MB/s']=Math.round(f.size/1e3/(performance.now()-t));const hx=[...c[0]].map(b=>b.toString(16).padStart(2,'0')).join('');out.hash=hx;ws.forEach(w=>w.terminate())}
+out.opfs=await ask(new Worker('w.js'),{opfs:512<<20});out.quota=await navigator.storage.estimate();return out}
+</script>

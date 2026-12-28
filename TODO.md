@@ -143,10 +143,12 @@ scoped by recipe ID. Left:
   - Two releases of the 67 MB one pack from 134 MB to 71, and to nothing less than 134 whole. One
     pair tried: measure a pair of the larger ones, and of level 1.
   Left:
-  - Record the decomposition as a candidate beside the whole blob, with its measured cost in the
-    tried key, and let pack choose either side once a similar file's plain text finds it as a
-    base: a file with no such pair would keep its fast reads. Pack signs and diffs the plain text
-    already where it is a stored child; as a view it would have to sign views.
+  - Parked: keep the blob, and note beside it that it could be decomposed and at what measured
+    cost (in the tried key), its plain text not stored but a decode view of it. Pack compares
+    the plain text of files so noted, and where two are similar decomposes them, each blob going
+    once its recipe is proven; a file with no such pair keeps its fast reads. Pack would have to
+    sign views and use them as bases: it does stored bytes only. Worth it if, once a real store
+    is rescanned and packed, many of these files have no pair, or their reads are too slow.
   - Streams that inflate past 64x (`maxRatio`) are left whole. One such file, 185 MB, inflates
     292x, and its plain text at the store's zstd is ~1.4% of its streams in the windows looked at:
     a bound that lets it by without letting a bomb.

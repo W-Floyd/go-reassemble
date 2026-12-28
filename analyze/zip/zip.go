@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"compress/flate"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +37,46 @@ func (Analyzer) Structure(kind string) bool { return false }
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return bytes.HasPrefix(head, []byte("PK\x03\x04"))
+}
+
+const (
+	endLen       = 22 // the end of central directory record, less the archive's comment
+	end64Len     = 56
+	locator64Len = 20
+	maxComment   = 1<<16 - 1
+)
+
+// Whole: the end record, at the very end, says where the central directory it follows starts,
+// counted from the first byte. An archive with anything before it is not said to be whole.
+func (Analyzer) Whole(r io.ReaderAt, size int64) bool {
+	tail := make([]byte, min(size, endLen+maxComment+locator64Len+end64Len))
+	base := size - int64(len(tail))
+	if n, _ := r.ReadAt(tail, base); n < len(tail) {
+		return false
+	}
+	at := len(tail) - endLen
+	for ; at >= 0; at-- {
+		if bytes.HasPrefix(tail[at:], []byte("PK\x05\x06")) && at+endLen+int(le16(tail[at+20:])) == len(tail) {
+			break
+		}
+	}
+	if at < 0 {
+		return false
+	}
+	e := tail[at:]
+	if le16(e[4:]) != 0 && le16(e[4:]) != 1<<16-1 { // one of several disks
+		return false
+	}
+	n, dirLen, dir, end := uint64(le16(e[10:])), uint64(le32(e[12:])), uint64(le32(e[16:])), base+int64(at)
+	if at >= locator64Len && bytes.HasPrefix(tail[at-locator64Len:], []byte("PK\x06\x07")) {
+		at64 := at - locator64Len - end64Len
+		if at64 < 0 || !bytes.HasPrefix(tail[at64:], []byte("PK\x06\x06")) {
+			return false
+		}
+		e, le := tail[at64:], binary.LittleEndian
+		n, dirLen, dir, end = le.Uint64(e[32:]), le.Uint64(e[40:]), le.Uint64(e[48:]), base+int64(at64)
+	}
+	return n > 0 && dir <= uint64(end) && dirLen == uint64(end)-dir
 }
 
 // Kind names what a member's data is, for the analyzers that may decompose it.

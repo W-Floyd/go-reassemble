@@ -23,6 +23,7 @@ type RescanReport struct {
 	Relisted          int // containers whose recipes list files they did not (Relist)
 	Tried, Decomposed int
 	Skipped           int   // objects every analyzer had already left opaque
+	Joined            int   // files joined from the parts they were stored cut into, and decomposed
 	Revised           int   // decomposed objects a newer analyzer version gave a recipe
 	Trashed           int64 // bytes of blobs moved to trash because a recipe now builds them
 	// Selected objects of SelectedBytes in all are those RedoWith offers (or would).
@@ -81,12 +82,14 @@ func (a *Archive) readAgain(ctx context.Context, h Hash, read func() error) erro
 }
 
 // Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
-// container whose recipe only lists too little is not built and analyzed for it. It opens every blob, largest first,
-// so objects stored before an analyzer existed are decomposed; a blob whose new recipe
-// verifies is deleted, unless WithKeepBlobs. It then builds and re-analyzes decomposed objects
-// whose recipe came from an older version of an analyzer that still accepts them, and blobs
-// pack replaced with deltas, adding the new recipe beside the old. Each object gets the hint its container recorded for it. Nothing is
-// opened again until an analyzer that has not tried it is registered, its version rises, or a
+// container whose recipe only lists too little is not built and analyzed for it. It opens
+// every blob, largest first, so objects stored before an analyzer existed are decomposed; a
+// blob whose new recipe verifies is deleted, unless WithKeepBlobs. It then builds and
+// re-analyzes decomposed objects whose recipe came from an older version of an analyzer that
+// still accepts them, and blobs pack replaced with deltas, adding the new recipe beside the
+// old. Last, it joins files stored cut into numbered parts, where a Joinable analyzer is sure
+// of them. Each object gets the hint its container recorded for it. Nothing is opened again
+// until an analyzer that has not tried it is registered, its version rises, or a
 // Fingerprinter's fingerprint (a KindFingerprinter's, for its kind) changes.
 func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	defer a.writing()()
@@ -109,7 +112,10 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	if err := a.rescanBuilt(ctx, plan.jobs, plan.prov, plan.tgt, plan.hints, &rep, false); err != nil {
 		return rep, err
 	}
-	if len(plan.blobs) == 0 && len(plan.jobs) == 0 { // nothing done: the next pass finds the same
+	if err := a.joinParts(ctx, ans, &rep); err != nil {
+		return rep, err
+	}
+	if len(plan.blobs) == 0 && len(plan.jobs) == 0 && rep.Joined == 0 { // nothing done: the next pass finds the same
 		a.settled.set(gen, genOK, ans, plan.kinds, rep)
 	}
 	return rep, nil
@@ -304,8 +310,10 @@ func noteRecipe(target Target, meta *Meta, prov map[Hash]map[string]int, tgt map
 	if meta == nil {
 		return
 	}
-	if an := meta.Analyzer; an == metaDelta || an == metaChunks {
-		// No analyzer's: a blob pack replaced, opaque to those that tried it.
+	switch meta.Analyzer {
+	case metaDelta, metaChunks, metaJoin, metaPart:
+		// No analyzer's: a blob pack replaced, or a joined file or a part of one, opaque to
+		// those that tried it.
 		tgt[target.ID] = target
 	}
 	if id, err := ParseOpID(meta.Analyzer); err == nil {

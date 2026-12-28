@@ -1,0 +1,28 @@
+{
+  "inputs": [
+    {
+      "id": "52ddedb296eb6c824c3b5f05db1a848a59f991f4cbb6bee30d74687ca5c0fe54",
+      "size": 262144
+    },
+    {
+      "id": "6cca934885dcd248c1f00ce5839b43fe963c28695cae5bff129604456876c59d",
+      "size": 95909
+    }
+  ],
+  "op": "zipvfs@2",
+  "params": {
+    "codec": "ndsc",
+    "lock": {
+      "len": 65536,
+      "off": 65536
+    },
+    "raw": [
+      2
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "39d4a2d84155aef1a04d54b7e91c7f367dfec7f64dcb477db15a90dbb4b023b5",
+    "size": 262144
+  }
+}

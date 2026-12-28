@@ -382,8 +382,12 @@ func fixtures(t *testing.T) []fixture {
 	)
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
+	zvLock, zvLockResidue := paged(zvFile, zvResidue, zvPage, 2*zvPage)
+	fs = append(fs, fixture{"pages-lock", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}, Lock: &zop.Lock{Off: 2 * zvPage, Len: zvPage}}, ref(zvPlain), ref(zvLockResidue)), [][]byte{zvPlain, zvLockResidue}, zvLock, false})
 	nzFile, nzPlain, nzResidue := ndscFixture()
 	fs = append(fs, fixture{"ndsc", recipe(ID("zipvfs", 2), zop.Params2{Codec: "ndsc", Raw: []int64{2}}, ref(nzPlain), ref(nzResidue)), [][]byte{nzPlain, nzResidue}, nzFile, false})
+	nzLock, nzLockResidue := paged(nzFile, nzResidue, 64<<10, 64<<10)
+	fs = append(fs, fixture{"ndsc-lock", recipe(ID("zipvfs", 2), zop.Params2{Codec: "ndsc", Raw: []int64{2}, Lock: &zop.Lock{Off: 64 << 10, Len: 64 << 10}}, ref(nzPlain), ref(nzLockResidue)), [][]byte{nzPlain, nzLockResidue}, nzLock, false})
 	for level := 1; level <= 9; level++ {
 		file, inputs := lzoFixture(level)
 		specs := make([]reassemble.InputSpec, len(inputs))
@@ -795,6 +799,27 @@ func makeZipvfs(c zvCodec, pages [][]byte, order []int64, other map[int64]zvCode
 	file = append(append(bytes.Clone(head), data.Bytes()...), trailer...)
 	residue = append(append(bytes.Clone(head), res.Bytes()...), trailer...)
 	return file, bytes.Join(pages, nil), residue
+}
+
+// paged is makeZipvfs's file and residue as SQLite leaves a file of page-byte pages: whole
+// ones, that size in its header, and, if lock > 0, one of zeros there that its offsets leave out.
+func paged(file, residue []byte, page int, lock int64) (_, _ []byte) {
+	const trailer = 37
+	stale := rnd(52, page)
+	end := len(file) - trailer
+	if lock > 0 {
+		end += page
+	}
+	stale = stale[:(page-end%page)%page]
+	trim := func(b []byte) []byte {
+		b = append(bytes.Clone(b[:len(b)-trailer]), stale...)
+		binary.BigEndian.PutUint16(b[16:], uint16(page%65535)) // 65536 is written 1
+		return b
+	}
+	if file, residue = trim(file), trim(residue); lock > 0 {
+		file = slices.Insert(file, int(lock), make([]byte, page)...)
+	}
+	return file, residue
 }
 
 // zipvfsFixture is the fixture file: four pages, out of order, the second compressed at

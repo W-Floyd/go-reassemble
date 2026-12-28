@@ -927,7 +927,9 @@ func (c *command) rescan() *cobra.Command {
 		Long: `Decompose stored blobs with the current analyzers, including those pack made deltas,
 which are built to be analyzed: the new recipe sits beside the delta. --aliases as ingest's.
 Containers whose analyzer now lists more of their files (empty ones, hard links) are listed
-again first, from their recipes alone.
+again first, from their recipes alone. Files stored cut into numbered parts (x.db, x.001,
+x.002, or x.001, x.002), in one container or several, are joined last, if the joined file says
+it is of just that length and decomposes; the parts are then kept as ranges of it.
 --redo ANALYZER instead offers everything that analyzer (aes, or aes@1) decomposed to it again,
 replacing its recipes with what it proposes now: what a newer form of its recipe adds, such
 as an index for range reads, reaches what was stored before. --redo-op OP narrows it to the
@@ -1050,6 +1052,9 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 	c.passedOver(rep)
 	if rep.Relisted > 0 {
 		fmt.Fprintf(c.stdout, "%d containers' files listed again\n", rep.Relisted)
+	}
+	if rep.Joined > 0 {
+		fmt.Fprintf(c.stdout, "%d files joined from their parts\n", rep.Joined)
 	}
 	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes moved to trash, %s\n",
 		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Trashed, time.Since(start).Round(time.Millisecond))

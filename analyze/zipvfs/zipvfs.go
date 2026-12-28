@@ -7,6 +7,7 @@ package zipvfs
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,11 +36,16 @@ const (
 )
 
 // Analyzer is for files of zlib's pages.
-type Analyzer struct{}
+type Analyzer struct {
+	// LockOff is where the lock page is, for tests of files that reach it; 0: zop.LockOff.
+	LockOff int64
+}
 
 // NDSC is for files of ndsc's. It is an analyzer of its own, not a later version of Analyzer,
 // so that a rescan of a store tries it on what Analyzer left without redoing what it did.
-type NDSC struct{}
+type NDSC struct {
+	LockOff int64 // as Analyzer's
+}
 
 func (NDSC) ID() reassemble.OpID { return NDSCID }
 
@@ -51,13 +57,16 @@ func (NDSC) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return size >= zop.HeaderSize && bytes.HasPrefix(head, []byte("ZV-ndsc\x00"))
 }
 
-func (NDSC) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	return analyze(ctx, obj, emit, "ndsc", func(zop.Header, []zop.Entry, []int64) (codec, error) {
+// Fingerprint is Analyzer's.
+func (NDSC) Fingerprint() string { return Analyzer{}.Fingerprint() }
+
+func (a NDSC) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return analyze(ctx, obj, emit, "ndsc", a.LockOff, func(io.ReaderAt, zop.Header, []zop.Entry, []int64) (codec, error) {
 		return codec{
 			Codec:       zop.NDSC{},
 			newInflater: func() (inflater, error) { return ndscInflater{}, nil },
 			op:          zop.ID2,
-			params:      func(raw []int64) any { return zop.Params2{Codec: "ndsc", Raw: raw} },
+			params:      func(raw []int64, lock *zop.Lock) any { return zop.Params2{Codec: "ndsc", Raw: raw, Lock: lock} },
 		}, nil
 	})
 }
@@ -68,7 +77,7 @@ type codec struct {
 	zop.Codec
 	newInflater func() (inflater, error)
 	op          reassemble.OpID
-	params      func(raw []int64) any
+	params      func(raw []int64, lock *zop.Lock) any
 }
 
 // inflater decompresses images as izlib.Inflater does.
@@ -101,6 +110,48 @@ func (ndscInflater) InflateEach(dst, src []byte, ends, maxes []int64) ([]byte, [
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+// Fingerprint: files that reach the lock page, refused before it was known of, are tried
+// again, without a new version, which would redo every file decomposed.
+func (Analyzer) Fingerprint() string { return "lock" }
+
+// Whole: the header says where the data area ends, and SQLite writes whole pages, the last
+// one the end is in: so of 157 databases, 13 of them in parts, all are.
+func (a Analyzer) Whole(r io.ReaderAt, size int64) bool { return whole(r, size, a.LockOff) }
+
+func (a NDSC) Whole(r io.ReaderAt, size int64) bool { return whole(r, size, a.LockOff) }
+
+func whole(r io.ReaderAt, size, lockOff int64) bool {
+	b := make([]byte, zop.HeaderSize)
+	if _, err := r.ReadAt(b, 0); err != nil && err != io.EOF {
+		return false
+	}
+	h, err := zop.ParseHeader(b)
+	if err != nil || h.FilePage == 0 || h.DataEnd <= h.DataStart {
+		return false
+	}
+	lock, err := lockOf(h, lockOff)
+	if err != nil {
+		return false
+	}
+	end, page := h.DataEnd, int64(h.FilePage)
+	if lock != nil {
+		end += lock.Len
+	}
+	return size >= end && size-end < page && size%page == 0
+}
+
+// lockOf is the lock page of a file of h, nil if its data area ends before it.
+func lockOf(h zop.Header, off int64) (*zop.Lock, error) {
+	off = cmp.Or(off, zop.LockOff)
+	switch {
+	case h.DataEnd <= off:
+		return nil, nil
+	case h.FilePage == 0:
+		return nil, errors.New("no page size, of a file past its lock page")
+	}
+	return &zop.Lock{Off: off, Len: int64(h.FilePage)}, nil
+}
+
 func (Analyzer) Parallel() string { return "pages decompressed on every core" }
 
 // Role: its children are synthetic, a re-encoding of a file already found, for space.
@@ -110,8 +161,8 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return size >= zop.HeaderSize && bytes.HasPrefix(head, []byte("ZV-zlib\x00"))
 }
 
-func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	return analyze(ctx, obj, emit, "zlib", func(h zop.Header, es []zop.Entry, used []int64) (codec, error) {
+func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return analyze(ctx, obj, emit, "zlib", a.LockOff, func(obj io.ReaderAt, h zop.Header, es []zop.Entry, used []int64) (codec, error) {
 		zp, err := settings(obj, h, es, used)
 		return codec{
 			Codec: zop.Zlib(zp),
@@ -123,17 +174,16 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 				return f, nil
 			},
 			op:     zop.ID,
-			params: func(raw []int64) any { return zop.Params{Params: zp, Raw: raw} },
+			params: func(raw []int64, lock *zop.Lock) any { return zop.Params{Params: zp, Raw: raw, Lock: lock} },
 		}, err
 	})
 }
 
-// analyze decomposes obj, whose pages are to be algo's, by the codec that codecOf finds from
+// analyze decomposes file, whose pages are to be algo's, by the codec that codecOf finds from
 // its layout: used are the pages with an image, in file order.
-func analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, algo string, codecOf func(h zop.Header, es []zop.Entry, used []int64) (codec, error)) (*reassemble.Proposal, error) {
-	size := obj.Size()
+func analyze(ctx context.Context, file reassemble.Object, emit reassemble.Emitter, algo string, lockOff int64, codecOf func(obj io.ReaderAt, h zop.Header, es []zop.Entry, used []int64) (codec, error)) (*reassemble.Proposal, error) {
 	hb := make([]byte, zop.HeaderSize)
-	if _, err := obj.ReadAt(hb, 0); err != nil {
+	if _, err := file.ReadAt(hb, 0); err != nil {
 		return nil, err
 	}
 	h, err := zop.ParseHeader(hb)
@@ -142,6 +192,22 @@ func analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 	}
 	if h.Algo != algo {
 		return nil, fmt.Errorf("pages compressed by %q", h.Algo)
+	}
+	lock, err := lockOf(h, lockOff)
+	if err != nil {
+		return nil, err
+	}
+	// From here on, the file is what the format's offsets are of: the file without the page.
+	obj, size := lock.Reader(file), file.Size()
+	if lock != nil {
+		page := make([]byte, lock.Len)
+		if _, err := file.ReadAt(page, lock.Off); err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(page, func(b byte) bool { return b != 0 }) {
+			return nil, errors.New("lock page not zeros")
+		}
+		size -= lock.Len
 	}
 	if h.DataEnd > size {
 		return nil, fmt.Errorf("data area ends at %d, past the file's %d bytes", h.DataEnd, size)
@@ -170,7 +236,7 @@ func analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 	if h.Size%int64(h.PageSize) != 0 {
 		return nil, fmt.Errorf("database of %d bytes, not whole %d-byte pages", h.Size, h.PageSize)
 	}
-	c, err := codecOf(h, es, used)
+	c, err := codecOf(obj, h, es, used)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +255,7 @@ func analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 		pw.CloseWithError(err)
 		dc <- done{raw, err}
 	}()
-	plain := emit.ChildAsync(pr, reassemble.Hint{Path: obj.Hint().Path, Synthetic: true})
+	plain := emit.ChildAsync(pr, reassemble.Hint{Path: file.Hint().Path, Synthetic: true})
 	in, err := plain()
 	pr.CloseWithError(errors.New("zipvfs: plain database no longer read"))
 	d := <-dc
@@ -220,7 +286,7 @@ func analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 	}
 	// Verified: pages compared every used page's image with zop's compression of the very
 	// page it wrote to the plain database, and proveLayout every other byte with zop's layout.
-	return &reassemble.Proposal{Op: c.op, Params: c.params(raw), Inputs: []reassemble.InputSpec{in, res}, Verified: true}, nil
+	return &reassemble.Proposal{Op: c.op, Params: c.params(raw, lock), Inputs: []reassemble.InputSpec{in, res}, Verified: true}, nil
 }
 
 // image reads page pg's image.

@@ -10,7 +10,8 @@
 // Rebuilding walks the residue as the file is laid out: the header and page map, then each
 // slot of the data area in file order, whose header names its page; a slot the page map
 // points at holds that page's image, any other is free. Images are compressed on every
-// core and written in file order.
+// core and written in file order. A file past 1 GiB has a page there that none of this
+// counts (lock.go).
 package zipvfs
 
 import (
@@ -47,6 +48,7 @@ type Header struct {
 	GapStart, GapEnd   int64
 	Size               int64 // of the decompressed database
 	PageSize           int
+	FilePage           int // of the file itself, as SQLite's pager writes it; 0 if the header gives none
 }
 
 func (h Header) Pages() int64 { return h.Size / int64(h.PageSize) }
@@ -66,6 +68,13 @@ func ParseHeader(b []byte) (Header, error) {
 		GapStart: i64(124), GapEnd: i64(132),
 		Size:     i64(140),
 		PageSize: int(be.Uint32(b[172:])),
+		FilePage: int(be.Uint16(b[16:])),
+	}
+	if h.FilePage == 1 {
+		h.FilePage = 65536
+	}
+	if h.FilePage < 512 || h.FilePage&(h.FilePage-1) != 0 {
+		h.FilePage = 0
 	}
 	switch {
 	case h.PageSize < 512 || h.PageSize > 65536 || h.PageSize&(h.PageSize-1) != 0:
@@ -179,7 +188,8 @@ func Walk(h Header, es []Entry, at func(off int64, n int) ([]byte, error), image
 // ascending.
 type Params struct {
 	zlib.Params
-	Raw []int64 `json:"raw,omitempty"`
+	Raw  []int64 `json:"raw,omitempty"`
+	Lock *Lock   `json:"lock,omitempty"`
 }
 
 type Op struct{}
@@ -204,7 +214,7 @@ func parse(params json.RawMessage) (Params, error) {
 	if err := json.Unmarshal(params, &p); err != nil {
 		return p, err
 	}
-	return p, checkRaw(p.Raw)
+	return p, errors.Join(checkRaw(p.Raw), p.Lock.check())
 }
 
 func checkRaw(raw []int64) error {
@@ -215,13 +225,18 @@ func checkRaw(raw []int64) error {
 }
 
 func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
-	if _, err := parse(params); err != nil {
+	p, err := parse(params)
+	if err != nil {
 		return err
 	}
-	return checkInputs(inputs, size)
+	return checkInputs(p.Lock, inputs, size)
 }
 
-func checkInputs(inputs []int64, size int64) error {
+func checkInputs(lock *Lock, inputs []int64, size int64) error {
+	size, err := lock.without(size)
+	if err != nil {
+		return err
+	}
 	if len(inputs) != 2 {
 		return fmt.Errorf("want inputs [plain, residue], got %d", len(inputs))
 	}
@@ -240,11 +255,16 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return err
 	}
-	return build(ctx, Zlib(p.Params), p.Raw, inputs, size, w)
+	return build(ctx, Zlib(p.Params), p.Raw, p.Lock, inputs, size, w)
 }
 
 // build writes the file of inputs whose pages c compresses, but for raw.
-func build(ctx context.Context, c Codec, raw []int64, inputs []reassemble.Input, size int64, w io.Writer) error {
+func build(ctx context.Context, c Codec, raw []int64, lock *Lock, inputs []reassemble.Input, size int64, w io.Writer) error {
+	size, err := lock.without(size)
+	if err != nil {
+		return err
+	}
+	w = lock.writer(w)
 	if inputs[1].Size() > MaxResidue {
 		return fmt.Errorf("residue of %d bytes", inputs[1].Size())
 	}
@@ -670,7 +690,9 @@ func (Op) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMes
 	if err != nil {
 		return err
 	}
-	return buildRange(ctx, env, Zlib(p.Params), p.Raw, inputs, size, off, n, w)
+	return p.Lock.ranges(size, off, n, w, func(size, off, n int64) error {
+		return buildRange(ctx, env, Zlib(p.Params), p.Raw, inputs, size, off, n, w)
+	})
 }
 
 func buildRange(ctx context.Context, env reassemble.Env, c Codec, raw []int64, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {

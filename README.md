@@ -115,7 +115,8 @@ reassemble --store DIR verify --all
 reassemble --store DIR doctor                  # objects nothing stored builds, by the index and blobs' sizes;
                                                # restore brings back what was deleted; else ingest a
                                                # file that holds one again
-reassemble --store DIR rescan                  # decompose what older versions stored whole
+reassemble --store DIR rescan                  # decompose what older versions stored whole, and join files
+                                               # stored cut into parts (x.db, x.001; x.001, x.002)
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
 reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1
                                                # streams rankflate stored at 1% or more, if now smaller;

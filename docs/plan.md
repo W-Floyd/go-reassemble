@@ -694,6 +694,27 @@ This is how old objects benefit from a new format: register an analyzer, run
 someone is browsing, ahead of a whole-store rescan running beside it: an object one of them
 is working on, the other waits for, then skips.
 
+**Joins.** Files stored cut into parts (`X.001`, `X.002`; from `X.000`; or `X.db`, `X.001`, as
+SQLite's multiplexor names them) are joined at the end of a rescan (`joins.go`), whichever
+containers hold the parts, at one path in each. A wrong join loses nothing, its parts still
+rebuilding exactly, but shows a file that never was, so all of these must hold:
+
+- the parts are numbered without a gap, each as large as the first but the last, which is no larger;
+- an analyzer that sniffs the first part says the file is of just their total length, by what
+  the file itself records (`Joinable`: ZIPVFS's header, its data area's end rounded up to a page,
+  exact for each of 157 databases seen; zip's end record), and that the first part alone is not;
+- no other set of parts with that first part passes;
+- that analyzer decomposes the joined file.
+
+The joined file J is then a `splice@1` of its parts and a view of the first, and each part becomes a
+`splice@1` range of J, its bytes going if J builds without the parts. The two form a cycle, as
+a gzip and its contents may. J is offered to later analyzer versions as a blob pack replaced
+is. A set that failed is recorded on its first part (kind `#join`), under the analyzer's key,
+and tried again only once that changes. Ingest does not join: parts may come in any order.
+Not joined: parts of three or more where several releases have middle parts of one size, as
+nothing says which go together; `.z01` zips, whose offsets are by disk; sparse image parts,
+which overlay; gzip, whose length only a full read would show.
+
 **GC** keeps everything a ref reaches through any of its recipes' inputs, or reached until it
 was moved or deleted within the store's retention (`Store.RefLog`; 30 days), and removes the
 rest: blobs, recipes, and the digest index, paths and analyses recorded for them. Keeping
@@ -1236,7 +1257,10 @@ hold their own ops to the same rules.
    and legacy frames (`lz4 -l`).
    ZIPVFS databases of `ndsc` pages are built (`zipvfs@2`: `zipvfs@1` with the page
    compressor in its params). Its analyzer is `zipvfs-ndsc`, not `zipvfs` at a later version,
-   which would have a rescan redo every zlib one. Not yet: a database split into parts.
+   which would have a rescan redo every zlib one. SQLite never writes the page at 1 GiB, which it
+   locks by, and ZIPVFS's offsets leave it out: the recipe says where it is (`lock`), and all else
+   is laid out as if it were not there. A database split into parts is joined first
+   ([Ingest and rescan](#ingest-and-rescan)).
 5. **Embedded image containers** (the first use): uImage and signed boot images (built), Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:

@@ -3,6 +3,7 @@ package zipvfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -70,6 +71,7 @@ func (ndscCompressor) Close() {}
 type Params2 struct {
 	Codec string  `json:"codec"`
 	Raw   []int64 `json:"raw,omitempty"`
+	Lock  *Lock   `json:"lock,omitempty"`
 }
 
 // Op2 is zipvfs@2.
@@ -86,37 +88,40 @@ func (Op2) Parallel() string { return Op{}.Parallel() }
 // Estimate: ndsc on every core of a small machine.
 func (Op2) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 100e6} }
 
-func parse2(params json.RawMessage) (Codec, []int64, error) {
+func parse2(params json.RawMessage) (Codec, Params2, error) {
 	var p Params2
 	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, nil, err
+		return nil, p, err
 	}
 	if p.Codec != "ndsc" {
-		return nil, nil, fmt.Errorf("codec %q", p.Codec)
+		return nil, p, fmt.Errorf("codec %q", p.Codec)
 	}
-	return NDSC{}, p.Raw, checkRaw(p.Raw)
+	return NDSC{}, p, errors.Join(checkRaw(p.Raw), p.Lock.check())
 }
 
 func (Op2) Check(params json.RawMessage, inputs []int64, size int64) error {
-	if _, _, err := parse2(params); err != nil {
-		return err
-	}
-	return checkInputs(inputs, size)
-}
-
-func (Op2) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
-	c, raw, err := parse2(params)
+	_, p, err := parse2(params)
 	if err != nil {
 		return err
 	}
-	return build(ctx, c, raw, inputs, size, w)
+	return checkInputs(p.Lock, inputs, size)
+}
+
+func (Op2) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
+	c, p, err := parse2(params)
+	if err != nil {
+		return err
+	}
+	return build(ctx, c, p.Raw, p.Lock, inputs, size, w)
 }
 
 // BuildRange is Op's.
 func (Op2) BuildRange(ctx context.Context, env reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size, off, n int64, w io.Writer) error {
-	c, raw, err := parse2(params)
+	c, p, err := parse2(params)
 	if err != nil {
 		return err
 	}
-	return buildRange(ctx, env, c, raw, inputs, size, off, n, w)
+	return p.Lock.ranges(size, off, n, w, func(size, off, n int64) error {
+		return buildRange(ctx, env, c, p.Raw, inputs, size, off, n, w)
+	})
 }

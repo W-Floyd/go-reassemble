@@ -131,11 +131,11 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	for _, h := range refs {
 		named[h] = -1
 	}
-	// The counts and the walk are separate reads: side by side.
+	// The counts, the walk and the files left are separate reads: side by side.
 	counter, counted := a.store.(StatsCounter)
 	var objects map[Hash]bool // without a counter
 	var counts errgroup.Group
-	wctx, cancel := context.WithCancel(ctx) // either failing stops the other
+	wctx, cancel := context.WithCancel(ctx) // any failing stops the others
 	defer cancel()
 	if counted {
 		counts.Go(func() error {
@@ -155,6 +155,13 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	} else {
 		objects = map[Hash]bool{}
 	}
+	var left errgroup.Group
+	left.Go(func() (err error) {
+		if st.Left, st.LeftBytes, err = a.leftFiles(wctx); err != nil {
+			cancel()
+		}
+		return err
+	})
 	differ := ""
 	if d := a.reg.Differ(); d != nil {
 		differ = d.Op().String()
@@ -202,10 +209,13 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	if err != nil {
 		cancel()
 	}
-	// The first to fail cancelled the other.
-	if cerr := counts.Wait(); cerr != nil && (err == nil || errors.Is(err, context.Canceled)) {
-		return st, cerr
-	} else if err != nil {
+	// The first to fail cancelled the others.
+	for _, e := range []error{counts.Wait(), left.Wait()} {
+		if e != nil && (err == nil || errors.Is(err, context.Canceled)) {
+			err = e
+		}
+	}
+	if err != nil {
 		return st, err
 	}
 	for h, n := range named {
@@ -237,9 +247,6 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	a.provMu.Unlock()
 	st.ProvisionalHeld = a.provHeld.Load()
 	if st.Trash, err = a.store.TrashTotals(); err != nil {
-		return st, err
-	}
-	if st.Left, st.LeftBytes, err = a.leftFiles(ctx); err != nil {
 		return st, err
 	}
 	if err := a.sweepGraph(ctx, true, g, nil, &st.GC); err != nil {

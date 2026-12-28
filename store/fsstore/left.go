@@ -8,7 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"golang.org/x/sync/errgroup"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/purge"
@@ -22,62 +25,77 @@ func (s *Store) LeftFiles(ctx context.Context, fn func(reassemble.LeftFile) erro
 	if err != nil {
 		return err
 	}
-	for _, d := range shards {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	left := make([][]reassemble.LeftFile, len(shards))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(statReaders)
+	for i, d := range shards {
 		prefix, err := hex.DecodeString(d.Name())
 		if err != nil || len(prefix) != 1 || !d.IsDir() {
 			continue
 		}
-		es, err := os.ReadDir(filepath.Join(root, d.Name()))
-		if err != nil {
+		g.Go(func() (err error) {
+			left[i], err = s.leftIn(gctx, filepath.Join(root, d.Name()), prefix)
 			return err
-		}
-		if len(es) == 0 {
-			continue
-		}
-		// After the files: a row committed since is of one of them.
-		known := map[form]bool{}
-		if err := s.db.read(nil, func(on querier) error {
-			q, args := `SELECT id, zstd FROM blobs WHERE data IS NULL AND id >= ?1 AND id < ?2
-UNION ALL SELECT object, zstd FROM trash WHERE moved = 0`, []any{prefix, []byte{prefix[0] + 1}}
-			if prefix[0] == 0xff {
-				q, args = strings.Replace(q, " AND id < ?2", "", 1), args[:1]
-			}
-			return scanRowsCtx(ctx, on, q, args, func(rows *sql.Rows) error {
-				var b []byte
-				var f form
-				err := rows.Scan(&b, &f.zstd)
-				if err == nil {
-					f.h, err = hashOf(b)
-				}
-				known[f] = true
-				return err
-			})
-		}); err != nil {
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	for _, l := range slices.Concat(left...) {
+		if err := fn(l); err != nil {
 			return err
-		}
-		for _, e := range es {
-			f, ok := parseBlobName(e.Name())
-			if !ok || known[f] {
-				continue
-			}
-			fi, err := e.Info()
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			} else if err != nil {
-				return err
-			}
-			if !fi.Mode().IsRegular() {
-				continue
-			}
-			if err := fn(reassemble.LeftFile{ID: f.h, Compressed: f.zstd, Stored: fi.Size()}); err != nil {
-				return err
-			}
 		}
 	}
-	return nil
+	return ctx.Err()
+}
+
+// leftIn is LeftFiles of dir, the files of the blobs whose IDs begin with prefix.
+func (s *Store) leftIn(ctx context.Context, dir string, prefix []byte) (left []reassemble.LeftFile, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	es, err := os.ReadDir(dir)
+	if err != nil || len(es) == 0 {
+		return nil, err
+	}
+	// After the files: a row committed since is of one of them.
+	known := map[form]bool{}
+	if err := s.db.read(nil, func(on querier) error {
+		q, args := `SELECT id, zstd FROM blobs WHERE data IS NULL AND id >= ?1 AND id < ?2
+UNION ALL SELECT object, zstd FROM trash WHERE moved = 0`, []any{prefix, []byte{prefix[0] + 1}}
+		if prefix[0] == 0xff {
+			q, args = strings.Replace(q, " AND id < ?2", "", 1), args[:1]
+		}
+		return scanRowsCtx(ctx, on, q, args, func(rows *sql.Rows) error {
+			var b []byte
+			var f form
+			err := rows.Scan(&b, &f.zstd)
+			if err == nil {
+				f.h, err = hashOf(b)
+			}
+			known[f] = true
+			return err
+		})
+	}); err != nil {
+		return nil, err
+	}
+	for _, e := range es {
+		f, ok := parseBlobName(e.Name())
+		if !ok || known[f] {
+			continue
+		}
+		fi, err := e.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		left = append(left, reassemble.LeftFile{ID: f.h, Compressed: f.zstd, Stored: fi.Size()})
+	}
+	return left, nil
 }
 
 // parseBlobName is the file filePath names name.

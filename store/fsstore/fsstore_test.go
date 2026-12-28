@@ -986,7 +986,7 @@ func TestTotalsLegacy(t *testing.T) {
 		}
 	}
 	// Back to the old layout: no column, no totals, every anchor key indexed.
-	for _, q := range []string{`DROP TRIGGER totals_insert`, `DROP TRIGGER totals_delete`, `DROP TRIGGER totals_update`, `DROP TABLE totals`, `ALTER TABLE blobs DROP COLUMN stored`,
+	for _, q := range []string{`DROP TRIGGER totals_insert`, `DROP TRIGGER totals_delete`, `DROP TRIGGER totals_update`, `DROP TABLE totals`, `DROP INDEX blobs_sizes; DROP INDEX blobs_files; ALTER TABLE blobs DROP COLUMN stored`,
 		`CREATE TABLE anchors (key INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (key, id)) WITHOUT ROWID`, `CREATE INDEX anchors_id ON anchors (id)`, `INSERT INTO anchors VALUES (1, x'00')`} {
 		if _, err := s.db.Exec(q); err != nil {
 			t.Fatal(err)
@@ -1032,6 +1032,73 @@ func TestTotalsLegacy(t *testing.T) {
 	}
 	delete(want, big)
 	checkTotals(t, s, want)
+}
+
+// TestCountStats counts blobs at the ends of eachRange's ranges, in a file and in the row, in a
+// store with sizesSchema's indexes, one from before them, and that one once BackfillTotals has
+// made them. Only there do the counts not read the rows.
+func TestCountStats(t *testing.T) {
+	s, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const syn, real = "syn", "real"
+	ends := []reassemble.Hash{{}, {0x03}, {0x04}, {0x7f}, {0x80}, {0xfb}, {0xfc}, {0xff}}
+	for i := range ends {
+		if i%2 == 1 {
+			for j := 1; j < len(ends[i]); j++ {
+				ends[i][j] = 0xff
+			}
+		}
+	}
+	for i, h := range ends { // of 100 bytes, 10 stored
+		data := any([]byte("0123456789"))
+		if i < 3 {
+			data = nil
+		}
+		if err := s.exec(`INSERT INTO blobs (id, size, zstd, data, stored) VALUES (?, 100, 0, ?, 10)`, h[:], data); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(s.AddPath("a", h), s.AddPath("b", h)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, last := ends[0], ends[len(ends)-1]
+	if err := errors.Join(
+		s.AddNote(syn, []string{first.String(), last.String(), ends[3].String()}),
+		s.AddNote(real, []string{ends[3].String()}),
+		s.AddAliases(ends[1], 100, []reassemble.Alias{{Kind: reassemble.KindMD5, Digest: []byte("a")}}),
+		s.AddTried(ends[2], "#delta", []string{""}),
+	); err != nil {
+		t.Fatal(err)
+	}
+	q := reassemble.StatsQuery{Synthetic: syn, Real: real, TriedKind: "#delta", MinSize: 4, MaxSize: 100}
+	want := reassemble.StatsCounts{Objects: 8, Blobs: 8, BlobBytes: 800, Stored: 80, Synthetic: 2, SyntheticBlobs: 2, SyntheticStored: 20, NoAliases: 5, Unpacked: 7}
+	for _, tt := range []struct {
+		name  string
+		do    func() error
+		sized bool
+	}{
+		{"new", func() error { return nil }, true},
+		{"from before", func() error { return s.exec(`DROP INDEX blobs_sizes; DROP INDEX blobs_files`) }, false},
+		{"backfilled", s.BackfillTotals, true},
+		{"backfilled again", s.BackfillTotals, true},
+	} {
+		if err := tt.do(); err != nil {
+			t.Fatal(tt.name, err)
+		}
+		if sized, err := s.sized(t.Context()); err != nil || sized != tt.sized {
+			t.Errorf("%s: sized %v (%v)", tt.name, sized, err)
+		}
+		if got, err := s.CountStats(t.Context(), q); err != nil || got != want {
+			t.Errorf("%s: counted %+v (%v)\nwant %+v", tt.name, got, err, want)
+		}
+		var of int64
+		if err := s.StoredSizesOf(t.Context(), ends, func(_ reassemble.Hash, n int64) error { of += n; return nil }); err != nil || of != 80 {
+			t.Errorf("%s: stored sizes of all: %d (%v)", tt.name, of, err)
+		}
+	}
 }
 
 // TestMembers keeps the member index at each container's first recipe with entries, by ID,

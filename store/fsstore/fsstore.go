@@ -15,6 +15,7 @@ package fsstore
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	"database/sql"
@@ -458,7 +459,8 @@ func (s *Store) Totals() (reassemble.Totals, error) {
 
 // BackfillTotals records the stored size of each blob lacking one, by a stat of its file
 // (a small blob's is its row's data, already known): a store made before they were kept. A
-// blob whose file is gone is left, and the first such error returned at the end.
+// blob whose file is gone is left, and the first such error returned at the end. It then
+// indexes the sizes (sizesSchema), once, writes waiting: opening a large store would take minutes.
 func (s *Store) BackfillTotals() error {
 	var firstErr error
 	var after int64 // rowid
@@ -481,7 +483,7 @@ func (s *Store) BackfillTotals() error {
 		})
 		if err != nil || len(rows) == 0 {
 			if err == nil {
-				err = firstErr
+				err = cmp.Or(firstErr, s.indexSizes())
 			}
 			return err
 		}

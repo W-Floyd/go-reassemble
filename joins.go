@@ -406,47 +406,132 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 		if a.keepBlobs {
 			return nil
 		}
-		return a.freeParts(ctx, j, d, id, rep)
+		freed, err := a.freeParts(ctx, j.parts, j.path, d, id)
+		rep.Trashed += freed
+		return err
 	})
 }
 
-// freeParts gives each part of d, joined by recipe id, a recipe as a range of it, and deletes
-// its blob: only if d builds without any of them.
-func (a *Archive) freeParts(ctx context.Context, j joinSet, d Digests, id Hash, rep *RescanReport) error {
-	c := &buildCheck{ctx: ctx, gone: map[Hash]bool{}, dropped: setOf(id)}
-	for _, p := range j.parts {
-		c.gone[p.ID] = true
+// freeParts gives each of parts, which end to end are d, a recipe as a range of it, and deletes
+// its blob, or the recipe pack gave it for one: only if d builds without any of them, and
+// without recipe id, which joins them. One decomposed itself is left. It returns the bytes of
+// the blobs deleted.
+func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d Digests, id Hash) (int64, error) {
+	type part struct {
+		Digests
+		at     int64
+		blob   bool
+		packed []Hash // recipes
 	}
-	if ok, err := c.builds(a, d.ID); err != nil || !ok {
-		return err
-	}
+	gone, dropped := map[Hash]bool{}, setOf(id)
+	seen := map[Hash]bool{}
+	var todo []part
 	off := int64(0)
-	done := map[Hash]bool{}
-	for _, p := range j.parts {
-		at := off
+	for _, p := range parts {
+		x := part{Digests: p, at: off}
 		off += p.Size
-		if _, err := a.store.BlobSize(p.ID); done[p.ID] || errors.Is(err, ErrNotFound) {
-			continue // built already
-		} else if err != nil {
-			return err
+		if seen[p.ID] || p.Size == 0 {
+			continue
 		}
-		done[p.ID] = true
-		rec, err := a.joinRecipe(p, [][3]int64{{0, at, p.Size}}, []InputSpec{RefTo(d.ID, d.Size)}, metaPart)
+		seen[p.ID] = true
+		if _, err := a.store.BlobSize(p.ID); err == nil {
+			x.blob = true
+		} else if !errors.Is(err, ErrNotFound) {
+			return 0, err
+		}
+		if prov, err := a.provisionalOf(p.ID); err != nil {
+			return 0, err
+		} else if prov != nil {
+			continue // its bytes are for its proof
+		}
+		rs, err := a.store.Recipes(p.ID)
 		if err != nil {
-			return err
+			return 0, err
+		}
+		for _, r := range rs {
+			if r.Meta != nil && (r.Meta.Analyzer == metaDelta || r.Meta.Analyzer == metaChunks) {
+				rid, err := r.ID()
+				if err != nil {
+					return 0, err
+				}
+				x.packed = append(x.packed, rid)
+			}
+		}
+		if !x.blob && (len(x.packed) == 0 || len(x.packed) < len(rs)) {
+			continue // built already
+		}
+		for _, rid := range x.packed {
+			dropped[rid] = true
+		}
+		gone[p.ID] = true
+		todo = append(todo, x)
+	}
+	builds := func() (bool, error) {
+		return (&buildCheck{ctx: ctx, gone: gone, dropped: dropped}).builds(a, d.ID)
+	}
+	if ok, err := builds(); err != nil || !ok {
+		return 0, err
+	}
+	for _, p := range todo {
+		rec, err := a.joinRecipe(p.Digests, [][3]int64{{0, p.at, p.Size}}, []InputSpec{RefTo(d.ID, d.Size)}, metaPart)
+		if err != nil {
+			return 0, err
 		}
 		if _, err := a.putRecipe(rec); err != nil {
-			return err
-		}
-		freed := false
-		if err := a.freeOpened(ctx, p.ID, j.path, &freed); err != nil {
-			return err
-		}
-		if freed {
-			rep.Trashed += p.Size
+			return 0, err
 		}
 	}
-	return nil
+	var freed int64
+	each := maxMembers // each group checks all that d builds from
+	if a.keepsCopies() {
+		each = 64 // files open at once
+	}
+	for group := range slices.Chunk(todo, each) {
+		kept := make([]Blob, len(group)) // for retain
+		for i, p := range group {
+			if p.blob {
+				kept[i] = a.openToRetain(p.ID, path)
+			}
+		}
+		ok, err := func() (bool, error) { // as free does, one check for them all
+			defer a.lockFrees()()
+			if err := a.store.DropPins(a.now()); err != nil {
+				return false, err
+			}
+			if ok, err := builds(); err != nil || !ok {
+				return false, err
+			}
+			for _, p := range group {
+				for _, rid := range p.packed {
+					if err := a.trashRecipe(p.ID, rid, ReasonDecomposed); err != nil {
+						return false, err
+					}
+				}
+				if p.blob {
+					if err := a.store.TrashBlob(p.ID, ReasonDecomposed); err != nil {
+						return false, err
+					}
+				}
+			}
+			return true, nil
+		}()
+		for i, p := range group {
+			if err == nil && ok && p.blob {
+				freed += p.Size
+				a.observe(Freed{ID: p.ID, Size: p.Size})
+			}
+			if b := kept[i]; b != nil {
+				if err == nil && ok {
+					err = a.retain(ctx, p.ID, p.Size, path, b)
+				}
+				b.Close()
+			}
+		}
+		if err != nil || !ok {
+			return freed, err
+		}
+	}
+	return freed, nil
 }
 
 func (a *Archive) joinRecipe(d Digests, segs [][3]int64, ins []InputSpec, by string) (*Recipe, error) {

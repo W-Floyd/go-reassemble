@@ -22,10 +22,12 @@ import (
 type RescanReport struct {
 	Relisted          int // containers whose recipes list files they did not (Relist)
 	Tried, Decomposed int
-	Skipped           int   // objects every analyzer had already left opaque
-	Joined            int   // files joined from the parts they were stored cut into, and decomposed
-	Revised           int   // decomposed objects a newer analyzer version gave a recipe
-	Trashed           int64 // bytes of blobs moved to trash because a recipe now builds them
+	Skipped           int // objects every analyzer had already left opaque
+	// Joined are files joined from the parts they were stored cut into, and decomposed, or
+	// from another file's members (Concatenator).
+	Joined  int
+	Revised int   // decomposed objects a newer analyzer version gave a recipe
+	Trashed int64 // bytes of blobs moved to trash because a recipe now builds them
 	// Selected objects of SelectedBytes in all are those RedoWith offers (or would).
 	Selected      int
 	SelectedBytes int64
@@ -87,8 +89,8 @@ func (a *Archive) readAgain(ctx context.Context, h Hash, read func() error) erro
 // blob whose new recipe verifies is deleted, unless WithKeepBlobs. It then builds and
 // re-analyzes decomposed objects whose recipe came from an older version of an analyzer that
 // still accepts them, and blobs pack replaced with deltas, adding the new recipe beside the
-// old. Last, it joins files stored cut into numbered parts, where a Joinable analyzer is sure
-// of them. Each object gets the hint its container recorded for it. Nothing is opened again
+// old. Last, it joins the members of files decomposed before that was done (Concatenator), and
+// files stored cut into numbered parts, where a Joinable analyzer is sure of them. Each object gets the hint its container recorded for it. Nothing is opened again
 // until an analyzer that has not tried it is registered, its version rises, or a
 // Fingerprinter's fingerprint (a KindFingerprinter's, for its kind) changes.
 func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
@@ -112,6 +114,9 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	if err := a.rescanBuilt(ctx, plan.jobs, plan.prov, plan.tgt, plan.hints, &rep, false); err != nil {
 		return rep, err
 	}
+	if err := a.rescanMembers(ctx, ans, plan.members, plan.hints, &rep, false); err != nil {
+		return rep, err
+	}
 	if err := a.joinParts(ctx, ans, &rep); err != nil {
 		return rep, err
 	}
@@ -128,6 +133,7 @@ type rescanPlan struct {
 	tgt                  map[Hash]Target
 	blobs                []rescanItem
 	jobs                 []rescanJob
+	members              []Target // decomposed, their members not yet joined
 	skipped, jobsSkipped int
 	relisted             int
 	kinds                []string // the hints' kinds, which kind fingerprints depend on
@@ -150,6 +156,9 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 		noteRecipe(r.Target, r.Meta, p.prov, p.tgt)
 		if rls.of(r.Meta) != nil {
 			relist[r.Target.ID] = true
+		}
+		if concatenatorOf(ans, r.Meta) != nil {
+			p.members = append(p.members, r.Target)
 		}
 		for _, e := range r.Meta.entries() {
 			if ref := r.Refs[e.Input]; ref != nil {
@@ -193,6 +202,9 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 	if err != nil {
 		return nil, err
 	}
+	if p.members, err = unjoined(p.members, tried); err != nil {
+		return nil, err
+	}
 	t.End()
 	_, t = a.countTask(ctx, "plan", "objects", "objects", int64(len(blobs)+len(p.tgt)))
 	for _, b := range blobs {
@@ -230,6 +242,7 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 	var rep RescanReport
 	var blobs []rescanItem
 	var built, relist []Hash
+	var members []Target
 	rls := a.relisters(ans)
 	seen := map[Hash]bool{}
 	for _, h := range hs {
@@ -270,6 +283,9 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 		}
 		for _, r := range rs {
 			noteRecipe(r.Target, r.Meta, prov, tgt)
+			if concatenatorOf(ans, r.Meta) != nil {
+				members = append(members, r.Target)
+			}
 		}
 		if slices.ContainsFunc(rs, func(r *Recipe) bool { return rls.of(r.Meta) != nil }) {
 			relist = append(relist, h)
@@ -290,9 +306,15 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 	if err != nil {
 		return rep, err
 	}
+	if members, err = unjoined(members, a.store.Tried); err != nil {
+		return rep, err
+	}
 	// Decomposed and up to date: builtJobs counts only packed ones it skips.
 	rep.Skipped += skipped
 	for _, h := range built {
+		if slices.ContainsFunc(members, func(t Target) bool { return t.ID == h }) {
+			continue
+		}
 		if _, ok := tgt[h]; !ok || !slices.ContainsFunc(jobs, func(j rescanJob) bool { return j.h == h }) && prov[h] != nil {
 			rep.Skipped++
 		}
@@ -300,7 +322,65 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 	if err := a.rescanBuilt(ctx, jobs, prov, tgt, hints, &rep, true); err != nil {
 		return rep, err
 	}
-	return rep, nil
+	return rep, a.rescanMembers(ctx, ans, members, hints, &rep, true)
+}
+
+// unjoined is those of ts, each once, whose members are not yet joined or known not to be,
+// largest first.
+func unjoined(ts []Target, triedOf func(Hash, string) ([]string, error)) ([]Target, error) {
+	slices.SortFunc(ts, func(x, y Target) int {
+		return cmp.Or(cmp.Compare(y.Size, x.Size), bytes.Compare(x.ID[:], y.ID[:]))
+	})
+	ts = slices.CompactFunc(ts, func(x, y Target) bool { return x.ID == y.ID })
+	var err error
+	ts = slices.DeleteFunc(ts, func(t Target) bool {
+		tried, terr := triedOf(t.ID, triedMembers)
+		err = cmp.Or(err, terr)
+		return slices.Contains(tried, membersBy)
+	})
+	return ts, err
+}
+
+// rescanMembers joins the members of each of ts (joinMembers) by its recipe: it is not built,
+// nor analyzed again.
+func (a *Archive) rescanMembers(ctx context.Context, ans analyzers, ts []Target, hints *hintSet, rep *RescanReport, objTasks bool) error {
+	var mu sync.Mutex
+	sizes := map[Hash]int64{}
+	for _, t := range ts {
+		sizes[t.ID] = t.Size
+	}
+	return concurrently(ctx, a, "joining", ts, func(t Target) Hash { return t.ID }, sizes, hints.kind, func(a *Archive, tg Target, prog *progress, pool *idlePool) error {
+		claimed := claimObject(a, tg.ID)
+		defer claimed.release()
+		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", hints.name(tg.ID), tg.Size)
+		defer t.End()
+		prog.track(tg.ID, t)
+		rs, err := a.store.Recipes(tg.ID)
+		if err != nil {
+			return err
+		}
+		rec := ListedRecipe(rs)
+		if rec == nil {
+			return nil
+		}
+		c := concatenatorOf(ans, rec.Meta)
+		if c == nil {
+			return nil
+		}
+		s := a.newSession(ans)
+		s.idle = pool
+		joined, freed, err := a.joinMembers(octx, c, rec, Hint{Path: hints.name(tg.ID)}, 1, s, &ancestors{h: tg.ID, size: tg.Size})
+		mu.Lock()
+		rep.Trashed += freed
+		if joined {
+			rep.Joined++
+		}
+		mu.Unlock()
+		if a.passOver(rep, &mu, tg.ID, err) {
+			return nil
+		}
+		return err
+	})
 }
 
 // noteRecipe records what r says for Rescan: the highest version of each analyzer that gave

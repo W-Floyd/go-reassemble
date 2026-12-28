@@ -80,3 +80,9 @@ func reportEnd(obj reassemble.Object, n int64) {
 		f(n)
 	}
 }
+
+// plainHint is the hint of obj's plain text.
+func plainHint(obj reassemble.Object) reassemble.Hint {
+	h := obj.Hint()
+	return reassemble.Hint{Path: h.Path, Synthetic: h.Part}
+}

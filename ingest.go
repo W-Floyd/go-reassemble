@@ -405,6 +405,18 @@ type ancestors struct {
 	pending *pendingDigest // h, not yet known
 	up      *ancestors
 	src     *source // h's bytes, if read in this ingest: what its children are read in place from
+	parts   bool    // h is read from what is stored of its parts (partsObject)
+}
+
+// inParts reports whether what is read in place from c is read from stored parts of an object:
+// held, it could be read to build one of them, which its own reading waits for.
+func (c *ancestors) inParts() bool {
+	for ; c != nil && (c.src == nil || c.src.tmp == nil); c = c.up {
+		if c.parts {
+			return true
+		}
+	}
+	return false
 }
 
 // has reports whether d is one of them. A pending one is waited for only if its size is d's.
@@ -859,9 +871,18 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op, Provisional: prov})
 		a.logf("%s %s: %s", d.ID, hint.Path, rec.Op)
 		if viewer != nil {
-			return true, a.views(ctx, an, viewer, obj, em, rec, end)
+			err = a.views(ctx, an, viewer, obj, em, rec, end)
+		} else {
+			err = em.dropDecoded(rec)
 		}
-		return true, em.dropDecoded(rec)
+		if c := concatenatorOf(s.analyzers, rec.Meta); c != nil && err == nil {
+			if _, _, jerr := a.joinMembers(ctx, c, rec, hint, depth+1, s, anc); jerr != nil {
+				if err = ctx.Err(); err == nil {
+					a.logf("%s %s: joining its members: %v", d.ID, hint.Path, jerr)
+				}
+			}
+		}
+		return true, err
 	}
 	if err := em.dropDecoded(nil); err != nil {
 		return false, err
@@ -1262,7 +1283,7 @@ func (e *emitter) empties(fs []EmptyFile) error {
 // verified, and gives its input.
 func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 	if src != nil {
-		if err == nil && !e.noHold {
+		if err == nil && !e.noHold && (src.tmp != nil || !e.anc.inParts()) {
 			c := e.a.hold(d.ID, src, d.Size)
 			e.mu.Lock()
 			e.held = append(e.held, c)

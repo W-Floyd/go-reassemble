@@ -115,7 +115,7 @@ func rankflateWith(ctx context.Context, obj reassemble.Object, emit reassemble.E
 		res, aerr = analyzeStream(ctx, obj, size, &capped{w: pw, n: rankflate.MaxPlain(size)}, &side, o)
 		pw.CloseWithError(aerr)
 	}()
-	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	p, err := emit.Child(pr, plainHint(obj))
 	pr.CloseWithError(errors.New("deflate: plain text no longer read")) // unblocks AnalyzeStream if Child gave up
 	<-done
 	reassemble.ReportBehind(ctx, prog.Snapshot().Done, size)

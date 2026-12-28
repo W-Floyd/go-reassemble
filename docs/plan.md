@@ -715,6 +715,28 @@ Not joined: parts of three or more where several releases have middle parts of o
 nothing says which go together; `.z01` zips, whose offsets are by disk; sparse image parts,
 which overlay; gzip, whose length only a full read would show.
 
+**Members.** A gzip of several members is one file (RFC 1952 2.2), such as an image compressed in
+chunks, and each member's content only a part of it. Once the gzip has its recipe, on ingest, the
+archive makes the whole of the contents (`members.go`): a `splice@1` of them, a view of the gzip by
+`members@1` named as a member's content is, decomposed as any file. If an analyzer takes it, the
+contents become ranges of it, as a joined file's parts do; if not, it stays a splice of them.
+Nothing is inflated again but a member no analyzer decomposes, which is decoded by `inflate@1`.
+The analyzer reads the contents where they are, never a copy of the whole: 23.6 GB, nearly all
+zeros, in 176 members took 15 s more than the gzip alone.
+
+- Each content must match its member's CRC-32 and size, which nothing else checks. If one does not,
+  or what follows the last member starts as another (one cut short in its header), there is no view.
+  Zero padding and bytes of no member after the last are left out. Apple and GNU gzip, pigz, 7-Zip,
+  zstd, Go and Python all join members and fail on a wrong checksum; for a last one cut in its
+  header all but pigz fail. They differ on zeros between members: Python goes on past them, as here,
+  and the rest stop, giving only what precedes them.
+- The contents are marked synthetic, but for a named member's after the first, or the first's if the
+  second is named: files compressed one by one and put end to end.
+- The gzip is recorded as tried (kind `#members`), so a rescan does this once for a gzip stored
+  before, from its recipe: one of a single member is known by its recipe's one entry, and not opened.
+- An analyzer says which of its files' members make one (`Concatenator`): gzip does, and
+  `zlib-stream` does not, as nothing says its streams are one file.
+
 **GC** keeps everything a ref reaches through any of its recipes' inputs, or reached until it
 was moved or deleted within the store's retention (`Store.RefLog`; 30 days), and removes the
 rest: blobs, recipes, and the digest index, paths and analyses recorded for them. Keeping

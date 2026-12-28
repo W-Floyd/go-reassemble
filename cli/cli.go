@@ -1054,7 +1054,7 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 		fmt.Fprintf(c.stdout, "%d containers' files listed again\n", rep.Relisted)
 	}
 	if rep.Joined > 0 {
-		fmt.Fprintf(c.stdout, "%d files joined from their parts\n", rep.Joined)
+		fmt.Fprintf(c.stdout, "%d files joined from their parts or members\n", rep.Joined)
 	}
 	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes moved to trash, %s\n",
 		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Trashed, time.Since(start).Round(time.Millisecond))

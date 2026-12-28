@@ -39,6 +39,7 @@ putting the container back together lets that content be shared. The design is i
 | update files of tagged records (`Key=Value;` tags, each before its data) | `splice@1`: each file whole, however many records carry it, decomposed in turn, and the records' headers and tags | working |
 | other block-aligned filesystem images | `blockmap@1` and an `hdiffpatch@1` delta | op working; analyzer planned |
 | gzip, deflated zip members | `preflate@1`: preflate-rs, statically linked; `inflate@1` the other way | working |
+| gzip of several members | `splice@1` of the members; what they decode to end to end, as `gunzip` gives it, is a view by `members@1`, decomposed in turn | working (to 4,096 members; not if a checksum is wrong or the last is cut short) |
 | Linux kernel modules (`.ko`) | kept whole; each data symbol of 16 KiB or more, such as an image the driver loads into a device, is a view, `module.symbol`, by `splice@1` | working (not compressed sections) |
 | files of zlib streams back to back | `splice@1` of each stream's 2-byte header and Adler-32 around its deflate stream, decomposed as gzip's | working |
 | `HAFZ` files: one file, compressed a block at a time by zlib behind an index of the blocks | `zlibseq@1`: the file, decomposed in turn, its blocks compressed again, and the header and index | working (a block another encoder made is kept twice) |
@@ -118,7 +119,8 @@ reassemble --store DIR doctor                  # objects nothing stored builds, 
                                                # restore brings back what was deleted; else ingest a
                                                # file that holds one again
 reassemble --store DIR rescan                  # decompose what older versions stored whole, and join files
-                                               # stored cut into parts (x.db, x.001; x.001, x.002)
+                                               # stored cut into parts (x.db, x.001; x.001, x.002) or
+                                               # held in a gzip of several members
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
 reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1
                                                # streams rankflate stored at 1% or more, if now smaller;

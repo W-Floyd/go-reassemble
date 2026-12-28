@@ -242,7 +242,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 		}
 	}()
 
-	child, cerr := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	child, cerr := emit.Child(pr, plainHint(obj))
 	pr.CloseWithError(errors.New("deflate: plain text no longer read"))
 	if cerr != nil {
 		cancel()

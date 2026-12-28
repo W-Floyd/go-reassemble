@@ -186,6 +186,11 @@ scoped by recipe ID. Left:
   - Sparse image parts: each is a whole sparse image, to be overlaid, not spliced, so not a join
     but an op or a `blockmap` of their contents.
   Count the last three in the archive before building any.
+- Gzips of more than 4,096 members (`maxMembers`; bgzip makes one for each 64 KiB) are not joined.
+  Each range read of the joined file decodes its recipe's whole JSON (`splice.parse`) and encodes the
+  recipe for its ID (`rangeEnvOf`), so reading every member is quadratic. Keep the parsed layout in
+  the archive's cache (`CacheOf`, as `inflate` keeps its index) and the ID with the plan, then raise
+  the bound. Reads of any large tar or image a range at a time gain too.
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.

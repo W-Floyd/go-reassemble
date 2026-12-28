@@ -152,7 +152,7 @@ func innerName(fname, outer string) string {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	return Members(ctx, obj, emit, Framing{Header: header, Trailer: 8, Padded: true, Name: innerName})
+	return Members(ctx, obj, emit, Framing{Header: header, Trailer: 8, Padded: true, Name: innerName, OneFile: true})
 }
 
 // Framing is a format of members each wrapping a raw deflate stream: gzip's, or zlib's.
@@ -166,6 +166,9 @@ type Framing struct {
 	Padded bool
 	// Name is what a member decompresses to, from its header's name and the file's.
 	Name func(fname, outer string) string
+	// OneFile: several members decode, end to end, to one file (RFC 1952 2.2), each alone a part
+	// of it. Of zlib streams back to back nothing says so: they may be blocks of anything.
+	OneFile bool
 }
 
 // Members decomposes obj, members of f back to back, into a splice@1 of their headers and
@@ -186,12 +189,16 @@ func Members(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 	}
 	head := make([]byte, 64<<10)
 	group := reassemble.NewGroup()
+	h, fname, err := 0, "", error(nil)
+	read := func(off int64) {
+		n, _ := obj.ReadAt(head, off)
+		h, fname, err = f.Header(head[:n])
+	}
+	read(0)
 	for off := int64(0); off < size; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		n, _ := obj.ReadAt(head, off)
-		h, fname, err := f.Header(head[:n])
 		if err != nil {
 			if off == 0 {
 				return nil, err
@@ -240,11 +247,7 @@ func Members(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 		if err := literal(start); err != nil {
 			return nil, err
 		}
-		in := guess
-		if in == nil || sl != guessLen {
-			in = emit.ChildAsync(io.NewSectionReader(obj, start, sl), hint)
-		}
-		b.Entry(b.Pending(in, sl), reassemble.Entry{Path: hint.Path, Kind: hint.Kind})
+		first := off == 0
 		done = start + sl
 		off = done + f.Trailer
 		for f.Padded && off < size { // zero padding some tools append
@@ -254,9 +257,99 @@ func Members(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter
 			}
 			off++
 		}
+		named := !first && fname != ""
+		if off < size {
+			read(off)
+			if err == nil && first {
+				named = fname != "" // files of their own, one gzip after another
+			}
+		}
+		hint.Part = f.OneFile && !named && (!first || off < size && err == nil)
+		in := guess
+		if in == nil || sl != guessLen {
+			in = emit.ChildAsync(io.NewSectionReader(obj, start, sl), hint)
+		}
+		b.Entry(b.Pending(in, sl), reassemble.Entry{Path: hint.Path, Kind: hint.Kind})
 	}
 	if err := literal(size); err != nil {
 		return nil, err
 	}
 	return b.Finish(emit)
+}
+
+// Concatenates gives the members of r's gzip, in order, and what each trailer says of its
+// content; nil if what follows the last, past zero padding, starts as another member: one cut
+// short in its header, or damaged there, which Members left as it does bytes of no member.
+func (Analyzer) Concatenates(r *reassemble.Recipe, input func(int) (io.ReaderAt, int64, error)) (*reassemble.Concatenation, error) {
+	op, err := r.OpID()
+	if err != nil || op != splice.ID {
+		return nil, err
+	}
+	segs, err := splice.Op{}.Layout(r.Params, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	member := map[int64]bool{}
+	for _, e := range r.Meta.Entries {
+		if e.Kind != deflate.Kind {
+			return nil, nil
+		}
+		member[int64(e.Input)] = true
+	}
+	opened := map[int64]io.ReaderAt{}
+	c := &reassemble.Concatenation{Name: r.Meta.Entries[0].Path}
+	for i, s := range segs {
+		if !member[s.Input] {
+			continue
+		}
+		// Up to 8 bytes of trailer, the zeros after it, and 2 bytes more.
+		var trailer, after []byte
+	literal:
+		for _, l := range segs[i+1:] {
+			if member[l.Input] {
+				break
+			}
+			buf := make([]byte, min(l.Len, 4<<10))
+			for off := int64(0); off < l.Len; {
+				b := buf[:min(l.Len-off, int64(len(buf)))]
+				if l.Input >= 0 {
+					ra := opened[l.Input]
+					if ra == nil {
+						if ra, _, err = input(int(l.Input)); err != nil {
+							return nil, err
+						}
+						opened[l.Input] = ra
+					}
+					if n, err := ra.ReadAt(b, l.Off+off); n < len(b) {
+						return nil, err
+					}
+				}
+				off += int64(len(b))
+				k := min(8-len(trailer), len(b))
+				trailer = append(trailer, b[:k]...)
+				if b = b[k:]; len(after) == 0 {
+					b = bytes.TrimLeft(b, "\x00")
+				}
+				after = append(after, b[:min(2-len(after), len(b))]...)
+				if len(after) == 2 {
+					break literal
+				}
+				if l.Input < 0 && len(trailer) == 8 {
+					break // zeros: no more to learn of them
+				}
+			}
+		}
+		if len(trailer) < 8 {
+			return nil, fmt.Errorf("gzip: member %d has no trailer", len(c.Members))
+		}
+		c.Members = append(c.Members, reassemble.ConcatMember{Input: int(s.Input),
+			CRC32: binary.LittleEndian.Uint32(trailer), Size: binary.LittleEndian.Uint32(trailer[4:])})
+		if len(c.Members) == len(r.Meta.Entries) && len(after) > 0 && bytes.HasPrefix([]byte{0x1f, 0x8b}, after) {
+			return nil, nil
+		}
+	}
+	if len(c.Members) != len(r.Meta.Entries) {
+		return nil, fmt.Errorf("gzip: %d members laid out of %d", len(c.Members), len(r.Meta.Entries))
+	}
+	return c, nil
 }

@@ -143,7 +143,7 @@ func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter,
 		corr, x, n, aerr = preflate.StreamIndexed(reassemble.ReportReads(ctx, obj, obj.Size()), obj.Size(), chunk, pw, max(minCorrections, int(maxCorrections*float64(obj.Size()))), verify)
 		pw.CloseWithError(aerr)
 	}()
-	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	p, err := emit.Child(pr, plainHint(obj))
 	pr.CloseWithError(errors.New("deflate: plain text no longer read")) // unblocks Stream if Child gave up
 	<-done
 	if aerr == nil {
@@ -198,7 +198,7 @@ func byZlib(obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposa
 	if err != nil || !ok {
 		return nil, err
 	}
-	in, err := emit.Child(bytes.NewReader(plain), reassemble.Hint{Path: obj.Hint().Path})
+	in, err := emit.Child(bytes.NewReader(plain), plainHint(obj))
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +254,7 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 			pr.CloseWithError(aerr) // fails the child too, if it is still reading
 		}
 	}()
-	p, err := emit.Child(pr, reassemble.Hint{Path: obj.Hint().Path})
+	p, err := emit.Child(pr, plainHint(obj))
 	pr.CloseWithError(errors.New("deflate: plain text no longer read"))
 	if err != nil {
 		stop.Store(true)

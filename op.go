@@ -116,6 +116,9 @@ type Hint struct {
 	// analyzer could open (a database's rows' plain text, end to end), kept at Path for
 	// pack, unlike Raw.
 	Data bool
+	// Part says the child's content, once decoded, is a part of a file, not one: an analyzer
+	// that decodes the child emits it as Synthetic. Not recorded.
+	Part bool
 	// End, if set, is told where the child's content ends by an analyzer that decodes to it:
 	// for deflate, the byte after the stream's final block. A container that could only guess
 	// the child's extent learns the real one from the child's own decode, not a second one.

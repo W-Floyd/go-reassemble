@@ -812,7 +812,8 @@ func TestIngestRebuild(t *testing.T) {
 					}
 					t.Logf(format, args...)
 				}
-				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf), reassemble.WithProofHold(0))
+				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf), reassemble.WithProofHold(0),
+					reassemble.WithBuildCache(0)) // whose files are no leftovers
 				if n := passes.Load(); n != int64(tt.passes) {
 					t.Errorf("%d objects stored from one pass, want %d", n, tt.passes)
 				}

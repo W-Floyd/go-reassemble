@@ -1,7 +1,8 @@
 // Package zip decomposes zip archives into their members' data as stored: a stored member
 // is its file; a deflated one is its raw deflate stream, which a deflate analyzer can
 // decompose in turn, and which two zips that compressed a file the same way share as is.
-// Headers, descriptors and the central directory become the splice's residue.
+// Headers, descriptors and the central directory become the splice's residue. So is a split
+// zip, its parts end to end, once their sizes are known (reassemble.Parted).
 package zip
 
 import (
@@ -36,7 +37,7 @@ func (Analyzer) Relists() (from, to int) { return 1, 2 }
 func (Analyzer) Structure(kind string) bool { return false }
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	return bytes.HasPrefix(head, []byte("PK\x03\x04"))
+	return bytes.HasPrefix(head, []byte(sigLocal)) || bytes.HasPrefix(head, []byte(sigSplit))
 }
 
 const (
@@ -54,12 +55,7 @@ func (Analyzer) Whole(r io.ReaderAt, size int64) bool {
 	if n, _ := r.ReadAt(tail, base); n < len(tail) {
 		return false
 	}
-	at := len(tail) - endLen
-	for ; at >= 0; at-- {
-		if bytes.HasPrefix(tail[at:], []byte("PK\x05\x06")) && at+endLen+int(le16(tail[at+20:])) == len(tail) {
-			break
-		}
-	}
+	at := findEnd(tail)
 	if at < 0 {
 		return false
 	}
@@ -68,9 +64,9 @@ func (Analyzer) Whole(r io.ReaderAt, size int64) bool {
 		return false
 	}
 	n, dirLen, dir, end := uint64(le16(e[10:])), uint64(le32(e[12:])), uint64(le32(e[16:])), base+int64(at)
-	if at >= locator64Len && bytes.HasPrefix(tail[at-locator64Len:], []byte("PK\x06\x07")) {
+	if at >= locator64Len && bytes.HasPrefix(tail[at-locator64Len:], []byte(sigLocator64)) {
 		at64 := at - locator64Len - end64Len
-		if at64 < 0 || !bytes.HasPrefix(tail[at64:], []byte("PK\x06\x06")) {
+		if at64 < 0 || !bytes.HasPrefix(tail[at64:], []byte(sigEnd64)) {
 			return false
 		}
 		e, le := tail[at64:], binary.LittleEndian
@@ -133,7 +129,7 @@ func ParseEncrypted(kind string) (Encrypted, bool) {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	z, err := zip.NewReader(obj, obj.Size())
+	z, err := open(obj)
 	if err != nil {
 		return nil, err
 	}

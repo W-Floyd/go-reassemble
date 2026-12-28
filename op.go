@@ -144,6 +144,13 @@ type Object interface {
 	Hint() Hint // what its container said about it
 }
 
+// Parted is an Object that may be known to be parts joined end to end (Archive.Join), as a
+// split zip is: its offsets count from the start of the part they name.
+type Parted interface {
+	// Parts returns the sizes of the parts in order, for each way it was cut that is known.
+	Parts() [][]int64
+}
+
 // Emitter is how an analyzer turns parts of its object into recipe inputs.
 type Emitter interface {
 	// Child ingests r as an object, analyzing it in turn, and returns the input that refers

@@ -24,6 +24,7 @@ putting the container back together lets that content be shared. The design is i
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
 | newc cpio archives partway into a file no other analyzer takes, such as a RAM disk after a bare-metal image's code | `splice@1`: each archive, decomposed in turn, and the bytes around them | working (found by reading the file through; not in a file that starts with an archive, or as random bytes, encrypted or densely compressed) |
 | QCDT device-tree tables (a `dt` partition, or a boot image's) | `splice@1`: each device tree once, however many boards share it, and the table | working |
+| split zips (`.z01`, `.z02`, …, `.zip`) | joined by `rescan`, or by `Archive.Join` in the order given; each part is then a range of the joined file | working (stored, deflated; to 4,096 parts; not encrypted) |
 | boot images (`ANDROID!`, v0–v4), ARM zImage | `splice@1`: the sections, and the zImage's stub around its gzip stream | working |
 | U-Boot legacy images (uImage) | `splice@1`: the header, and the payload, decomposed in turn (a multi-file image's is one payload) | working |
 | signed boot images (`BOOT_IMAGE!` and `GSHV` headers) | `splice@1`: the headers, and the payload, decomposed in turn | working |
@@ -119,8 +120,8 @@ reassemble --store DIR doctor                  # objects nothing stored builds, 
                                                # restore brings back what was deleted; else ingest a
                                                # file that holds one again
 reassemble --store DIR rescan                  # decompose what older versions stored whole, and join files
-                                               # stored cut into parts (x.db, x.001; x.001, x.002) or
-                                               # held in a gzip of several members
+                                               # stored cut into parts (x.db, x.001; x.001, x.002;
+                                               # x.z01, x.zip) or held in a gzip of several members
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
 reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1
                                                # streams rankflate stored at 1% or more, if now smaller;

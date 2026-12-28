@@ -1018,6 +1018,22 @@ func (o *builtObject) discard() {
 	}
 }
 
+// Parts are those of the recipes that join it.
+func (o *builtObject) Parts() [][]int64 {
+	rs, err := o.a.store.Recipes(o.h)
+	if err != nil {
+		o.failed.Add(1) // so that no verdict is recorded without them
+		return nil
+	}
+	var out [][]int64
+	for _, r := range rs {
+		if parts := joinedParts(r); parts != nil {
+			out = append(out, partSizes(parts))
+		}
+	}
+	return out
+}
+
 func (o *builtObject) Size() int64      { return o.d.Size }
 func (o *builtObject) Digests() Digests { return o.d }
 func (o *builtObject) Hint() Hint       { return o.hint }

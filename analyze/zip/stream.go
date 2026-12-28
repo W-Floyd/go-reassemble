@@ -43,6 +43,9 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 		if err := c.fill(4); err != nil {
 			return err
 		}
+		if c.off == 0 && string(c.buf[:4]) == sigSplit {
+			return errPart
+		}
 		if string(c.buf[:4]) != sigLocal {
 			break
 		}

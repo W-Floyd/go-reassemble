@@ -304,6 +304,8 @@ type partsObject struct {
 	zero   map[Hash]bool
 	d      Digests
 	hint   Hint
+	// again is the key of an analyzer that is to try it though it has: it lacked the parts.
+	again string
 
 	mu     sync.Mutex
 	open   map[Hash]*openPart
@@ -323,6 +325,7 @@ type openPart struct {
 func (o *partsObject) Size() int64         { return o.d.Size }
 func (o *partsObject) Digests() Digests    { return o.d }
 func (o *partsObject) Hint() Hint          { return o.hint }
+func (o *partsObject) Parts() [][]int64    { return [][]int64{partSizes(o.parts)} }
 func (o *partsObject) readFailures() int64 { return o.failed.Load() }
 
 func (o *partsObject) ReadAt(p []byte, off int64) (int, error) {

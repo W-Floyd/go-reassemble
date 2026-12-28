@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"path"
@@ -24,6 +26,20 @@ type Joinable interface {
 	Whole(r io.ReaderAt, size int64) bool
 }
 
+// Splittable is an Analyzer of a format whose files may be made in parts, and say so: a zip's
+// disks. Only such parts are joined by Join, and by a rescan if named as a split zip's are.
+type Splittable interface {
+	Analyzer
+	// LastOf returns how many parts r, of size bytes, says it is the last of: 0 if it does not
+	// say so, or is all there is. It reads little.
+	LastOf(r io.ReaderAt, size int64) int
+	// CheckParts fails unless r, parts of sizes end to end, says of itself that it is a file
+	// made in those parts, none missing, more or cut. It reads little of r, so a part another
+	// has taken the place of may pass: proof, given all of r, fails unless what r says of its
+	// contents is so of every byte. It may leave the end unread.
+	CheckParts(r io.ReaderAt, sizes []int64) (proof func(r io.Reader) error, err error)
+}
+
 // Meta.Analyzer of the recipes of a joined file, a splice of its parts, and of each part, a
 // range of that.
 const (
@@ -37,7 +53,8 @@ const (
 	// triedJoin is the hint kind sets of parts are recorded under, on their first, once
 	// tried: no analyzer's.
 	triedJoin = "#join"
-	maxParts  = 1000
+	// maxParts bounds a file's parts: a joined file's recipe lists them all.
+	maxParts = 4096
 	// maxJoinTries bounds the sets looked at for one first part, of parts many releases have.
 	maxJoinTries = 256
 )
@@ -58,6 +75,29 @@ func partName(p string) (stem string, n int, ok bool) {
 	return stem, n, path.Base(stem) != "" && !strings.HasSuffix(stem, "/")
 }
 
+// splitPart splits the name of a split zip's part but the last, X.z01, into the stem X and the
+// number: of two digits, or as many as it needs.
+func splitPart(p string) (stem string, n int, ok bool) {
+	ext := path.Ext(p)
+	if len(ext) < 4 || len(ext) > 6 || ext[1] != 'z' && ext[1] != 'Z' || len(ext) > 4 && ext[2] == '0' {
+		return "", 0, false
+	}
+	for _, c := range ext[2:] {
+		if c < '0' || c > '9' {
+			return "", 0, false
+		}
+	}
+	n, _ = strconv.Atoi(ext[2:])
+	stem = p[:len(p)-len(ext)]
+	return stem, n, n > 0 && stem != "" && !strings.HasSuffix(stem, "/")
+}
+
+// splitLast is the stem of the name of a split zip's last part, X.zip.
+func splitLast(p string) (stem string, ok bool) {
+	ext := path.Ext(p)
+	return p[:len(p)-len(ext)], strings.EqualFold(ext, ".zip")
+}
+
 // partSet is the objects found at the names of one split file's parts, over every container:
 // parts may be in different ones, at one path in each.
 type partSet struct {
@@ -65,11 +105,17 @@ type partSet struct {
 	first    map[string][]Hash // by path: what may come before the part numbered 1
 }
 
+// splitSet is the objects found at the names of a split zip's parts.
+type splitSet struct {
+	numbered map[int][]Hash
+	last     map[string][]Hash // by path
+}
+
 // partSets finds them from the paths recorded. A file's first part is X.000 or X.001, or, the
 // rest being numbered from 1, X itself or X with an extension, as SQLite's multiplexor names
 // the parts of X.db: X.db, X.001, X.002.
-func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, error) {
-	sets := map[string]*partSet{}
+func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, map[string]*splitSet, error) {
+	sets, splits := map[string]*partSet{}, map[string]*splitSet{}
 	add := func(hs []Hash, h Hash) []Hash {
 		if slices.Contains(hs, h) {
 			return hs
@@ -85,6 +131,15 @@ func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, error) {
 		})
 	}
 	if err := rows(func(p string, h Hash) {
+		if stem, n, ok := splitPart(p); ok {
+			s := splits[stem]
+			if s == nil {
+				s = &splitSet{map[int][]Hash{}, map[string][]Hash{}}
+				splits[stem] = s
+			}
+			s.numbered[n] = add(s.numbered[n], h)
+			return
+		}
 		stem, n, ok := partName(p)
 		if !ok {
 			return
@@ -96,15 +151,20 @@ func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, error) {
 		}
 		s.numbered[n] = add(s.numbered[n], h)
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	maps.DeleteFunc(sets, func(_ string, s *partSet) bool { return s.numbered[1] == nil })
-	if len(sets) == 0 {
-		return nil, nil
+	maps.DeleteFunc(splits, func(_ string, s *splitSet) bool { return s.numbered[1] == nil })
+	if len(sets)+len(splits) == 0 {
+		return nil, nil, nil
 	}
 	err := rows(func(p string, h Hash) {
 		if _, _, ok := partName(p); ok {
 			return
+		}
+		if stem, ok := splitLast(p); ok && splits[stem] != nil {
+			s := splits[stem]
+			s.last[p] = add(s.last[p], h)
 		}
 		for _, stem := range []string{p, strings.TrimSuffix(p, path.Ext(p))} {
 			if s := sets[stem]; s != nil {
@@ -113,7 +173,7 @@ func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, error) {
 			}
 		}
 	})
-	return sets, err
+	return sets, splits, err
 }
 
 // joinSet is parts that make a file, in order, and the analyzer that says so.
@@ -121,7 +181,17 @@ type joinSet struct {
 	path  string // the file's
 	parts []Digests
 	by    Analyzer
-	key   string // its triedJoin key
+	i     int                   // by's index
+	key   string                // its triedJoin key
+	proof func(io.Reader) error // Splittable's, nil if by is only Joinable
+}
+
+func newJoinSet(ans analyzers, i int, path string, parts []Digests) joinSet {
+	h := sha256.New()
+	for _, d := range parts {
+		h.Write(d.ID[:])
+	}
+	return joinSet{path: path, parts: parts, by: ans.list[i], i: i, key: ans.keys[i] + " " + hex.EncodeToString(h.Sum(nil)[:16])}
 }
 
 // joinSets finds the sets of parts not yet tried that are surely one file each: numbered
@@ -129,16 +199,19 @@ type joinSet struct {
 // what the file says of itself (Joinable). Parts of which that is true of more than one set
 // with the same first are left: nothing says which is the file.
 func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error) {
-	var by []int
+	var by, splitBy []int
 	for i, an := range ans.list {
 		if _, ok := an.(Joinable); ok {
 			by = append(by, i)
 		}
+		if _, ok := an.(Splittable); ok {
+			splitBy = append(splitBy, i)
+		}
 	}
-	if _, ok := a.reg.Op(spliceOp); !ok || len(by) == 0 {
+	if _, ok := a.reg.Op(spliceOp); !ok || len(by)+len(splitBy) == 0 {
 		return nil, nil
 	}
-	sets, err := a.partSets(ctx)
+	sets, splits, err := a.partSets(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -175,6 +248,13 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 			}
 			out = append(out, js...)
 		}
+	}
+	for _, stem := range slices.Sorted(maps.Keys(splits)) {
+		js, err := a.splitSetsOf(ctx, ans, splitBy, splits[stem])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, js...)
 	}
 	// One tried is dropped only now: it still makes another with its first part ambiguous.
 	var ferr error
@@ -245,15 +325,105 @@ func (a *Archive) setsFrom(ctx context.Context, ans analyzers, by []int, s *part
 			if !ans.list[i].(Joinable).Whole(r, sizeOf(set)) {
 				continue
 			}
-			h := sha256.New()
-			for _, d := range set {
-				h.Write(d.ID[:])
-			}
-			out = append(out, joinSet{p, set, ans.list[i], ans.keys[i] + " " + hex.EncodeToString(h.Sum(nil)[:16])})
+			out = append(out, newJoinSet(ans, i, p, set))
 			break
 		}
 	}
 	return out, ctx.Err()
+}
+
+// splitSetsOf is the sets of s's parts that make a file each by what it says of its parts: the
+// last says how many. Of sets that share their first part or their last none is given, as
+// nothing says which is the file.
+func (a *Archive) splitSetsOf(ctx context.Context, ans analyzers, by []int, s *splitSet) ([]joinSet, error) {
+	var found []joinSet
+	sized := map[int][]Digests{}
+	numbered := func(n int) ([]Digests, error) {
+		if ds, ok := sized[n]; ok {
+			return ds, nil
+		}
+		var ds []Digests
+		for _, h := range s.numbered[n] {
+			if size, err := a.Size(h); err == nil {
+				ds = append(ds, Digests{h, size})
+			} else if !errors.Is(err, ErrNotFound) { // a path outlives its object
+				return nil, err
+			}
+		}
+		sized[n] = ds
+		return ds, nil
+	}
+	for _, p := range slices.Sorted(maps.Keys(s.last)) {
+	last:
+		for _, h := range s.last[p] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			size, err := a.Size(h)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			end := Digests{h, size}
+			for _, i := range by {
+				an := ans.list[i].(Splittable)
+				n := an.LastOf(&joinedReader{ctx, a, []Digests{end}}, size)
+				if n < 2 || n > maxParts {
+					continue
+				}
+				sets := [][]Digests{make([]Digests, 0, n)}
+				for k := 1; k < n; k++ {
+					ds, err := numbered(k)
+					if err != nil {
+						return nil, err
+					}
+					if len(ds) == 0 {
+						continue last
+					}
+					if len(sets)*len(ds) > maxJoinTries {
+						a.logf("%s %s: not joined: too many parts are called its", h, p)
+						continue last
+					}
+					for _, set := range sets {
+						for _, d := range ds[1:] {
+							sets = append(sets, append(append(make([]Digests, 0, n), set...), d))
+						}
+					}
+					for j := range len(sets) / len(ds) {
+						sets[j] = append(sets[j], ds[0])
+					}
+				}
+				for _, set := range sets {
+					set = append(set, end)
+					j := newJoinSet(ans, i, p, set)
+					if j.proof, err = an.CheckParts(&joinedReader{ctx, a, set}, partSizes(set)); err == nil {
+						found = append(found, j)
+					}
+				}
+			}
+		}
+	}
+	firsts, lasts := map[Hash]int{}, map[Hash]int{}
+	for _, j := range found {
+		firsts[j.parts[0].ID]++
+		lasts[j.parts[len(j.parts)-1].ID]++
+	}
+	return slices.DeleteFunc(found, func(j joinSet) bool {
+		n := max(firsts[j.parts[0].ID], lasts[j.parts[len(j.parts)-1].ID])
+		if n > 1 {
+			a.logf("%s %s: not joined: %d sets of parts would make a file of it", j.parts[0].ID, j.path, n)
+		}
+		return n > 1
+	}), ctx.Err()
+}
+
+func partSizes(ds []Digests) []int64 {
+	out := make([]int64, len(ds))
+	for i, d := range ds {
+		out[i] = d.Size
+	}
+	return out
 }
 
 func sizeOf(ds []Digests) (n int64) {
@@ -308,15 +478,17 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 		return err
 	}
 	for _, j := range sets {
-		ok, err := a.join(ctx, ans, j, rep)
+		_, err := a.join(ctx, ans, j, rep)
 		var u *UnbuildableError
-		if errors.As(err, &u) || errors.Is(err, ErrNotFound) { // a part lost: no reason to leave the rest
+		var no *UnjoinableError
+		if errors.As(err, &no) {
+			a.logf("%s %s: %v", j.parts[0].ID, j.path, no)
+		} else if errors.As(err, &u) || errors.Is(err, ErrNotFound) { // a part lost: no reason to leave the rest
 			a.logf("%s %s: not joined: %v", j.parts[0].ID, j.path, err)
 			continue
 		} else if err != nil {
 			return err
-		}
-		if ok {
+		} else {
 			rep.Joined++
 		}
 		if err := a.store.AddTried(j.parts[0].ID, triedJoin, []string{j.key}); err != nil {
@@ -326,24 +498,169 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 	return nil
 }
 
-func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport) (bool, error) {
+// UnjoinableError is Join's of parts that are not one file by its format: they are as they
+// were.
+type UnjoinableError struct{ Err error }
+
+func (e *UnjoinableError) Error() string { return "not joined: " + e.Err.Error() }
+func (e *UnjoinableError) Unwrap() error { return e.Err }
+
+// Joined is the file Join made: MembersIn lists what it holds.
+type Joined struct {
+	Digests
+	Analyzer string // that decomposed it
+	Freed    int64  // bytes of blobs, its parts', that it now builds
+}
+
+// Join makes a file of parts, stored objects, in the order given: nothing goes by their names.
+// Its format must be one that says how it was cut (Splittable), and all of its content is
+// checked against what it says, or Join fails with an UnjoinableError. hint is the file's.
+//
+// The file is then an object, decomposed, a view of its first part (View.By join@1), and each
+// part is a range of it: the parts' blobs go, unless the archive keeps blobs. It keeps the
+// parts, as its recipe lists them, so a ref to it does. Until that is set, the parts need refs
+// of their own, as anything ingested does.
+//
+// It may be repeated, and returns the same. Stopped, even killed, it loses nothing: run again,
+// it starts over, but finds the objects it stored.
+func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint) (Joined, error) {
+	defer a.writing()()
+	no := func(format string, args ...any) (Joined, error) {
+		return Joined{}, &UnjoinableError{fmt.Errorf(format, args...)}
+	}
+	if len(parts) < 2 || len(parts) > maxParts {
+		return no("%d parts: want 2 to %d", len(parts), maxParts)
+	}
+	if _, ok := a.reg.Op(spliceOp); !ok {
+		return Joined{}, fmt.Errorf("reassemble: join: %s is not registered", spliceOp)
+	}
+	ds := make([]Digests, len(parts))
+	for i, h := range parts {
+		size, err := a.Size(h)
+		if err != nil {
+			return Joined{}, fmt.Errorf("part %d: %w", i+1, err)
+		}
+		if size == 0 {
+			return no("part %d is empty", i+1)
+		}
+		ds[i] = Digests{h, size}
+	}
+	var rep RescanReport
+	d, id, by, err := a.joinedOf(ctx, ds)
+	if err != nil {
+		return Joined{}, err
+	}
+	if by != "" { // but killed before it let go of the parts, perhaps
+		err := a.batch(func(a *Archive) error {
+			if err := a.recordPath(hint, d.ID); err != nil {
+				return err
+			}
+			return a.letGo(ctx, ds, d, id, hint.Path, &rep)
+		})
+		return Joined{d, by, rep.Trashed}, err
+	}
+	r := &joinedReader{ctx, a, ds}
+	size := sizeOf(ds)
+	head := make([]byte, min(size, headSize))
+	if _, err := r.ReadAt(head, 0); err != nil {
+		return Joined{}, err
+	}
+	ans := a.analyzers()
+	why := errors.New("no format that is split into parts")
+	for i, an := range ans.list {
+		sp, ok := an.(Splittable)
+		if !ok || !an.Sniff(head, size, hint) {
+			continue
+		}
+		proof, err := sp.CheckParts(r, partSizes(ds))
+		if ctx.Err() != nil {
+			return Joined{}, ctx.Err()
+		}
+		if err != nil {
+			why = fmt.Errorf("%s: %w", an.ID(), err)
+			continue
+		}
+		j := newJoinSet(ans, i, hint.Path, ds)
+		j.proof = proof
+		if d, err = a.join(ctx, ans, j, &rep); err != nil {
+			return Joined{}, err
+		}
+		if err := a.recordPath(hint, d.ID); err != nil {
+			return Joined{}, err
+		}
+		return Joined{d, an.ID().String(), rep.Trashed}, nil
+	}
+	return Joined{}, &UnjoinableError{why}
+}
+
+// joinedOf is the file parts were joined to, the recipe that does, and by what it is
+// decomposed: "" if they were not, or not to the end, or it no longer builds.
+func (a *Archive) joinedOf(ctx context.Context, parts []Digests) (d Digests, id Hash, by string, err error) {
+	vs, err := a.store.Views(parts[0].ID)
+	if err != nil {
+		return d, id, "", err
+	}
+	for _, v := range vs {
+		if v.By != joinedBy {
+			continue
+		}
+		rs, err := a.store.Recipes(v.ID)
+		if err != nil {
+			return d, id, "", err
+		}
+		l := ListedRecipe(rs)
+		i := slices.IndexFunc(rs, func(r *Recipe) bool { return slices.Equal(joinedParts(r), parts) })
+		if l == nil || i < 0 {
+			continue
+		}
+		if ok, err := a.buildsNow(ctx, v.ID); err != nil {
+			return d, id, "", err
+		} else if !ok {
+			continue
+		}
+		id, err = rs[i].ID()
+		return l.Target.Digests(), id, l.Meta.Analyzer, err
+	}
+	return d, id, "", nil
+}
+
+// joinedParts are the parts r joins, nil if it is no recipe of a joined file's.
+func joinedParts(r *Recipe) []Digests {
+	if r.Meta == nil || r.Meta.Analyzer != metaJoin {
+		return nil
+	}
+	var p struct {
+		Segments [][3]int64 `json:"segments"`
+	}
+	if err := json.Unmarshal(r.Params, &p); err != nil {
+		return nil
+	}
+	out := make([]Digests, len(p.Segments))
+	for i, s := range p.Segments {
+		if s[0] < 0 || s[0] >= int64(len(r.Inputs)) { // members' zeros: not parts
+			return nil
+		}
+		in := r.Inputs[s[0]].Ref
+		if in == nil || s[1] != 0 || s[2] != in.Size {
+			return nil
+		}
+		out[i] = Digests{in.ID, in.Size}
+	}
+	return out
+}
+
+// join makes the file of j's parts, or fails with an UnjoinableError.
+func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport) (Digests, error) {
 	size := sizeOf(j.parts)
 	tctx, t := a.withTask(ctx, "join", j.path, size)
 	defer t.End()
-	// Each part is built whole and checked, so what is hashed is the parts end to end, and each
-	// is that range of it.
-	dg := a.newDigester(size)
-	head := &headWriter{}
-	for _, p := range j.parts {
-		if err := a.Build(tctx, p.ID, io.MultiWriter(dg, head)); err != nil {
-			dg.Sum()
-			return false, err
-		}
+	d, head, err := a.readParts(tctx, j)
+	if err != nil {
+		return d, err
 	}
-	d := dg.Sum()
 	had, err := a.Exists(d.ID)
 	if err != nil {
-		return false, err
+		return d, err
 	}
 	segs := make([][3]int64, len(j.parts))
 	ins := make([]InputSpec, len(j.parts))
@@ -352,62 +669,131 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 	}
 	rec, err := a.joinRecipe(d, segs, ins, metaJoin)
 	if err != nil {
-		return false, err
+		return d, err
 	}
 	var id Hash
 	if err := a.batch(func(a *Archive) (err error) {
 		if id, err = a.putRecipe(rec); err != nil {
 			return err
 		}
-		return a.store.AddHead(a.id.Sum(head.b), d.Size, d.ID)
+		return a.store.AddHead(a.id.Sum(head), d.Size, d.ID)
 	}); err != nil {
-		return false, err
+		return d, err
 	}
-
-	hints := newHintSet()
-	hints.add(d.ID, Hint{Path: j.path})
-	prov, tgt := map[Hash]map[string]int{}, map[Hash]Target{}
-	rs, err := a.store.Recipes(d.ID)
-	if err != nil {
-		return false, err
+	opened := func() (bool, error) {
+		rs, err := a.store.Recipes(d.ID)
+		return slices.ContainsFunc(rs, func(r *Recipe) bool {
+			if r.Meta == nil {
+				return false
+			}
+			by, err := ParseOpID(r.Meta.Analyzer)
+			return err == nil && by.Name == j.by.ID().Name
+		}), err
 	}
-	for _, r := range rs {
-		noteRecipe(r.Target, r.Meta, prov, tgt)
-	}
-	jobs, _, err := a.builtJobs(ans, prov, tgt, hints, a.store.Tried, nil)
-	if err != nil {
-		return false, err
-	}
-	if err := a.rescanBuilt(ctx, jobs, prov, tgt, hints, rep, false); err != nil {
-		return false, err
-	}
-	if rs, err = a.store.Recipes(d.ID); err != nil {
-		return false, err
-	}
-	opened := slices.ContainsFunc(rs, func(r *Recipe) bool {
-		if r.Meta == nil {
-			return false
+	ok, err := opened()
+	if err == nil && !ok {
+		if err = a.decomposeParts(ctx, ans, j, d); err == nil {
+			ok, err = opened()
 		}
-		by, err := ParseOpID(r.Meta.Analyzer)
-		return err == nil && by.Name == j.by.ID().Name
-	})
-	if !opened {
-		a.logf("%s %s: %d parts not joined: %s does not decompose them", d.ID, j.path, len(j.parts), j.by.ID())
-		if had {
-			return false, nil
+	}
+	if err != nil {
+		return d, err
+	}
+	if !ok {
+		if !had {
+			if err := a.batch(func(a *Archive) error { return a.store.TrashRecipe(d.ID, id, ReasonRedone) }); err != nil {
+				return d, err
+			}
 		}
-		return false, a.batch(func(a *Archive) error { return a.store.TrashRecipe(d.ID, id, ReasonRedone) })
+		return d, &UnjoinableError{fmt.Errorf("%s does not decompose the %d parts", j.by.ID(), len(j.parts))}
 	}
 	a.logf("%s %s: joined from %d parts", d.ID, j.path, len(j.parts))
-	return true, a.batch(func(a *Archive) error {
+	return d, a.batch(func(a *Archive) error {
 		if err := a.store.AddView(View{Of: j.parts[0].ID, ID: d.ID, Name: path.Base(j.path), By: joinedBy}); err != nil {
 			return err
 		}
-		if a.keepBlobs {
-			return nil
+		return a.letGo(ctx, j.parts, d, id, j.path, rep)
+	})
+}
+
+// letGo has d, which recipe id joins, build its parts, and lets go of their bytes, and its own.
+func (a *Archive) letGo(ctx context.Context, parts []Digests, d Digests, id Hash, path string, rep *RescanReport) error {
+	if a.keepBlobs {
+		return nil
+	}
+	if _, err := a.store.BlobSize(d.ID); err == nil { // it was stored before
+		if err := a.freeOpened(ctx, d.ID, path, nil); err != nil {
+			return err
 		}
-		freed, err := a.freeParts(ctx, j.parts, j.path, d, id)
-		rep.Trashed += freed
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	freed, err := a.freeParts(ctx, parts, path, d, id)
+	rep.Trashed += freed
+	return err
+}
+
+// readParts hashes j's parts end to end, and has j's proof read them. Each part is built whole
+// and checked, so what is hashed is the parts, and each is that range of it.
+func (a *Archive) readParts(ctx context.Context, j joinSet) (Digests, []byte, error) {
+	dg := a.newDigester(sizeOf(j.parts))
+	head := &headWriter{}
+	w := io.MultiWriter(dg, head)
+	proved := make(chan error, 1)
+	var pw *io.PipeWriter
+	if j.proof != nil {
+		var pr *io.PipeReader
+		pr, pw = io.Pipe()
+		w = io.MultiWriter(dg, head, pw)
+		go func() {
+			err := j.proof(pr)
+			if err != nil {
+				err = &UnjoinableError{err}
+				pr.CloseWithError(err)
+			} else {
+				io.Copy(io.Discard, pr)
+			}
+			proved <- err
+		}()
+	}
+	var err error
+	for _, p := range j.parts {
+		if err = a.Build(ctx, p.ID, w); err != nil {
+			break
+		}
+	}
+	d := dg.Sum()
+	if pw != nil {
+		pw.CloseWithError(err)
+		var no *UnjoinableError
+		if perr := <-proved; err == nil || errors.As(err, &no) { // else the proof failed for want of the rest
+			err = perr
+		}
+	}
+	return d, head.b, err
+}
+
+// decomposeParts has the analyzers decompose d, j's parts end to end, read where they are.
+func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, d Digests) error {
+	starts := make([]int64, len(j.parts))
+	for i := range starts[1:] {
+		starts[i+1] = starts[i] + j.parts[i].Size
+	}
+	hint := Hint{Path: j.path}
+	return concurrently(ctx, a, "joining", []Hash{d.ID}, func(h Hash) Hash { return h }, map[Hash]int64{d.ID: d.Size}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
+		claimed := claimObject(a, h)
+		defer claimed.release()
+		octx, t := a.withTask(ctx, "object", j.path, d.Size)
+		defer t.End()
+		prog.track(h, t)
+		obj := &partsObject{a: a, ctx: octx, parts: j.parts, starts: starts, d: d, hint: hint, again: ans.key(j.i, "")}
+		defer obj.close()
+		s := a.newSession(ans)
+		s.idle, s.barred = pool, setOf(h)
+		ok, err := a.decompose(octx, obj, 0, s, &ancestors{h: h, size: d.Size, parts: true})
+		if err == nil && !ok && obj.readFailures() > 0 {
+			return fmt.Errorf("%s: its parts could not be read", j.path)
+		}
 		return err
 	})
 }
@@ -465,6 +851,9 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 		}
 		gone[p.ID] = true
 		todo = append(todo, x)
+	}
+	if len(todo) == 0 {
+		return 0, nil
 	}
 	builds := func() (bool, error) {
 		return (&buildCheck{ctx: ctx, gone: gone, dropped: dropped}).builds(a, d.ID)

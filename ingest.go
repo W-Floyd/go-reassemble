@@ -762,6 +762,9 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			return false, err
 		}
 	}
+	if po, ok := obj.(*partsObject); ok {
+		tried = slices.DeleteFunc(slices.Clone(tried), func(k string) bool { return k == po.again })
+	}
 	// Read only for an analyzer that sniffs bytes: a rescan builds what it reads.
 	var head []byte
 	sniffsBytes := false

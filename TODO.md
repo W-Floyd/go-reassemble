@@ -178,14 +178,13 @@ scoped by recipe ID. Left:
     Of the 13 split ZIPVFS maps seen, one has three parts. First see whether a rescan logs it
     ("sets of parts would make a file of it"). If so, let the format choose: ZIPVFS's page map
     must agree with the slot headers in the middle part, zip's directory with its local headers.
-    Join only if exactly one set passes.
+    Join only if exactly one set passes. For a split zip (`.z01`) `CheckParts`' proof tells
+    already, but reads each set whole, so it is run only on a set nothing else rivals.
   - Split gzip: nothing in it says its length, so proof is inflating to the CRC and size at the
     end, a full read per set tried. Bound the sets first.
-  - `.z01`, `.z02`, `.zip`: the last part has its own extension, and offsets are by disk, which
-    the zip analyzer would have to read.
   - Sparse image parts: each is a whole sparse image, to be overlaid, not spliced, so not a join
     but an op or a `blockmap` of their contents.
-  Count the last three in the archive before building any.
+  Count the last two in the archive before building either.
 - Gzips of more than 4,096 members (`maxMembers`; bgzip makes one for each 64 KiB) are not joined.
   Each range read of the joined file decodes its recipe's whole JSON (`splice.parse`) and encodes the
   recipe for its ID (`rangeEnvOf`), so reading every member is quadratic. Keep the parsed layout in

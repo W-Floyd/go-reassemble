@@ -1,0 +1,149 @@
+//go:build unix
+
+package builtin
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/internal/killpoint"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+)
+
+const (
+	joinDir = "REASSEMBLE_TEST_JOIN_DIR" // the child's store
+	joinAt  = "REASSEMBLE_TEST_JOIN_AT"  // the write it dies at
+)
+
+func splitParts() ([][]byte, []byte) {
+	inner := makeTar([]file{{"bin/tool", rnd(320, 300_000)}, {"notes", text(321, 900_000)}})
+	return splitZip([]file{{"x.tar", inner}}, splitOpts{zip64: true}, every(50_000)), inner
+}
+
+func partHashes(parts [][]byte) (hs []reassemble.Hash) {
+	for _, p := range parts {
+		hs = append(hs, reassemble.DefaultHash.Sum(p))
+	}
+	return hs
+}
+
+// TestJoinKilled kills a Join at each write in turn: the store is then sound, and Join run
+// again ends as if it had not been.
+func TestJoinKilled(t *testing.T) {
+	ctx := context.Background()
+	parts, inner := splitParts()
+	hs := partHashes(parts)
+	whole := reassemble.DefaultHash.Sum(bytes.Join(parts, nil))
+	from := filepath.Join(t.TempDir(), "s")
+	st, err := fsstore.Init(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newArchive(t, st, Registry())
+	for i, p := range parts {
+		d, err := a.Ingest(ctx, bytes.NewReader(p), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetRef(fmt.Sprintf("parts/%04d", i), d.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(a.ReleasePins(), a.Close(), st.Close()); err != nil {
+		t.Fatal(err)
+	}
+	killed := 0
+	for at := 1; ; at++ {
+		if at > 12 { // most writes are of parts let go
+			at += at / 6
+		}
+		dir := filepath.Join(t.TempDir(), "s")
+		if err := os.CopyFS(dir, os.DirFS(from)); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestJoinKilledChild$", "-test.v")
+		cmd.Env = append(os.Environ(), joinDir+"="+dir, joinAt+"="+strconv.Itoa(at))
+		out, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		died := errors.As(err, &ee) && ee.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL
+		if err != nil && !died {
+			t.Fatalf("killed at %d: %v\n%s", at, err, out)
+		}
+		st, err := fsstore.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := newArchive(t, st, Registry())
+		verify := func(hs ...reassemble.Hash) {
+			t.Helper()
+			for _, h := range hs {
+				if _, err := a.Verify(ctx, h, false); err != nil {
+					t.Errorf("killed at %d: %v", at, err)
+				}
+			}
+		}
+		verify(hs...)
+		if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		j, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"})
+		if err != nil || j.ID != whole {
+			t.Fatalf("killed at %d: join again: %+v, %v", at, j, err)
+		}
+		if i := slices.IndexFunc(append(hs, whole), func(h reassemble.Hash) bool { _, err := st.BlobSize(h); return err == nil }); i >= 0 {
+			t.Errorf("killed at %d: %d is still a blob", at, i)
+		}
+		verify(append(hs, whole, reassemble.DefaultHash.Sum(inner))...)
+		if err := errors.Join(a.Close(), st.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if !died {
+			break
+		}
+		killed++
+	}
+	if killed < 10 {
+		t.Errorf("killed only %d times", killed)
+	}
+	t.Logf("killed %d times", killed)
+}
+
+// TestJoinKilledChild is TestJoinKilled's process.
+func TestJoinKilledChild(t *testing.T) {
+	dir := os.Getenv(joinDir)
+	if dir == "" {
+		t.Skip("run by TestJoinKilled")
+	}
+	at, err := strconv.ParseInt(os.Getenv(joinAt), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := fsstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	a := newArchive(t, st, Registry())
+	parts, _ := splitParts()
+	var writes atomic.Int64
+	killpoint.Hook = func() {
+		if writes.Add(1) == at {
+			syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {}
+		}
+	}
+	if _, err := a.Join(context.Background(), partHashes(parts), reassemble.Hint{Path: "x.zip"}); err != nil {
+		t.Fatal(err)
+	}
+}

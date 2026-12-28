@@ -712,8 +712,22 @@ a gzip and its contents may. J is offered to later analyzer versions as a blob p
 is. A set that failed is recorded on its first part (kind `#join`), under the analyzer's key,
 and tried again only once that changes. Ingest does not join: parts may come in any order.
 Not joined: parts of three or more where several releases have middle parts of one size, as
-nothing says which go together; `.z01` zips, whose offsets are by disk; sparse image parts,
-which overlay; gzip, whose length only a full read would show.
+nothing says which go together; sparse image parts, which overlay; gzip, whose length only a
+full read would show.
+
+A split zip (`X.z01`, `X.z02`, …, `X.zip`; APPNOTE 8.5) says how it was cut (`Splittable`): its last
+part says how many there are, and its directory which part, and where in it, each member starts.
+So its parts may differ in size, and the proof is of everything: the marker, each local header
+against the directory, each member inflated to its size and CRC-32, and nothing between them, in
+the one pass that hashes J. `X.zip` with no `X.z01` beside it is any zip. The offsets are by part, so the
+analyzer needs the parts' sizes, which J's join recipe keeps (`Parted`): J without it is opaque.
+Refused: encrypted members and methods but stored and deflate, which the proof cannot read, and a
+zip merely cut up (all on disk 0), unless named `X.001`.
+
+A caller that knows the parts and their order joins them with `Archive.Join`, by nothing but their
+hashes: only a `Splittable` format, up to 4,096 parts, no more than 64 of them open at once. It returns J,
+whose members `MembersIn` lists. Repeating it gives the same; killed, it starts over, finding the
+objects it had stored. The parts need refs until J has one, which then keeps them.
 
 **Members.** A gzip of several members is one file (RFC 1952 2.2), such as an image compressed in
 chunks, and each member's content only a part of it. Once the gzip has its recipe, on ingest, the

@@ -1262,9 +1262,9 @@ hold their own ops to the same rules.
    and legacy frames (`lz4 -l`).
    ZIPVFS databases of `ndsc` pages are built (`zipvfs@2`: `zipvfs@1` with the page
    compressor in its params). Its analyzer is `zipvfs-ndsc`, not `zipvfs` at a later version,
-   which would have a rescan redo every zlib one. SQLite never writes the 64 KiB at
-   1 GiB, whatever the page size, which it locks by, and ZIPVFS's offsets leave them out: the recipe
-   says where they are (`lock`), and all else is laid out as if they were not there. A database split into parts is joined first
+   which would have a rescan redo every zlib one. The 64 KiB at 1 GiB, where
+   SQLite takes its locks, are never written, and ZIPVFS's offsets leave them out (observed, in
+   files of 4 KiB and of 64 KiB pages; SQLite itself skips one page): the recipe says where they are (`lock`), and all else is laid out as if they were not there. A database split into parts is joined first
    ([Ingest and rescan](#ingest-and-rescan)).
 5. **Embedded image containers** (the first use): uImage and signed boot images (built), Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),

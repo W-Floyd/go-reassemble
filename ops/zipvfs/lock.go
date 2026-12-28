@@ -8,7 +8,8 @@ import (
 
 // In a file whose data area passes LockOff, the LockLen bytes there, where SQLite takes its
 // locks, are never written, and ZIPVFS's offsets leave them out: what they put at LockOff follows
-// the gap. It is as long whatever the file's page size: so files of 4 KiB pages have it.
+// the gap. LockOff is SQLite's PENDING_BYTE. LockLen is only observed, in files of 4 KiB and of
+// 64 KiB pages: SQLite itself skips one page there, and ZIPVFS's source is not public.
 const (
 	LockOff = 1 << 30
 	LockLen = 64 << 10

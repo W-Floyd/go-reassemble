@@ -16,6 +16,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
+	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -575,5 +576,71 @@ func TestJoinAfterWhole(t *testing.T) {
 	}
 	if _, err := a.Join(ctx, append(hs[:1:1], reassemble.Hash{1}), reassemble.Hint{}); !errors.Is(err, reassemble.ErrNotFound) {
 		t.Errorf("a part not stored: %v", err)
+	}
+}
+
+// TestJoinEffort: an archive that runs no analyzer to join parts says so, not that they are bad.
+func TestJoinEffort(t *testing.T) {
+	bare := reassemble.NewRegistry()
+	if err := bare.RegisterOp(splice.Op{}); err != nil {
+		t.Fatal(err)
+	}
+	good := splitZip([]file{{"a", rnd(314, 50_000)}}, splitOpts{stored: true}, every(9_000))
+	bad := slices.Delete(slices.Clone(good), 2, 3)
+	const (
+		none   = "reassemble: join: no analyzer of a format that is split into parts runs at effort "
+		refuse = "not joined: zip@2: "
+	)
+	for _, tt := range []struct {
+		name   string
+		reg    *reassemble.Registry
+		effort reassemble.Effort
+		parts  [][]byte
+		no     string // how the error starts
+	}{
+		{"full", Registry(), reassemble.EffortFull, good, ""},
+		{"expose", Registry(), reassemble.EffortExpose, good, ""},
+		{"store", Registry(), reassemble.EffortStore, good, none + "store"},
+		{"no analyzer registered", bare, reassemble.EffortFull, good, none + "full"},
+		{"full, a part missing", Registry(), reassemble.EffortFull, bad, refuse},
+		{"expose, a part missing", Registry(), reassemble.EffortExpose, bad, refuse},
+		{"store, a part missing", Registry(), reassemble.EffortStore, bad, none + "store"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := memstore.New()
+			a := newArchive(t, st, tt.reg, reassemble.WithEffort(tt.effort))
+			var hs []reassemble.Hash
+			for _, p := range tt.parts {
+				d, err := a.Ingest(ctx, bytes.NewReader(p), reassemble.Hint{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				hs = append(hs, d.ID)
+			}
+			hint := reassemble.Hint{Path: "x.zip"}
+			whole := reassemble.DefaultHash.Sum(bytes.Join(tt.parts, nil))
+			j, err := a.Join(ctx, hs, hint)
+			if tt.no == "" {
+				if err != nil || j.ID != whole {
+					t.Fatalf("join: %+v, %v", j, err)
+				}
+			} else {
+				var no *reassemble.UnjoinableError
+				unjoinable := tt.no == refuse
+				if err == nil || !strings.HasPrefix(err.Error(), tt.no) || errors.As(err, &no) != unjoinable || errors.Is(err, reassemble.ErrNoSplittable) == unjoinable {
+					t.Fatalf("join: %+v, %v; want %q", j, err, tt.no)
+				}
+			}
+			if len(tt.parts) != len(good) {
+				return
+			}
+			// The parts are as good as they were, and once joined need no analyzer.
+			for _, e := range []reassemble.Effort{reassemble.EffortFull, reassemble.EffortStore} {
+				if j, err := newArchive(t, st, Registry(), reassemble.WithEffort(e)).Join(ctx, hs, hint); err != nil || j.ID != whole {
+					t.Errorf("join again at %s: %+v, %v", e, j, err)
+				}
+			}
+		})
 	}
 }

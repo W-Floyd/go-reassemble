@@ -725,8 +725,9 @@ Refused: encrypted members and methods but stored and deflate, which the proof c
 zip merely cut up (all on disk 0), unless named `X.001`.
 
 A caller that knows the parts and their order joins them with `Archive.Join`, by nothing but their
-hashes: only a `Splittable` format, up to 4,096 parts, no more than 64 of them open at once. It returns J,
-whose members `MembersIn` lists. Repeating it gives the same; killed, it starts over, finding the
+hashes: only a `Splittable` format, up to 4,096 parts, no more than 64 of them open at once. It needs
+effort full or expose: at store no analyzer runs, and it fails with `ErrNoSplittable`; only an
+`UnjoinableError` means the parts are bad. It returns J, whose members `MembersIn` lists. Repeating it gives the same; killed, it starts over, finding the
 objects it had stored. The parts need refs until J has one, which then keeps them.
 
 **Members.** A gzip of several members is one file (RFC 1952 2.2), such as an image compressed in

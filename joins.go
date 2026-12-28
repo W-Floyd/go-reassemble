@@ -505,6 +505,10 @@ type UnjoinableError struct{ Err error }
 func (e *UnjoinableError) Error() string { return "not joined: " + e.Err.Error() }
 func (e *UnjoinableError) Unwrap() error { return e.Err }
 
+// ErrNoSplittable is Join's when the archive runs no analyzer that could join any parts, for its
+// effort or its registry: it says nothing of the parts.
+var ErrNoSplittable = errors.New("no analyzer of a format that is split into parts runs")
+
 // Joined is the file Join made: MembersIn lists what it holds.
 type Joined struct {
 	Digests
@@ -515,6 +519,10 @@ type Joined struct {
 // Join makes a file of parts, stored objects, in the order given: nothing goes by their names.
 // Its format must be one that says how it was cut (Splittable), and all of its content is
 // checked against what it says, or Join fails with an UnjoinableError. hint is the file's.
+//
+// It needs a Splittable analyzer to run: of the built-in ones zip does, at EffortFull and
+// EffortExpose. At EffortStore none does, and Join fails with ErrNoSplittable, but for parts
+// joined before.
 //
 // The file is then an object, decomposed, a view of its first part (View.By join@1), and each
 // part is a range of it: the parts' blobs go, unless the archive keeps blobs. It keeps the
@@ -559,13 +567,16 @@ func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint) (Joined, er
 		})
 		return Joined{d, by, rep.Trashed}, err
 	}
+	ans := a.analyzers()
+	if !slices.ContainsFunc(ans.list, func(an Analyzer) bool { _, ok := an.(Splittable); return ok }) {
+		return Joined{}, fmt.Errorf("reassemble: join: %w at effort %s", ErrNoSplittable, a.effort)
+	}
 	r := &joinedReader{ctx, a, ds}
 	size := sizeOf(ds)
 	head := make([]byte, min(size, headSize))
 	if _, err := r.ReadAt(head, 0); err != nil {
 		return Joined{}, err
 	}
-	ans := a.analyzers()
 	why := errors.New("no format that is split into parts")
 	for i, an := range ans.list {
 		sp, ok := an.(Splittable)

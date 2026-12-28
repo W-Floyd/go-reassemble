@@ -15,7 +15,7 @@ type AliasReport struct {
 	Objects int   // objects read, each lacking some kind
 	Bytes   int64 // their bytes
 	Added   int   // alias rows recorded
-	Failed  int   // objects that could not be read; the error names the first
+	Failed  int   // objects that could not be read, less those a canceled run cut short; the error names the first
 	Skipped int   // synthetic objects named to AliasesOf, which never get aliases
 	// Provisional recipes the builds settled (Archive.Prove): an object built for its
 	// aliases is built through its provisional recipe, proving it.
@@ -371,6 +371,7 @@ func (a *Archive) aliasPass(ctx context.Context, verb string, sizes map[Hash]int
 		counted.Add(1)
 		rep.Proofs.add(r)
 		switch {
+		case r.err != nil && ctx.Err() != nil: // cut short, which says nothing of the object
 		case r.err != nil:
 			rep.Failed++
 			a.logf("%s: aliases: %v", r.h, r.err)

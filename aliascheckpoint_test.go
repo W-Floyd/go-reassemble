@@ -205,8 +205,8 @@ func TestAliasCheckpoint(t *testing.T) {
 				knownOf[h] = known
 			}
 			a := newArchive(t, st, reg)
-			if rep, err := a.AliasesOf(ctx, []reassemble.Hash{h}, tt.before, knownOf); tt.haltAt < size && err == nil {
-				t.Fatalf("not stopped: %+v", rep)
+			if rep, err := a.AliasesOf(ctx, []reassemble.Hash{h}, tt.before, knownOf); tt.haltAt < size && (err != context.Canceled || rep.Failed != 0) {
+				t.Fatalf("stopped: %+v, %v; want none failed, %v", rep, err, context.Canceled)
 			}
 			ref := aliasesOf(t, tt.id, body, tt.after)
 			if tt.haltAt == size { // too late to matter

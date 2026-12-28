@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/analyze/zlibseq"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/optest"
@@ -141,12 +140,8 @@ func TestScan(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			reg := builtin.Registry()
-			if err := reg.RegisterAnalyzer(zlibseq.Scan{}, -1); err != nil {
-				t.Fatal(err)
-			}
 			st := memstore.New()
-			ar := reassemble.New(st, reg, reassemble.WithRebuildAll(true))
+			ar := reassemble.New(st, builtin.Registry(), reassemble.WithRebuildAll(true))
 			defer ar.Close()
 			d, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "a/map.bin"})
 			if err != nil {

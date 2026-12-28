@@ -1,6 +1,7 @@
 // Package zlibseq decomposes files of zlib streams one after another among other bytes into
 // the streams' plain text and the rest (ops/zlibseq), which compresses each again: HAFZ files,
-// one file compressed a block at a time behind an index of the blocks, into that file.
+// one file compressed a block at a time behind an index of the blocks, into that file, and
+// ones a scan finds the streams of.
 package zlibseq
 
 import (

@@ -134,23 +134,22 @@ scoped by recipe ID. Left:
   sizes equal. The gain needs a base whose SA misses cache: measure a public pair of 1 GB+
   (two kernel source tarballs) before opening PRs.
 
-- Files of zlib streams among other bytes, still stored whole (`HAFZ` ones, which have an index,
-  are built: `zlibseq@1`). A survey of a store's files of 2 MB and up (2026-12-27) found ~105 GB
-  in ~300 files that are such streams nearly end to end, all of those tried given back by zlib -6
-  or -1, and ~22 GB more that are 30-50% streams. `analyze/zlibseq.Scan` finds and decomposes
-  them, but is not in `builtin.Registry`: it replaces the blob rather than standing beside it,
-  and reads slow down. Measured on 16 cores, level 6 streams of a few KB:
-  - Alone it saves little: 1.4 GB is stored at 0.959 of its size, 67 MB at 0.999; level 1
-    streams, 2.0 GB, at 0.929. A 1 MiB range takes 18-40 ms, where the blob's takes under 1.
-  - Two releases of the 67 MB one pack from 134 MB to 71 (one pair tried), and to nothing less
-    than 134 whole: pack signs and diffs the plain text as it is, a stored child, so this needs
-    no signing of views.
+- Files of zlib streams among other bytes (`zlibseq-scan@1`): decomposing replaces the blob, which
+  pays only once a similar file is packed against it. A survey of a store's files of 2 MB and up
+  (2026-12-27) found ~105 GB in ~300 files that are such streams nearly end to end, and ~22 GB
+  more that are 30-50% streams. Measured on 16 cores, streams of a few KB:
+  - Alone it saves little: level 6 streams, 1.4 GB, are stored at 0.959 of their size, 67 MB at
+    0.999; level 1 streams, 2.0 GB, at 0.929. A 1 MiB range takes 18-40 ms, the blob's under 1.
+  - Two releases of the 67 MB one pack from 134 MB to 71, and to nothing less than 134 whole. One
+    pair tried: measure a pair of the larger ones, and of level 1.
+  Left:
+  - Record the decomposition as a candidate beside the whole blob, with its measured cost in the
+    tried key, and let pack choose either side once a similar file's plain text finds it as a
+    base: a file with no such pair would keep its fast reads. Pack signs and diffs the plain text
+    already where it is a stored child; as a view it would have to sign views.
   - Streams that inflate past 64x (`maxRatio`) are left whole. One such file, 185 MB, inflates
-    292x, and its plain text at the store's zstd is ~1.4% of its streams in the windows looked at.
-  Left: either register it, or the plan it stands in for: record the decomposition as a candidate
-  beside the whole blob with its measured cost in the tried key, and let pack choose either side
-  once a similar file's plain text finds it as a base. And a bound on ratio that lets the 292x
-  file by without letting a bomb.
+    292x, and its plain text at the store's zstd is ~1.4% of its streams in the windows looked at:
+    a bound that lets it by without letting a bomb.
 
 - go-rankflate's Go fast-encoder model (7e4e351): 1.27 streams cost 220 B
   whole but 45 KB at 1 MiB chunks (0.55%; 1.26.5: 3 KB), since a chunk's warm start from the 32

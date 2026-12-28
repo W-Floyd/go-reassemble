@@ -371,7 +371,12 @@ func TestRescanSettled(t *testing.T) {
 			if err := reg.RegisterAnalyzer(pkgAna{version: 1, parts: 1}, 10); err != nil {
 				t.Fatal(err)
 			}
-			a := newArchive(t, plain, reg)
+			var freed atomic.Int64
+			a := newArchive(t, plain, reg, reassemble.WithObserver(func(e reassemble.Event) {
+				if e, ok := e.(reassemble.Freed); ok {
+					freed.Add(e.Size)
+				}
+			}))
 			if _, err := a.Ingest(ctx, bytes.NewReader([]byte("PKGxxxxyyyy")), reassemble.Hint{Path: "pkg.bin"}); err != nil {
 				t.Fatal(err)
 			}
@@ -380,9 +385,10 @@ func TestRescanSettled(t *testing.T) {
 				change  func(t *testing.T)
 				planned bool
 				revised int
+				trashed int64
 			}{
-				{"first", func(*testing.T) {}, true, 0},
-				{"nothing changed", func(*testing.T) {}, false, 0},
+				{"first", func(*testing.T) {}, true, 0, 0},
+				{"nothing changed", func(*testing.T) {}, false, 0, 0},
 				{"a pin and a note", func(t *testing.T) {
 					if err := st.Pin("x", []reassemble.Hash{sha256of([]byte("xxxx"))}, time.Now().Add(time.Hour)); err != nil {
 						t.Fatal(err)
@@ -390,15 +396,16 @@ func TestRescanSettled(t *testing.T) {
 					if err := st.AddNote("ns", []string{"v"}); err != nil {
 						t.Fatal(err)
 					}
-				}, false, 0},
-				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, true, 0},
-				{"after a pass that tried it", func(*testing.T) {}, true, 0},
-				{"settled again", func(*testing.T) {}, false, 0},
+				}, false, 0, 0},
+				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, true, 0, 0},
+				{"after a pass that tried it", func(*testing.T) {}, true, 0, 0},
+				{"settled again", func(*testing.T) {}, false, 0, 0},
 				{"a newer analyzer", func(t *testing.T) {
 					if err := reg.RegisterAnalyzer(pkgAna{version: 2, parts: 2}, 11); err != nil {
 						t.Fatal(err)
 					}
-				}, true, 1},
+				}, true, 1, 0},
+				{"a blob it decomposes", func(t *testing.T) { putBlob(t, st, []byte("PKGaaaabbbb")) }, true, 0, 11},
 			}
 			for _, s := range steps {
 				s.change(t)
@@ -412,6 +419,9 @@ func TestRescanSettled(t *testing.T) {
 				}
 				if rep.Revised != s.revised {
 					t.Errorf("%s: revised %d, want %d", s.name, rep.Revised, s.revised)
+				}
+				if n := freed.Swap(0); n != s.trashed || rep.Trashed != s.trashed {
+					t.Errorf("%s: %d bytes sent as freed, %d reported, want %d", s.name, n, rep.Trashed, s.trashed)
 				}
 			}
 		})

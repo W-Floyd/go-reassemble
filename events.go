@@ -64,6 +64,13 @@ type Proven struct {
 	Trashed  int64
 }
 
+// Freed is a blob of Size bytes moved to trash because a recipe, not a provisional one (see
+// Proven) nor a delta (see Delta), now builds its object.
+type Freed struct {
+	ID   Hash
+	Size int64
+}
+
 // Disproven is a provisional recipe found not to build its object, and dropped: the bytes
 // kept for it stay as its blob.
 type Disproven struct {
@@ -85,6 +92,7 @@ type Aliased struct {
 }
 
 func (Proven) event()    {}
+func (Freed) event()     {}
 func (Disproven) event() {}
 func (Aliased) event()   {}
 

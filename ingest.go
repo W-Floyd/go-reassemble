@@ -256,6 +256,11 @@ func (a *Archive) freeOpened(ctx context.Context, h Hash, path string, freed *bo
 	if err == nil && !ok {
 		a.logf("%s: decomposed, but keeping the blob: it does not build without it", h)
 	}
+	if err == nil && ok {
+		if n, serr := a.Size(h); serr == nil {
+			a.observe(Freed{ID: h, Size: n})
+		}
+	}
 	if err == nil && ok && b != nil {
 		err = a.retain(ctx, h, b.Size(), path, b)
 	}

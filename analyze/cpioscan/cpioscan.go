@@ -56,18 +56,22 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, err
 	}
 	var b splice.Builder
-	child := func(e extent, kind string, n int, data bool) {
+	// The hint has the file's path, by which pack finds the same part in another release; the
+	// entry's name has not, being listed under the file, wherever that is.
+	child := func(e extent, name, kind string, n int, data bool) {
 		hint := reassemble.Hint{Path: obj.Hint().Path + "#" + kind, Kind: kind, Synthetic: true, Data: data}
 		if n > 0 {
-			hint.Path += fmt.Sprintf("-%d", n+1)
+			nth := fmt.Sprintf("-%d", n+1)
+			name += nth
+			hint.Path += nth
 		}
 		in := emit.ChildAsync(io.NewSectionReader(obj, e.off, e.end-e.off), hint)
-		b.Entry(b.Pending(in, e.end-e.off), reassemble.Entry{Path: hint.Path, Kind: kind})
+		b.Entry(b.Pending(in, e.end-e.off), reassemble.Entry{Path: name, Kind: kind})
 	}
 	rests := 0
 	rest := func(e extent) error {
 		if e.end-e.off > reassemble.MaxInline {
-			child(e, KindRest, rests, true)
+			child(e, "rest", KindRest, rests, true)
 			rests++
 			return nil
 		}
@@ -83,7 +87,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err := rest(extent{at, e.off}); err != nil {
 			return nil, err
 		}
-		child(e, Kind, i, false)
+		child(e, "cpio", Kind, i, false)
 		at = e.end
 	}
 	if err := rest(extent{at, size}); err != nil {

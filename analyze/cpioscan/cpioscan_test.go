@@ -47,94 +47,114 @@ func TestCpioScan(t *testing.T) {
 	cut := bytes.TrimSuffix(archive(regular("x", x)), end)
 	flip := func(b []byte, at int, v byte) []byte { b = slices.Clone(b); b[at] = v; return b }
 	type tcase struct {
-		name string
-		data []byte
-		want [][]byte // the archives found
+		name  string
+		data  []byte
+		want  [][]byte // the archives found
+		names string   // of all the parts listed, if they are the row's point
 	}
 	tests := []tcase{
-		{"after code", join(code, a), [][]byte{a}},
-		{"zeros after it, past its padding", join(code, a, make([]byte, 1000)), [][]byte{a}},
-		{"bytes after it", join(code, a, code), [][]byte{a}},
-		{"not padded, bytes after it", join(code, bare, code), [][]byte{bare}},
-		{"not padded, at the end", join(code, bare), [][]byte{bare}},
-		{"one byte before it", join(code[:1], a), [][]byte{a}},
-		{"checksummed", join(code, bytes.ReplaceAll(a, []byte("070701"), []byte("070702"))), [][]byte{bytes.ReplaceAll(a, []byte("070701"), []byte("070702"))}},
-		{"the magic as a string before it", join(code, []byte("070701\x00070702\x000707010707010"), code, a), [][]byte{a}},
-		{"the magic run into it", join(code, []byte("070701"), a), [][]byte{a}},
-		{"offset 1 mod 4", join(code[:4001], a), [][]byte{a}},
-		{"offset 2 mod 4", join(code[:4002], a), [][]byte{a}},
-		{"offset 3 mod 4", join(code[:4003], a, code), [][]byte{a}},
-		{"two, bytes between", join(code, a, code[:99], b, code), [][]byte{a, b}},
-		{"two, nothing between", join(code, a, b), [][]byte{a, b}},
-		{"two of the same", join(code, a, code, a), [][]byte{a, a}},
-		{"a false header before it, past the end", join(code, entry("f", 0o100644, 1<<30, nil), a), [][]byte{a}},
-		{"a false header whose data ends within it", join(code, entry("f", 0o100644, 4001, nil), a), [][]byte{a}},
-		{"cut short, then another", join(code, cut, code, b), [][]byte{b}},
-		{"one in a member", join(code, archive(regular("in.cpio", a), regular("y", y))), [][]byte{archive(regular("in.cpio", a), regular("y", y))}},
-		{"one in a member of one cut short", join(code, regular("in", join(y, a, y)), code), [][]byte{a}},
+		{"after code", join(code, a), [][]byte{a}, "rest cpio"},
+		{"zeros after it, past its padding", join(code, a, make([]byte, 1000)), [][]byte{a}, ""},
+		{"bytes after it", join(code, a, code), [][]byte{a}, ""},
+		{"not padded, bytes after it", join(code, bare, code), [][]byte{bare}, ""},
+		{"not padded, at the end", join(code, bare), [][]byte{bare}, ""},
+		{"one byte before it", join(code[:1], a), [][]byte{a}, "cpio"},
+		{"checksummed", join(code, bytes.ReplaceAll(a, []byte("070701"), []byte("070702"))), [][]byte{bytes.ReplaceAll(a, []byte("070701"), []byte("070702"))}, ""},
+		{"the magic as a string before it", join(code, []byte("070701\x00070702\x000707010707010"), code, a), [][]byte{a}, ""},
+		{"the magic run into it", join(code, []byte("070701"), a), [][]byte{a}, ""},
+		{"offset 1 mod 4", join(code[:4001], a), [][]byte{a}, ""},
+		{"offset 2 mod 4", join(code[:4002], a), [][]byte{a}, ""},
+		{"offset 3 mod 4", join(code[:4003], a, code), [][]byte{a}, ""},
+		{"two, bytes between", join(code, a, code[:99], b, code), [][]byte{a, b}, "rest cpio cpio-2 rest-2"},
+		{"two, more bytes between", join(code, a, code[:9000], b, code[:8000]), [][]byte{a, b}, "rest cpio rest-2 cpio-2 rest-3"},
+		{"two, nothing between", join(code, a, b), [][]byte{a, b}, ""},
+		{"two of the same", join(code, a, code, a), [][]byte{a, a}, "rest cpio rest-2 cpio-2"},
+		{"a false header before it, past the end", join(code, entry("f", 0o100644, 1<<30, nil), a), [][]byte{a}, ""},
+		{"a false header whose data ends within it", join(code, entry("f", 0o100644, 4001, nil), a), [][]byte{a}, ""},
+		{"cut short, then another", join(code, cut, code, b), [][]byte{b}, ""},
+		{"one in a member", join(code, archive(regular("in.cpio", a), regular("y", y))), [][]byte{archive(regular("in.cpio", a), regular("y", y))}, ""},
+		{"one in a member of one cut short", join(code, regular("in", join(y, a, y)), code), [][]byte{a}, ""},
 
-		{"at the start: cpio's", a, nil},
-		{"no archive", code, nil},
-		{"runs past the end", join(code, a[:len(a)/2]), nil},
-		{"data one byte past the end", join(code, regular("x", x)[:112+len(x)-1]), nil},
-		{"no trailer", join(code, cut), nil},
-		{"a trailer alone", join(code, end, code), nil},
-		{"no regular file", join(code, archive(entry("d", 0o040755, 0, nil))), nil},
-		{"a field not hex", join(code, flip(bare, 6+8*12+7, 'g')), nil},
-		{"a field with a sign", join(code, flip(bare, 6+8*12, '+')), nil},
-		{"a name not ended", join(code, flip(bare, 111, 'x')), nil},
-		{"a name of no length", join(code, flip(bare, 6+8*11+7, '0')), nil},
-		{"another format", join(code, bytes.ReplaceAll(bare, []byte("070701"), []byte("070707"))), nil},
+		{"at the start: cpio's", a, nil, ""},
+		{"no archive", code, nil, ""},
+		{"runs past the end", join(code, a[:len(a)/2]), nil, ""},
+		{"data one byte past the end", join(code, regular("x", x)[:112+len(x)-1]), nil, ""},
+		{"no trailer", join(code, cut), nil, ""},
+		{"a trailer alone", join(code, end, code), nil, ""},
+		{"no regular file", join(code, archive(entry("d", 0o040755, 0, nil))), nil, ""},
+		{"a field not hex", join(code, flip(bare, 6+8*12+7, 'g')), nil, ""},
+		{"a field with a sign", join(code, flip(bare, 6+8*12, '+')), nil, ""},
+		{"a name not ended", join(code, flip(bare, 111, 'x')), nil, ""},
+		{"a name of no length", join(code, flip(bare, 6+8*11+7, '0')), nil, ""},
+		{"another format", join(code, bytes.ReplaceAll(bare, []byte("070701"), []byte("070707"))), nil, ""},
 	}
 	for _, d := range []int{0, 1, 5, 6, 109, 110, 111, 112, 113} { // cuts of the first header and name
-		tests = append(tests, tcase{fmt.Sprintf("a header %d bytes before a read ends", d), join(noise(4, window-d), a, code), [][]byte{a}})
+		tests = append(tests, tcase{fmt.Sprintf("a header %d bytes before a read ends", d), join(noise(4, window-d), a, code), [][]byte{a}, ""})
 	}
 	at := len(a) - 512 // within its last headers
 	for d := range 8 {
-		tests = append(tests, tcase{fmt.Sprintf("later headers %d into a read", d*64), join(noise(4, window-at-d*64), a, code), [][]byte{a}})
+		tests = append(tests, tcase{fmt.Sprintf("later headers %d into a read", d*64), join(noise(4, window-at-d*64), a, code), [][]byte{a}, ""})
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			st := memstore.New()
-			ar := reassemble.New(st, builtin.Registry(), reassemble.WithRebuildAll(true))
-			t.Cleanup(func() { ar.Close() })
-			d, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "image"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			build := func(h reassemble.Hash) []byte {
-				var b bytes.Buffer
-				if err := ar.Build(ctx, h, &b); err != nil {
+			var first []reassemble.Entry
+			for i, path := range []string{"", "boot.bin", "a/b/boot.bin"} {
+				st := memstore.New()
+				ar := reassemble.New(st, builtin.Registry(), reassemble.WithRebuildAll(true))
+				t.Cleanup(func() { ar.Close() })
+				d, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: path})
+				if err != nil {
 					t.Fatal(err)
 				}
-				return b.Bytes()
-			}
-			if !bytes.Equal(build(d.ID), tt.data) {
-				t.Error("rebuilt otherwise")
-			}
-			rs, err := st.Recipes(d.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got [][]byte
-			for _, r := range rs {
-				if r.Meta.Analyzer != "cpio-scan@1" {
-					continue
+				if again, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "elsewhere/" + path}); err != nil || again != d {
+					t.Fatalf("%q: ingested again as %v, %v", path, again, err)
 				}
-				for _, e := range r.Meta.Entries {
-					if e.Kind != "cpio" {
+				build := func(h reassemble.Hash) []byte {
+					var b bytes.Buffer
+					if err := ar.Build(ctx, h, &b); err != nil {
+						t.Fatal(err)
+					}
+					return b.Bytes()
+				}
+				if !bytes.Equal(build(d.ID), tt.data) {
+					t.Errorf("%q: rebuilt otherwise", path)
+				}
+				rs, err := st.Recipes(d.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got [][]byte
+				var entries []reassemble.Entry
+				var names []string
+				for _, r := range rs {
+					if r.Meta.Analyzer != "cpio-scan@1" {
 						continue
 					}
-					h := r.Inputs[e.Input].Ref.ID
-					got = append(got, build(h))
-					if in, err := st.Recipes(h); err != nil || len(in) != 1 || !strings.HasPrefix(in[0].Meta.Analyzer, "cpio@") {
-						t.Errorf("%s: not decomposed by cpio: %v", e.Path, err)
+					entries = append(entries, r.Meta.Entries...)
+					for _, e := range r.Meta.Entries {
+						names = append(names, e.Path)
+						if e.Kind != "cpio" {
+							continue
+						}
+						h := r.Inputs[e.Input].Ref.ID
+						got = append(got, build(h))
+						if in, err := st.Recipes(h); err != nil || len(in) != 1 || !strings.HasPrefix(in[0].Meta.Analyzer, "cpio@") {
+							t.Errorf("%s: not decomposed by cpio: %v", e.Path, err)
+						}
 					}
 				}
-			}
-			if !slices.EqualFunc(got, tt.want, bytes.Equal) {
-				t.Errorf("found %d archives of %v bytes, want %d of %v", len(got), lens(got), len(tt.want), lens(tt.want))
+				if n := strings.Join(names, " "); tt.names != "" && n != tt.names {
+					t.Errorf("%q: parts named %q, want %q", path, n, tt.names)
+				}
+				if i == 0 {
+					first = entries
+				} else if !slices.Equal(entries, first) {
+					t.Errorf("%q: lists %+v, but with no path %+v", path, entries, first)
+				}
+				if !slices.EqualFunc(got, tt.want, bytes.Equal) {
+					t.Errorf("%q: found %d archives of %v bytes, want %d of %v", path, len(got), lens(got), len(tt.want), lens(tt.want))
+				}
 			}
 		})
 	}

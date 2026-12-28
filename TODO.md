@@ -172,6 +172,20 @@ scoped by recipe ID. Left:
   verify do not skip. It saves one read a file per scanner version, less for packed files, which
   are built to be read. First count the store's undecomposed bytes over 64 KiB by format: if those
   three are a few percent, wait for a second scanner.
+- Split files that `joins.go` leaves in parts:
+  - Three parts or more, where releases have different middle parts of one size at one path: each
+    set passes `Whole`, which reads only the header (zip: the ends), so all are left as ambiguous.
+    Of the 13 split ZIPVFS maps seen, one has three parts. First see whether a rescan logs it
+    ("sets of parts would make a file of it"). If so, let the format choose: ZIPVFS's page map
+    must agree with the slot headers in the middle part, zip's directory with its local headers.
+    Join only if exactly one set passes.
+  - Split gzip: nothing in it says its length, so proof is inflating to the CRC and size at the
+    end, a full read per set tried. Bound the sets first.
+  - `.z01`, `.z02`, `.zip`: the last part has its own extension, and offsets are by disk, which
+    the zip analyzer would have to read.
+  - Sparse image parts: each is a whole sparse image, to be overlaid, not spliced, so not a join
+    but an op or a `blockmap` of their contents.
+  Count the last three in the archive before building any.
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.

@@ -232,13 +232,17 @@ func (a *Archive) holdSource(src *source, d Digests, rec *Recipe, hint Hint, dep
 	_, held := a.prov[d.ID]
 	a.provMu.Unlock()
 	if held {
-		unlock()
 		// An identical object analyzed alongside is held already, for this recipe or
 		// another: one provisional recipe an object, or proving one would leave the
 		// other's note without the bytes it is checked against. The first's settle
-		// releases one hold.
+		// releases one hold, and these bytes: stored after it, nothing would.
+		err := a.storeBytes(src, d)
+		unlock()
 		a.releaseHold(d.Size)
-		return a.storeSource(src, d, hint, depth, s, false) // observed with its twin's recipe
+		if err != nil {
+			return d, nil, err
+		}
+		return a.recordSource(d, hint, depth, s) // observed with its twin's recipe
 	}
 	err = a.storeHeld(src, d, rec, id)
 	unlock()
@@ -272,10 +276,7 @@ func (a *Archive) storeHeld(src *source, d Digests, rec *Recipe, id Hash) error 
 	} else if err := a.store.AddNote(ns, []string{"yes"}); err != nil {
 		return err
 	}
-	if err := a.adopt(src, d); err != nil {
-		return err
-	}
-	if err := a.recordHead(src, d); err != nil {
+	if err := a.storeBytes(src, d); err != nil {
 		return err
 	}
 	a.provMu.Lock()

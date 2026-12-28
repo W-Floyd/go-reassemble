@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
@@ -502,9 +503,31 @@ func TestProvisionalInput(t *testing.T) {
 	}
 }
 
+// lateTwin stores an object's bytes a second and a third time only once a proof of it has
+// settled, or cannot while they are being stored.
+type lateTwin struct {
+	reassemble.Store
+	of     reassemble.Hash
+	stored atomic.Int32
+	proven chan struct{}
+}
+
+func (s *lateTwin) AdoptBlob(f reassemble.TempFile, d reassemble.Digests) error {
+	if d.ID == s.of {
+		if n := s.stored.Add(1); n == 2 || n == 3 {
+			select {
+			case <-s.proven:
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	return s.Store.AdoptBlob(f, d)
+}
+
 // TestProvisionalTwins ingests a container of identical children, each proposed provisional,
 // with ingest's proofs running alongside: a twin stored while another's proof settles must
-// not leave a note whose bytes the proof deleted, nor a second provisional recipe.
+// not leave a note whose bytes the proof deleted, nor a second provisional recipe, nor bring
+// back the bytes with nothing left to release them.
 func TestProvisionalTwins(t *testing.T) {
 	const twins = 64
 	child := slices.Concat([]byte("CHD head"), bytes.Repeat([]byte("a"), 3000), bytes.Repeat([]byte("b"), 3000))
@@ -557,11 +580,15 @@ func TestProvisionalTwins(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		st := memstore.New()
+		mem := memstore.New()
+		st := &lateTwin{Store: mem, of: reassemble.DefaultHash.Sum(child), proven: make(chan struct{}, twins)}
 		var mu sync.Mutex
 		prov, plain := map[reassemble.Hash]bool{}, map[reassemble.Hash]bool{}
 		arc := reassemble.New(st, reg, reassemble.WithProofHold(1<<30), reassemble.WithIngestProofs(true), reassemble.WithConcurrency(16),
 			reassemble.WithObserver(func(e reassemble.Event) {
+				if _, ok := e.(reassemble.Proven); ok {
+					st.proven <- struct{}{}
+				}
 				if se, ok := e.(reassemble.Stored); ok {
 					mu.Lock()
 					prov[se.ID] = prov[se.ID] || se.Provisional
@@ -580,6 +607,11 @@ func TestProvisionalTwins(t *testing.T) {
 		}
 		if _, err := arc.Prove(ctx); err != nil {
 			t.Fatal(err)
+		}
+		for h := range prov {
+			if _, err := st.BlobSize(h); prov[h] && !errors.Is(err, reassemble.ErrNotFound) {
+				t.Errorf("round %d: %s is proven, and its bytes still kept (%v)", round, h, err)
+			}
 		}
 		arc.Close()
 		fresh := reassemble.New(st, reg)

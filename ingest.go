@@ -705,21 +705,23 @@ func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src 
 
 // adoptSource stores src, d's bytes, as a blob, and records it.
 func (a *Archive) adoptSource(src *source, d Digests, hint Hint, depth int, s *session) (Digests, *source, error) {
-	return a.storeSource(src, d, hint, depth, s, true)
-}
-
-// storeSource is adoptSource, observed as stored only if observe.
-func (a *Archive) storeSource(src *source, d Digests, hint Hint, depth int, s *session, observe bool) (Digests, *source, error) {
-	err := a.adopt(src, d)
-	if err == nil {
-		err = a.recordHead(src, d)
-	}
-	if err != nil {
+	if err := a.storeBytes(src, d); err != nil {
 		return d, nil, err
 	}
-	if observe {
-		a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	return a.recordSource(d, hint, depth, s)
+}
+
+// storeBytes stores src, d's bytes, as a blob.
+func (a *Archive) storeBytes(src *source, d Digests) error {
+	if err := a.adopt(src, d); err != nil {
+		return err
 	}
+	return a.recordHead(src, d)
+}
+
+// recordSource records d, stored as a blob.
+func (a *Archive) recordSource(d Digests, hint Hint, depth int, s *session) (Digests, *source, error) {
 	if hint.Synthetic {
 		if err := a.markSynthetic(d.ID); err != nil {
 			return d, nil, err

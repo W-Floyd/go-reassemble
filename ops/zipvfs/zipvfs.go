@@ -10,7 +10,7 @@
 // Rebuilding walks the residue as the file is laid out: the header and page map, then each
 // slot of the data area in file order, whose header names its page; a slot the page map
 // points at holds that page's image, any other is free. Images are compressed on every
-// core and written in file order. A file past 1 GiB has a page there that none of this
+// core and written in file order. A file past 1 GiB has a gap there that none of this
 // counts (lock.go).
 package zipvfs
 

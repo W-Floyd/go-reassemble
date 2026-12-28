@@ -6,11 +6,15 @@ import (
 	"io"
 )
 
-// LockOff is where SQLite's lock page is, in a file that reaches it: never written, as
-// Windows locks its bytes. ZIPVFS's offsets leave it out: what they put at LockOff follows it.
-const LockOff = 1 << 30
+// In a file whose data area passes LockOff, the LockLen bytes there, where SQLite takes its
+// locks, are never written, and ZIPVFS's offsets leave them out: what they put at LockOff follows
+// the gap. It is as long whatever the file's page size: so files of 4 KiB pages have it.
+const (
+	LockOff = 1 << 30
+	LockLen = 64 << 10
+)
 
-// Lock is a file's lock page, zeros: all else of the file is laid out as if it were not there.
+// Lock is a file's lock gap, zeros: all else of the file is laid out as if it were not there.
 // A nil Lock is of a file that has none.
 type Lock struct {
 	Off int64 `json:"off"`
@@ -19,23 +23,23 @@ type Lock struct {
 
 func (l *Lock) check() error {
 	if l != nil && (l.Off < HeaderSize || l.Len < 1 || l.Len > 65536) {
-		return fmt.Errorf("lock page of %d bytes at %d", l.Len, l.Off)
+		return fmt.Errorf("lock gap of %d bytes at %d", l.Len, l.Off)
 	}
 	return nil
 }
 
-// without is the size of a file of size less its lock page.
+// without is the size of a file of size less its lock gap.
 func (l *Lock) without(size int64) (int64, error) {
 	if l == nil {
 		return size, nil
 	}
 	if l.Off > size-l.Len {
-		return 0, fmt.Errorf("lock page of %d bytes at %d of a %d-byte file", l.Len, l.Off, size)
+		return 0, fmt.Errorf("lock gap of %d bytes at %d of a %d-byte file", l.Len, l.Off, size)
 	}
 	return size - l.Len, nil
 }
 
-// Reader reads r, a file with the lock page, without it.
+// Reader reads r, a file with the lock gap, without it.
 func (l *Lock) Reader(r io.ReaderAt) io.ReaderAt {
 	if l == nil {
 		return r
@@ -63,7 +67,7 @@ func (r lockReader) ReadAt(p []byte, off int64) (int, error) {
 	return int(k) + n, err
 }
 
-// writer adds the lock page to what is written, a whole file without it, to w.
+// writer adds the lock gap to what is written, a whole file without it, to w.
 func (l *Lock) writer(w io.Writer) io.Writer {
 	if l == nil {
 		return w
@@ -73,7 +77,7 @@ func (l *Lock) writer(w io.Writer) io.Writer {
 
 type lockWriter struct {
 	w      io.Writer
-	before int64 // bytes yet to write before the page
+	before int64 // bytes yet to write before the gap
 	len    int64 // 0 once written
 }
 
@@ -96,8 +100,8 @@ func (w *lockWriter) Write(p []byte) (int, error) {
 	return k + n, err
 }
 
-// ranges writes [off, off+n) of a file of size to w: the lock page's part as zeros, and the
-// rest by build, given size and offsets without the page.
+// ranges writes [off, off+n) of a file of size to w: the lock gap's part as zeros, and the
+// rest by build, given size and offsets without the gap.
 func (l *Lock) ranges(size, off, n int64, w io.Writer, build func(size, off, n int64) error) error {
 	if l == nil {
 		return build(size, off, n)

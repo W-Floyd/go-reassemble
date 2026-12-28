@@ -37,7 +37,7 @@ const (
 
 // Analyzer is for files of zlib's pages.
 type Analyzer struct {
-	// LockOff is where the lock page is, for tests of files that reach it; 0: zop.LockOff.
+	// LockOff is where the lock gap is, for tests of files that reach it; 0: zop.LockOff.
 	LockOff int64
 }
 
@@ -110,12 +110,12 @@ func (ndscInflater) InflateEach(dst, src []byte, ends, maxes []int64) ([]byte, [
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
-// Fingerprint: files that reach the lock page, refused before it was known of, are tried
-// again, without a new version, which would redo every file decomposed.
-func (Analyzer) Fingerprint() string { return "lock" }
+// Fingerprint: files that reach the lock gap, refused before it was known of, and then while
+// it was taken for one page, are tried again, without a new version, which would redo every file decomposed.
+func (Analyzer) Fingerprint() string { return "lock64k" }
 
 // Whole: the header says where the data area ends, and SQLite writes whole pages, the last
-// one the end is in: so of 157 databases, 13 of them in parts, all are.
+// one the end is in: so of 162 databases, 13 of them in parts, all are.
 func (a Analyzer) Whole(r io.ReaderAt, size int64) bool { return whole(r, size, a.LockOff) }
 
 func (a NDSC) Whole(r io.ReaderAt, size int64) bool { return whole(r, size, a.LockOff) }
@@ -129,10 +129,7 @@ func whole(r io.ReaderAt, size, lockOff int64) bool {
 	if err != nil || h.FilePage == 0 || h.DataEnd <= h.DataStart {
 		return false
 	}
-	lock, err := lockOf(h, lockOff)
-	if err != nil {
-		return false
-	}
+	lock := lockOf(h, lockOff)
 	end, page := h.DataEnd, int64(h.FilePage)
 	if lock != nil {
 		end += lock.Len
@@ -140,16 +137,12 @@ func whole(r io.ReaderAt, size, lockOff int64) bool {
 	return size >= end && size-end < page && size%page == 0
 }
 
-// lockOf is the lock page of a file of h, nil if its data area ends before it.
-func lockOf(h zop.Header, off int64) (*zop.Lock, error) {
-	off = cmp.Or(off, zop.LockOff)
-	switch {
-	case h.DataEnd <= off:
-		return nil, nil
-	case h.FilePage == 0:
-		return nil, errors.New("no page size, of a file past its lock page")
+// lockOf is the lock gap of a file of h, nil if its data area ends before it.
+func lockOf(h zop.Header, off int64) *zop.Lock {
+	if off = cmp.Or(off, zop.LockOff); h.DataEnd <= off {
+		return nil
 	}
-	return &zop.Lock{Off: off, Len: int64(h.FilePage)}, nil
+	return &zop.Lock{Off: off, Len: zop.LockLen}
 }
 
 func (Analyzer) Parallel() string { return "pages decompressed on every core" }
@@ -193,19 +186,16 @@ func analyze(ctx context.Context, file reassemble.Object, emit reassemble.Emitte
 	if h.Algo != algo {
 		return nil, fmt.Errorf("pages compressed by %q", h.Algo)
 	}
-	lock, err := lockOf(h, lockOff)
-	if err != nil {
-		return nil, err
-	}
-	// From here on, the file is what the format's offsets are of: the file without the page.
+	lock := lockOf(h, lockOff)
+	// From here on, the file is what the format's offsets are of: the file without the gap.
 	obj, size := lock.Reader(file), file.Size()
 	if lock != nil {
-		page := make([]byte, lock.Len)
-		if _, err := file.ReadAt(page, lock.Off); err != nil {
+		gap := make([]byte, lock.Len)
+		if _, err := file.ReadAt(gap, lock.Off); err != nil {
 			return nil, err
 		}
-		if slices.ContainsFunc(page, func(b byte) bool { return b != 0 }) {
-			return nil, errors.New("lock page not zeros")
+		if slices.ContainsFunc(gap, func(b byte) bool { return b != 0 }) {
+			return nil, errors.New("lock gap not zeros")
 		}
 		size -= lock.Len
 	}

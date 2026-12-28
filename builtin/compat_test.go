@@ -387,11 +387,13 @@ func fixtures(t *testing.T) []fixture {
 	)
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	fs = append(fs, fixture{"pages", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}}, ref(zvPlain), ref(zvResidue)), [][]byte{zvPlain, zvResidue}, zvFile, false})
-	zvLock, zvLockResidue := paged(zvFile, zvResidue, zvPage, 2*zvPage)
+	zvLock, zvLockResidue := paged(zvFile, zvResidue, zvPage, 2*zvPage, zvPage)
 	fs = append(fs, fixture{"pages-lock", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}, Lock: &zop.Lock{Off: 2 * zvPage, Len: zvPage}}, ref(zvPlain), ref(zvLockResidue)), [][]byte{zvPlain, zvLockResidue}, zvLock, false})
+	zvLock, zvLockResidue = paged(zvFile, zvResidue, zvPage, 2*zvPage, 64<<10)
+	fs = append(fs, fixture{"pages-lock-64k", recipe(ID("zipvfs", 1), zop.Params{Params: izlib.Default, Raw: []int64{2}, Lock: &zop.Lock{Off: 2 * zvPage, Len: 64 << 10}}, ref(zvPlain), ref(zvLockResidue)), [][]byte{zvPlain, zvLockResidue}, zvLock, false})
 	nzFile, nzPlain, nzResidue := ndscFixture()
 	fs = append(fs, fixture{"ndsc", recipe(ID("zipvfs", 2), zop.Params2{Codec: "ndsc", Raw: []int64{2}}, ref(nzPlain), ref(nzResidue)), [][]byte{nzPlain, nzResidue}, nzFile, false})
-	nzLock, nzLockResidue := paged(nzFile, nzResidue, 64<<10, 64<<10)
+	nzLock, nzLockResidue := paged(nzFile, nzResidue, 64<<10, 64<<10, 64<<10)
 	fs = append(fs, fixture{"ndsc-lock", recipe(ID("zipvfs", 2), zop.Params2{Codec: "ndsc", Raw: []int64{2}, Lock: &zop.Lock{Off: 64 << 10, Len: 64 << 10}}, ref(nzPlain), ref(nzLockResidue)), [][]byte{nzPlain, nzLockResidue}, nzLock, false})
 	for level := 1; level <= 9; level++ {
 		file, inputs := lzoFixture(level)
@@ -811,13 +813,13 @@ func makeZipvfs(c zvCodec, pages [][]byte, order []int64, other map[int64]zvCode
 }
 
 // paged is makeZipvfs's file and residue as SQLite leaves a file of page-byte pages: whole
-// ones, that size in its header, and, if lock > 0, one of zeros there that its offsets leave out.
-func paged(file, residue []byte, page int, lock int64) (_, _ []byte) {
+// ones, that size in its header, and, if lock > 0, gap zeros there that its offsets leave out.
+func paged(file, residue []byte, page int, lock int64, gap int) (_, _ []byte) {
 	const trailer = 37
 	stale := rnd(52, page)
 	end := len(file) - trailer
 	if lock > 0 {
-		end += page
+		end += gap
 	}
 	stale = stale[:(page-end%page)%page]
 	trim := func(b []byte) []byte {
@@ -826,7 +828,7 @@ func paged(file, residue []byte, page int, lock int64) (_, _ []byte) {
 		return b
 	}
 	if file, residue = trim(file), trim(residue); lock > 0 {
-		file = slices.Insert(file, int(lock), make([]byte, page)...)
+		file = slices.Insert(file, int(lock), make([]byte, gap)...)
 	}
 	return file, residue
 }

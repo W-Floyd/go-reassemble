@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/analyze/cpioscan"
+	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -19,6 +22,15 @@ import (
 func noise(seed byte, n int) []byte {
 	b := make([]byte, n)
 	rand.NewChaCha8([32]byte{seed}).Read(b)
+	return b
+}
+
+// plain is noise in the lower half of a byte's values: not random, and like no format.
+func plain(seed byte, n int) []byte {
+	b := noise(seed, n)
+	for i := range b {
+		b[i] &= 0x7f
+	}
 	return b
 }
 
@@ -40,11 +52,13 @@ func TestCpioScan(t *testing.T) {
 	const window = 1 << 20 // read at once
 	join := slices.Concat[[]byte]
 	x, y := noise(1, 9001), noise(2, 300)
-	code := noise(3, 50_000)
+	code := plain(3, 50_000)
 	a := pad(archive(entry(".", 0o040755, 0, nil), regular("x", x), regular("y", y)), 512)
 	b := pad(archive(regular("z", x[:777])), 512)
 	bare := archive(regular("x", x)) // not padded
 	cut := bytes.TrimSuffix(archive(regular("x", x)), end)
+	small := archive(regular("s", y))
+	random := archive(regular("r", noise(5, 200_000)))
 	flip := func(b []byte, at int, v byte) []byte { b = slices.Clone(b); b[at] = v; return b }
 	type tcase struct {
 		name  string
@@ -75,6 +89,11 @@ func TestCpioScan(t *testing.T) {
 		{"one in a member", join(code, archive(regular("in.cpio", a), regular("y", y))), [][]byte{archive(regular("in.cpio", a), regular("y", y))}, ""},
 		{"one in a member of one cut short", join(code, regular("in", join(y, a, y)), code), [][]byte{a}, ""},
 
+		{"of random members", join(code, random), [][]byte{random}, ""},
+		{"of random members, most of the head", join(code[:5000], random), [][]byte{random}, ""},
+		{"after 19 KiB of random bytes, in all", join(noise(6, 19<<10-len(small)), small), [][]byte{small}, ""},
+		{"after a random start: missed", join(noise(6, 100_000), a), nil, ""},
+
 		{"at the start: cpio's", a, nil, ""},
 		{"no archive", code, nil, ""},
 		{"runs past the end", join(code, a[:len(a)/2]), nil, ""},
@@ -89,11 +108,11 @@ func TestCpioScan(t *testing.T) {
 		{"another format", join(code, bytes.ReplaceAll(bare, []byte("070701"), []byte("070707"))), nil, ""},
 	}
 	for _, d := range []int{0, 1, 5, 6, 109, 110, 111, 112, 113} { // cuts of the first header and name
-		tests = append(tests, tcase{fmt.Sprintf("a header %d bytes before a read ends", d), join(noise(4, window-d), a, code), [][]byte{a}, ""})
+		tests = append(tests, tcase{fmt.Sprintf("a header %d bytes before a read ends", d), join(plain(4, window-d), a, code), [][]byte{a}, ""})
 	}
 	at := len(a) - 512 // within its last headers
 	for d := range 8 {
-		tests = append(tests, tcase{fmt.Sprintf("later headers %d into a read", d*64), join(noise(4, window-at-d*64), a, code), [][]byte{a}, ""})
+		tests = append(tests, tcase{fmt.Sprintf("later headers %d into a read", d*64), join(plain(4, window-at-d*64), a, code), [][]byte{a}, ""})
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -172,12 +191,14 @@ type object struct {
 	reassemble.Object
 	b    []byte
 	read int
+	end  int64 // of what was read
 }
 
 func (o *object) Size() int64 { return int64(len(o.b)) }
 func (o *object) ReadAt(p []byte, off int64) (int, error) {
 	n, err := bytes.NewReader(o.b).ReadAt(p, off)
 	o.read += n
+	o.end = max(o.end, off+int64(n))
 	return n, err
 }
 
@@ -203,9 +224,64 @@ func TestFalseHits(t *testing.T) {
 	}
 }
 
+// TestRandomStart: a file that starts as random bytes is not read past its head.
+func TestRandomStart(t *testing.T) {
+	exe, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 1 << 20
+	sparse := make([]byte, size)
+	copy(sparse[200_000:], noise(1, 50_000))
+	after := func(header int) []byte { return slices.Concat(make([]byte, header), noise(2, size-header)) }
+	for _, tt := range []struct {
+		name string
+		b    []byte
+		read bool // through
+	}{
+		{"random", after(0), false},
+		{"random after 16 bytes", after(16), false},
+		{"random after 4096 bytes", after(4096), false},
+		{"random after 8 KiB", after(8192), true},
+		{"random, the least judged", noise(3, 20<<10), false},
+		{"random, a byte less", noise(3, 20<<10-1), true},
+		{"random, 19 KiB", noise(3, 19<<10), true},
+		{"machine code", exe[len(exe)/4:][:size], true},
+		{"text", bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog\n"), size/44), true},
+		{"zeros", make([]byte, size), true},
+		{"a sparse image", sparse, true},
+	} {
+		o := &object{b: tt.b}
+		if p, err := (cpioscan.Analyzer{}).Analyze(context.Background(), o, nil); p != nil || err != nil {
+			t.Errorf("%s: %v, %v", tt.name, p, err)
+		}
+		want := int64(len(tt.b))
+		if !tt.read {
+			want = min(want, 64<<10)
+		}
+		// One that is judged on all of itself is read once, not twice.
+		if o.end != want || !tt.read && int64(o.read) != want {
+			t.Errorf("%s: read %d bytes, to %d, want to %d", tt.name, o.read, o.end, want)
+		}
+	}
+}
+
+// TestProvesNoKey: whatever a key leaves, cpio-scan's taking it is no proof the key is right.
+func TestProvesNoKey(t *testing.T) {
+	reg := builtin.Registry()
+	for name, b := range map[string][]byte{"random": noise(1, 64<<10), "not random": plain(1, 64<<10)} {
+		if aes.New(reg, nil).Known(b, 1<<20) {
+			t.Errorf("%s: known to aes", name)
+		}
+		if zipcrypto.New(reg, nil).Known(b, 1<<20) {
+			t.Errorf("%s: known to zipcrypto", name)
+		}
+	}
+}
+
 func BenchmarkScan(b *testing.B) {
 	for name, data := range map[string][]byte{
-		"noise":   noise(1, 64<<20),
+		"plain":   plain(1, 64<<20),
 		"zeros":   make([]byte, 64<<20),
 		"digits":  bytes.Repeat([]byte("0707 0070 "), 64<<20/10),
 		"headers": bytes.Repeat(entry("f", 0o100644, 0, nil), 64<<20/112),

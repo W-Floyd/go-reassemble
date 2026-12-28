@@ -1,6 +1,8 @@
 // Package cpioscan decomposes files that carry cpio archives in the newc format partway in,
 // such as a bare-metal image with a RAM disk after its code, into the archives, which the cpio
-// analyzer decomposes in turn, and the bytes around them, as a splice@1 of the two.
+// analyzer decomposes in turn, and the bytes around them, as a splice@1 of the two. A file
+// that starts as random bytes, encrypted or densely compressed, is not searched: an archive
+// further into one is missed.
 package cpioscan
 
 import (
@@ -32,6 +34,12 @@ const (
 
 	window    = 1 << 20
 	lookahead = headerLen + maxName
+
+	headLen = 64 << 10 // what a packed object builds on its own
+	skipped = 4 << 10  // of the head, maybe a plain header before ciphertext
+	minHead = 16 << 10 // judged; a file with less costs little to read
+	// maxChi is under what bytes not random score: random ones score 255, give or take 23.
+	maxChi = 400
 )
 
 type Analyzer struct{}
@@ -51,6 +59,11 @@ func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	size := obj.Size()
+	// Not Sniff's to judge: one that SniffsHintOnly may be given no head.
+	head := make([]byte, min(size, headLen))
+	if err := readAt(obj, head, 0); err != nil || random(head) {
+		return nil, err
+	}
 	found, err := find(ctx, obj, size)
 	if err != nil || len(found) == 0 || found[0] == (extent{0, size}) {
 		return nil, err
@@ -94,6 +107,26 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, err
 	}
 	return b.Finish(emit)
+}
+
+// random reports whether a file with this head is not worth reading: past a plain header its
+// bytes are uniform, by chi-square, and no archive starts among them, whose own members may be
+// what is random.
+func random(head []byte) bool {
+	if len(head) < skipped+minHead || bytes.Contains(head, []byte(magic)) {
+		return false
+	}
+	var counts [256]int
+	for _, c := range head[skipped:] {
+		counts[c]++
+	}
+	want := float64(len(head)-skipped) / 256
+	chi := 0.0
+	for _, n := range counts {
+		d := float64(n) - want
+		chi += d * d / want
+	}
+	return chi < maxChi
 }
 
 type extent struct{ off, end int64 }

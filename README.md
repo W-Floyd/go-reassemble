@@ -22,7 +22,7 @@ putting the container back together lets that content be shared. The design is i
 | Layer | Rebuilt by | Status |
 | --- | --- | --- |
 | tar, cpio (newc), zip | `splice@1`: ranges of the members, plus the container's own headers | working |
-| newc cpio archives partway into a file no other analyzer takes, such as a RAM disk after a bare-metal image's code | `splice@1`: each archive, decomposed in turn, and the bytes around them | working (found by reading the file through; not in a file that starts with an archive) |
+| newc cpio archives partway into a file no other analyzer takes, such as a RAM disk after a bare-metal image's code | `splice@1`: each archive, decomposed in turn, and the bytes around them | working (found by reading the file through; not in a file that starts with an archive, or as random bytes, encrypted or densely compressed) |
 | QCDT device-tree tables (a `dt` partition, or a boot image's) | `splice@1`: each device tree once, however many boards share it, and the table | working |
 | boot images (`ANDROID!`, v0–v4), ARM zImage | `splice@1`: the sections, and the zImage's stub around its gzip stream | working |
 | U-Boot legacy images (uImage) | `splice@1`: the header, and the payload, decomposed in turn (a multi-file image's is one payload) | working |

@@ -23,6 +23,7 @@ type Task struct {
 	name   string
 	unit   string // what Done and Total count: "bytes" unless set
 	start  time.Time
+	at     place // in its parent's object, if known
 
 	mu       sync.Mutex
 	done     int64
@@ -59,6 +60,32 @@ type TaskStatus struct {
 
 type taskKey struct{}
 
+// place is where in the object of task of another task's lies.
+type place struct {
+	of     *Task
+	off, n int64
+}
+
+type placeKey struct{}
+
+// placeIn is ctx for work on [off, off+n) of the object of the task it carries: a task started
+// under it, not one further down, is shown there.
+func placeIn(ctx context.Context, off, n int64) context.Context {
+	t := TaskOf(ctx)
+	if t == nil || n <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, placeKey{}, place{t, off, n})
+}
+
+// placeOf is ctx's place in t's object, if it has one.
+func placeOf(ctx context.Context, t *Task) place {
+	if p, ok := ctx.Value(placeKey{}).(place); ok && t != nil && p.of == t {
+		return p
+	}
+	return place{}
+}
+
 // tasks are an archive's tasks in flight.
 type tasks struct {
 	mu   sync.Mutex
@@ -81,7 +108,7 @@ func StartTask(ctx context.Context, kind, name string, total int64) (context.Con
 	if parent == nil {
 		return ctx, nil
 	}
-	t := parent.a.startTask(parent.id, kind, name, total)
+	t := parent.a.startTaskAt(placeOf(ctx, parent), parent.id, kind, name, "bytes", total)
 	return context.WithValue(ctx, taskKey{}, t), t
 }
 
@@ -141,7 +168,11 @@ func (a *Archive) startTask(parent uint64, kind, name string, total int64) *Task
 }
 
 func (a *Archive) startUnitTask(parent uint64, kind, name, unit string, total int64) *Task {
-	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: unit, total: total, start: time.Now()}
+	return a.startTaskAt(place{}, parent, kind, name, unit, total)
+}
+
+func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, total int64) *Task {
+	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: unit, total: total, start: time.Now(), at: at}
 	a.tasks.mu.Lock()
 	if a.tasks.m == nil {
 		a.tasks.m = map[uint64]*Task{}
@@ -179,10 +210,11 @@ func (t *Task) setRefresh(refresh func()) {
 // withTask is ctx carrying a new top task, or a subtask of the one it carries.
 func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) (context.Context, *Task) {
 	var parent uint64
+	var at place
 	if p := TaskOf(ctx); p != nil && p.a == a {
-		parent = p.id
+		parent, at = p.id, placeOf(ctx, p)
 	}
-	t := a.startTask(parent, kind, name, total)
+	t := a.startTaskAt(at, parent, kind, name, "bytes", total)
 	return context.WithValue(ctx, taskKey{}, t), t
 }
 
@@ -190,10 +222,11 @@ func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) 
 // pass over the store, reported whatever its size.
 func (a *Archive) countTask(ctx context.Context, kind, name, unit string, total int64) (context.Context, *Task) {
 	var parent uint64
+	var at place
 	if p := TaskOf(ctx); p != nil && p.a == a {
-		parent = p.id
+		parent, at = p.id, placeOf(ctx, p)
 	}
-	t := a.startUnitTask(parent, kind, name, unit, total)
+	t := a.startTaskAt(at, parent, kind, name, unit, total)
 	return context.WithValue(ctx, taskKey{}, t), t
 }
 

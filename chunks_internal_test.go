@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -88,7 +89,11 @@ func TestChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := a.Chunks(nil)
-	if len(got) != 1 || got[0].ID != ct.id || got[0].Op != bt.id || got[0].Total != 10 || got[0].Per != 1 ||
+	if len(got) != 2 || got[0].ID != bt.id || got[0].Op != bt.id || got[0].Under != 0 || got[0].Ends != nil {
+		t.Fatalf("what the build is under: %+v", got)
+	}
+	got = got[1:]
+	if got[0].ID != ct.id || got[0].Op != bt.id || got[0].Under != bt.id || got[0].Total != 10 || got[0].Per != 1 ||
 		!slices.Equal(got[0].Ends, []int64{4, 10}) || !slices.Equal(got[0].States, []ChunkState{ChunkDone, ChunkDone}) {
 		t.Fatalf("build: %+v", got)
 	}
@@ -96,14 +101,70 @@ func TestChunks(t *testing.T) {
 		t.Errorf("written to %d before anything was", got[0].Front)
 	}
 	ct.Set(7, 0)
-	if got = a.Chunks(nil); got[0].Front != 7 {
+	if got = a.Chunks(nil)[1:]; got[0].Front != 7 {
 		t.Errorf("written to %d, want 7", got[0].Front)
 	}
-	if again := a.Chunks(map[uint64]uint64{ct.id: got[0].Version}); len(again) != 1 || again[0].Ends != nil {
+	if again := a.Chunks(map[uint64]uint64{ct.id: got[0].Version}); len(again) != 2 || again[1].Ends != nil {
 		t.Errorf("unchanged: %+v", again)
 	}
 	if ct.End(); len(a.Chunks(nil)) != 0 {
 		t.Error("an ended task's chunks are shown")
+	}
+}
+
+// TestChunksPlaced: a task with no chunks is there if it lies at a known place in its parent's
+// object, and is not too little of its row's to show; none is whose place is not known.
+func TestChunksPlaced(t *testing.T) {
+	type task struct {
+		under  string // "": ctx's
+		kind   string
+		name   string
+		total  int64
+		at, n  int64 // in under's
+		chunks bool
+	}
+	for _, tt := range []struct {
+		name  string
+		tasks []task
+		want  []string // each "name under at+len", of row "row"
+	}{
+		{"nothing placed", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "build", "b", 100, 0, 0, false}}, nil},
+		{"placed", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "analyze", "an", 100, 0, 0, false}, {"an", "object", "m", 50, 20, 50, false}},
+			[]string{"row  0+0", "an row 0+0", "m an 20+50"}},
+		{"under one placed", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, false}, {"c", "build", "d", 5, 3, 5, false}},
+			[]string{"row  0+0", "b row 20+50", "c b 0+0", "d c 3+5"}},
+		{"too little to show, but for its chunks", []task{{"", "object", "row", 1 << 20, 0, 0, true}, {"row", "object", "a", 255, 0, 255, false}, {"row", "object", "b", 255, 300, 255, true}, {"row", "object", "c", 256, 600, 256, false}},
+			[]string{"row  0+0", "b row 300+255", "c row 600+256"}},
+		{"decoded, all there is", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "object", "plain", 900, 0, 0, true}},
+			[]string{"row  0+0", "plain row 0+0"}},
+		{"somewhere in it", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"x", "build", "y", 9, 1, 8, true}, {"row", "object", "z", 9, 4, 9, false}},
+			[]string{"row  0+0", "z row 4+9"}},
+	} {
+		a := &Archive{archive: &archive{progressMin: 1 << 40}}
+		ctxs, ids, names := map[string]context.Context{"": context.Background()}, map[uint64]string{}, map[string]uint64{}
+		for _, x := range tt.tasks {
+			ctx := ctxs[x.under]
+			if x.n > 0 {
+				ctx = placeIn(ctx, x.at, x.n)
+			}
+			ctx, k := a.withTask(ctx, x.kind, x.name, x.total)
+			if x.chunks {
+				m := newChunkMap()
+				m.add(x.total)
+				k.setChunks(m)
+			}
+			ctxs[x.name], ids[k.id], names[x.name] = ctx, x.name, k.id
+		}
+		var got []string
+		for _, c := range a.Chunks(nil) {
+			got = append(got, fmt.Sprintf("%s %s %d+%d", c.Name, ids[c.Under], c.At, c.Len))
+			if c.Op != names["row"] {
+				t.Errorf("%s: %s is of row %s", tt.name, c.Name, ids[c.Op])
+			}
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 

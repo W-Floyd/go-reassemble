@@ -1266,11 +1266,30 @@ func (e *emitter) HoldForProof(size int64) bool {
 }
 
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
-	d, src, err := e.a.ingest(e.ctx, r, hint, e.depth, e.s, e.anc)
+	d, src, err := e.a.ingest(e.placed(r), r, hint, e.depth, e.s, e.anc)
 	if err == nil {
 		e.recordOrigin(d.ID, r)
 	}
 	return e.settle(d, src, err)
+}
+
+// placed is e.ctx for the ingest of a child read from r, which is shown where it lies in e.obj:
+// in pieces, at the longest.
+func (e *emitter) placed(r io.Reader) context.Context {
+	o, ok := originOf(r)
+	if !ok || e.obj == nil || !same(o.from, e.obj) {
+		return e.ctx
+	}
+	if o.params != nil { // decoded from all of it
+		return placeIn(e.ctx, 0, e.obj.Size())
+	}
+	var at Piece
+	for _, p := range o.pieces {
+		if p.Off >= 0 && p.Len > at.Len {
+			at = p
+		}
+	}
+	return placeIn(e.ctx, at.Off, at.Len)
 }
 
 // empties ingests the empty file if its container lists any: no input is it.

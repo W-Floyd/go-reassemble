@@ -536,7 +536,7 @@ func (p *pass) ingest(m *passMember) {
 	m.tmp = nil
 	md := Digests{m.h, m.len}
 	m.wait = em.async(func() (InputSpec, error) {
-		ctx, t := p.a.withTask(em.ctx, "object", hint.Path, m.len) // as ingestOnce's
+		ctx, t := p.a.withTask(placeIn(em.ctx, m.off, m.len), "object", hint.Path, m.len) // as ingestOnce's
 		defer t.End()
 		msrc.ReaderAt = ReportReads(ctx, msrc.ReaderAt, m.len)
 		d, kept, err := p.a.ingestSource(ctx, msrc, md, hint, em.depth, em.s, em.anc)

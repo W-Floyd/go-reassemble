@@ -62,15 +62,17 @@ pointer.
 Under a task a strip shows each chunk of its object at its place (`Archive.Chunks`): waiting, under way,
 done, or stored already. The chunks are the objects of a pass (a pack, a rescan), a delta's windows, the
 files of a container read as a stream and what is between them, a joined file's parts as they are hashed,
-and a build's segments, of objects of 64 MB or more (deltas of any size). Containers read at random, not as
-a stream, have none: where their files are is known only once they are done. Scroll over a strip to zoom,
-drag to move, double-click to see all of it; the pointer picks a chunk too narrow to see when it is beside
-it. Every chunk is kept up to 65,536 to a task; past that neighbours are merged in twos, and the strip says
-how many a cell is. Where several share a pixel its column is split by their share of the bytes, and any
-state there has at least a pixel. Under a delta's strip is its base, each chunk tied to the window of it
-that it is diffed against: where most of the anchors they share say it sits, or, faint, a guess when they
-share none. Pink is how much of a chunk its delta had to hold. Changes come as server-sent events
-(`/api/mount/chunks`, admin only) at most every 100 ms, while the page is seen.
+and a build's segments, of objects of 64 MB or more (deltas of any size). Below it, down to three levels, is
+what is under way in each chunk, at its place in it: a file being stored in an image, a delta in the blob a
+pack is at. Containers read at random, not as a stream, show only the files under way: where the others are
+is known only once they are done. Scroll over a strip to zoom, drag to move, double-click to see all of it;
+the pointer picks a chunk too narrow to see when it is beside it. Every chunk is kept up to 65,536 to a
+task; past that neighbours are merged in twos, and the strip says how many a cell is. Where several share a
+pixel its column is split by their share of the bytes, and any state there has at least a pixel. Under a
+delta's own strip is its base instead, each chunk tied to the window of it that it is diffed against: where
+most of the anchors they share say it sits, or, faint, a guess when they share none. Pink is how much of a
+chunk its delta had to hold. Changes come as server-sent events (`/api/mount/chunks`, admin only) at most
+every 100 ms, while the page is seen.
 
 **Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
 version or secrets changed, those being the ones the mount started with. It is the rescan a mount

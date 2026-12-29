@@ -1,9 +1,11 @@
 package reassemble
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // ChunkState is how far a chunk of a task's object has got.
@@ -17,22 +19,27 @@ const (
 )
 
 // TaskChunks is how far each chunk of a task's object has got: a delta's windows, a
-// container's files and what is between them, a joined file's parts, a build's segments.
+// container's files and what is between them, a joined file's parts, a build's segments. A task
+// with none known is there for where it lies in another's, or for those under it: it has no Ends.
 type TaskChunks struct {
 	ID         uint64 // the task's
 	Op         uint64 // the OpStatus it is under: one of Status's Ops, or of their Parts
 	Kind, Name string
+	// Under is the task it is part of, 0 for Op's own, and At and Len the bytes of that one's
+	// object it is over: all of them if Len is 0.
+	Under   uint64
+	At, Len int64
 	// Total is the object's bytes, if known: more than the last of Ends while its chunks
 	// are still being found.
 	Total int64
-	// Version changes whenever Ends or States do.
+	// Version changes whenever Ends or States do, or Total with no Ends.
 	Version uint64
 	// Per is how many chunks each of States is: 1, unless there are more than MaxChunks.
 	Per    int
 	Ends   []int64 // the offset each ends at
 	States []ChunkState
-	// Front is how far a build has written, in order: what is before it of a chunk under way
-	// is done. It changes without Version.
+	// Front is how far a build has written, in order, what is before it of a chunk under way
+	// being done; or with no Ends how much is done. It changes without Version.
 	Front int64
 	// Of a delta's windows alone: the size of its base, Name; where in it each chunk's window
 	// is; and how many bytes each chunk's delta took, -1 until it is done.
@@ -73,7 +80,10 @@ type chunkMap struct {
 
 const chunkMade = 1 << 31
 
-func newChunkMap() *chunkMap { return &chunkMap{per: 1} }
+// chunkMaps counts those made: one that replaces another has no version of its.
+var chunkMaps atomic.Uint64
+
+func newChunkMap() *chunkMap { return &chunkMap{per: 1, version: chunkMaps.Add(1) << 32} }
 
 // add adds a chunk of n bytes, waiting, and returns its index.
 func (m *chunkMap) add(n int64) int {
@@ -240,52 +250,88 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 	return m
 }
 
-// Chunks are the chunks of the tasks in flight whose chunks are known, oldest first. One whose
-// Version is that in have, by task, comes with no Ends or States, nor what it says of a delta. Safe to call at any
-// time, from any goroutine.
+// leastShown is the least part of its row's object a task with no chunks is shown for.
+const leastShown = 1. / 4096
+
+// Chunks are the tasks in flight whose chunks are known, or that lie at a known place in
+// another's object, and those they are under, oldest first. One whose Version is that in have,
+// by task, comes with no Ends or States, nor what it says of a delta. Safe to call at any time,
+// from any goroutine.
 func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
-	var out []TaskChunks
-	var maps []*chunkMap
+	type shown struct {
+		c    TaskChunks
+		m    *chunkMap
+		lost bool    // it, or one it is under, is somewhere unknown in its parent's object
+		of   float64 // how much of its row's object it is over
+		want bool
+	}
+	all := map[uint64]*shown{}
 	a.tasks.mu.Lock()
-	for _, t := range a.tasks.m {
-		m := t.chunks.Load()
-		if m == nil {
-			continue
+	var look func(t *Task) *shown
+	look = func(t *Task) *shown {
+		if x := all[t.id]; x != nil {
+			return x
 		}
-		op := t
-		for under := (*Task)(nil); ; {
-			p := a.tasks.m[op.parent]
-			if p == nil {
-				if op.name == "" && under != nil { // a pass: its parts are listed
-					op = under
-				}
-				break
-			}
-			under, op = op, p
-		}
-		c := TaskChunks{ID: t.id, Op: op.id, Kind: t.kind, Name: t.name}
+		x := &shown{c: TaskChunks{ID: t.id, Op: t.id, Kind: t.kind, Name: t.name, Per: 1}, m: t.chunks.Load(), of: 1}
+		all[t.id] = x
 		t.mu.Lock()
 		if t.unit == "bytes" {
-			c.Total = t.total
-		}
-		if m.segments && t.kind == "build" {
-			c.Front = t.done
+			x.c.Total = t.total
+			if x.m == nil || x.m.segments && t.kind == "build" {
+				x.c.Front = t.done
+			}
 		}
 		t.mu.Unlock()
-		out, maps = append(out, c), append(maps, m)
+		if x.m != nil {
+			x.m.mu.Lock()
+			x.c.Total = max(x.c.Total, x.m.end)
+			x.m.mu.Unlock()
+		}
+		p := a.tasks.m[t.parent]
+		if p == nil || p.parent == 0 && p.name == "" { // a pass's parts have rows of their own
+			return x
+		}
+		up := look(p)
+		x.c.Op, x.c.Under, x.lost, x.of = up.c.Op, p.id, up.lost, up.of
+		if t.at.n > 0 {
+			x.c.At, x.c.Len = t.at.off, t.at.n
+			x.of *= float64(t.at.n) / float64(max(up.c.Total, t.at.n))
+		} else if t.kind == "object" {
+			p.mu.Lock()
+			x.lost = x.lost || p.children > 1 // else all its parent holds, decoded
+			p.mu.Unlock()
+		}
+		return x
+	}
+	for _, t := range a.tasks.m {
+		x := look(t)
+		if x.lost || x.m == nil && (x.c.Len == 0 || x.of < leastShown) {
+			continue
+		}
+		for ; x != nil && !x.want; x = all[x.c.Under] {
+			x.want = true
+		}
 	}
 	a.tasks.mu.Unlock()
-	for i, m := range maps {
-		c := &out[i]
-		v, ok := have[c.ID]
-		m.mu.Lock()
-		c.Version, c.Per, c.Total = m.version, m.per, max(c.Total, m.end)
-		if !ok || v != m.version {
-			c.Ends, c.States = slices.Clone(m.ends), slices.Clone(m.states)
-			c.BaseSize, c.Windows, c.Kept = m.baseSize, m.windows, slices.Clone(m.kept)
+	var out []TaskChunks
+	for _, x := range all {
+		if !x.want {
+			continue
 		}
-		m.mu.Unlock()
+		c := &x.c
+		if c.Version = uint64(c.Total); x.m != nil {
+			v, ok := have[c.ID]
+			m := x.m
+			m.mu.Lock()
+			c.Version, c.Per, c.Total = m.version, m.per, max(c.Total, m.end)
+			if !ok || v != m.version {
+				c.Ends, c.States = slices.Clone(m.ends), slices.Clone(m.states)
+				c.BaseSize, c.Windows, c.Kept = m.baseSize, m.windows, slices.Clone(m.kept)
+			}
+			m.mu.Unlock()
+		}
+		out = append(out, *c)
 	}
-	slices.SortFunc(out, func(x, y TaskChunks) int { return int(x.ID) - int(y.ID) })
+	slices.SortFunc(out, func(x, y TaskChunks) int { return cmp.Compare(x.ID, y.ID) })
 	return out
 }

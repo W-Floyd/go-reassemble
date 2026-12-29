@@ -39,6 +39,9 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 		sizes[i+1] = sizes[i] + inputs[f.input].Size()
 	}
 	cm := layChunks(ctx, len(segs), func(i int) int64 { return segs[i].Len })
+	if cm != nil {
+		placeInputs(ctx, inputs, len(segs), func(i int) (int, int64) { return int(segs[i].Input), segs[i].Len })
+	}
 	ahead, cur := 0, -1 // firsts opened, and the latest of them begun
 	for k, sg := range segs {
 		if err := ctx.Err(); err != nil {
@@ -140,6 +143,9 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		sizes[i+1] = sizes[i] + p.n
 	}
 	cm := layChunks(ctx, len(pieces), func(i int) int64 { return pieces[i].n })
+	if cm != nil {
+		placeInputs(ctx, inputs, len(pieces), func(i int) (int, int64) { return pieces[i].input, pieces[i].n })
+	}
 	ahead := 0
 	for k := range pieces {
 		if err := ctx.Err(); err != nil {
@@ -212,6 +218,29 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		cm.set(k, ChunkDone)
 	}
 	return nil
+}
+
+// placeInputs has the builds of inputs shown where in the output they go, from the first of its n
+// segments that reads each to the last. seg gives a segment's input and length.
+func placeInputs(ctx context.Context, inputs []Input, n int, seg func(i int) (input int, n int64)) {
+	at := map[*nodeInput]span{}
+	var off int64
+	for i := range n {
+		k, size := seg(i)
+		if k >= 0 {
+			if in, ok := inputs[k].(*nodeInput); ok && in.Size() >= in.a.progressMin && TaskOf(in.ctx) == TaskOf(ctx) { // others have no task
+				s, ok := at[in]
+				if !ok {
+					s.start = off
+				}
+				at[in] = span{s.start, off + size}
+			}
+		}
+		off += size
+	}
+	for in, s := range at {
+		in.ctx = placeIn(in.ctx, s.start, s.end-s.start)
+	}
 }
 
 // piece is a run of one input's bytes within a range, or zeros (input -1).

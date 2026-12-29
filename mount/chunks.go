@@ -23,9 +23,12 @@ type webChunks struct {
 	Row   uint64 `json:"row"` // the webTask it is under
 	Op    string `json:"op"`
 	Name  string `json:"name"`
+	Under uint64 `json:"under,omitempty"` // the task it is part of, and where in it: len 0: all
+	At    int64  `json:"at,omitempty"`
+	Len   int64  `json:"len,omitempty"`
 	Total int64  `json:"total"`
 	Per   int    `json:"per"`             // chunks to a cell
-	Reset bool   `json:"reset,omitempty"` // what is known of it is void: it is new, or Per changed
+	Reset bool   `json:"reset,omitempty"` // what is known of it is void: it is new, or its chunks are others
 	// Lens are the cells' lengths from the From'th on, in place of what was there.
 	From int     `json:"from"`
 	Lens []int64 `json:"lens"`
@@ -42,13 +45,13 @@ type webChunks struct {
 type chunksEvent struct {
 	Gone  []uint64    `json:"gone"` // tasks ended
 	Tasks []webChunks `json:"tasks"`
-	// Fronts are builds' TaskChunks.Front, where it moved: the task and how far.
+	// Fronts are each TaskChunks.Front that moved: the task and how far.
 	Fronts [][2]int64 `json:"fronts,omitempty"`
 }
 
 func changedChunks(old, now reassemble.TaskChunks) webChunks {
-	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Total: now.Total, Per: now.Per, Lens: []int64{}, Runs: [][3]int{}}
-	if old.Per != now.Per {
+	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, Per: now.Per, Lens: []int64{}, Runs: [][3]int{}}
+	if old.Per != now.Per || len(old.Windows) != len(now.Windows) || len(now.Ends) < len(old.Ends) {
 		w.Reset, old = true, reassemble.TaskChunks{}
 		w.BaseSize = now.BaseSize
 		for _, x := range now.Windows {

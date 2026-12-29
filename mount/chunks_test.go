@@ -41,6 +41,8 @@ func TestChangedChunks(t *testing.T) {
 			webChunks{Per: 2, From: 1, Lens: []int64{4, 1}, Runs: [][3]int{{1, 2, 1}}}},
 		{"back to waiting", chunks{1, []int64{4}, []reassemble.ChunkState{a}}, chunks{1, []int64{4}, []reassemble.ChunkState{w}},
 			webChunks{Per: 1, From: 1, Lens: []int64{}, Runs: [][3]int{{0, 1, 0}}}},
+		{"others, fewer", chunks{1, []int64{4, 6}, []reassemble.ChunkState{d, d}}, chunks{1, []int64{4}, []reassemble.ChunkState{a}},
+			webChunks{Per: 1, Reset: true, Lens: []int64{4}, Runs: [][3]int{{0, 1, 1}}}},
 		{"merged", chunks{1, []int64{4, 6}, []reassemble.ChunkState{d, w}}, chunks{2, []int64{6}, []reassemble.ChunkState{a}},
 			webChunks{Per: 2, Reset: true, Lens: []int64{6}, Runs: [][3]int{{0, 1, 1}}}},
 	} {
@@ -56,7 +58,7 @@ func TestChangedChunks(t *testing.T) {
 		if want.Kept = [][2]int64{{0, 0}, {2, 5}}; want.Reset {
 			want.BaseSize, want.Windows = 50, [][3]int64{{3, 7, 2}}
 		} else {
-			old.Kept, want.Kept = []int64{0, -1, -1}, [][2]int64{{2, 5}}
+			old.Windows, old.Kept, want.Kept = now.Windows, []int64{0, -1, -1}, [][2]int64{{2, 5}}
 		}
 		if got := changedChunks(old, now); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s, a delta: %+v, want %+v", tt.name, got, want)

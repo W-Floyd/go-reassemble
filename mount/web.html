@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en" data-page="admin">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>reassemble</title>
+<style>
+:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); font: 14px/1.5 system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 10px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
+h1 { font-size: 16px; margin: 0; } h2 { font-size: 14px; margin: 0; }
+nav a { padding: 4px 10px; border-radius: 6px; color: inherit; text-decoration: none; }
+nav a[aria-current] { background: var(--line); font-weight: 600; }
+#where { color: var(--dim); margin-left: auto; overflow-wrap: anywhere; }
+main { padding: 20px 24px; max-width: 72rem; width: 100%; margin: 0 auto; display: grid; gap: 16px; }
+iframe { flex: 1; border: 0; width: 100%; background: #f8fafc; }
+[hidden], [data-page=readonly] .admin { display: none !important; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; min-width: 0; }
+section > .head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 14px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 12px 24px; padding: 14px; }
+.stats b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; } .stats span, .dim { color: var(--dim); }
+table { width: 100%; border-collapse: collapse; } td { padding: 6px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+td.name { overflow-wrap: anywhere; } td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; } td.act { text-align: right; white-space: nowrap; }
+a { color: var(--link); } .bad { color: var(--bad); }
+button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: inherit; cursor: pointer; }
+button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor: default; }
+progress { width: 100%; }
+#error { padding: 10px 14px; border: 1px solid var(--bad); border-radius: 8px; color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <nav><a href="#status" id="first"></a> <a href="#deleted" class="admin">Deleted</a> <a href="#browse">Browse</a></nav>
+  <span id="where"></span>
+</header>
+<main id="main">
+  <div id="error" role="alert" hidden></div>
+  <div id="status" style="display:grid;gap:16px">
+    <section>
+      <div class="head"><h2>The store</h2></div>
+      <div class="stats" id="totals"><span>Counting…</span></div>
+    </section>
+    <section class="admin">
+      <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button></span></div>
+      <div class="stats" id="stats"></div>
+    </section>
+    <section id="work" class="admin" hidden><div class="head"><h2>Working on</h2></div><table><tbody id="tasks"></tbody></table></section>
+    <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
+    <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
+    <section><div class="head"><h2>How objects are built</h2><span class="dim">an object in a container counts in both</span></div><table><tbody id="ops"></tbody></table></section>
+  </div>
+  <section id="deleted" hidden>
+    <div class="head"><h2>Deleted and replaced files</h2><span class="dim">the last 200</span></div>
+    <table><tbody id="history"></tbody></table>
+  </section>
+</main>
+<iframe id="browse" title="The store" hidden></iframe>
+<script>
+const $ = id => document.getElementById(id);
+// el makes an element; strings go in as text, so names are never markup.
+const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const bytes = n => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++; } return (i ? n.toFixed(1) : n) + ' ' + u[i]; };
+const secs = s => s < 60 ? Math.ceil(s) + ' s' : Math.ceil(s / 60) + ' min';
+const objectLink = (id, name, text) => el('a', { href: '#browse=' + encodeURIComponent(id + ':' + name) }, text);
+const readOnly = document.documentElement.dataset.page === 'readonly';
+$('title').textContent = document.title = readOnly ? 'reassemble store' : 'reassemble mount';
+$('first').textContent = readOnly ? 'Overview' : 'Status';
+let status = null, totals = null, errorOf = '';
+
+function show(err, from) {
+  if (!err && errorOf !== from) return; // a poll that works does not hide why a click failed
+  errorOf = err ? from : '';
+  $('error').hidden = !err; $('error').textContent = err ? err.message : '';
+}
+async function call(path, body) {
+  const r = await fetch('/api/mount' + path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error((await r.text()).trim() || r.statusText);
+  return r.json();
+}
+async function act(button, path, body) {
+  button.disabled = true;
+  try { await call(path, body || {}); show(null, 'click'); } catch (e) { show(e, 'click'); }
+  button.disabled = false;
+  await refresh();
+}
+const rows = (id, list, none) => $(id).replaceChildren(...(list.length ? list : [el('tr', {}, el('td', { className: 'dim' }, none))]));
+
+const stat = (v, l) => el('div', {}, el('b', {}, v), el('span', {}, l));
+function renderTotals(s) {
+  $('totals').replaceChildren(
+    stat(s.files.toLocaleString(), (s.files === 1 ? 'file' : 'files') + (s.waiting ? ', and ' + s.waiting.toLocaleString() + ' on the way in' : '')),
+    stat(bytes(s.fileBytes), 'of different files'),
+    stat(bytes(s.stored), 'on disk'),
+    stat(s.saved > 0 ? (100 * s.saved).toFixed(0) + '%' : '–', s.saved > 0 ? 'saved' : 'nothing saved yet'),
+    stat(s.objects.toLocaleString(), 'objects'));
+  rows('ops', s.ops.map(o => el('tr', {}, el('td', { className: 'name' }, o.op), el('td', { className: 'num' }, o.objects.toLocaleString()), el('td', { className: 'num' }, bytes(o.bytes)))), 'Nothing is built: all is stored as it is.');
+}
+function render(s) {
+  $('where').textContent = s.dir + ' · store ' + s.store + (s.prefix ? ' · only ' + s.prefix + '/' : '');
+  const failed = s.files.filter(f => f.state === 'failed').length;
+  $('state').textContent = s.paused ? 'Paused: new files wait, and can be read' : s.packing ? 'Packing' :
+    s.files.some(f => f.state === 'storing') ? 'Storing files' : failed ? failed + ' failed, to be tried again' : s.files.some(f => f.state === 'waiting') ? 'Waiting for files to settle' : s.waiting ? 'Files are being written' : 'Idle';
+  $('pause').textContent = s.paused ? 'Resume' : 'Pause';
+  $('pause').onclick = e => act(e.target, s.paused ? '/resume' : '/pause');
+  $('pack').textContent = s.packing ? 'Stop packing' : 'Pack now';
+  $('pack').onclick = e => act(e.target, s.packing ? '/pack/stop' : '/pack');
+  $('pack').disabled = s.paused;
+  $('stats').replaceChildren(
+    stat(bytes(s.trash), 'in trash, until purge is run'),
+    stat(bytes(s.free), 'free of ' + bytes(s.total)),
+    stat(s.packing ? 'now' : s.packOwed ? 'due' : s.unpacked ? 'off' : 'done', 'packing what was stored'));
+  $('work').hidden = !s.tasks.length;
+  rows('tasks', s.tasks.map(t => el('tr', {}, el('td', { className: 'name' }, t.op + ' ' + t.object, el('progress', t.total ? { max: t.total, value: t.done } : {})), el('td', { className: 'num' }, secs(t.seconds)))), '');
+  $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
+  rows('files', s.files.map(f => {
+    const why = { open: 'open for writing', storing: 'being stored', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];
+    const now = (f.state === 'waiting' || f.state === 'failed') && !s.paused && f.due > 1;
+    return el('tr', {}, el('td', { className: 'name' }, f.name, f.error ? el('div', { className: 'bad' }, f.error) : ''), el('td', { className: 'num' }, bytes(f.size)), el('td', { className: 'num dim' }, why),
+      el('td', { className: 'act' }, now ? el('button', { onclick: e => act(e.target, '/store', { name: f.name }) }, f.state === 'failed' ? 'Try now' : 'Store now') : ''));
+  }), 'None: everything is in the store.');
+  rows('log', s.log.map(l => el('tr', {}, el('td', { className: 'num dim', style: 'width:1%' }, new Date(l.time).toLocaleString()), el('td', { className: 'name' }, l.id ? objectLink(l.id, l.name, l.text) : l.text))), 'Nothing yet.');
+}
+async function history() {
+  const h = await call('/history');
+  rows('history', h.map(c => el('tr', {}, el('td', { className: 'name' }, c.name, el('div', { className: 'dim' }, (c.now ? 'replaced ' : 'deleted or renamed ') + new Date(c.at).toLocaleString() + ' · ' + c.id.slice(0, 12))),
+    el('td', { className: 'act' }, c.kept ? el('button', { onclick: async e => { if (!c.now || confirm('Put this version of ' + c.name + ' in place of the one there now? That one is then listed here.')) await act(e.target, '/restore', { name: c.name, id: c.id }); } }, c.now ? 'Put back' : 'Restore') : el('span', { className: 'dim' }, 'past the retention')))), 'Nothing deleted or replaced.');
+}
+async function refresh() {
+  try {
+    // Rebuilt only when it changed, so a button is not replaced under the pointer for nothing.
+    if (!readOnly) {
+      const s = await call(''), text = JSON.stringify(s);
+      if (text !== status) { status = text; render(s); }
+    }
+    const r = await fetch('/api/stats');
+    if (!r.ok) throw new Error((await r.text()).trim() || r.statusText);
+    const text = await r.text();
+    if (text !== totals) { totals = text; renderTotals(JSON.parse(text)); }
+    if (!$('deleted').hidden) await history();
+    show(null, 'poll');
+  } catch (e) { show(e, 'poll'); }
+}
+function route() {
+  let h = location.hash.slice(1) || 'status', tab = h.split('=')[0];
+  if (tab !== 'browse' && !(tab === 'deleted' && !readOnly)) h = tab = 'status';
+  for (const a of document.querySelectorAll('nav a')) a.hash === '#' + tab ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
+  $('main').hidden = tab === 'browse'; $('browse').hidden = tab !== 'browse';
+  $('status').hidden = tab !== 'status'; $('deleted').hidden = tab !== 'deleted';
+  if (tab === 'browse' && (h.includes('=') || !$('browse').src)) $('browse').src = '/browse' + (h.includes('=') ? '#' + h.slice(7) : '');
+  if (tab !== 'browse') refresh();
+}
+addEventListener('hashchange', route);
+route();
+setInterval(() => { if (!document.hidden && $('browse').hidden) refresh(); }, readOnly ? 5000 : 1500);
+</script>
+</body>
+</html>

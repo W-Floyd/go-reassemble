@@ -119,6 +119,19 @@ scoped by recipe ID. Left:
    4 MiB is framed at 64 MiB (~180 ms a frame), one not position-determined rebuilds from
    its start.
 
+## Mount
+
+`reassemble mount` (docs/mount.md). Left:
+
+1. Never run on macOS with macFUSE; nor through a power loss, a full disk, an ingest that fails,
+   or with files of many GB.
+2. `tree` directories are not brought up to date after its ingests and packs, as those of `ingest
+   --ref` and `pack` are (`syncTrees`).
+3. No `--pack-mem`: its packs may hold 4 GiB for diffs, `pack`'s default.
+4. `drops.next` looks at every file waiting to find the next: slow from tens of thousands. A heap.
+5. Reads through it get no priority over its ingests and packs (Do now, 7b).
+6. Browse's page loads Tailwind and Alpine from a CDN, on admin's origin: embed them.
+
 ## Do later
 
 - `TestRescanAtOnce` fails 7 runs of 160 ("92 blobs and recipes, unlike the 91"): perhaps

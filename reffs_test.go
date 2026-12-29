@@ -70,6 +70,27 @@ func TestRefFS(t *testing.T) {
 				want[r.name] = r.data
 			}
 
+			t.Run("OpenFile", func(t *testing.T) {
+				h, err := st.Ref("pkg/1/app/bin/tool")
+				if err != nil {
+					t.Fatal(err)
+				}
+				f, err := a.OpenFile(ctx, h, "x/tool")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				if fi, err := f.Stat(); err != nil || fi.Name() != "tool" || fi.Size() != int64(len(big)) {
+					t.Errorf("stat %v: %v", fi, err)
+				}
+				if got, err := io.ReadAll(f); err != nil || !bytes.Equal(got, big) {
+					t.Errorf("read %d bytes, want %d: %v", len(got), len(big), err)
+				}
+				if _, err := a.OpenFile(ctx, reassemble.Hash{1}, "gone"); !errors.Is(err, reassemble.ErrNotFound) {
+					t.Errorf("an object not there: %v", err)
+				}
+			})
+
 			t.Run("prefix", func(t *testing.T) {
 				for _, tt := range []struct {
 					prefix string

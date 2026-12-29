@@ -82,6 +82,23 @@ func (a *Archive) RefFS(ctx context.Context, prefix string) (*RefFS, error) {
 	return f, nil
 }
 
+// File is an open object: what RefFS opens, and OpenFile.
+type File interface {
+	fs.File
+	io.ReaderAt
+	io.Seeker
+}
+
+// OpenFile opens object h, read as RefFS's files are; name is what its Stat and errors call
+// it. ctx is used by every read.
+func (a *Archive) OpenFile(ctx context.Context, h Hash, name string) (File, error) {
+	size, err := a.Size(h)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	return &refFile{f: &RefFS{a: a, ctx: ctx}, nd: &refNode{name: name, hash: h}, size: size, next: -1}, nil
+}
+
 func (f *RefFS) add(pre, ref string, h Hash) {
 	rel := strings.TrimPrefix(ref, pre)
 	if !fs.ValidPath(rel) || rel == "." {

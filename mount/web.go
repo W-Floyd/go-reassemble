@@ -1,0 +1,475 @@
+//go:build linux || darwin
+
+package mount
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/browse"
+)
+
+//go:embed web.html
+var webPage []byte
+
+// serveWeb serves h, the page what, at addr until stop, which waits for requests under way.
+func (d *drops) serveWeb(addr, what, risk string, h http.Handler) (stop func(), err error) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	var under sync.WaitGroup
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		under.Add(1)
+		defer under.Done()
+		h.ServeHTTP(w, r)
+	})}
+	go srv.Serve(l)
+	d.logf("%s at http://%s/", what, l.Addr())
+	if a, ok := l.Addr().(*net.TCPAddr); ok && !a.IP.IsLoopback() {
+		d.logf("warning: whoever can reach %s can %s: there is no password", l.Addr(), risk)
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if srv.Shutdown(ctx) != nil {
+			srv.Close()
+		}
+		under.Wait()
+	}, nil
+}
+
+// pages is what both servers have: page, the store's browser and API, and its totals.
+func (d *drops) pages(ctx context.Context, page []byte) (mux *http.ServeMux, store http.Handler) {
+	mux = http.NewServeMux()
+	store = browse.Handler(d.a) // its page is at /, its API and their docs at paths of their own
+	mux.Handle("GET /", store)
+	mux.HandleFunc("GET /browse", func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = "/"
+		store.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(page)
+	})
+	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, _ *http.Request) {
+		s, err := d.stats(ctx)
+		reply(w, s, err)
+	})
+	return mux, store
+}
+
+// readOnly has no way to change anything, and says nothing of the mount but how many files wait.
+func (d *drops) readOnly(ctx context.Context) http.Handler {
+	mux, store := d.pages(ctx, bytes.Replace(webPage, []byte(`data-page="admin"`), []byte(`data-page="readonly"`), 1))
+	// A plan has recipes' params, and those of what was decrypted have the key.
+	mux.HandleFunc("GET /api/objects/{id}/plan", func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		store.ServeHTTP(rec, r)
+		var v any
+		dec := json.NewDecoder(rec.Body)
+		dec.UseNumber()
+		if err := dec.Decode(&v); err != nil {
+			http.Error(w, "no plan", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+		w.WriteHeader(rec.Code)
+		json.NewEncoder(w).Encode(without(v, "params"))
+	})
+	return mux
+}
+
+// without is v, decoded JSON, less every field named key.
+func without(v any, key string) any {
+	switch v := v.(type) {
+	case map[string]any:
+		delete(v, key)
+		for _, x := range v {
+			without(x, key)
+		}
+	case []any:
+		for _, x := range v {
+			without(x, key)
+		}
+	}
+	return v
+}
+
+type webStats struct {
+	Files     int     `json:"files"`
+	FileBytes int64   `json:"fileBytes"`
+	Stored    int64   `json:"stored"` // on disk
+	Saved     float64 `json:"saved"`  // share of FileBytes
+	Objects   int     `json:"objects"`
+	Ops       []webOp `json:"ops"` // the most bytes first
+	Waiting   int     `json:"waiting"`
+}
+
+type webOp struct {
+	Op      string `json:"op"`
+	Objects int    `json:"objects"`
+	Bytes   int64  `json:"bytes"`
+}
+
+// totals are the store's, kept for a while: they take a walk of every recipe.
+type totals struct {
+	walk sync.Mutex // held by the one walking
+
+	mu   sync.Mutex
+	s    *webStats
+	at   time.Time
+	took time.Duration
+}
+
+func (d *drops) stats(ctx context.Context) (webStats, error) {
+	t := &d.totals
+	kept := func() (s *webStats, fresh bool) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.s, time.Since(t.at) < max(10*time.Second, 20*t.took)
+	}
+	s, fresh := kept()
+	if !fresh {
+		if s == nil {
+			t.walk.Lock()
+		} else if !t.walk.TryLock() { // what was, while another walks
+			fresh = true
+		}
+	}
+	if !fresh {
+		defer t.walk.Unlock()
+		if s, fresh = kept(); !fresh {
+			start := time.Now()
+			all, err := d.a.Stats(ctx)
+			if err != nil {
+				return webStats{}, err
+			}
+			s = &webStats{Files: all.Refs, FileBytes: all.RefBytes, Stored: all.Stored, Objects: all.Objects, Ops: []webOp{}}
+			if all.RefBytes > 0 {
+				s.Saved = all.Saved()
+			}
+			for op, o := range all.Recipes {
+				s.Ops = append(s.Ops, webOp{op, o.Recipes, o.Bytes})
+			}
+			slices.SortFunc(s.Ops, func(a, b webOp) int { return cmp.Or(cmp.Compare(b.Bytes, a.Bytes), cmp.Compare(a.Op, b.Op)) })
+			t.mu.Lock()
+			t.s, t.at, t.took = s, time.Now(), time.Since(start)
+			t.mu.Unlock()
+		}
+	}
+	out := *s
+	d.mu.RLock()
+	out.Waiting = len(d.waiting)
+	d.mu.RUnlock()
+	return out, nil
+}
+
+// admin is the page that can change things.
+func (d *drops) admin(ctx context.Context, dir string) http.Handler {
+	mux, _ := d.pages(ctx, webPage)
+	mux.HandleFunc("GET /api/mount", func(w http.ResponseWriter, _ *http.Request) {
+		s, err := d.status(dir)
+		reply(w, s, err)
+	})
+	mux.HandleFunc("GET /api/mount/history", func(w http.ResponseWriter, _ *http.Request) {
+		h, err := d.history()
+		reply(w, h, err)
+	})
+	do := func(name string, fn func(in request) error) {
+		mux.HandleFunc("POST /api/mount/"+name, func(w http.ResponseWriter, r *http.Request) {
+			var in request
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			reply(w, struct{}{}, fn(in))
+		})
+	}
+	do("pause", func(request) error { d.pause(true); return nil })
+	do("resume", func(request) error { d.pause(false); return nil })
+	do("pack", func(request) error { d.packAsked(true); return nil })
+	do("pack/stop", func(request) error { d.packAsked(false); return nil })
+	do("store", func(in request) error { return d.storeNow(in.Name) })
+	do("restore", func(in request) error { return d.restore(ctx, in.Name, in.ID) })
+	return mux
+}
+
+type request struct{ Name, ID string }
+
+// guard keeps other sites' pages, and files of the store shown by the browser, from using the
+// page's API as the person looking at them.
+func guard(addr string, h http.Handler) http.Handler {
+	own, _, _ := net.SplitHostPort(addr)
+	names := []string{"localhost", own}
+	if n, err := os.Hostname(); err == nil {
+		names = append(names, n, n+".local")
+	}
+	h = http.NewCrossOriginProtection().Handler(h)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A site can point its own name here, and is then of the same origin: only names it
+		// cannot have are answered.
+		host := r.Host
+		if n, _, err := net.SplitHostPort(host); err == nil {
+			host = n
+		}
+		host = strings.Trim(host, "[]")
+		if net.ParseIP(host) == nil && !slices.ContainsFunc(names, func(n string) bool { return n != "" && strings.EqualFold(n, host) }) {
+			http.Error(w, "not a name of this host: "+host, http.StatusForbidden)
+			return
+		}
+		csp := "frame-ancestors 'self'"
+		if strings.HasPrefix(r.URL.Path, "/api/objects/") {
+			csp += "; sandbox" // a stored HTML file runs no script, and is of no origin
+		}
+		w.Header().Set("Content-Security-Policy", csp)
+		h.ServeHTTP(w, r)
+	})
+}
+
+func reply(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, reassemble.ErrNotFound):
+			code = http.StatusNotFound
+		case errors.Is(err, errRefused):
+			code = http.StatusConflict
+		}
+		http.Error(w, err.Error(), code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+type webStatus struct {
+	Store    string        `json:"store"`
+	Dir      string        `json:"dir"`
+	Prefix   string        `json:"prefix"`
+	Paused   bool          `json:"paused"`
+	Packing  bool          `json:"packing"`
+	PackOwed bool          `json:"packOwed"` // it will be packed, once all is quiet or as asked
+	Unpacked bool          `json:"unpacked"`
+	Waiting  int           `json:"waiting"`
+	Files    []waitingFile `json:"files"` // the first of them to be stored
+	Tasks    []webTask     `json:"tasks"`
+	Trash    int64         `json:"trash"` // on disk
+	Free     int64         `json:"free"`
+	Total    int64         `json:"total"`
+	Log      []event       `json:"log"` // newest first
+}
+
+type waitingFile struct {
+	Name  string  `json:"name"`
+	Size  int64   `json:"size"`
+	State string  `json:"state"` // open, storing, failed or waiting
+	Due   float64 `json:"due"`   // seconds from now
+	Error string  `json:"error,omitempty"`
+}
+
+type webTask struct {
+	Op      string  `json:"op"`
+	Object  string  `json:"object"`
+	Done    int64   `json:"done"`
+	Total   int64   `json:"total"`
+	Seconds float64 `json:"seconds"`
+}
+
+const maxListed = 200
+
+func (d *drops) status(dir string) (webStatus, error) {
+	s := webStatus{Store: d.st.Dir(), Dir: dir, Prefix: d.o.Prefix, Files: []waitingFile{}, Tasks: []webTask{}}
+	trash, err := d.st.TrashTotals()
+	if err != nil {
+		return s, err
+	}
+	s.Trash = trash.Stored
+	if s.Free, s.Total, err = d.st.DiskSpace(); err != nil {
+		return s, err
+	}
+	for _, o := range d.a.Status().Ops {
+		s.Tasks = append(s.Tasks, webTask{o.Op, o.Object, o.Done, o.Total, time.Since(o.Started).Seconds()})
+	}
+	d.logMu.Lock()
+	s.Log = append([]event{}, d.log...)
+	d.logMu.Unlock()
+	slices.Reverse(s.Log)
+
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	s.Paused, s.Packing, s.Unpacked = d.paused, d.packing != nil, d.unpacked
+	s.PackOwed = d.packNow || d.unpacked && d.o.Pack > 0
+	s.Waiting = len(d.waiting)
+	all := make([]*drop, 0, len(d.waiting))
+	for _, w := range d.waiting {
+		all = append(all, w)
+	}
+	slices.SortFunc(all, func(a, b *drop) int { return cmp.Or(a.due.Compare(b.due), cmp.Compare(a.name, b.name)) })
+	for _, w := range all[:min(len(all), maxListed)] {
+		f := waitingFile{Name: w.name, State: "waiting", Due: max(0, time.Until(w.due).Seconds())}
+		if fi, err := os.Lstat(d.file(w.name)); err == nil {
+			f.Size = fi.Size()
+		}
+		switch {
+		case w.writers > 0:
+			f.State = "open"
+		case w.cancel != nil:
+			f.State = "storing"
+		case w.err != nil:
+			f.State, f.Error = "failed", w.err.Error()
+		}
+		s.Files = append(s.Files, f)
+	}
+	return s, nil
+}
+
+// pause has no more ingests started, and stops a pack, until it is undone or the mount ends.
+func (d *drops) pause(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.paused == on {
+		return
+	}
+	d.paused = on
+	if on && d.packing != nil {
+		d.packing()
+	}
+	d.logf("%s from the web page", map[bool]string{true: "paused", false: "resumed"}[on])
+	d.wake()
+	kick(d.packKick)
+}
+
+// packAsked starts a pack once no ingest runs, or stops one, to be tried again when it would be.
+func (d *drops) packAsked(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.packNow = on
+	if !on {
+		d.changed = time.Now()
+		if d.packing != nil {
+			d.packing()
+		}
+	}
+	kick(d.packKick)
+}
+
+var errRefused = errors.New("refused")
+
+// storeNow has a waiting file stored without waiting for it to settle, or to be tried again.
+func (d *drops) storeNow(name string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w := d.waiting[name]
+	switch {
+	case w == nil:
+		return fmt.Errorf("%w: %s is not waiting", reassemble.ErrNotFound, name)
+	case w.writers > 0:
+		return fmt.Errorf("%w: %s is open for writing", errRefused, name)
+	}
+	w.due = time.Now()
+	d.wake()
+	return nil
+}
+
+type change struct {
+	Name string    `json:"name"`
+	ID   string    `json:"id"` // what it named
+	Now  string    `json:"now,omitempty"`
+	At   time.Time `json:"at"`
+	Kept bool      `json:"kept"` // within the retention: purge has not had it
+}
+
+// history is the last versions replaced or deleted of the files mounted, newest first, each once.
+func (d *drops) history() ([]change, error) {
+	log, err := d.st.RefLog()
+	if err != nil {
+		return nil, err
+	}
+	out := []change{}
+	seen := map[[2]string]bool{}
+	for _, c := range slices.Backward(log) {
+		k := [2]string{c.Name, c.Old.String()}
+		if len(out) == maxListed {
+			break
+		}
+		if seen[k] || d.o.Prefix != "" && !strings.HasPrefix(c.Name, d.o.Prefix+"/") {
+			continue
+		}
+		seen[k] = true
+		h, ok, err := d.ref(c.Name)
+		if err != nil {
+			return nil, err
+		}
+		if ok && h == c.Old {
+			continue
+		}
+		e := change{Name: c.Name, ID: c.Old.String(), At: c.At, Kept: c.Kept}
+		if ok {
+			e.Now = h.String()
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// restore has name be id again, from trash if it is there.
+func (d *drops) restore(ctx context.Context, name, id string) error {
+	h, err := reassemble.ParseHash(id)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errRefused, err)
+	}
+	// Only what the name was: the page is not for naming objects at will.
+	log, err := d.history()
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(log, func(c change) bool { return c.Name == name && c.ID == id }) {
+		return fmt.Errorf("%w: %s was not %s", reassemble.ErrNotFound, name, id)
+	}
+	// Until it has a ref, a gc could take it.
+	if err := d.st.Pin("mount-restore", []reassemble.Hash{h}, time.Now().Add(10*time.Minute)); err != nil {
+		return err
+	}
+	if ok, err := d.a.Exists(h); err != nil {
+		return err
+	} else if !ok {
+		rep, err := d.a.Restore(ctx, []reassemble.Hash{h})
+		if err != nil {
+			return err
+		}
+		if len(rep.Lost) > 0 {
+			return fmt.Errorf("%w: %s is past bringing back whole", reassemble.ErrNotFound, name)
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.waiting[name] != nil {
+		return fmt.Errorf("%w: a newer %s is waiting to be stored", errRefused, name)
+	}
+	if s, err := d.stat(name); err == nil && s.dir {
+		return fmt.Errorf("%w: %s is a directory now", errRefused, name)
+	} else if err != nil && err != syscall.ENOENT {
+		return err
+	}
+	if err := d.st.SetRef(name, h); err != nil {
+		return err
+	}
+	d.record(event{ID: id, Name: name, Text: name + "  brought back from the web page"})
+	return nil
+}

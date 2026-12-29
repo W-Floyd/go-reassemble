@@ -13,6 +13,7 @@ require (
 	github.com/danielgtaylor/huma/v2 v2.41.0
 	github.com/glaslos/ssdeep v1.2.0
 	github.com/glaslos/tlsh v0.4.0
+	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/klauspost/compress v1.21.0
 	github.com/minio/md5-simd v1.1.2
 	github.com/spf13/cobra v1.10.2

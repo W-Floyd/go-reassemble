@@ -145,7 +145,15 @@ reassemble --store DIR export -o x.bundle releases/v1 releases/v2
 reassemble unbundle -o OUT x.bundle            # rebuild them from it, with no store
 reassemble --store DIR recipe releases/v1
 reassemble --store DIR serve                   # browse it at http://127.0.0.1:8080 (development)
+reassemble --store DIR mount --http 127.0.0.1:8080 FOLDER
+                                               # the refs as a folder: files dropped in are decomposed
 ```
+
+`mount` serves the refs as a folder, by FUSE, that can be written to: a file dropped in is readable at once,
+is ingested, checked and packed in the background, and deleting it deletes its ref. `--http` serves a
+page to watch and steer it, `--http-readonly` one that only browses. How it works, and what it
+does not do, is in [docs/mount.md](docs/mount.md). It has been run on Linux; on macOS, with macFUSE, it is
+untried.
 
 Several processes can use one store at once: an ingest, a server reading, a pack or GC.
 Writes commit every second and wait their turn for the write lock (up to 10 minutes) rather

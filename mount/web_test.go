@@ -1,0 +1,284 @@
+//go:build linux || darwin
+
+package mount
+
+import (
+	"bytes"
+	"compress/gzip"
+	cryptoaes "crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/aes"
+	"github.com/W-Floyd/go-reassemble/builtin"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+)
+
+func TestWeb(t *testing.T) {
+	store, dir := newStore(t), t.TempDir()
+	var mu sync.Mutex
+	base, readBase := "", ""
+	st, stop := mounted(t, store, dir, Options{Prefix: "in", Settle: time.Hour, HTTP: "127.0.0.1:0", HTTPReadOnly: "127.0.0.1:0", Logf: func(format string, args ...any) {
+		what, u, _ := strings.Cut(strings.TrimSuffix(fmt.Sprintf(format, args...), "/"), " at ")
+		mu.Lock()
+		defer mu.Unlock()
+		switch what {
+		case "admin page":
+			base = u
+		case "read-only page":
+			readBase = u
+		}
+	}})
+	mu.Lock()
+	admin, read := base, readBase
+	mu.Unlock()
+	askAt := func(base, method, path, body string, header ...string) (int, string, http.Header) {
+		t.Helper()
+		r, err := http.NewRequest(method, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < len(header); i += 2 {
+			if r.Header.Set(header[i], header[i+1]); header[i] == "Host" {
+				r.Host = header[i+1]
+			}
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode, string(b), res.Header
+	}
+	ask := func(method, path, body string, header ...string) (int, string, http.Header) {
+		t.Helper()
+		return askAt(admin, method, path, body, header...)
+	}
+	post := func(path string, in request) {
+		t.Helper()
+		b, _ := json.Marshal(in)
+		if code, body, _ := ask("POST", "/api/mount/"+path, string(b)); code != 200 {
+			t.Fatalf("%s: %d %s", path, code, body)
+		}
+	}
+	status := func() (s webStatus) {
+		t.Helper()
+		code, body, _ := ask("GET", "/api/mount", "")
+		if err := json.Unmarshal([]byte(body), &s); code != 200 || err != nil {
+			t.Fatalf("status: %d %s", code, body)
+		}
+		return s
+	}
+	p, name := filepath.Join(dir, "a.html"), "in/a.html"
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Close returns before the mount hears of it.
+		for status().Files[0].State != "waiting" {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	write("<script>1</script>")
+	post("pause", request{})
+	post("store", request{Name: name})
+	time.Sleep(50 * time.Millisecond)
+	if s := status(); !s.Paused || s.Waiting != 1 {
+		t.Errorf("paused: %+v", s)
+	}
+	post("resume", request{})
+	settled(t, store)
+	one, err := st.Ref(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// What must be turned away, though it names a real file.
+	restore := fmt.Sprintf(`{"name":%q,"id":%q}`, name, one)
+	for _, tt := range []struct {
+		what   string
+		method string
+		path   string
+		body   string
+		header []string
+		code   int
+	}{
+		{"another site's page", "POST", "/api/mount/pause", "{}", []string{"Origin", "http://evil.example"}, 403},
+		{"another site's page, by the browser's word", "POST", "/api/mount/pause", "{}", []string{"Sec-Fetch-Site", "cross-site"}, 403},
+		{"a sandboxed page", "POST", "/api/mount/pause", "{}", []string{"Origin", "null"}, 403},
+		{"a site whose name was pointed here", "POST", "/api/mount/pause", "{}", []string{"Host", "evil.example", "Origin", "http://evil.example"}, 403},
+		{"the same, reading", "GET", "/api/refs", "", []string{"Host", "evil.example:8080"}, 403},
+		{"a name that starts as an address", "GET", "/", "", []string{"Host", "127.0.0.1.evil.example"}, 403},
+		{"an action by GET", "GET", "/api/mount/pause", "", nil, 404},
+		{"a version the file never had", "POST", "/api/mount/restore", fmt.Sprintf(`{"name":%q,"id":%q}`, name, reassemble.Hash{1}), nil, 404},
+		{"a file that is what it would be restored to", "POST", "/api/mount/restore", restore, nil, 404},
+		{"another name for a version", "POST", "/api/mount/restore", strings.Replace(restore, "in/", "out/", 1), nil, 404},
+	} {
+		if code, body, _ := ask(tt.method, tt.path, tt.body, tt.header...); code != tt.code {
+			t.Errorf("%s: %d %.80s, want %d", tt.what, code, body, tt.code)
+		}
+	}
+	if status().Paused {
+		t.Error("paused by one of them")
+	}
+	for _, h := range []string{"localhost:1", "127.0.0.1", "[::1]:8080"} {
+		if code, _, _ := ask("GET", "/browse", "", "Host", h); code != 200 {
+			t.Errorf("host %s: %d", h, code)
+		}
+	}
+	if code, body, h := ask("GET", "/api/objects/"+one.String()+"/content?name=a.html", ""); code != 200 || body != "<script>1</script>" || !strings.Contains(h.Get("Content-Security-Policy"), "sandbox") {
+		t.Errorf("a stored page: %d %q, %v", code, body, h)
+	}
+
+	// The read-only page: the store and its totals, and no way to anything else.
+	restore = fmt.Sprintf(`{"name":%q,"id":%q}`, name, one)
+	for _, tt := range []struct {
+		method, path, body string
+		code               int
+	}{
+		{"GET", "/", "", 200},
+		{"GET", "/browse", "", 200},
+		{"GET", "/api/refs", "", 200},
+		{"GET", "/api/stats", "", 200},
+		{"GET", "/api/objects/" + one.String() + "/content", "", 200},
+		{"GET", "/api/mount", "", 404},
+		{"GET", "/api/mount/history", "", 404},
+		{"POST", "/api/mount/pause", "{}", 405},
+		{"POST", "/api/mount/pack", "{}", 405},
+		{"POST", "/api/mount/restore", restore, 405},
+		{"POST", "/api/refs", "{}", 405},
+		{"DELETE", "/api/objects/" + one.String(), "", 405},
+	} {
+		if code, body, _ := askAt(read, tt.method, tt.path, tt.body); code != tt.code {
+			t.Errorf("read-only: %s %s: %d %.80s, want %d", tt.method, tt.path, code, body, tt.code)
+		}
+	}
+	if code, _, _ := askAt(read, "GET", "/api/refs", "", "Host", "evil.example"); code != 403 {
+		t.Errorf("read-only, a site whose name was pointed here: %d", code)
+	}
+	if _, body, _ := askAt(read, "GET", "/", ""); !strings.Contains(body, `<html lang="en" data-page="readonly">`) {
+		t.Error("read-only: the admin page")
+	}
+	_, body, _ := askAt(read, "GET", "/api/stats", "")
+	if want := `{"files":1,"fileBytes":18,`; !strings.HasPrefix(body, want) {
+		t.Errorf("stats %s, want %s…", body, want)
+	}
+
+	// Replaced, deleted, collected; then each version brought back.
+	write("two")
+	post("store", request{Name: name})
+	settled(t, store)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TrashBlob(one, reassemble.ReasonGC); err != nil {
+		t.Fatal(err)
+	}
+	var h []change
+	_, body, _ = ask("GET", "/api/mount/history", "")
+	if err := json.Unmarshal([]byte(body), &h); err != nil || len(h) != 2 || h[0].Now != "" {
+		t.Fatalf("history: %s", body)
+	}
+	for i, want := range []string{"two", "<script>1</script>"} {
+		post("restore", request{Name: name, ID: h[i].ID})
+		time.Sleep(1100 * time.Millisecond) // the kernel's word for what is there
+		if got, err := os.ReadFile(p); err != nil || string(got) != want {
+			t.Errorf("restored: %q, want %q: %v", got, want, err)
+		}
+	}
+	post("pack", request{})
+	for end := time.Now().Add(20 * time.Second); status().Unpacked; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("asked to pack, did not")
+		}
+	}
+	stop()
+}
+
+// TestReadOnlyKeepsKeys looks for the key of a decrypted file in all the read-only page says of it.
+func TestReadOnlyKeepsKeys(t *testing.T) {
+	st, err := fsstore.Open(newStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key, iv := []byte("0123456789abcdef"), make([]byte, 16)
+	var plain bytes.Buffer
+	zw := gzip.NewWriter(&plain)
+	io.WriteString(zw, strings.Repeat("some text ", 5000))
+	zw.Close()
+	padded := append(plain.Bytes(), bytes.Repeat([]byte{byte(16 - plain.Len()%16)}, 16-plain.Len()%16)...)
+	b, err := cryptoaes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(b, iv).CryptBlocks(enc, padded)
+	secrets := t.TempDir()
+	for n, v := range map[string][]byte{"key.dat": key, "iv.dat": iv} {
+		if err := os.WriteFile(filepath.Join(secrets, n), []byte(hex.EncodeToString(v)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ss, err := aes.LoadSecrets(secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := builtin.Registry()
+	if err := reg.RegisterAnalyzer(aes.New(reg, ss), 10); err != nil {
+		t.Fatal(err)
+	}
+	a := reassemble.New(st, reg)
+	defer a.Close()
+	dg, err := a.Ingest(t.Context(), bytes.NewReader(enc), reassemble.Hint{Path: "x.enc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRef("x.enc", dg.ID); err != nil {
+		t.Fatal(err)
+	}
+	d := &drops{st: st, a: a}
+	get := func(h http.Handler, path string) string {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	// In any form: base64 or hex, either case.
+	leaks := func(s string) bool {
+		return strings.Contains(s, base64.StdEncoding.EncodeToString(key)[:20]) || strings.Contains(strings.ToLower(s), hex.EncodeToString(key))
+	}
+	object := "/api/objects/" + dg.ID.String()
+	if !leaks(get(d.admin(t.Context(), ""), object+"/plan?depth=64")) {
+		t.Fatal("the key is not in the plan at all: this tests nothing")
+	}
+	for _, p := range []string{object + "/plan?depth=64", object + "/plan", object, "/api/refs", "/api/search?q=x", "/api/stats"} {
+		if s := get(d.readOnly(t.Context()), p); leaks(s) {
+			t.Errorf("%s has the key: %s", p, s)
+		}
+	}
+	if s := get(d.readOnly(t.Context()), object+"/plan"); !strings.Contains(s, `"op":"aes-cbc@1"`) {
+		t.Errorf("the plan lost more than its params: %s", s)
+	}
+}

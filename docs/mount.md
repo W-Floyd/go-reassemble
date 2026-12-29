@@ -1,0 +1,109 @@
+# A folder that decomposes what is dropped in it
+
+`reassemble mount DIR` serves the refs as files that can be written, renamed and deleted. A file
+dropped in is readable at once, and is decomposed in the background.
+
+```
+reassemble --store STORE mount [--prefix REFS] [--settle 5s] [--ingests 4] [--pack 1m] [--http 127.0.0.1:8080] [--http-readonly ADDR] DIR
+getfattr -n user.reassemble.id FILE              # its hash once stored; none while waiting
+```
+
+It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fuse`, and
+`fusermount3` unless root. macOS needs macFUSE: the code compiles there, but has not been run.
+
+## How
+
+- A file written is a plain file under `STORE/mount/files`, by its ref's name. Once nobody has had
+  it open for writing for `--settle`, it is ingested, rebuilt from the store and checked
+  (`--verify=false` skips that), named by its ref, and the copy deleted.
+- The copy wins over the ref, so there is no other state: a daemon that died finds what is left to
+  do by listing the directory. A ref keeps the previous version until the new one is stored.
+- Opened for writing meanwhile, the ingest is cancelled and starts over later. Writing to a
+  stored file first copies it back out, whole.
+- Commits are not synced (`synchronous=NORMAL`), so the write-ahead log is synced before a copy is
+  deleted: it is the only other one.
+- Deleting a file deletes its ref; gc and the retention apply as ever.
+- Once files were stored and nothing has happened for `--pack`, the whole store is packed, not only
+  the refs mounted. An ingest stops it, keeping the deltas made, and it goes on from them later;
+  `STORE/mount/unpacked` says it is owed, across restarts. `--pack 0` turns it off.
+- Times and modes are notes in the store (`mount`), without which rsync copies everything again.
+  Empty directories are kept in `STORE/mount/files`.
+
+A library mounts a store with `mount.Serve`.
+
+## The web pages
+
+Two, each served only if given an address, and each a server of its own, so one can be let out and
+the other not:
+
+- `--http`, admin. **Status**: the store's totals, files waiting, what is being worked on, space, the
+  log; pause, pack now, store a file now. **Deleted**: the last 200 versions deleted or replaced,
+  each put back by a click, from trash if gc took it. **Browse**: `serve`'s page as it is.
+- `--http-readonly`: the totals, and **Browse**. It has no route that changes anything, and of the mount
+  says only how many files wait. Recipes' params are left out of build plans, as those of
+  decrypted files hold the key or password; what they decrypted can be read like the rest.
+
+Both show the whole store whatever `--prefix`, and ask for no password. Pages of other sites cannot use
+them: requests of another origin are refused, and so is any host name but this machine's or the
+address's own, which a site could have pointed here (a proxy in front must send one of those). Stored
+files are served sandboxed, so an HTML file in an archive runs no script. Browse loads Tailwind
+and Alpine from a CDN, as `serve` does, and those run with the page's rights.
+
+The totals take a walk of every recipe (6 s for a million objects), so they are kept for 20 times as
+long as they took, 10 s at least, however many ask.
+
+`purge` is on neither: admin shows what trash holds.
+
+## Tested
+
+Linux arm64 in Docker, 2026-12-29:
+
+- 400 random operations a run against the mount and a plain directory alike, files being stored
+  meanwhile and the mount restarted: 72 seeds agree. The test fails if the check for a
+  write during an ingest is taken out. It found one bug, a chmod lost as its file was stored.
+- 30 `kill -9`s during writes, 20 restarts finding files waiting: nothing lost, every ref verifies.
+- Packing runs in two thirds of those runs. Stopped by a file dropped in, and by Ctrl-C, it went on
+  to the same end.
+- The pages: each refusal above, pause, store, pack, and both versions of a file brought back, one
+  from trash; that the read-only one refuses every action, and never gives the key of a
+  decrypted file, which admin's plan does. Both by hand in Firefox.
+- rsync (the second run transfers nothing), git init/commit/clone, `sed -i`.
+
+Not tested: a power loss, a full disk, an ingest that fails (it is tried again, up to 10 minutes
+apart, the copy kept), files of many GB, macOS.
+
+## Speed
+
+16 cores, one run each, page cache warm:
+
+| | mount | without |
+|---|---|---|
+| write 1 GiB | 0.67 s | 0.30 s, `cp` to the disk |
+| store 33 MB tar.gz (142 MB tar), checked | 4.9 s | 4.3 s, `ingest`, unchecked |
+| store 1 GiB of noise, checked | 1.2 s | 1.0 s, `ingest`, unchecked |
+| read that tar.gz, rebuilt | 1.1 s | 0.57 s, `get` |
+| read that 1 GiB | 0.87 s | 0.41 s, `get` |
+| 2,239 small files | written in 0.6 s, stored 2.9 s later, 1 s of it `--settle` | |
+
+While three large files were ingested, renaming a stored file took 2 ms (64 at worst) and reading
+a small one 1 ms (113 at worst).
+
+Two releases of a source tree, a 37 MB tar.gz each, a line added to a quarter of the files:
+250 deltas in 1.5 s, 87 MB of blobs (before compression) as 76 KB. A small file dropped in meanwhile
+was stored as fast as ever.
+
+## Limits
+
+- **Trash.** What pack replaces takes its space until `purge`, 30 days on, which is still run by
+  hand: packing first costs a little space, then saves it.
+- **Space.** A file takes its full size in the store's filesystem until ingested, and a full disk
+  fails the write.
+- **One byte changed in a large stored file** copies it out and ingests it all again. Fine for
+  dropping releases in; wrong for a database or a disk image in use.
+- A reader with a stored file open does not see a later writer's changes until it opens it again.
+- No symlinks, hard links, extended attributes or changes of owner. Names with control characters
+  are refused.
+- Files dropped less than `--pack` apart without end keep it from packing.
+- After a `kill -9` the mountpoint must be freed by `umount -l` before the next mount.
+
+What is left to do is in TODO.md, "Mount".

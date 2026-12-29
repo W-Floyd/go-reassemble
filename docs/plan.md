@@ -730,6 +730,17 @@ effort full or expose: at store no analyzer runs, and it fails with `ErrNoSplitt
 `UnjoinableError` means the parts are bad. It returns J, whose members `MembersIn` lists. Repeating it gives the same; killed, it starts over, finding the
 objects it had stored. The parts need refs until J has one, which then keeps them.
 
+`JoinOptions.Destroy` names parts whose blobs are destroyed, not trashed, or every split download
+would take its space twice for the retention. The caller names those its own ingest stored first
+(`Stored`, not `Existing`); the store cannot tell, and any other goes to trash, as J's own blob
+does. Checking the index, as before a blob goes to trash, is not enough here. Each part is rebuilt
+as purge rebuilds an object, in one archive with every part's blob hidden from it, and in the
+commit that deletes, what that read is looked up again. If a part does not build, `Join` fails and
+no part goes. The rebuild is outside any batch, so other writers go on; killed there, the next
+`Join` finds the parts joined, and proves them again. Joining 66 parts of 805 MB on an M-series
+Mac: stored members 1.3 s without and 1.8 s with, deflated ones 12 s and 21 s (CPU 94 s and
+139 s), peak memory about the same.
+
 **Members.** A gzip of several members is one file (RFC 1952 2.2), such as an image compressed in
 chunks, and each member's content only a part of it. Once the gzip has its recipe, on ingest, the
 archive makes the whole of the contents (`members.go`): a `splice@1` of them, a view of the gzip by
@@ -764,9 +775,10 @@ or the recipe's body, and once that is durable a large blob's file is renamed to
 `trash/9f/<hash>.<when>.<random>.<why>[.zst]`. A crash between leaves the file where it was,
 and the next deletion or open moves it. Each deletion is an entry of its own, so an object
 deleted twice, in either form, is there twice. Nothing reads trash but what undoes or purges
-it: a wrong deletion must show while it can be undone. Only bytes an ingest kept for a proof,
-which the store did not have before, are destroyed once the proof has rebuilt them: the commit
-that deletes their row notes the file in `destroying`, and it goes once that is durable, tried
+it: a wrong deletion must show while it can be undone. Two kinds of bytes never go there, but are
+destroyed once proven: those an ingest kept for a proof, which the store did not have before, once
+the proof has rebuilt them; and the parts a caller of `Archive.Join` names
+(`JoinOptions.Destroy`), which it brought and can get again. The commit that deletes their row notes the file in `destroying`, and it goes once that is durable, tried
 again every 30 s while a reader holds the checkpoint back. Destroying takes a permit
 (`internal/purge`) few passes have.
 
@@ -785,7 +797,8 @@ files in `trash/` no row names, by their names, then gives each blob whose file 
 copy there.
 
 **Purge** (`Archive.Purge`) is the only thing that destroys what is in trash, and nothing calls it but its user;
-a test reads the source for any other that could. It works on what is past the retention:
+a test reads the source for any other that could, and for who may destroy what never was there: a
+proof's bytes, a joined file's parts, and what sweep finds. It works on what is past the retention:
 
 1. All that refs, and logged refs still kept, reach must build by the index, files' sizes
    included. If not, nothing is destroyed.

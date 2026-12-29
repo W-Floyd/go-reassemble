@@ -174,7 +174,7 @@ func (a *Archive) joinMembers(ctx context.Context, c Concatenator, rec *Recipe, 
 	}
 	a.logf("%s %s: joined from %d members of %s", d.ID, cat.Name, len(parts), of)
 	if !a.keepBlobs {
-		if freed, err = a.freeParts(ctx, parts, cat.Name, d, id); err != nil {
+		if freed, err = a.freeParts(ctx, parts, cat.Name, d, id, nil); err != nil {
 			return true, freed, err
 		}
 	}

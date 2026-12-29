@@ -393,15 +393,15 @@ func TestJoinSplit(t *testing.T) {
 						hs = append(hs, d.ID)
 					}
 					if how == "join" {
-						j, err := a.Join(ctx, hs, reassemble.Hint{Path: "d/x.zip"})
+						j, err := a.Join(ctx, hs, reassemble.Hint{Path: "d/x.zip"}, reassemble.JoinOptions{})
 						var no *reassemble.UnjoinableError
 						if tt.want == nil {
 							if !errors.As(err, &no) || !strings.Contains(err.Error(), tt.no) {
 								t.Fatalf("join: %+v, %v; want %q", j, err, tt.no)
 							}
-						} else if err != nil || j.ID != id(whole) || j.Size != int64(len(whole)) || j.Analyzer != "zip@2" || j.Freed == 0 {
+						} else if err != nil || j.ID != id(whole) || j.Size != int64(len(whole)) || j.Analyzer != "zip@2" || j.Trashed == 0 || j.Destroyed != 0 {
 							t.Fatalf("join: %+v, %v", j, err)
-						} else if again, err := newArchive(t, st, Registry()).Join(ctx, hs, reassemble.Hint{Path: "d/x.zip"}); err != nil || again.Digests != j.Digests || again.Analyzer != "zip@2" || again.Freed != 0 {
+						} else if again, err := newArchive(t, st, Registry()).Join(ctx, hs, reassemble.Hint{Path: "d/x.zip"}, reassemble.JoinOptions{}); err != nil || again.Digests != j.Digests || again.Analyzer != "zip@2" || again.Trashed != 0 {
 							t.Errorf("join again: %+v, %v", again, err)
 						}
 					} else if rep, err := a.Rescan(ctx); err != nil || (rep.Joined == 1) != (tt.want != nil) {
@@ -562,7 +562,7 @@ func TestJoinAfterWhole(t *testing.T) {
 		}
 		hs = append(hs, d.ID)
 	}
-	j, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"})
+	j, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"}, reassemble.JoinOptions{})
 	if err != nil || j.ID != d.ID {
 		t.Fatalf("join: %+v, %v", j, err)
 	}
@@ -574,7 +574,7 @@ func TestJoinAfterWhole(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if _, err := a.Join(ctx, append(hs[:1:1], reassemble.Hash{1}), reassemble.Hint{}); !errors.Is(err, reassemble.ErrNotFound) {
+	if _, err := a.Join(ctx, append(hs[:1:1], reassemble.Hash{1}), reassemble.Hint{}, reassemble.JoinOptions{}); !errors.Is(err, reassemble.ErrNotFound) {
 		t.Errorf("a part not stored: %v", err)
 	}
 }
@@ -620,7 +620,7 @@ func TestJoinEffort(t *testing.T) {
 			}
 			hint := reassemble.Hint{Path: "x.zip"}
 			whole := reassemble.DefaultHash.Sum(bytes.Join(tt.parts, nil))
-			j, err := a.Join(ctx, hs, hint)
+			j, err := a.Join(ctx, hs, hint, reassemble.JoinOptions{})
 			if tt.no == "" {
 				if err != nil || j.ID != whole {
 					t.Fatalf("join: %+v, %v", j, err)
@@ -637,7 +637,7 @@ func TestJoinEffort(t *testing.T) {
 			}
 			// The parts are as good as they were, and once joined need no analyzer.
 			for _, e := range []reassemble.Effort{reassemble.EffortFull, reassemble.EffortStore} {
-				if j, err := newArchive(t, st, Registry(), reassemble.WithEffort(e)).Join(ctx, hs, hint); err != nil || j.ID != whole {
+				if j, err := newArchive(t, st, Registry(), reassemble.WithEffort(e)).Join(ctx, hs, hint, reassemble.JoinOptions{}); err != nil || j.ID != whole {
 					t.Errorf("join again at %s: %+v, %v", e, j, err)
 				}
 			}

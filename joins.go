@@ -478,7 +478,7 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 		return err
 	}
 	for _, j := range sets {
-		_, err := a.join(ctx, ans, j, rep)
+		_, err := a.join(ctx, ans, j, rep, nil)
 		var u *UnbuildableError
 		var no *UnjoinableError
 		if errors.As(err, &no) {
@@ -513,7 +513,29 @@ var ErrNoSplittable = errors.New("no analyzer of a format that is split into par
 type Joined struct {
 	Digests
 	Analyzer string // that decomposed it
-	Freed    int64  // bytes of blobs, its parts', that it now builds
+	// Bytes of blobs, its parts', let go of by this call as it now builds them: moved to
+	// trash, and destroyed (JoinOptions.Destroy).
+	Trashed, Destroyed int64
+}
+
+// JoinOptions chooses what Join does with the parts' blobs.
+type JoinOptions struct {
+	// Destroy are the parts whose blobs are destroyed, not moved to trash: those the caller
+	// brought for this, and can get again. Name only one whose bytes its own ingest was the
+	// first to store: it reported Stored with no Recipe, and not Existing. Of any other, or
+	// one not known, leave it out, and it goes to trash.
+	//
+	// They go on Purge's proof: each part is rebuilt whole, its hash checked, from what is on
+	// disk, no part's blob, nor any provisional recipe, being read. That is the time of
+	// building the joined file once more, and scratch space for up to its size.
+	// If one does not build, Join fails, and lets go of no part.
+	Destroy []Hash
+}
+
+// partsProof is what freeParts needs to destroy blobs, and says it did.
+type partsProof struct {
+	own       map[Hash]bool
+	destroyed int64
 }
 
 // Join makes a file of parts, stored objects, in the order given: nothing goes by their names.
@@ -529,9 +551,13 @@ type Joined struct {
 // parts, as its recipe lists them, so a ref to it does. Until that is set, the parts need refs
 // of their own, as anything ingested does.
 //
+// Those blobs go to trash, for the store's retention, but for the ones opts says to destroy. The
+// joined file's own, if it was stored before, always goes to trash. A store that cannot destroy
+// has them all in trash: Joined says which it was.
+//
 // It may be repeated, and returns the same. Stopped, even killed, it loses nothing: run again,
-// it starts over, but finds the objects it stored.
-func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint) (Joined, error) {
+// it starts over, but finds the objects it stored, and lets go of the parts it had not yet.
+func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint, opts JoinOptions) (Joined, error) {
 	defer a.writing()()
 	no := func(format string, args ...any) (Joined, error) {
 		return Joined{}, &UnjoinableError{fmt.Errorf(format, args...)}
@@ -553,19 +579,30 @@ func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint) (Joined, er
 		}
 		ds[i] = Digests{h, size}
 	}
+	var pp *partsProof
+	for _, h := range opts.Destroy {
+		if !slices.Contains(parts, h) {
+			return Joined{}, fmt.Errorf("reassemble: join: %s, to be destroyed, is not a part", h)
+		}
+	}
+	if _, ok := a.store.(destroyer); ok && len(opts.Destroy) > 0 {
+		pp = &partsProof{own: setOf(opts.Destroy...)}
+	}
 	var rep RescanReport
+	joined := func(d Digests, by string) Joined {
+		j := Joined{Digests: d, Analyzer: by, Trashed: rep.Trashed}
+		if pp != nil {
+			j.Destroyed = pp.destroyed
+		}
+		return j
+	}
 	d, id, by, err := a.joinedOf(ctx, ds)
 	if err != nil {
 		return Joined{}, err
 	}
 	if by != "" { // but killed before it let go of the parts, perhaps
-		err := a.batch(func(a *Archive) error {
-			if err := a.recordPath(hint, d.ID); err != nil {
-				return err
-			}
-			return a.letGo(ctx, ds, d, id, hint.Path, &rep)
-		})
-		return Joined{d, by, rep.Trashed}, err
+		err := a.thenLetGo(ctx, func(a *Archive) error { return a.recordPath(hint, d.ID) }, ds, d, id, hint.Path, &rep, pp)
+		return joined(d, by), err
 	}
 	ans := a.analyzers()
 	if !slices.ContainsFunc(ans.list, func(an Analyzer) bool { _, ok := an.(Splittable); return ok }) {
@@ -593,13 +630,13 @@ func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint) (Joined, er
 		}
 		j := newJoinSet(ans, i, hint.Path, ds)
 		j.proof = proof
-		if d, err = a.join(ctx, ans, j, &rep); err != nil {
+		if d, err = a.join(ctx, ans, j, &rep, pp); err != nil {
 			return Joined{}, err
 		}
 		if err := a.recordPath(hint, d.ID); err != nil {
 			return Joined{}, err
 		}
-		return Joined{d, an.ID().String(), rep.Trashed}, nil
+		return joined(d, an.ID().String()), nil
 	}
 	return Joined{}, &UnjoinableError{why}
 }
@@ -661,7 +698,7 @@ func joinedParts(r *Recipe) []Digests {
 }
 
 // join makes the file of j's parts, or fails with an UnjoinableError.
-func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport) (Digests, error) {
+func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport, pp *partsProof) (Digests, error) {
 	size := sizeOf(j.parts)
 	tctx, t := a.withTask(ctx, "join", j.path, size)
 	defer t.End()
@@ -719,27 +756,41 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 		return d, &UnjoinableError{fmt.Errorf("%s does not decompose the %d parts", j.by.ID(), len(j.parts))}
 	}
 	a.logf("%s %s: joined from %d parts", d.ID, j.path, len(j.parts))
-	return d, a.batch(func(a *Archive) error {
-		if err := a.store.AddView(View{Of: j.parts[0].ID, ID: d.ID, Name: path.Base(j.path), By: joinedBy}); err != nil {
-			return err
-		}
-		return a.letGo(ctx, j.parts, d, id, j.path, rep)
-	})
+	return d, a.thenLetGo(ctx, func(a *Archive) error {
+		return a.store.AddView(View{Of: j.parts[0].ID, ID: d.ID, Name: path.Base(j.path), By: joinedBy})
+	}, j.parts, d, id, j.path, rep, pp)
+}
+
+// thenLetGo is record and letGo in one batch; but with pp the rebuild comes between, too long
+// to keep other writers waiting.
+func (a *Archive) thenLetGo(ctx context.Context, record func(a *Archive) error, parts []Digests, d Digests, id Hash, path string, rep *RescanReport, pp *partsProof) error {
+	if pp == nil {
+		return a.batch(func(a *Archive) error {
+			if err := record(a); err != nil {
+				return err
+			}
+			return a.letGo(ctx, parts, d, id, path, rep, nil)
+		})
+	}
+	if err := a.batch(record); err != nil {
+		return err
+	}
+	return a.letGo(ctx, parts, d, id, path, rep, pp)
 }
 
 // letGo has d, which recipe id joins, build its parts, and lets go of their bytes, and its own.
-func (a *Archive) letGo(ctx context.Context, parts []Digests, d Digests, id Hash, path string, rep *RescanReport) error {
+func (a *Archive) letGo(ctx context.Context, parts []Digests, d Digests, id Hash, path string, rep *RescanReport, pp *partsProof) error {
 	if a.keepBlobs {
 		return nil
 	}
 	if _, err := a.store.BlobSize(d.ID); err == nil { // it was stored before
-		if err := a.freeOpened(ctx, d.ID, path, nil); err != nil {
+		if err := a.batch(func(a *Archive) error { return a.freeOpened(ctx, d.ID, path, nil) }); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	freed, err := a.freeParts(ctx, parts, path, d, id)
+	freed, err := a.freeParts(ctx, parts, path, d, id, pp)
 	rep.Trashed += freed
 	return err
 }
@@ -812,8 +863,13 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 // freeParts gives each of parts, which end to end are d, a recipe as a range of it, and deletes
 // its blob, or the recipe pack gave it for one: only if d builds without any of them, and
 // without recipe id, which joins them. One decomposed itself is left. It returns the bytes of
-// the blobs deleted.
-func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d Digests, id Hash) (int64, error) {
+// the blobs moved to trash.
+//
+// With pp, the blobs of pp.own are destroyed: but first every part is rebuilt with all their
+// blobs hidden (proveWithout), and each batch that deletes some checks that what that read is
+// stored still. That check of the index alone is enough only for trash. A file goes once a
+// checkpoint has made durable its row's deletion, and with it the recipes and blobs before it.
+func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d Digests, id Hash, pp *partsProof) (int64, error) {
 	type part struct {
 		Digests
 		at     int64
@@ -872,12 +928,48 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 	if ok, err := builds(); err != nil || !ok {
 		return 0, err
 	}
-	for _, p := range todo {
-		rec, err := a.joinRecipe(p.Digests, [][3]int64{{0, p.at, p.Size}}, []InputSpec{RefTo(d.ID, d.Size)}, metaPart)
-		if err != nil {
-			return 0, err
+	if err := a.batch(func(a *Archive) error {
+		for _, p := range todo {
+			rec, err := a.joinRecipe(p.Digests, [][3]int64{{0, p.at, p.Size}}, []InputSpec{RefTo(d.ID, d.Size)}, metaPart)
+			if err != nil {
+				return err
+			}
+			if _, err := a.putRecipe(rec); err != nil {
+				return err
+			}
 		}
-		if _, err := a.putRecipe(rec); err != nil {
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if pp != nil && !slices.ContainsFunc(todo, func(p part) bool { return p.blob && pp.own[p.ID] }) {
+		pp = nil
+	}
+	var pr *proof
+	prove := func(todo []part) error {
+		hs := make([]Hash, len(todo))
+		size := int64(0)
+		for i, p := range todo {
+			hs[i] = p.ID
+			size += p.Size
+		}
+		tctx, t := a.countTask(ctx, "join", "proving", "bytes", size)
+		defer t.End()
+		for range proofTries {
+			var err error
+			// Kept, or each part of a compressed member would inflate or deflate it from its start.
+			if pr, err = a.proveWithout(tctx, hs, gone, dropped, max(d.Size, DefaultBuildCache), t); err == nil {
+				return nil
+			}
+			if at, ok := a.committed(); ctx.Err() != nil || !ok || at == pr.at {
+				return fmt.Errorf("reassemble: join: a part does not build without its blob: %w", err)
+			}
+			t.Add(-pr.size)
+		}
+		return errProofChanging
+	}
+	if pp != nil {
+		if err := prove(todo); err != nil {
 			return 0, err
 		}
 	}
@@ -886,42 +978,62 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 	if a.keepsCopies() {
 		each = 64 // files open at once
 	}
-	for group := range slices.Chunk(todo, each) {
+	for tries := 0; len(todo) > 0; {
+		group := todo[:min(each, len(todo))]
 		kept := make([]Blob, len(group)) // for retain
 		for i, p := range group {
 			if p.blob {
 				kept[i] = a.openToRetain(p.ID, path)
 			}
 		}
-		ok, err := func() (bool, error) { // as free does, one check for them all
+		ok, stands := false, true
+		err := a.batch(func(a *Archive) error { // as free does, one check for them all
 			defer a.lockFrees()()
 			if err := a.store.DropPins(a.now()); err != nil {
-				return false, err
+				return err
 			}
-			if ok, err := builds(); err != nil || !ok {
-				return false, err
+			var err error
+			if ok, err = builds(); err != nil || !ok {
+				return err
+			}
+			if pr != nil {
+				if stands, err = pr.stands(a); err != nil || !stands {
+					return err
+				}
 			}
 			for _, p := range group {
 				for _, rid := range p.packed {
 					if err := a.trashRecipe(p.ID, rid, ReasonDecomposed); err != nil {
-						return false, err
+						return err
 					}
 				}
-				if p.blob {
-					if err := a.store.TrashBlob(p.ID, ReasonDecomposed); err != nil {
-						return false, err
-					}
+				if !p.blob {
+					continue
+				}
+				if pp != nil && pp.own[p.ID] {
+					err = pr.destroyPart(a, p.ID)
+				} else {
+					err = a.store.TrashBlob(p.ID, ReasonDecomposed)
+				}
+				if err != nil {
+					return err
 				}
 			}
-			return true, nil
-		}()
+			return nil
+		})
+		done := err == nil && ok && stands
 		for i, p := range group {
-			if err == nil && ok && p.blob {
-				freed += p.Size
-				a.observe(Freed{ID: p.ID, Size: p.Size})
+			if done && p.blob {
+				own := pp != nil && pp.own[p.ID]
+				if own {
+					pp.destroyed += p.Size
+				} else {
+					freed += p.Size
+				}
+				a.observe(Freed{ID: p.ID, Size: p.Size, Destroyed: own})
 			}
 			if b := kept[i]; b != nil {
-				if err == nil && ok {
+				if err == nil && done {
 					err = a.retain(ctx, p.ID, p.Size, path, b)
 				}
 				b.Close()
@@ -930,6 +1042,16 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 		if err != nil || !ok {
 			return freed, err
 		}
+		if !stands { // a pack beside this has replaced something the proof read
+			if tries++; tries == proofTries {
+				return freed, errProofChanging
+			}
+			if err := prove(todo); err != nil {
+				return freed, err
+			}
+			continue
+		}
+		todo = todo[len(group):]
 	}
 	return freed, nil
 }
@@ -941,6 +1063,8 @@ func (a *Archive) joinRecipe(d Digests, segs [][3]int64, ins []InputSpec, by str
 	}
 	return &Recipe{Schema: SchemaVersion, Target: TargetOf(d), Op: spliceOp.String(), Params: params, Inputs: ins, Meta: &Meta{Analyzer: by, Tool: a.tool}}, nil
 }
+
+var errProofChanging = errors.New("reassemble: join: what the parts are built from kept changing: join them again when less is going on")
 
 // headWriter keeps the first headSize bytes written.
 type headWriter struct{ b []byte }

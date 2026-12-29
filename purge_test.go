@@ -372,12 +372,16 @@ func TestOnlyPurgeDestroys(t *testing.T) {
 	want := []string{
 		// Whoever takes a permit.
 		"left.go Sweep: Grant",
+		"purge.go destroyPart: Grant",
 		"purge.go destroyProven: Grant",
 		"purge.go purgeObject: Grant",
 		"purge.go purgeReached: Grant",
 		"purge.go purgeUnreached: Grant",
 		"purge.go Purge: Grant",
 		"purge.go forgetRefs: Grant",
+		// Whoever calls the two of those that others may.
+		"buildable.go free: destroyProven",
+		"joins.go freeParts: destroyPart",
 		// Rows: to trash, back from it, or by a permit.
 		"store/fsstore/fsstore.go Forget: DELETE FROM `",
 		"store/fsstore/purge.go DestroyRefLog: DELETE FROM ref_log",
@@ -434,6 +438,10 @@ func TestOnlyPurgeDestroys(t *testing.T) {
 				what := ""
 				switch n := n.(type) {
 				case *ast.SelectorExpr:
+					if s := n.Sel.Name; s == "destroyProven" || s == "destroyPart" {
+						what = s
+						break
+					}
 					x, _ := n.X.(*ast.Ident)
 					if x == nil {
 						break

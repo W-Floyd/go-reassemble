@@ -24,6 +24,7 @@ import (
 const (
 	joinDir = "REASSEMBLE_TEST_JOIN_DIR" // the child's store
 	joinAt  = "REASSEMBLE_TEST_JOIN_AT"  // the write it dies at
+	joinDel = "REASSEMBLE_TEST_JOIN_DEL" // set, it destroys the parts
 )
 
 func splitParts() ([][]byte, []byte) {
@@ -41,6 +42,11 @@ func partHashes(parts [][]byte) (hs []reassemble.Hash) {
 // TestJoinKilled kills a Join at each write in turn: the store is then sound, and Join run
 // again ends as if it had not been.
 func TestJoinKilled(t *testing.T) {
+	t.Run("trashing", func(t *testing.T) { t.Parallel(); joinKilled(t, "") })
+	t.Run("destroying", func(t *testing.T) { t.Parallel(); joinKilled(t, "1") })
+}
+
+func joinKilled(t *testing.T, del string) {
 	ctx := context.Background()
 	parts, inner := splitParts()
 	hs := partHashes(parts)
@@ -73,7 +79,7 @@ func TestJoinKilled(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestJoinKilledChild$", "-test.v")
-		cmd.Env = append(os.Environ(), joinDir+"="+dir, joinAt+"="+strconv.Itoa(at))
+		cmd.Env = append(os.Environ(), joinDir+"="+dir, joinAt+"="+strconv.Itoa(at), joinDel+"="+del)
 		out, err := cmd.CombinedOutput()
 		var ee *exec.ExitError
 		died := errors.As(err, &ee) && ee.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL
@@ -97,7 +103,11 @@ func TestJoinKilled(t *testing.T) {
 		if _, err := a.GC(ctx, reassemble.GCOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		j, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"})
+		var opts reassemble.JoinOptions
+		if del != "" {
+			opts.Destroy = hs
+		}
+		j, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"}, opts)
 		if err != nil || j.ID != whole {
 			t.Fatalf("killed at %d: join again: %+v, %v", at, j, err)
 		}
@@ -105,8 +115,14 @@ func TestJoinKilled(t *testing.T) {
 			t.Errorf("killed at %d: %d is still a blob", at, i)
 		}
 		verify(append(hs, whole, reassemble.DefaultHash.Sum(inner))...)
+		if got := trashedBlobs(t, st); del == "" && len(got) != len(hs) || del != "" && len(got) != 0 {
+			t.Errorf("killed at %d: %d of %d parts in trash", at, len(got), len(hs))
+		}
 		if err := errors.Join(a.Close(), st.Close()); err != nil {
 			t.Fatal(err)
+		}
+		if got := onDisk(t, dir, hs); del != "" && len(got) != 0 {
+			t.Errorf("killed at %d: files left of parts destroyed: %v", at, got)
 		}
 		if !died {
 			break
@@ -143,7 +159,11 @@ func TestJoinKilledChild(t *testing.T) {
 			select {}
 		}
 	}
-	if _, err := a.Join(context.Background(), partHashes(parts), reassemble.Hint{Path: "x.zip"}); err != nil {
+	var opts reassemble.JoinOptions
+	if os.Getenv(joinDel) != "" {
+		opts.Destroy = partHashes(parts)
+	}
+	if _, err := a.Join(context.Background(), partHashes(parts), reassemble.Hint{Path: "x.zip"}, opts); err != nil {
 		t.Fatal(err)
 	}
 }

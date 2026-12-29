@@ -17,7 +17,8 @@ import (
 // every other deletion goes to trash.
 type destroyer interface {
 	// DestroyProven destroys h's bytes, once that is durable: they were kept only to prove
-	// the recipe that has just built them, their source not the store's.
+	// the recipe that has just built them, their source not the store's; or are a part's that
+	// Join has proven so (destroyPart).
 	DestroyProven(p purge.Permit, h Hash) error
 	// DestroyTrash deletes the entries seqs of trash (Trashed.Seq) and returns those it did:
 	// not any within the retention, or not wholly in trash yet. What they take on disk is
@@ -48,6 +49,15 @@ func (a *Archive) destroyProven(h Hash) (bool, error) {
 	return false, a.store.TrashBlob(h, ReasonDecomposed)
 }
 
+// destroyPart destroys the blob h, a part of a joined file (JoinOptions.Destroy): only one that
+// pr has rebuilt with it hidden. a holds the write lock, and pr stands.
+func (pr *proof) destroyPart(a *Archive, h Hash) error {
+	if !pr.proven[h] || !pr.st.gone[h] {
+		return fmt.Errorf("reassemble: %s is not proven to build without its blob", h)
+	}
+	return a.store.(destroyer).DestroyProven(purge.Grant(), h)
+}
+
 // PurgeReport says what a purge destroyed, or with DryRun would.
 type PurgeReport struct {
 	Proven         int   // objects rebuilt first, or to be
@@ -75,7 +85,9 @@ type PurgeOptions struct {
 }
 
 // Purge destroys what has been in trash for longer than the store's Retention, on proof that
-// it is not needed. It is the only thing that does, and nothing calls it but its user.
+// it is not needed. It is the only thing that does, and nothing calls it but its user. (What
+// never was in trash, an ingest's bytes kept for a proof and a joined file's parts that its
+// caller brought, the archive may destroy itself, once proven: see JoinOptions.)
 //
 // First everything a ref reaches, or reached within the retention, must build by the store's
 // index, its files there; if anything does not, nothing is destroyed. Then each reached
@@ -550,12 +562,21 @@ type proof struct {
 	st      *proofStore
 	at      Generation
 	atKnown bool
+	proven  map[Hash]bool
 }
 
 // proveStored rebuilds h from what is stored and checks it is h, reading each blob from disk,
 // and nothing an archive has cached, and taking no provisional recipe. t counts the bytes.
 func (a *Archive) proveStored(ctx context.Context, h Hash, t *Task) (*proof, error) {
-	pr := &proof{st: &proofStore{Store: a.store, opened: map[Hash]any{}, recipes: map[Hash][]*Recipe{}, prov: map[Hash]Hash{}}}
+	// An archive each: one keeps what it builds for a while, whatever its caches' bounds.
+	return a.proveWithout(ctx, []Hash{h}, nil, nil, 0, t)
+}
+
+// proveWithout is proveStored of each of hs, by one archive, which may keep up to keep bytes of
+// what it builds for the next: as if the blobs of gone, and the recipes dropped, by ID, were
+// deleted.
+func (a *Archive) proveWithout(ctx context.Context, hs []Hash, gone, dropped map[Hash]bool, keep int64, t *Task) (*proof, error) {
+	pr := &proof{proven: map[Hash]bool{}, st: &proofStore{Store: a.store, gone: gone, dropped: dropped, opened: map[Hash]any{}, recipes: map[Hash][]*Recipe{}, prov: map[Hash]Hash{}}}
 	pr.at, pr.atKnown = a.committed()
 	notes, err := a.store.Note(provisionalNote)
 	if err != nil {
@@ -574,22 +595,32 @@ func (a *Archive) proveStored(ctx context.Context, h Hash, t *Task) (*proof, err
 		}
 		pr.st.prov[th] = rh
 	}
-	// An archive each: one keeps what it builds for a while, whatever its caches' bounds.
-	b := New(pr.st, a.reg, WithRangeCache(0), WithBuildCache(0), WithPlanCache(0), WithIngestProofs(false), WithLogger(a.log), WithConcurrency(a.jobs), WithMaxDepth(a.maxDepth))
+	b := New(pr.st, a.reg, WithRangeCache(0), WithBuildCache(keep), WithPlanCache(0), WithIngestProofs(false), WithLogger(a.log), WithConcurrency(a.jobs), WithMaxDepth(a.maxDepth))
 	defer func() { errors.Join(b.ReleasePins(), b.Close()) }()
 	w := &taskWriter{w: io.Discard, t: t}
-	n, err := b.plannerFor(ctx).plan(h)
-	if err != nil {
-		return pr, err
+	for _, h := range hs {
+		if err := func() error {
+			n, err := b.plannerFor(ctx).plan(h)
+			if err != nil {
+				return err
+			}
+			release, err := b.pinRead(h)
+			if err != nil {
+				return err
+			}
+			defer release()
+			dg, err := b.runPlanned(ctx, n, w) // which checks it is h
+			pr.size += dg.Size
+			return err
+		}(); err != nil {
+			if len(hs) > 1 {
+				err = fmt.Errorf("%s: %w", h, err)
+			}
+			return pr, err
+		}
+		pr.proven[h] = true
 	}
-	release, err := b.pinRead(h)
-	if err != nil {
-		return pr, err
-	}
-	defer release()
-	dg, err := b.runPlanned(ctx, n, w) // which checks it is h
-	pr.size = dg.Size
-	return pr, err
+	return pr, nil
 }
 
 // stands reports whether all the proof read is stored still, as it was. a holds the write lock.
@@ -639,6 +670,8 @@ func (pr *proof) stands(a *Archive) (bool, error) {
 type proofStore struct {
 	Store
 	prov    map[Hash]Hash // provisional recipes, which prove nothing
+	gone    map[Hash]bool // blobs it hides
+	dropped map[Hash]bool // recipes, by ID, too
 	mu      sync.Mutex
 	opened  map[Hash]any       // as proofOpener's
 	recipes map[Hash][]*Recipe // that plans chose from
@@ -651,7 +684,17 @@ func (s *proofStore) Note(ns string) ([]string, error) {
 	return s.Store.Note(ns)
 }
 
+func (s *proofStore) BlobSize(h Hash) (int64, error) {
+	if s.gone[h] {
+		return 0, fmt.Errorf("%w: blob %s", ErrNotFound, h)
+	}
+	return s.Store.BlobSize(h)
+}
+
 func (s *proofStore) OpenBlob(h Hash) (b Blob, err error) {
+	if s.gone[h] {
+		return nil, fmt.Errorf("%w: blob %s", ErrNotFound, h)
+	}
 	var as any
 	if o, ok := s.Store.(proofOpener); ok {
 		b, as, err = o.OpenForProof(h)
@@ -669,14 +712,14 @@ func (s *proofStore) OpenBlob(h Hash) (b Blob, err error) {
 }
 
 func (s *proofStore) seen(h Hash, rs []*Recipe) ([]*Recipe, error) {
-	if id, ok := s.prov[h]; ok {
+	if id, ok := s.prov[h]; ok || len(s.dropped) > 0 {
 		var out []*Recipe
 		for _, r := range rs {
 			rid, err := r.ID()
 			if err != nil {
 				return nil, err
 			}
-			if rid != id {
+			if !(ok && rid == id) && !s.dropped[rid] {
 				out = append(out, r)
 			}
 		}
@@ -704,6 +747,9 @@ func (s *proofStore) LookupForPlan(hs []Hash) (map[Hash]int64, map[Hash][]*Recip
 		if err != nil {
 			return nil, nil, err
 		}
+		for h := range s.gone {
+			delete(sizes, h)
+		}
 		for h, rs := range recipes {
 			if recipes[h], err = s.seen(h, rs); err != nil {
 				return nil, nil, err
@@ -713,7 +759,7 @@ func (s *proofStore) LookupForPlan(hs []Hash) (map[Hash]int64, map[Hash][]*Recip
 	}
 	sizes, recipes := map[Hash]int64{}, map[Hash][]*Recipe{}
 	for _, h := range hs {
-		n, err := s.Store.BlobSize(h)
+		n, err := s.BlobSize(h)
 		if err == nil {
 			sizes[h] = n
 		} else if !errors.Is(err, ErrNotFound) {

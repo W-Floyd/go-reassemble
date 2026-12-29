@@ -65,10 +65,11 @@ type Proven struct {
 }
 
 // Freed is a blob of Size bytes moved to trash because a recipe, not a provisional one (see
-// Proven) nor a delta (see Delta), now builds its object.
+// Proven) nor a delta (see Delta), now builds its object; or Destroyed (JoinOptions.Destroy).
 type Freed struct {
-	ID   Hash
-	Size int64
+	ID        Hash
+	Size      int64
+	Destroyed bool
 }
 
 // Disproven is a provisional recipe found not to build its object, and dropped: the bytes

@@ -43,8 +43,8 @@ func ingest(t *testing.T, name string, b []byte) (source string, inputs int) {
 	if rs[0].Op != "dtb@1" || rs[0].Meta.Analyzer != "fdt@1" {
 		t.Fatalf("%s by %s", rs[0].Op, rs[0].Meta.Analyzer)
 	}
-	if want := strings.TrimSuffix(name, ".dtb") + ".dts"; rs[0].Meta.Entries[0].Path != want {
-		t.Errorf("source called %s, want %s", rs[0].Meta.Entries[0].Path, want)
+	if got := rs[0].Meta.Entries[0].Path; got != "tree.dts" {
+		t.Errorf("source called %s", got)
 	}
 	var src bytes.Buffer
 	if err := a.Build(ctx, rs[0].Inputs[0].Ref.ID, &src); err != nil {
@@ -210,6 +210,29 @@ func TestIngest(t *testing.T) {
 				t.Errorf("source:\n%s\nwant:\n%s", got, tt.source)
 			}
 		})
+	}
+}
+
+// A tree has one recipe wherever it is, so what its source is called cannot go by the tree's
+// name there, which would be that of whichever place was looked at first.
+func TestName(t *testing.T) {
+	b := compile(t, board, 0)
+	for _, names := range [][]string{{"board.dtb", "0-1-2.dtb"}, {"0-1-2.dtb", "board.dtb"}, {"over.dtbo", ""}} {
+		a := reassemble.New(memstore.New(), builtin.Registry(), reassemble.WithLog(t.Logf))
+		defer a.Close()
+		for _, name := range names {
+			d, err := a.Ingest(t.Context(), bytes.NewReader(b), reassemble.Hint{Path: name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs, err := a.Store().Recipes(d.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rs) != 1 || len(rs[0].Meta.Entries) != 1 || rs[0].Meta.Entries[0].Path != "tree.dts" {
+				t.Errorf("%q, after %q: %d recipes, entries %+v", names, name, len(rs), rs[0].Meta.Entries)
+			}
+		}
 	}
 }
 

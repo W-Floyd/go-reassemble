@@ -10,13 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/dtb"
 )
 
 var ID = reassemble.OpID{Name: "fdt", Version: 1}
+
+// sourceName is the same whatever the tree is called: it goes in the one recipe of a tree that
+// may be in many places, under many names.
+const sourceName = "tree.dts"
 
 const (
 	// maxSize is past any tree seen but a FIT image: a tree whose properties are files.
@@ -101,8 +104,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		inputs = append(inputs, reassemble.InputSpec{})
 	}
-	name := sourceName(obj.Hint().Path)
-	in, err := emit.Child(bytes.NewReader(source), reassemble.Hint{Path: name})
+	in, err := emit.Child(bytes.NewReader(source), reassemble.Hint{Path: sourceName})
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +122,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		Op:       dtb.ID,
 		Params:   params,
 		Inputs:   inputs,
-		Entries:  []reassemble.Entry{{Input: 0, Path: name}},
+		Entries:  []reassemble.Entry{{Input: 0, Path: sourceName}},
 		Verified: true,
 	}, nil
 }
@@ -129,21 +131,6 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 func builds(source, names []byte, p dtb.Params, want []byte) bool {
 	got, err := dtb.Compile(source, names, p, int64(len(want)))
 	return err == nil && bytes.HasPrefix(want, got) && len(bytes.Trim(want[len(got):], "\x00")) == 0
-}
-
-// sourceName is what the source of the tree at p is called: Linux's names for each.
-func sourceName(p string) string {
-	base := path.Base(p)
-	if p == "" || base == "/" || base == "." {
-		return "tree.dts"
-	}
-	switch ext := path.Ext(base); ext {
-	case ".dtb":
-		return base[:len(base)-len(ext)] + ".dts"
-	case ".dtbo":
-		return base[:len(base)-len(ext)] + ".dtso"
-	}
-	return base + ".dts"
 }
 
 type node struct {

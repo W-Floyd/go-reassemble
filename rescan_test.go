@@ -349,6 +349,10 @@ func (c *planCounter) Generation() (reassemble.Generation, error) {
 	return c.Store.(reassemble.Generationer).Generation()
 }
 
+func (c *planCounter) News() (reassemble.News, error) {
+	return c.Store.(reassemble.NewsCounter).News()
+}
+
 func (c *planCounter) AllTried(ctx context.Context, total func(int64), fn func(reassemble.Hash, string, []string) error) error {
 	if ta, ok := c.Store.(reassemble.TriedAller); ok {
 		return ta.AllTried(ctx, total, fn)
@@ -378,7 +382,8 @@ func TestRescanSettled(t *testing.T) {
 				plain = struct {
 					reassemble.Store
 					reassemble.Generationer
-				}{pc, pc}
+					reassemble.NewsCounter
+				}{pc, pc, pc}
 			}
 			reg := reassemble.NewRegistry()
 			if err := reg.RegisterOp(catOp{}); err != nil {
@@ -400,12 +405,13 @@ func TestRescanSettled(t *testing.T) {
 				name    string
 				change  func(t *testing.T)
 				owed    bool // before it
+				untried bool // too
 				planned bool
 				revised int
 				trashed int64
 			}{
-				{"first", func(*testing.T) {}, true, true, 0, 0},
-				{"nothing changed", func(*testing.T) {}, false, false, 0, 0},
+				{"first", func(*testing.T) {}, true, true, true, 0, 0},
+				{"nothing changed", func(*testing.T) {}, false, false, false, 0, 0},
 				{"a pin and a note", func(t *testing.T) {
 					if err := st.Pin("x", []reassemble.Hash{sha256of([]byte("xxxx"))}, time.Now().Add(time.Hour)); err != nil {
 						t.Fatal(err)
@@ -413,37 +419,49 @@ func TestRescanSettled(t *testing.T) {
 					if err := st.AddNote("ns", []string{"v"}); err != nil {
 						t.Fatal(err)
 					}
-				}, false, false, 0, 0},
-				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, false, true, 0, 0},
-				{"after a pass that tried it", func(*testing.T) {}, false, true, 0, 0},
-				{"settled again", func(*testing.T) {}, false, false, 0, 0},
+				}, false, false, false, 0, 0},
+				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, false, true, true, 0, 0},
+				{"after a pass that tried it", func(*testing.T) {}, false, false, false, 0, 0},
+				{"a ref", func(t *testing.T) {
+					if err := st.SetRef("r", sha256of([]byte("opaque"))); err != nil {
+						t.Fatal(err)
+					}
+				}, false, true, true, 0, 0},
+				{"the same ref", func(t *testing.T) {
+					if err := st.SetRef("r", sha256of([]byte("opaque"))); err != nil {
+						t.Fatal(err)
+					}
+				}, false, false, false, 0, 0},
 				{"a newer analyzer", func(t *testing.T) {
 					if err := reg.RegisterAnalyzer(pkgAna{version: 2, parts: 2}, 11); err != nil {
 						t.Fatal(err)
 					}
-				}, true, true, 1, 0},
-				{"a blob it decomposes", func(t *testing.T) { putBlob(t, st, []byte("PKGaaaabbbb")) }, false, true, 0, 11},
+				}, true, true, true, 1, 0},
+				{"a blob it decomposes", func(t *testing.T) { putBlob(t, st, []byte("PKGaaaabbbb")) }, false, true, true, 0, 11},
 				{"a kind's fingerprint", func(t *testing.T) {
 					if err := reg.RegisterAnalyzer(kindAna{"1"}, 12); err != nil {
 						t.Fatal(err)
 					}
-				}, true, true, 0, 0},
+				}, true, true, true, 0, 0},
 				{"another", func(t *testing.T) {
 					if err := reg.ReplaceAnalyzer(kindAna{"2"}); err != nil {
 						t.Fatal(err)
 					}
-				}, true, true, 0, 0},
-				{"settled after it", func(*testing.T) {}, false, false, 0, 0},
+				}, true, true, false, 0, 0},
+				{"settled after it", func(*testing.T) {}, false, false, false, 0, 0},
 				{"one of a kind nothing has", func(t *testing.T) {
 					if err := reg.ReplaceAnalyzer(kindAna{"3"}); err != nil {
 						t.Fatal(err)
 					}
-				}, true, false, 0, 0},
+				}, true, true, false, 0, 0},
 			}
 			for _, s := range steps {
 				s.change(t)
 				if owed, err := a.RescanOwed(); err != nil || owed != s.owed {
 					t.Errorf("%s: owed %v, want %v: %v", s.name, owed, s.owed, err)
+				}
+				if untried, err := a.Untried(); err != nil || untried != s.untried {
+					t.Errorf("%s: untried %v, want %v: %v", s.name, untried, s.untried, err)
 				}
 				before := pc.walks
 				rep, err := a.Rescan(ctx)

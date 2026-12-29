@@ -323,6 +323,7 @@ type base struct {
 	// dataWrites counts those of blobs' and recipes' rows, and batch ends.
 	dataWrites atomic.Uint64
 	noPlanGen  bool
+	noNews     bool // a read-only store from before news
 	// rollbacks counts batches that ended uncommitted: plans may have been made of their writes.
 	rollbacks atomic.Uint64
 	changes   changeLog
@@ -484,6 +485,10 @@ func openDB(dir string, create *Settings, ro bool) (*db, error) {
 			var n int
 			err = d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'plan_gen'`).Scan(&n)
 			d.noPlanGen = n == 0
+			if err == nil {
+				err = d.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'news'`).Scan(&n)
+				d.noNews = n == 0
+			}
 		}
 	} else {
 		err = d.init(create)
@@ -969,7 +974,7 @@ func (d *db) init(create *Settings) error {
 		if err := migrateTotals(tx); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(sizesSchema + planGenSchema + recipeChangesSchema); err != nil {
+		if _, err := tx.Exec(sizesSchema + planGenSchema + recipeChangesSchema + newsSchema); err != nil {
 			return err
 		}
 		if err := migrateMembers(tx); err != nil {
@@ -1005,7 +1010,7 @@ func (d *db) init(create *Settings) error {
 		if err := migrateTotals(tx); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(planGenSchema + recipeChangesSchema); err != nil {
+		if _, err := tx.Exec(planGenSchema + recipeChangesSchema + newsSchema); err != nil {
 			return err
 		}
 		if err := migrateMembers(tx); err != nil {

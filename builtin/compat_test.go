@@ -1254,8 +1254,13 @@ func TestHistoricalStores(t *testing.T) {
 				}
 			}
 			listtest.Check(t, st)
-			if _, err := a.Rescan(context.Background()); err != nil {
-				t.Errorf("rescan: %v", err)
+			for _, want := range []bool{true, false} { // no count of news then: nothing says it was rescanned
+				if got, err := a.Untried(); err != nil || got != want {
+					t.Errorf("untried %v, want %v: %v", got, want, err)
+				}
+				if _, err := a.Rescan(context.Background()); err != nil {
+					t.Errorf("rescan: %v", err)
+				}
 			}
 			if containers, members := listtest.Check(t, st); containers == 0 || members == 0 {
 				t.Errorf("lists %d containers, %d members", containers, members)

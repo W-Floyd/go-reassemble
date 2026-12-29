@@ -623,7 +623,7 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		return a.adoptSource(src, d, hint, depth, s)
 	}
 	if hint.Data { // and left so by rescan
-		if err := a.store.AddTried(d.ID, hint.Kind, []string{rawKey}); err != nil {
+		if err := a.store.AddTried(d.ID, hint.Kind, []string{TriedRaw}); err != nil {
 			return d, nil, err
 		}
 		return a.adoptSource(src, d, hint, depth, s)
@@ -1369,6 +1369,10 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if ok, err := e.stored(d.ID); err != nil || ok {
 		return RefTo(d.ID, d.Size), err
 	}
+	// First, for the store to know the blob for what it is as it takes it (News).
+	if err := e.a.store.AddTried(d.ID, "", []string{TriedRaw}); err != nil {
+		return InputSpec{}, err
+	}
 	if err = e.a.adopt(src, d); err != nil {
 		return InputSpec{}, err
 	}
@@ -1378,7 +1382,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 	if err := e.a.markSynthetic(d.ID); err != nil { // data, not a file
 		return InputSpec{}, err
 	}
-	return RefTo(d.ID, d.Size), e.a.store.AddTried(d.ID, "", []string{rawKey})
+	return RefTo(d.ID, d.Size), nil
 }
 
 // stored reports whether h is stored, and builds.
@@ -1397,10 +1401,10 @@ func (e *emitter) stored(h Hash) (bool, error) {
 	return e.s.builds(e.ctx, e.a, h)
 }
 
-// rawKey marks an object Raw stored, such as an op's encoding of its own parameters, as
-// not for analysis: rescan leaves it unopened. The same bytes also found as a child with
-// no hint kind are left too.
-const rawKey = "raw"
+// TriedRaw, among what tried an object (Store.Tried), marks one Raw stored, such as an op's
+// encoding of its own parameters, as not for analysis: rescan leaves it unopened. The same
+// bytes also found as a child with no hint kind are left too.
+const TriedRaw = "raw"
 
 func (e *emitter) View(r io.Reader, hint Hint, op OpID, params any) (InputSpec, error) {
 	if e.obj == nil {

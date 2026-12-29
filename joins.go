@@ -493,19 +493,20 @@ func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
 func (a *Archive) JoinParts(ctx context.Context) (RescanReport, error) {
 	defer a.writing()()
 	var rep RescanReport
-	err := a.joinParts(ctx, a.analyzers(), &rep)
+	_, err := a.joinParts(ctx, a.analyzers(), &rep)
 	return rep, err
 }
 
 // joinParts joins the files stored cut into parts (joinSets), reporting how many. A joined file is
 // kept only if the analyzer that said it is whole decomposes it: stored as a splice of its
 // parts, it is a view of the first. The parts are then ranges of it, and their bytes go, if
-// they build without them.
-func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanReport) error {
+// they build without them. lost has the key of each set not joined as a part does not build.
+func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanReport) (lost map[string]bool, err error) {
 	sets, err := a.joinSets(ctx, ans)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	lost = map[string]bool{}
 	for _, j := range sets {
 		key := j.key
 		_, err := a.join(ctx, ans, j, rep, nil)
@@ -516,17 +517,18 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 			key = cmp.Or(j.failed, key)
 		} else if errors.As(err, &u) || errors.Is(err, ErrNotFound) { // a part lost: no reason to leave the rest
 			a.logf("%s %s: not joined: %v", j.parts[0].ID, j.path, err)
+			lost[key] = true
 			continue
 		} else if err != nil {
-			return err
+			return lost, err
 		} else {
 			rep.Joined++
 		}
 		if err := a.store.AddTried(j.parts[0].ID, triedJoin, []string{key}); err != nil {
-			return err
+			return lost, err
 		}
 	}
-	return nil
+	return lost, nil
 }
 
 // UnjoinableError is Join's of parts that are not one file by its format: they are as they

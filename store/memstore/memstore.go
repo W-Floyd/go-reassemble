@@ -51,6 +51,7 @@ type Store struct {
 	pins       map[pinKey]time.Time
 	revised    map[reassemble.Hash]int64 // each object's latest change, for RecipesChanged
 	revisions  int64
+	news       reassemble.News
 }
 
 type pinKey struct {
@@ -121,6 +122,7 @@ func (s *Store) PutBlob(b []byte) reassemble.Digests {
 	defer s.changed(d.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.newBlob(d.ID)
 	s.blobs[d.ID] = bytes.Clone(b)
 	return d
 }
@@ -184,6 +186,7 @@ func (s *Store) AdoptBlob(tf reassemble.TempFile, d reassemble.Digests) error {
 	f.b = nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.newBlob(d.ID)
 	s.blobs[d.ID] = b
 	return nil
 }
@@ -353,6 +356,7 @@ func (s *Store) addEmpty(t reassemble.Hash) {
 		return
 	}
 	if l := s.listOf(t); l != nil && slices.ContainsFunc(l.Members, func(m reassemble.ListedMember) bool { return m.Empty }) {
+		s.newBlob(empty)
 		s.blobs[empty] = []byte{}
 		s.changed(empty)
 	}
@@ -363,6 +367,35 @@ func (s *Store) revise(r *reassemble.Recipe) {
 	if !r.StorageOnly() {
 		s.revisions++
 		s.revised[r.Target.ID] = s.revisions
+		s.addNews()
+	}
+}
+
+func (s *Store) News() (reassemble.News, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.news, nil
+}
+
+// addNews counts a change that both of News are of. mu is held.
+func (s *Store) addNews() {
+	s.news.Rescan++
+	s.news.Tidy++
+}
+
+// newBlob counts blob h, about to be stored, as fsstore's newsSchema does. mu is held.
+func (s *Store) newBlob(h reassemble.Hash) {
+	if _, had := s.blobs[h]; had {
+		return
+	}
+	raw := slices.Equal(s.tried[triedKey{h, ""}], []string{reassemble.TriedRaw})
+	for _, rs := range s.recipes {
+		for _, r := range rs {
+			raw = raw && !slices.ContainsFunc(r.Inputs, func(in reassemble.InputSpec) bool { return in.Ref != nil && in.Ref.ID == h })
+		}
+	}
+	if !raw {
+		s.addNews()
 	}
 }
 
@@ -522,6 +555,7 @@ func (s *Store) AddPath(key string, h reassemble.Hash) error {
 	defer s.mu.Unlock()
 	if !slices.Contains(s.paths, pathRow{key, h}) {
 		s.paths = append(s.paths, pathRow{key, h})
+		s.addNews()
 	}
 	return nil
 }
@@ -693,6 +727,9 @@ func (s *Store) SetRef(name string, h reassemble.Hash) error {
 	if old, ok := s.refs[name]; ok && old != h {
 		s.refLog = append(s.refLog, reassemble.RefChange{Name: name, Old: old, New: &h, At: time.Now()})
 	}
+	if old, ok := s.refs[name]; !ok || old != h {
+		s.addNews()
+	}
 	s.refs[name] = h
 	return nil
 }
@@ -706,6 +743,7 @@ func (s *Store) DeleteRef(name string) error {
 	}
 	s.refLog = append(s.refLog, reassemble.RefChange{Name: name, Old: old, At: time.Now()})
 	delete(s.refs, name)
+	s.news.Tidy++
 	return nil
 }
 
@@ -866,9 +904,11 @@ func (s *Store) AddView(v reassemble.View) error {
 func (s *Store) ReplaceViews(of reassemble.Hash, analyzer string, vs []reassemble.View) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	was := len(s.views)
 	s.views = slices.DeleteFunc(s.views, func(v reassemble.View) bool {
 		return v.Of == of && v.ByAny(analyzer) && !slices.Contains(vs, v)
 	})
+	s.news.Tidy += int64(was - len(s.views))
 	for _, v := range vs {
 		if !slices.Contains(s.views, v) {
 			s.views = append(s.views, v)

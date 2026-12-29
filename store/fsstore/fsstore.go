@@ -1116,6 +1116,9 @@ func (s *Store) TrashRecipe(target, id reassemble.Hash, why reassemble.Reason) e
 	n, err := s.storageOnly(quiet, id, func() (n int64, err error) {
 		err = s.db.writeAll([]reassemble.Hash{target}, func(on querier, _ *batch) (int64, error) {
 			n, err = trashRecipeRow(on, target, id, why)
+			if err == nil && n > 0 && !quiet && why == reassemble.ReasonGC { // gone with its object
+				_, err = on.ExecContext(ctx, `UPDATE news SET tidy = tidy - 1`)
+			}
 			return n, err
 		})
 		return n, err

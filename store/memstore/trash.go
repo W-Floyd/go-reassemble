@@ -64,6 +64,9 @@ func (s *Store) TrashRecipe(target, id reassemble.Hash, why reassemble.Reason) e
 	}
 	s.throw(trashed{Trashed: reassemble.Trashed{Kind: reassemble.TrashedRecipe, Object: target, Recipe: id, Stored: int64(len(b)), Why: why}, recipe: r})
 	s.revise(r)
+	if why == reassemble.ReasonGC && !r.StorageOnly() { // gone with its object
+		s.news.Tidy--
+	}
 	delete(m, id)
 	if len(m) == 0 {
 		delete(s.recipes, target)
@@ -175,6 +178,7 @@ func (s *Store) Restore(seq int64) (bool, error) {
 	switch t.Kind {
 	case reassemble.TrashedBlob:
 		if _, have = s.blobs[t.Object]; !have {
+			s.newBlob(t.Object)
 			s.blobs[t.Object] = t.blob
 		}
 	case reassemble.TrashedRecipe:

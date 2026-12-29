@@ -92,13 +92,21 @@ func (a *Archive) readAgain(ctx context.Context, h Hash, read func() error) erro
 // old. Last, it joins the members of files decomposed before that was done (Concatenator), and
 // files stored cut into numbered parts, where a Joinable analyzer is sure of them. Each object gets the hint its container recorded for it. Nothing is opened again
 // until an analyzer that has not tried it is registered, its version rises, or a
-// Fingerprinter's fingerprint (a KindFingerprinter's, for its kind) changes.
+// Fingerprinter's fingerprint (a KindFingerprinter's, for its kind) changes. One that did
+// anything ends by planning again, for Untried to know whether it left something to do.
 func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	defer a.writing()()
 	ans := a.analyzers()
+	news, newsOK, err := a.news()
+	if err != nil {
+		return RescanReport{}, err
+	}
 	gen, genOK := a.generation()
-	if rep, ok := a.settled.matches(gen, genOK, ans); ok {
-		return rep, a.noteRescanned(ans)
+	if rep, lost, ok := a.settled.matches(gen, genOK, news, ans); ok {
+		if err := a.noteRescanned(ans); err != nil || !newsOK {
+			return rep, err
+		}
+		return rep, a.noteSettled(ans, news, lost, gen, genOK)
 	}
 	plan, err := a.planRescan(ctx, ans)
 	if err != nil {
@@ -114,16 +122,30 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	if err := a.rescanBuilt(ctx, plan.jobs, plan.prov, plan.tgt, plan.hints, &rep, false); err != nil {
 		return rep, err
 	}
+	l := left{news: news}
+	if l.news, _, err = a.news(); err != nil {
+		return rep, err
+	}
 	if err := a.rescanMembers(ctx, ans, plan.members, plan.hints, &rep, false); err != nil {
 		return rep, err
 	}
-	if err := a.joinParts(ctx, ans, &rep); err != nil {
+	if l.parts, err = a.joinParts(ctx, ans, &rep); err != nil {
 		return rep, err
 	}
-	if len(plan.blobs) == 0 && len(plan.jobs) == 0 && rep.Joined == 0 { // nothing done: the next pass finds the same
-		a.settled.set(gen, genOK, ans, plan.kinds, rep)
+	if err := a.noteRescanned(ans); err != nil {
+		return rep, err
 	}
-	return rep, a.noteRescanned(ans)
+	l.lost, l.members = rep.Unbuildable, rep.Joined == 0
+	if len(plan.blobs)+len(plan.jobs)+rep.Joined+rep.Relisted > 0 {
+		return rep, a.settleRescan(ctx, ans, l)
+	}
+	// Nothing done: the next pass finds the same.
+	lost := len(l.lost)+len(l.parts) > 0
+	a.settled.set(gen, genOK, news, ans, plan.kinds, rep, lost)
+	if !newsOK {
+		return rep, nil
+	}
+	return rep, a.noteSettled(ans, news, lost, gen, genOK)
 }
 
 // rescannedNote is the store note of the analyzers the last whole Rescan began with, hashed.
@@ -132,31 +154,14 @@ const rescannedNote = "reassemble.rescanned"
 // RescanOwed reports whether the analyzers, their versions or fingerprints are not those the
 // last Rescan to finish began with, or none has: Rescan may then find something to do. It
 // does not say whether objects were since stored that no analyzer was offered (imported, or
-// ingested at less effort).
+// ingested at less effort): Untried does.
 func (a *Archive) RescanOwed() (bool, error) {
 	noted, err := a.root.Note(rescannedNote)
 	return err == nil && !slices.Contains(noted, a.analyzers().hash()), err
 }
 
 func (a *Archive) noteRescanned(ans analyzers) error {
-	noted, err := a.root.Note(rescannedNote)
-	if err != nil {
-		return err
-	}
-	now := ans.hash()
-	if !slices.Contains(noted, now) {
-		if err := a.root.AddNote(rescannedNote, []string{now}); err != nil {
-			return err
-		}
-	}
-	for _, v := range noted {
-		if v != now {
-			if err := a.root.DeleteNote(rescannedNote, v); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return a.replaceNote(rescannedNote, ans.hash(), func(string) bool { return true })
 }
 
 // hash is of all that could have an analyzer try an object again.
@@ -491,7 +496,7 @@ func (a *Archive) memberPath(h Hash) string {
 func blobOpen(ans analyzers, h Hash, hints *hintSet, triedOf func(Hash, string) ([]string, error)) ([]Hint, error) {
 	return deleteHints(hints.all(h), func(hint Hint) (bool, error) {
 		tried, err := triedOf(h, hint.Kind)
-		return slices.Contains(tried, rawKey) || !ans.open(tried, hint.Kind), err
+		return slices.Contains(tried, TriedRaw) || !ans.open(tried, hint.Kind), err
 	})
 }
 
@@ -644,7 +649,7 @@ func (a *Archive) builtJobs(ans analyzers, prov map[Hash]map[string]int, tgt map
 				}
 			}
 			switch {
-			case len(sub.list) == 0 || have == nil && slices.Contains(tried, rawKey):
+			case len(sub.list) == 0 || have == nil && slices.Contains(tried, TriedRaw):
 			case have == nil:
 				// Its children are new: every analyzer, as for a blob. decompose skips those
 				// that tried the object itself.
@@ -1715,9 +1720,11 @@ type rescanSettled struct {
 	mu    sync.Mutex
 	ok    bool
 	gen   Generation
+	news  News
 	keys  string // the analyzers' keys, and their kind fingerprints for kinds
 	kinds []string
 	rep   RescanReport
+	lost  bool // it passed over something (noteSettled)
 }
 
 func settledKeys(ans analyzers, kinds []string) string {
@@ -1733,18 +1740,18 @@ func settledKeys(ans analyzers, kinds []string) string {
 	return b.String()
 }
 
-func (s *rescanSettled) matches(gen Generation, genOK bool, ans analyzers) (RescanReport, bool) {
+func (s *rescanSettled) matches(gen Generation, genOK bool, news News, ans analyzers) (rep RescanReport, lost, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !genOK || !s.ok || s.gen != gen || s.keys != settledKeys(ans, s.kinds) {
-		return RescanReport{}, false
+	if !genOK || !s.ok || s.gen != gen || s.news.Rescan != news.Rescan || s.keys != settledKeys(ans, s.kinds) {
+		return rep, false, false
 	}
-	return s.rep, true
+	return s.rep, s.lost, true
 }
 
-func (s *rescanSettled) set(gen Generation, genOK bool, ans analyzers, kinds []string, rep RescanReport) {
+func (s *rescanSettled) set(gen Generation, genOK bool, news News, ans analyzers, kinds []string, rep RescanReport, lost bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ok, s.gen, s.kinds, s.rep = genOK, gen, kinds, rep
+	s.ok, s.gen, s.news, s.kinds, s.rep, s.lost = genOK, gen, news, kinds, rep, lost
 	s.keys = settledKeys(ans, kinds)
 }

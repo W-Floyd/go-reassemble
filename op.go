@@ -435,7 +435,7 @@ type KindFingerprinter interface {
 }
 
 // FingerprintedKinds is a KindFingerprinter that lists the kinds with a fingerprint. Without
-// it, RescanOwed does not see one change.
+// it, RescanOwed does not see one change, and Untried is always yes.
 type FingerprintedKinds interface {
 	KindFingerprinter
 	FingerprintedKinds() []string

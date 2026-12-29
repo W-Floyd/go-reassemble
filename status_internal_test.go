@@ -1,13 +1,20 @@
 package reassemble
 
 import (
+	"math"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestOpsOf(t *testing.T) {
 	task := func(id, parent uint64, kind, name string, done, total int64) TaskStatus {
 		return TaskStatus{ID: id, Parent: parent, Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
+	}
+	timed := func(t TaskStatus) TaskStatus {
+		t.ETA, t.Rate, t.RateOver = time.Minute, 2.5, 40*time.Second
+		return t
 	}
 	step := func(kind, name string, done, total int64) *Step {
 		return &Step{Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
@@ -28,6 +35,15 @@ func TestOpsOf(t *testing.T) {
 		{"or else the deepest, of the newest", []TaskStatus{
 			task(1, 0, "verify", "x", 0, 0), task(2, 1, "build", "old", 5, 9), task(3, 1, "build", "new", 0, 9), task(4, 3, "build", "under", 0, 0),
 		}, []OpStatus{{Step: step("build", "under", 0, 0)}}},
+		{"timed", []TaskStatus{timed(task(1, 0, "ingest", "x", 5, 100))}, []OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second}}},
+		{"its reading's time left is not that of finishing", []TaskStatus{timed(task(1, 0, "ingest", "x", 99, 100)), task(2, 1, "check", "cat@1", 5, 9)},
+			[]OpStatus{{Rate: 2.5, RateOver: 40 * time.Second, Step: step("check", "cat@1", 5, 9), Finishing: &Finishing{Checks: 1, Done: 5, Total: 9}}}},
+		{"few bytes, just begun", []TaskStatus{task(1, 0, "ingest", "x", 1, 99), task(2, 1, "check", "cat@1", 5, 9)}, []OpStatus{{Step: step("check", "cat@1", 5, 9)}}},
+		{"few bytes, read to their end", []TaskStatus{task(1, 0, "ingest", "x", 98, 99), task(2, 1, "check", "cat@1", 5, 9)},
+			[]OpStatus{{Step: step("check", "cat@1", 5, 9), Finishing: &Finishing{Checks: 1, Done: 5, Total: 9}}}},
+		{"one byte, just begun", []TaskStatus{task(1, 0, "ingest", "x", 0, 1), task(2, 1, "check", "cat@1", 5, 9)}, []OpStatus{{Step: step("check", "cat@1", 5, 9)}}},
+		{"149 of 199 bytes", []TaskStatus{task(1, 0, "ingest", "x", 149, 199), task(2, 1, "check", "cat@1", 5, 9)}, []OpStatus{{Step: step("check", "cat@1", 5, 9)}}},
+		{"as many bytes as there can be, just begun", []TaskStatus{task(1, 0, "ingest", "x", 1, math.MaxInt64), task(2, 1, "check", "cat@1", 5, 9)}, []OpStatus{{Step: step("check", "cat@1", 5, 9)}}},
 		{"98%, checking", []TaskStatus{task(1, 0, "ingest", "x", 9899, 10000), task(2, 1, "check", "cat@1", 5, 9)},
 			[]OpStatus{{Step: step("check", "cat@1", 5, 9)}}},
 		{"read to its end", []TaskStatus{
@@ -59,6 +75,55 @@ func TestOpsOf(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got  %+v\nwant %+v", got, tt.want)
 			}
+		})
+	}
+}
+
+// TestOpsRate checks a top task's rate, and a part's, by a clock of its own.
+func TestOpsRate(t *testing.T) {
+	type at struct {
+		after time.Duration // the last
+		done  int64
+		ask   bool // for the ops, which must change nothing
+		rate  float64
+		over  time.Duration
+	}
+	const s = time.Second
+	for _, tt := range []struct {
+		name  string
+		from  int64 // an earlier run's
+		steps []at
+	}{
+		{"not known at first", 0, []at{{after: 29 * s, done: 290, ask: true}, {after: s, done: 300, ask: true, rate: 10, over: 30 * s}}},
+		{"nobody asked", 0, []at{{after: 40 * s, done: 400}, {after: 40 * s, done: 1600, ask: true, rate: 20, over: 80 * s}}},
+		{"an earlier run's is not counted", 5000, []at{{after: 40 * s, done: 5400, ask: true, rate: 10, over: 40 * s}}},
+		{"stalled", 0, []at{{after: 31 * s, done: 3100}, {after: 60 * s, done: 3100, ask: true, rate: 3100.0 / 86, over: 86 * s}, {after: 40 * s, done: 3100, ask: true, over: 86 * s}}},
+		{"work taken back", 0, []at{{after: 41 * s, done: 4100}, {after: 10 * s, done: 1000}, {after: 9 * s, done: 1900, ask: true, rate: 5000.0 / 60, over: 60 * s}}},
+		{"credited once a minute", 0, []at{{after: 61 * s, done: 6000}, {after: 58 * s, done: 6000, ask: true, rate: 6000.0 / 89, over: 89 * s}, {after: 3 * s, done: 12000, ask: true, rate: 12000.0 / 87, over: 87 * s}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := &Archive{archive: &archive{progressMin: math.MaxInt64}}
+				top := a.startTask(0, "rescanning", "", 1<<20)
+				part := a.startTask(top.id, "object", "x", 1<<20)
+				defer func() { part.End(); top.End(); time.Sleep(rateEvery) }()
+				top.startAt(tt.from)
+				part.startAt(tt.from)
+				for i, st := range tt.steps {
+					time.Sleep(st.after)
+					top.Set(st.done, 0)
+					part.Set(st.done, 0)
+					if !st.ask {
+						continue
+					}
+					op := a.Ops()[0]
+					for _, o := range []OpStatus{op, op.Parts[0]} {
+						if math.Abs(o.Rate-st.rate) > 1e-9 || o.RateOver != st.over {
+							t.Errorf("step %d: %s: %v a second over %v, want %v over %v", i, o.Op, o.Rate, o.RateOver, st.rate, st.over)
+						}
+					}
+				}
+			})
 		})
 	}
 }

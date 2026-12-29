@@ -39,6 +39,7 @@ type Task struct {
 	// finishedBytes is the Total of its ended object subtasks: work done under it that no
 	// subtask in flight shows any more.
 	finishedBytes int64
+	rate          rateMeter // of done past from
 
 	chunks atomic.Pointer[chunkMap] // nil if not known
 }
@@ -53,6 +54,8 @@ type TaskStatus struct {
 	Elapsed     time.Duration
 	Expected    time.Duration // 0: unknown
 	ETA         time.Duration // 0: unknown
+	Rate        float64       // as OpStatus's; of a top task and those right under one
+	RateOver    time.Duration
 	// Children are the subtasks started so far, Finished of them ended: a container's
 	// members are found as it is read, so Children grows until the task ends.
 	Children, Finished int
@@ -91,6 +94,8 @@ type tasks struct {
 	mu   sync.Mutex
 	next uint64
 	m    map[uint64]*Task
+	// sampling is whether sampleRates runs, as it does while there is a top task.
+	sampling bool
 }
 
 // TaskOf is the task ctx carries, or nil.
@@ -173,6 +178,7 @@ func (a *Archive) startUnitTask(parent uint64, kind, name, unit string, total in
 
 func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, total int64) *Task {
 	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: unit, total: total, start: time.Now(), at: at}
+	t.rate.sample(t.start, 0)
 	a.tasks.mu.Lock()
 	if a.tasks.m == nil {
 		a.tasks.m = map[uint64]*Task{}
@@ -181,6 +187,10 @@ func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, 
 	t.id = a.tasks.next
 	a.tasks.m[t.id] = t
 	p := a.tasks.m[parent]
+	if !a.tasks.sampling {
+		a.tasks.sampling = true
+		go a.sampleRates()
+	}
 	a.tasks.mu.Unlock()
 	if p != nil {
 		p.mu.Lock()
@@ -362,16 +372,21 @@ func (t *Task) End() {
 	}
 }
 
-func (t *Task) status(now time.Time) TaskStatus {
+func (t *Task) bringUpToDate() {
 	t.mu.Lock()
 	refresh := t.refresh
 	t.mu.Unlock()
 	if refresh != nil {
 		refresh()
 	}
+}
+
+func (t *Task) status(now time.Time) TaskStatus {
+	t.bringUpToDate()
 	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
 		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished}
+	s.Rate, s.RateOver = t.rate.rate(now, t.done-t.from)
 	eta, from := t.eta, t.from
 	t.mu.Unlock()
 	if eta != nil {

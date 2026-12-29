@@ -288,7 +288,7 @@ func (p *progress) creditInFlight() {
 		if w == 0 {
 			w = p.reached[h]
 		}
-		c := max(p.credit[h], min(w, size*99/100))
+		c := max(p.credit[h], min(w, heldAt(size)))
 		p.credit[h] = c
 		t.raise(c)
 	}

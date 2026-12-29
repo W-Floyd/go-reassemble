@@ -29,7 +29,11 @@ type OpStatus struct {
 	Started     time.Time
 	Elapsed     time.Duration `json:",omitempty"`
 	Expected    time.Duration `json:",omitempty"` // how long it should take in all; 0: unknown
-	ETA         time.Duration `json:",omitempty"` // 0: unknown
+	ETA         time.Duration `json:",omitempty"` // 0: unknown, as it is once Finishing
+	// Rate is how much of Unit a second was done over the last RateOver, 90 s at most, whoever
+	// asked or did not meanwhile. RateOver 0: not known yet, for the first 30 s.
+	Rate     float64
+	RateOver time.Duration
 	// Step is what an op on one object is at. nil: nothing under it.
 	Step *Step `json:",omitempty"`
 	// Finishing is set once an object is read to its end, or as good as: Done stands still
@@ -58,15 +62,17 @@ type Finishing struct {
 // Status reports what the archive is doing now. Safe to call at any time, from any
 // goroutine.
 func (a *Archive) Status() Status {
-	s := Status{
+	return Status{
+		Ops:       a.Ops(),
 		SlotsUsed: len(a.slots), Slots: cap(a.slots),
 		DeltaHeld: a.deltaHeld.Load(), DeltaBudget: a.deltaBudget,
 		AliasPinned: a.aliasPinned.Load(), AliasPin: a.aliasPin.Load(),
 		PeakRSS: peakRSS(), RSS: currentRSS(), Native: nativeMemory(),
 	}
-	s.Ops = opsOf(a.Tasks())
-	return s
 }
+
+// Ops is Status's Ops alone, without reading the process's memory for the rest.
+func (a *Archive) Ops() []OpStatus { return opsOf(a.Tasks()) }
 
 type subtasks map[uint64][]TaskStatus
 
@@ -90,8 +96,12 @@ func opsOf(ts []TaskStatus) []OpStatus {
 }
 
 func (kids subtasks) op(t TaskStatus) OpStatus {
-	return OpStatus{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Started: t.Started,
-		Elapsed: t.Elapsed, Expected: t.Expected, ETA: t.ETA, Step: kids.step(t), Finishing: kids.finishing(t)}
+	op := OpStatus{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Started: t.Started,
+		Elapsed: t.Elapsed, Expected: t.Expected, ETA: t.ETA, Rate: t.Rate, RateOver: t.RateOver, Step: kids.step(t), Finishing: kids.finishing(t)}
+	if op.Finishing != nil {
+		op.ETA = 0 // the reading's
+	}
+	return op
 }
 
 func (kids subtasks) step(t TaskStatus) *Step {
@@ -112,9 +122,11 @@ func (kids subtasks) step(t TaskStatus) *Step {
 	return &Step{Kind: at.Kind, Name: at.Name, Unit: at.Unit, Done: at.Done, Total: at.Total, Expected: at.Expected, Elapsed: at.Elapsed}
 }
 
+// heldAt is the most a pass credits an object of size bytes in flight, until it ends: 99%.
+func heldAt(size int64) int64 { return size/100*99 + size%100*99/100 }
+
 func (kids subtasks) finishing(t TaskStatus) *Finishing {
-	// A pass holds what it credits an object at 99% until it ends.
-	if t.Kind != "object" && t.Kind != "ingest" || t.Total <= 0 || t.Done < t.Total/100*99 {
+	if t.Kind != "object" && t.Kind != "ingest" || t.Total <= 0 || t.Done <= 0 || t.Done < heldAt(t.Total) {
 		return nil
 	}
 	f := &Finishing{}

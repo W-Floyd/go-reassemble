@@ -361,7 +361,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	if s.Free, s.Total, err = d.st.DiskSpace(); err != nil {
 		return s, err
 	}
-	s.Tasks, s.More, s.Idle = webTasks(d.a.Status().Ops)
+	s.Tasks, s.More, s.Idle = webTasks(d.a.Ops())
 	d.logMu.Lock()
 	s.Log = append([]event{}, d.log...)
 	d.logMu.Unlock()

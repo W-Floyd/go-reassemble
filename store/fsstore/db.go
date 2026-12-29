@@ -1512,19 +1512,48 @@ func (s *Store) triedRow(h reassemble.Hash, kind string) (tried sql.NullString, 
 	return tried, err
 }
 
-// AllTried reads every row of tried keys, in one query.
-func (s *Store) AllTried(fn func(h reassemble.Hash, kind string, tried []string) error) error {
-	return s.db.rows(`SELECT id, kind, tried FROM analyzed`, nil, func(rows *sql.Rows) error {
-		var id []byte
-		var kind, tried string
-		if err := rows.Scan(&id, &kind, &tried); err != nil {
-			return err
-		}
-		h, err := hashOf(id)
+// AllTried reads the rows in ranges of IDs, several at once: they are far apart on disk, and one
+// read of an index not in memory waits for each page in turn. It estimates how many there are,
+// counting them being as long a read, from the IDs of one first byte in 256, then from the ranges
+// read.
+func (s *Store) AllTried(ctx context.Context, total func(int64), fn func(h reassemble.Hash, kind string, tried []string) error) error {
+	var sample int64
+	if err := s.db.read(nil, func(on querier) error {
+		return on.QueryRowContext(ctx, `SELECT count(*) FROM analyzed WHERE id < x'01'`).Scan(&sample)
+	}); err != nil {
+		return err
+	}
+	total(sample * 256)
+	var mu sync.Mutex
+	var ranges, inRanges int64 // read whole, and their rows
+	return eachRange(ctx, func(ctx context.Context, lo, hi []byte) error {
+		var n int64
+		err := s.db.read(nil, func(on querier) error {
+			return scanRowsCtx(ctx, on, `SELECT id, kind, tried FROM analyzed WHERE id >= ? AND id < ?`, []any{lo, hi}, func(rows *sql.Rows) error {
+				var id []byte
+				var kind, joined string
+				if err := rows.Scan(&id, &kind, &joined); err != nil {
+					return err
+				}
+				h, err := hashOf(id)
+				if err != nil {
+					return err
+				}
+				tried := strings.Split(joined, "\n")
+				n++
+				mu.Lock()
+				defer mu.Unlock()
+				return fn(h, kind, tried)
+			})
+		})
 		if err != nil {
 			return err
 		}
-		return fn(h, kind, strings.Split(tried, "\n"))
+		mu.Lock()
+		defer mu.Unlock()
+		ranges, inRanges = ranges+1, inRanges+n
+		total(inRanges * idRanges / ranges)
+		return nil
 	})
 }
 

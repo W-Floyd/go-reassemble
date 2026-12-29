@@ -139,11 +139,12 @@ type rescanPlan struct {
 	kinds                []string // the hints' kinds, which kind fingerprints depend on
 }
 
-// planRescan reads what every recipe says, then what each object was tried by, each a task:
-// "plan" "recipes", counted in recipes, then "plan" "objects".
+// planRescan reads what every recipe says, then the refs, the blobs and what each object was
+// tried by, then what is left to do, each a task: "plan" "recipes", counted in recipes, "plan"
+// "tried", in rows of tried keys, and "plan" "objects".
 func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, error) {
 	_, t := a.countTask(ctx, "plan", "recipes", "recipes", 0)
-	defer func() { t.End() }()
+	defer func() { t.End() }() // whichever is current; a second End does nothing
 	p := &rescanPlan{hints: newHintSet(), prov: map[Hash]map[string]int{}, tgt: map[Hash]Target{}}
 	// prov maps a decomposed object to the highest version of each analyzer that gave it a
 	// recipe, so a newer version registered now can be offered it. tgt carries the full
@@ -171,8 +172,8 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 	if err := a.eachSummary(ctx, func(n int64) { t.Set(0, n) }, note); err != nil {
 		return nil, err
 	}
+	t.End()
 	if len(relist) > 0 {
-		t.End()
 		rep, done, err := a.relist(ctx, rls, slices.Collect(maps.Keys(relist)))
 		if err != nil {
 			return nil, err
@@ -180,6 +181,7 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 		rls.relisted(done, p.prov)
 		p.relisted = rep.Listed
 	}
+	_, t = a.countTask(ctx, "plan", "tried", "rows", 0)
 	refs, err := a.store.Refs()
 	if err != nil {
 		return nil, err
@@ -198,7 +200,9 @@ func (a *Archive) planRescan(ctx context.Context, ans analyzers) (*rescanPlan, e
 		return nil, err
 	}
 	slices.SortFunc(blobs, func(x, y rescanItem) int { return cmp.Compare(y.size, x.size) })
-	tried, err := a.triedOf()
+	// Read after the blobs, not beside the recipes: an object forgotten and ingested again
+	// between would be skipped by the keys it had before.
+	tried, err := a.triedOf(ctx, t)
 	if err != nil {
 		return nil, err
 	}
@@ -1620,18 +1624,22 @@ func containerGroup(h Hash) string { return "c" + h.String() }
 // TriedAller is a Store that reads every object's tried keys at once: a query an object
 // was most of planning a rescan of a store of 270,000.
 type TriedAller interface {
-	AllTried(fn func(h Hash, kind string, tried []string) error) error
+	// AllTried calls fn with every row, in any order, one call at a time, until ctx is done, and
+	// total, if it can tell, with about how many there are, again as it learns better.
+	AllTried(ctx context.Context, total func(int64), fn func(h Hash, kind string, tried []string) error) error
 }
 
-// triedOf is Tried for every object, read at once from a TriedAller.
-func (a *Archive) triedOf() (func(Hash, string) ([]string, error), error) {
+// triedOf is Tried for every object, read at once from a TriedAller, its rows counted on t.
+func (a *Archive) triedOf(ctx context.Context, t *Task) (func(Hash, string) ([]string, error), error) {
 	ta, ok := a.store.(TriedAller)
 	if !ok {
 		return a.store.Tried, nil
 	}
 	all := map[triedKey][]string{}
-	if err := ta.AllTried(func(h Hash, kind string, tried []string) error {
+	total := func(n int64) { t.Set(int64(len(all)), max(n, int64(len(all)))) }
+	if err := ta.AllTried(ctx, total, func(h Hash, kind string, tried []string) error {
 		all[triedKey{h, kind}] = tried
+		t.Add(1)
 		return nil
 	}); err != nil {
 		return nil, err

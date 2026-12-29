@@ -333,9 +333,9 @@ func (c *planCounter) Generation() (reassemble.Generation, error) {
 	return c.Store.(reassemble.Generationer).Generation()
 }
 
-func (c *planCounter) AllTried(fn func(reassemble.Hash, string, []string) error) error {
+func (c *planCounter) AllTried(ctx context.Context, total func(int64), fn func(reassemble.Hash, string, []string) error) error {
 	if ta, ok := c.Store.(reassemble.TriedAller); ok {
-		return ta.AllTried(fn)
+		return ta.AllTried(ctx, total, fn)
 	}
 	return errors.New("not a TriedAller")
 }
@@ -483,6 +483,71 @@ func TestRescanReadsAsBuilt(t *testing.T) {
 	}
 	if planned.Load() == 0 {
 		t.Error("its plan was no task")
+	}
+}
+
+// planOrder notes in log what planning reads after the recipes.
+type planOrder struct {
+	planCounter
+	log *[]string
+}
+
+func (o *planOrder) Refs() (map[string]reassemble.Hash, error) {
+	*o.log = append(*o.log, "refs")
+	return o.Store.Refs()
+}
+
+func (o *planOrder) Blobs(fn func(reassemble.Hash, int64) error) error {
+	*o.log = append(*o.log, "blobs")
+	return o.Store.Blobs(fn)
+}
+
+func (o *planOrder) AllTried(ctx context.Context, total func(int64), fn func(reassemble.Hash, string, []string) error) error {
+	*o.log = append(*o.log, "tried keys")
+	return o.planCounter.AllTried(ctx, total, fn)
+}
+
+// TestRescanPlanTasks checks what each task of a plan covers, and that the tried keys are read
+// after the blobs: read before, an object forgotten and ingested again between the two would be
+// taken for tried.
+func TestRescanPlanTasks(t *testing.T) {
+	st, err := fsstore.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	reg := reassemble.NewRegistry()
+	if err := reg.RegisterOp(catOp{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		d := putBlob(t, st, fill(byte(i), 1000))
+		for _, kind := range []string{"", "k"} {
+			if err := st.AddTried(d.ID, kind, []string{"x@1"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var log []string
+	a := newArchive(t, &planOrder{planCounter{Store: st}, &log}, reg, reassemble.WithObserver(func(e reassemble.Event) {
+		switch e := e.(type) {
+		case reassemble.TaskStarted:
+			if e.Status.Kind == "plan" {
+				log = append(log, e.Status.Name+" starts")
+			}
+		case reassemble.TaskEnded:
+			if e.Status.Kind == "plan" {
+				log = append(log, fmt.Sprintf("%s ends, %d of %d %s", e.Status.Name, e.Status.Done, e.Status.Total, e.Status.Unit))
+			}
+		}
+	}))
+	log = nil
+	if _, err := a.Rescan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"recipes starts", "recipes ends, 0 of 0 recipes", "tried starts", "refs", "blobs", "tried keys", "tried ends, 6 of 6 rows", "objects starts", "objects ends, 3 of 3 objects"}
+	if got := log[:min(len(log), len(want))]; !slices.Equal(got, want) {
+		t.Errorf("planned as\n%q, want\n%q", got, want)
 	}
 }
 

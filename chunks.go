@@ -31,6 +31,22 @@ type TaskChunks struct {
 	Per    int
 	Ends   []int64 // the offset each ends at
 	States []ChunkState
+	// Front is how far a build has written, in order: what is before it of a chunk under way
+	// is done. It changes without Version.
+	Front int64
+	// Of a delta's windows alone: the size of its base, Name; where in it each chunk's window
+	// is; and how many bytes each chunk's delta took, -1 until it is done.
+	BaseSize int64
+	Windows  []ChunkWindow
+	Kept     []int64
+}
+
+// ChunkWindow is the range of a delta's base one chunk is diffed against.
+type ChunkWindow struct {
+	Off, Len int64
+	// Anchors is how many places the chunk and the base share put it there. 0: none, and it is
+	// a guess, by how far into its object the chunk is.
+	Anchors int
 }
 
 // MaxChunks is the most States a TaskChunks has. A power of 2.
@@ -49,6 +65,10 @@ type chunkMap struct {
 	// left is how many of each cell's chunks are not finished, with chunkMade set if one was
 	// done, not reused. nil while per is 1.
 	left []uint32
+
+	baseSize int64
+	windows  []ChunkWindow // not changed once set
+	kept     []int64
 }
 
 const chunkMade = 1 << 31
@@ -88,6 +108,34 @@ func (m *chunkMap) addLocked(n int64) int {
 		m.states[c] = ChunkActive
 	}
 	return i
+}
+
+// against says which windows of a base of size bytes the chunks, all added, are diffed
+// against, and by how many anchors.
+func (m *chunkMap) against(size int64, wins [][][2]int, by []int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.per > 1 {
+		return
+	}
+	m.baseSize = size
+	m.windows, m.kept = make([]ChunkWindow, len(wins)), make([]int64, len(wins))
+	for i, w := range wins {
+		off := w[0][0]
+		m.windows[i] = ChunkWindow{int64(off), int64(w[len(w)-1][1] - off), by[i]}
+		m.kept[i] = -1
+	}
+	m.version++
+}
+
+// keep says chunk i is done, its delta n bytes.
+func (m *chunkMap) keep(i int, n int64) {
+	m.mu.Lock()
+	if m.kept != nil {
+		m.kept[i] = n
+	}
+	m.mu.Unlock()
+	m.set(i, ChunkDone)
 }
 
 // merge makes each two cells one. There is an even number, each full.
@@ -193,7 +241,7 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 }
 
 // Chunks are the chunks of the tasks in flight whose chunks are known, oldest first. One whose
-// Version is that in have, by task, comes without its Ends and States. Safe to call at any
+// Version is that in have, by task, comes with no Ends or States, nor what it says of a delta. Safe to call at any
 // time, from any goroutine.
 func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	var out []TaskChunks
@@ -220,6 +268,9 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		if t.unit == "bytes" {
 			c.Total = t.total
 		}
+		if m.segments && t.kind == "build" {
+			c.Front = t.done
+		}
 		t.mu.Unlock()
 		out, maps = append(out, c), append(maps, m)
 	}
@@ -231,6 +282,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		c.Version, c.Per, c.Total = m.version, m.per, max(c.Total, m.end)
 		if !ok || v != m.version {
 			c.Ends, c.States = slices.Clone(m.ends), slices.Clone(m.states)
+			c.BaseSize, c.Windows, c.Kept = m.baseSize, m.windows, slices.Clone(m.kept)
 		}
 		m.mu.Unlock()
 	}

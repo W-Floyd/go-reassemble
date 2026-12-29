@@ -50,6 +50,17 @@ func TestChangedChunks(t *testing.T) {
 		if got := changedChunks(of(tt.old), of(tt.now)); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: %+v, want %+v", tt.name, got, tt.want)
 		}
+		// The same of a delta.
+		old, now, want := of(tt.old), of(tt.now), tt.want
+		now.BaseSize, now.Windows, now.Kept = 50, []reassemble.ChunkWindow{{Off: 3, Len: 7, Anchors: 2}}, []int64{0, -1, 5}
+		if want.Kept = [][2]int64{{0, 0}, {2, 5}}; want.Reset {
+			want.BaseSize, want.Windows = 50, [][3]int64{{3, 7, 2}}
+		} else {
+			old.Kept, want.Kept = []int64{0, -1, -1}, [][2]int64{{2, 5}}
+		}
+		if got := changedChunks(old, now); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, a delta: %+v, want %+v", tt.name, got, want)
+		}
 	}
 }
 

@@ -51,11 +51,14 @@ func TestPlace(t *testing.T) {
 			}
 			bo, bk := anchors.Points(base)
 			to, tk := anchors.Points(target)
-			wins := Place(bo, bk, to, tk, len(base), len(target), c, tt.margin, 4*c)
+			wins, by := Place(bo, bk, to, tk, len(base), len(target), c, tt.margin, 4*c)
 			if len(wins) != (len(target)+c-1)/c {
 				t.Fatalf("%d windows for %d bytes", len(wins), len(target))
 			}
 			for i, w := range wins {
+				if (by[i] > 0) != (tt.from != nil) {
+					t.Errorf("chunk %d: window by %d anchors", i, by[i])
+				}
 				total := 0
 				for j, rg := range w {
 					if rg[0] < 0 || rg[1] > len(base) || rg[0] >= rg[1] || j > 0 && rg[0] <= w[j-1][1] {

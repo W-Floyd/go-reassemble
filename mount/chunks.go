@@ -32,17 +32,28 @@ type webChunks struct {
 	// Runs are of cells whose state changed: the first's index, how many, and the state. A
 	// new cell is waiting unless they say otherwise.
 	Runs [][3]int `json:"runs"`
+	// Of a delta: its base's size and each chunk's window there (its offset, length, and the
+	// anchors that placed it), with Reset; and what the deltas made since took, by chunk.
+	BaseSize int64      `json:"baseSize,omitempty"`
+	Windows  [][3]int64 `json:"windows,omitempty"`
+	Kept     [][2]int64 `json:"kept,omitempty"`
 }
 
 type chunksEvent struct {
 	Gone  []uint64    `json:"gone"` // tasks ended
 	Tasks []webChunks `json:"tasks"`
+	// Fronts are builds' TaskChunks.Front, where it moved: the task and how far.
+	Fronts [][2]int64 `json:"fronts,omitempty"`
 }
 
 func changedChunks(old, now reassemble.TaskChunks) webChunks {
 	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Total: now.Total, Per: now.Per, Lens: []int64{}, Runs: [][3]int{}}
 	if old.Per != now.Per {
 		w.Reset, old = true, reassemble.TaskChunks{}
+		w.BaseSize = now.BaseSize
+		for _, x := range now.Windows {
+			w.Windows = append(w.Windows, [3]int64{x.Off, x.Len, int64(x.Anchors)})
+		}
 	}
 	for w.From < len(old.Ends) && old.Ends[w.From] == now.Ends[w.From] {
 		w.From++
@@ -69,6 +80,11 @@ func changedChunks(old, now reassemble.TaskChunks) webChunks {
 			w.Runs = append(w.Runs, [3]int{i, 1, int(s)})
 		}
 	}
+	for i, n := range now.Kept {
+		if n >= 0 && (i >= len(old.Kept) || old.Kept[i] != n) {
+			w.Kept = append(w.Kept, [2]int64{int64(i), n})
+		}
+	}
 	return w
 }
 
@@ -90,12 +106,16 @@ func (d *drops) serveChunks(ctx context.Context, w http.ResponseWriter, r *http.
 	tick := time.NewTicker(chunksTick)
 	defer tick.Stop()
 	sent := time.Now()
-	last, have := map[uint64]reassemble.TaskChunks{}, map[uint64]uint64{}
+	last, have, fronts := map[uint64]reassemble.TaskChunks{}, map[uint64]uint64{}, map[uint64]int64{}
 	for {
 		var ev chunksEvent
 		live := map[uint64]bool{}
 		for _, c := range d.a.Chunks(have) {
 			live[c.ID] = true
+			if fronts[c.ID] != c.Front {
+				fronts[c.ID] = c.Front
+				ev.Fronts = append(ev.Fronts, [2]int64{int64(c.ID), c.Front})
+			}
 			if v, ok := have[c.ID]; ok && v == c.Version {
 				continue
 			}
@@ -107,10 +127,11 @@ func (d *drops) serveChunks(ctx context.Context, w http.ResponseWriter, r *http.
 				ev.Gone = append(ev.Gone, id)
 				delete(last, id)
 				delete(have, id)
+				delete(fronts, id)
 			}
 		}
 		switch {
-		case ev.Gone != nil || ev.Tasks != nil:
+		case ev.Gone != nil || ev.Tasks != nil || ev.Fronts != nil:
 			b, err := json.Marshal(ev)
 			if err != nil || !send("data: %s\n\n", b) {
 				return

@@ -1671,11 +1671,13 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	// Content search finds bases for what it can see (signed objects: screenMin and more);
 	// the path, only for what it cannot. The path's candidates are still noted, to log
 	// whether it would have found the base content search chose.
+	_, ct := a.countTask(ctx, "choosing bases", "", "candidates", 0)
 	var peers []Hash
 	if size < screenMin {
-		peers = a.packCandidates(p, h, pk.peers(h), deltaCandidates)
+		peers = a.packCandidates(p, h, pk.peers(h), deltaCandidates, ct)
 	}
-	similar := a.packCandidates(p, h, slices.Values(pk.similar[h]), len(pk.similar[h]))
+	similar := a.packCandidates(p, h, slices.Values(pk.similar[h]), len(pk.similar[h]), ct)
+	ct.End()
 	cands := slices.Concat(peers, similar)
 	slices.SortFunc(cands, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
 	cands = slices.Compact(cands)
@@ -1753,7 +1755,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 // packCandidates are up to n of hs, in order, that h may be a delta of: not too deep, and
 // not needing h's blob, since a base that needs it could never let it go, and would only add
 // a cycle. p plans without h's blob; its plans are reused by the search.
-func (a *Archive) packCandidates(p *planner, h Hash, hs iter.Seq[Hash], n int) []Hash {
+func (a *Archive) packCandidates(p *planner, h Hash, hs iter.Seq[Hash], n int, t *Task) []Hash {
 	var out []Hash
 	for x := range hs {
 		if len(out) == n {
@@ -1762,6 +1764,7 @@ func (a *Archive) packCandidates(p *planner, h Hash, hs iter.Seq[Hash], n int) [
 		if x == h {
 			continue
 		}
+		t.Add(1)
 		if n, err := p.plan(x); err != nil || n.size > maxDeltaInput || a.deltaDepth(x) >= maxDeltaChain {
 			continue
 		}

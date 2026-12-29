@@ -3,6 +3,7 @@ package reassemble
 import (
 	"context"
 	"io"
+	"log/slog"
 	"slices"
 	"testing"
 )
@@ -91,11 +92,56 @@ func TestChunks(t *testing.T) {
 		!slices.Equal(got[0].Ends, []int64{4, 10}) || !slices.Equal(got[0].States, []ChunkState{ChunkDone, ChunkDone}) {
 		t.Fatalf("build: %+v", got)
 	}
+	if got[0].Front != 0 {
+		t.Errorf("written to %d before anything was", got[0].Front)
+	}
+	ct.Set(7, 0)
+	if got = a.Chunks(nil); got[0].Front != 7 {
+		t.Errorf("written to %d, want 7", got[0].Front)
+	}
 	if again := a.Chunks(map[uint64]uint64{ct.id: got[0].Version}); len(again) != 1 || again[0].Ends != nil {
 		t.Errorf("unchanged: %+v", again)
 	}
 	if ct.End(); len(a.Chunks(nil)) != 0 {
 		t.Error("an ended task's chunks are shown")
+	}
+}
+
+func TestPassChunks(t *testing.T) {
+	a := &Archive{archive: &archive{logf: func(string, ...any) {}, log: slog.New(slog.DiscardHandler)}}
+	a.SetProgressEvery(DefaultProgressEvery)
+	x, y, z := Hash{1}, Hash{2}, Hash{3}
+	p := newProgress(a, "packing", []Hash{x, y, z, x}, map[Hash]int64{x: 5, y: 1, z: 2})
+	p.begin(y)
+	p.end(y)
+	p.end(y) // counted once
+	p.begin(z)
+	c := a.Chunks(nil)
+	if len(c) != 1 || c[0].Op != p.task.id || !slices.Equal(c[0].Ends, []int64{5, 6, 8}) || !slices.Equal(c[0].States, []ChunkState{ChunkWaiting, ChunkDone, ChunkActive}) {
+		t.Errorf("%+v", c)
+	}
+	p.stop()
+	if p = newProgress(a, "joining", []Hash{x}, map[Hash]int64{x: 5}); len(a.Chunks(nil)) != 0 {
+		t.Error("a pass over one object hides that object's chunks")
+	}
+	p.stop()
+}
+
+func TestChunkWindows(t *testing.T) {
+	a := &Archive{archive: &archive{}}
+	_, ct := a.withTask(context.Background(), "chunks", "base", 0)
+	defer ct.End()
+	m := newChunkMap()
+	m.add(4)
+	m.add(3)
+	m.against(20, [][][2]int{{{5, 9}}, {{0, 2}, {4, 12}}}, []int{7, 0})
+	ct.setChunks(m)
+	v := a.Chunks(nil)[0].Version
+	m.keep(1, 2)
+	c := a.Chunks(map[uint64]uint64{ct.id: v})[0]
+	if c.BaseSize != 20 || !slices.Equal(c.Windows, []ChunkWindow{{5, 4, 7}, {0, 12, 0}}) || !slices.Equal(c.Kept, []int64{-1, 2}) ||
+		!slices.Equal(c.States, []ChunkState{ChunkWaiting, ChunkDone}) {
+		t.Errorf("%+v", c)
 	}
 }
 

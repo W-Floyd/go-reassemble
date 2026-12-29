@@ -252,7 +252,7 @@ func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []
 			}
 			out[i] = chunkDelta{wins[i], p, params}
 			t.Add(1)
-			cm.set(i, ChunkDone)
+			cm.keep(i, int64(len(p)))
 			return nil
 		})
 	}
@@ -484,7 +484,7 @@ type chunked struct {
 // the rest. base and target are only read.
 func (a *Archive) diffInChunks(ctx context.Context, differ Differ, d Digests, base *node, baseBytes, target []byte, bOffs []int, bKeys []uint64, tOffs []int, tKeys []uint64, diffTime, anchorTime *time.Duration) (chunked, error) {
 	t := time.Now()
-	wins := chunkwin.Place(bOffs, bKeys, tOffs, tKeys, len(baseBytes), len(target), deltaChunk, windowMargin, windowMax*deltaChunk)
+	wins, by := chunkwin.Place(bOffs, bKeys, tOffs, tKeys, len(baseBytes), len(target), deltaChunk, windowMargin, windowMax*deltaChunk)
 	*anchorTime += time.Since(t)
 	ds := make([]chunkDelta, len(wins))
 	_, ct := a.countTask(ctx, "chunks", base.hash.String(), "windows", int64(len(wins)))
@@ -493,6 +493,7 @@ func (a *Archive) diffInChunks(ctx context.Context, differ Differ, d Digests, ba
 	for i := range wins {
 		cm.add(int64(min(len(target)-i*deltaChunk, deltaChunk)))
 	}
+	cm.against(base.size, wins, by)
 	ct.setChunks(cm)
 	workers := int(a.chunkWorkers(d.Size, base.size))
 	sample := spread(len(wins), 2*probeSlices)

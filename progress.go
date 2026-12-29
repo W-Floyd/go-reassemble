@@ -37,6 +37,9 @@ type progress struct {
 	tasks      map[Hash]*Task
 	credit     map[Hash]int64
 	quit, gone chan struct{}
+	// chunks are the task's, one a blob, and chunkOf which is each one's, until it ends.
+	chunks  *chunkMap
+	chunkOf map[Hash]int
 }
 
 // DefaultProgressEvery is how often long passes log and report their progress
@@ -59,7 +62,20 @@ func (a *Archive) SetProgressEvery(d time.Duration) {
 func (a *Archive) reportEvery() time.Duration { return time.Duration(a.progressEvery.Load()) }
 
 func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *progress {
-	return newUnitProgress(a, verb, "", blobs, sizes)
+	p := newUnitProgress(a, verb, "", blobs, sizes)
+	if len(blobs) < 2 { // its own task says more
+		return p
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.chunks, p.chunkOf = newChunkMap(), make(map[Hash]int, len(blobs))
+	for _, h := range blobs {
+		if _, ok := p.chunkOf[h]; !ok {
+			p.chunkOf[h] = p.chunks.add(sizes[h])
+		}
+	}
+	p.task.setChunks(p.chunks)
+	return p
 }
 
 // newCountProgress is newProgress for a pass whose work is about the same for each blob,
@@ -191,6 +207,9 @@ func (p *progress) begin(h Hash) {
 	}
 	p.mu.Lock()
 	p.inFlight[h] = time.Now()
+	if i, ok := p.chunkOf[h]; ok {
+		p.chunks.set(i, ChunkActive)
+	}
 	p.mu.Unlock()
 }
 
@@ -222,6 +241,10 @@ func (p *progress) end(h Hash) {
 	p.mu.Lock()
 	delete(p.inFlight, h)
 	delete(p.reached, h)
+	if i, ok := p.chunkOf[h]; ok {
+		p.chunks.set(i, ChunkDone)
+		delete(p.chunkOf, h)
+	}
 	if p.byTask {
 		p.resumed += p.tasks[h].startedAt()
 	}

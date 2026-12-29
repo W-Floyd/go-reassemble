@@ -53,19 +53,24 @@ the other not:
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.
 
-**Working on** lists what is in hand (`Archive.Status`): how much is done and the time left, what an
-object read to its end still waits for, and under a pack or rescan each blob, its step and its time against
-the estimate. The 8 longest at it, the rest summed up.
+**Working on** lists what is in hand (`Archive.Status`): how much is done and the time left, what an object
+read to its end still waits for, and under a pack or rescan each blob, its step and its time against the
+estimate. The 8 longest at it, the rest summed up. Each keeps its lane, all of one size: one ended stays,
+greyed, until another takes it, and goes a minute after if none does, so the page does not move under the
+pointer.
 
 Under a task a strip shows each chunk of its object at its place (`Archive.Chunks`): waiting, under way,
-done, or stored already. The chunks are a delta's windows, the files of a container read as a stream and
-what is between them, a joined file's parts as they are hashed, and a build's segments, of objects of 64 MB
-or more (deltas of any size). Containers read at random, such as a zip, have none: where their files are
-is known only once they are done. Scroll over a strip to zoom, drag to move, double-click to see all of it.
-Every chunk is kept up to 65,536 to a task; past that neighbours are merged in twos, and the strip says how
-many a cell is. Where several share a pixel its column is split by their share of the bytes, and any state
-there has at least a pixel. Changes come as server-sent events (`/api/mount/chunks`, admin only) at most
-every 100 ms, while the page is seen.
+done, or stored already. The chunks are the objects of a pass (a pack, a rescan), a delta's windows, the
+files of a container read as a stream and what is between them, a joined file's parts as they are hashed,
+and a build's segments, of objects of 64 MB or more (deltas of any size). Containers read at random, not as
+a stream, have none: where their files are is known only once they are done. Scroll over a strip to zoom,
+drag to move, double-click to see all of it; the pointer picks a chunk too narrow to see when it is beside
+it. Every chunk is kept up to 65,536 to a task; past that neighbours are merged in twos, and the strip says
+how many a cell is. Where several share a pixel its column is split by their share of the bytes, and any
+state there has at least a pixel. Under a delta's strip is its base, each chunk tied to the window of it
+that it is diffed against: where most of the anchors they share say it sits, or, faint, a guess when they
+share none. Pink is how much of a chunk its delta had to hold. Changes come as server-sent events
+(`/api/mount/chunks`, admin only) at most every 100 ms, while the page is seen.
 
 **Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
 version or secrets changed, those being the ones the mount started with. It is the rescan a mount

@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
@@ -651,7 +653,8 @@ func (d *drops) renameDir(from, to string) error {
 	for _, at := range now {
 		d.attrs[at.Name] = *at
 	}
-	if err := os.Rename(d.file(from), d.file(to)); err != nil {
+	// Not os.Rename, which refuses to replace a directory, even an empty one.
+	if err := unix.Rename(d.file(from), d.file(to)); err != nil {
 		return err
 	}
 	var moved []*drop

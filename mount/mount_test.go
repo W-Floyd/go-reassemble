@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,6 +278,133 @@ func TestPack(t *testing.T) {
 	}
 }
 
+// TestEmptyDirs makes directories no ref speaks for: they are kept, and go only when told to.
+func TestEmptyDirs(t *testing.T) {
+	store, dir := newStore(t), t.TempDir()
+	_, stop := mounted(t, store, dir, Options{Prefix: "in"})
+	at := func(n string) string { return filepath.Join(dir, n) }
+	do := func(errs ...error) {
+		t.Helper()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(want ...string) {
+		t.Helper()
+		var got []string
+		do(filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+			if rel, _ := filepath.Rel(dir, p); rel != "." {
+				got = append(got, rel)
+			}
+			return err
+		}))
+		if !slices.Equal(got, want) {
+			t.Errorf("has %q, want %q", got, want)
+		}
+	}
+	do(os.Mkdir(at("a"), 0o755), os.MkdirAll(at("b/c"), 0o755))
+	if err := os.Mkdir(at("a"), 0o755); !errors.Is(err, unix.EEXIST) {
+		t.Errorf("made twice: %v", err)
+	}
+	has("a", "b", "b/c")
+	do(unix.Rename(at("b"), at("d")), unix.Rename(at("a"), at("d/c")))
+	has("d", "d/c")
+	stop()
+	_, _ = mounted(t, store, dir, Options{Prefix: "in"})
+	has("d", "d/c")
+	if err := os.Remove(at("d")); !errors.Is(err, unix.ENOTEMPTY) {
+		t.Errorf("removed with a directory in it: %v", err)
+	}
+	do(os.WriteFile(at("d/c/f"), []byte("one"), 0o644))
+	settled(t, store)
+	if err := unix.Rmdir(at("d/c")); err != unix.ENOTEMPTY {
+		t.Errorf("removed with a stored file in it: %v", err)
+	}
+	do(os.Remove(at("d/c/f")))
+	has("d", "d/c")
+	do(os.Remove(at("d/c")), os.Remove(at("d")))
+	has()
+}
+
+// TestRenameMovesNoData renames what is stored, which must only move refs, and what is not yet,
+// whose copy must be moved, not made again.
+func TestRenameMovesNoData(t *testing.T) {
+	one, two := bytes.Repeat([]byte("one"), 1<<16), bytes.Repeat([]byte("two"), 1<<16)
+	for _, stored := range []bool{true, false} {
+		for _, c := range []struct {
+			what, from, to string
+			want           map[string][]byte
+		}{
+			{"file", "x/a", "x/c", map[string][]byte{"x/c": one, "x/b": two}},
+			{"to another directory", "x/a", "y/a", map[string][]byte{"y/a": one, "x/b": two}},
+			{"over a file", "x/a", "x/b", map[string][]byte{"x/b": one}},
+			{"directory", "x", "z", map[string][]byte{"z/a": one, "z/b": two}},
+			{"directory into another", "x", "y/x", map[string][]byte{"y/x/a": one, "y/x/b": two}},
+			{"directory over an empty one", "x", "y", map[string][]byte{"y/a": one, "y/b": two}},
+		} {
+			t.Run(fmt.Sprintf("%s, stored %v", c.what, stored), func(t *testing.T) {
+				store, dir := newStore(t), t.TempDir()
+				var stores atomic.Int32
+				o := Options{Logf: func(format string, args ...any) {
+					if strings.Contains(fmt.Sprintf(format, args...), " bytes in ") {
+						stores.Add(1)
+					}
+				}}
+				if !stored {
+					o.Settle = time.Hour
+				}
+				st, _ := mounted(t, store, dir, o)
+				spooled := func(n string) string { return filepath.Join(store, "mount", "files", n) }
+				if err := errors.Join(os.Mkdir(filepath.Join(dir, "x"), 0o755), os.Mkdir(filepath.Join(dir, "y"), 0o755),
+					os.WriteFile(filepath.Join(dir, "x/a"), one, 0o644), os.WriteFile(filepath.Join(dir, "x/b"), two, 0o644)); err != nil {
+					t.Fatal(err)
+				}
+				was := map[string]fs.FileInfo{}
+				if stored {
+					settled(t, store)
+				} else {
+					for n, b := range map[string][]byte{"x/a": one, "x/b": two} {
+						fi, err := os.Stat(spooled(n))
+						if err != nil {
+							t.Fatal(err)
+						}
+						was[string(b)] = fi
+					}
+				}
+				before := stores.Load()
+				if want := int32(2); stored && before != want {
+					t.Fatalf("counted %d files stored, want %d", before, want)
+				}
+				if err := unix.Rename(filepath.Join(dir, c.from), filepath.Join(dir, c.to)); err != nil {
+					t.Fatal(err)
+				}
+				for n, want := range c.want {
+					fi, err := os.Stat(spooled(n))
+					if stored && !os.IsNotExist(err) {
+						t.Errorf("%s was copied out of the store: %v", n, err)
+					} else if !stored && (err != nil || !os.SameFile(fi, was[string(want)])) {
+						t.Errorf("%s is not the copy there was: %v", n, err)
+					}
+					if stored {
+						if h, err := st.Ref(n); err != nil || h != reassemble.DefaultHash.Sum(want) {
+							t.Errorf("%s names %v: %v", n, h, err)
+						}
+					}
+					if got, err := os.ReadFile(filepath.Join(dir, n)); err != nil || !bytes.Equal(got, want) {
+						t.Errorf("%s: read %d bytes, want %d: %v", n, len(got), len(want), err)
+					}
+				}
+				if _, err := os.Stat(filepath.Join(dir, c.from)); !os.IsNotExist(err) {
+					t.Errorf("the old name gives %v", err)
+				}
+				if n := stores.Load() - before; n != 0 {
+					t.Errorf("%d files stored again", n)
+				}
+			})
+		}
+	}
+}
+
 // TestLikeADirectory does the same random things to the mount and to a plain directory while
 // files are stored under them, mounting anew now and then: they must stay the same.
 func TestLikeADirectory(t *testing.T) {
@@ -284,6 +413,7 @@ func TestLikeADirectory(t *testing.T) {
 	}
 }
 
+// unix.Rename, as os.Rename itself refuses to replace a directory.
 func likeADirectory(t *testing.T, seed uint64) {
 	rng := rand.New(rand.NewPCG(seed, 7))
 	store, dir, plain := newStore(t), t.TempDir(), t.TempDir()
@@ -345,10 +475,10 @@ func likeADirectory(t *testing.T, seed uint64) {
 			{"mkdir", func(r string) error { return os.MkdirAll(filepath.Join(r, filepath.Dir(x), "e"), 0o755) }},
 			{"mkdir", func(r string) error { return os.MkdirAll(filepath.Join(r, filepath.Dir(x), "d"), 0o755) }},
 			{"remove", func(r string) error { return os.Remove(filepath.Join(r, x)) }},
-			{"rename", func(r string) error { return os.Rename(filepath.Join(r, x), filepath.Join(r, y)) }},
-			{"rename", func(r string) error { return os.Rename(filepath.Join(r, x), filepath.Join(r, y)) }},
+			{"rename", func(r string) error { return unix.Rename(filepath.Join(r, x), filepath.Join(r, y)) }},
+			{"rename", func(r string) error { return unix.Rename(filepath.Join(r, x), filepath.Join(r, y)) }},
 			{"rename dir", func(r string) error {
-				return os.Rename(filepath.Join(r, filepath.Dir(x)), filepath.Join(r, filepath.Dir(y)))
+				return unix.Rename(filepath.Join(r, filepath.Dir(x)), filepath.Join(r, filepath.Dir(y)))
 			}},
 			{"chmod", func(r string) error { return os.Chmod(filepath.Join(r, x), fs.FileMode(0o600|n%8)) }},
 			{"chtimes", func(r string) error { return os.Chtimes(filepath.Join(r, x), at, at) }},

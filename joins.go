@@ -864,17 +864,23 @@ func (a *Archive) readParts(ctx context.Context, j joinSet) (Digests, []byte, er
 			proved <- err
 		}()
 	}
-	var err error
+	cm := newChunkMap()
 	for _, p := range j.parts {
+		cm.add(p.Size)
+	}
+	TaskOf(ctx).setChunks(cm)
+	var err error
+	for i, p := range j.parts {
+		cm.set(i, ChunkActive)
 		if isGap(p) {
-			if err = writeZeroes(w, p.Size); err != nil {
-				break
-			}
-			continue
+			err = writeZeroes(w, p.Size)
+		} else {
+			err = a.Build(ctx, p.ID, w)
 		}
-		if err = a.Build(ctx, p.ID, w); err != nil {
+		if err != nil {
 			break
 		}
+		cm.set(i, ChunkDone)
 	}
 	d := dg.Sum()
 	if pw != nil {

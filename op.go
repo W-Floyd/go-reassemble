@@ -56,6 +56,11 @@ type Op interface {
 	Build(ctx context.Context, env Env, params json.RawMessage, inputs []Input, size int64, w io.Writer) error
 }
 
+// Describer is an Op that says in a few words, for people, how it makes what it makes.
+type Describer interface {
+	Describe() string
+}
+
 // Random is an op that serves its output at offsets without writing it whole: an input it
 // builds is read through ReaderAt, not built to a temporary file first, which for a 580 MB
 // database read page by page was half of verifying it. What it serves is checked only by

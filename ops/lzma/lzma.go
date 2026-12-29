@@ -81,6 +81,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Compressed again by LZMA"
+}
+
 func (Op) Encodes() {}
 
 func (Op) RangeCost() string {

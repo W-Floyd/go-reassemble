@@ -73,6 +73,11 @@ type Op2 struct{}
 
 func (Op2) ID() reassemble.OpID { return ID2 }
 
+// Describe implements reassemble.Describer.
+func (Op2) Describe() string {
+	return "Filesystem images, their LZO blocks compressed again"
+}
+
 // Estimate is @1's: LZO1X-999 is the slowest.
 func (Op2) Estimate() reassemble.Speed { return Op{}.Estimate() }
 

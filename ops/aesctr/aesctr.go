@@ -42,7 +42,13 @@ type Params struct {
 
 type Op struct{}
 
-func (Op) ID() reassemble.OpID        { return ID }
+func (Op) ID() reassemble.OpID { return ID }
+
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Encrypted again (AES-CTR)"
+}
+
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1e9} }
 
 // Keyed: params hold the key.

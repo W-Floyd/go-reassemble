@@ -23,6 +23,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Compressed again by zlib"
+}
+
 func (Op) Encodes() {}
 
 // Unbuild skips a zlib stream's 2-byte header and its Adler-32.

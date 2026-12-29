@@ -166,6 +166,7 @@ func TestWeb(t *testing.T) {
 		{"GET", "/api/objects/" + one.String() + "/content", "", 200},
 		{"GET", "/api/mount", "", 404},
 		{"GET", "/api/mount/history", "", 404},
+		{"GET", "/api/mount/chunks", "", 404},
 		{"POST", "/api/mount/pause", "{}", 405},
 		{"POST", "/api/mount/pack", "{}", 405},
 		{"POST", "/api/mount/rescan", "{}", 405},
@@ -337,6 +338,11 @@ func TestRescanAsked(t *testing.T) {
 	}
 	if ok, err := st.StoredBlob(dg.ID); err != nil || ok {
 		t.Errorf("still stored whole: %v, %v", ok, err)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/stats", nil))
+	if want := `{"op":"splice@1","does":"Put together from parts: archives, disk images, joined files","objects":1,`; !strings.Contains(w.Body.String(), want) {
+		t.Errorf("stats %s, want %s…", w.Body, want)
 	}
 	var got bytes.Buffer
 	if err := a.Build(t.Context(), dg.ID, &got); err != nil || !bytes.Equal(got.Bytes(), want) {

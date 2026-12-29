@@ -54,6 +54,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Device trees, compiled again"
+}
+
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 100e6} }
 
 func parse(params json.RawMessage) (Params, error) {

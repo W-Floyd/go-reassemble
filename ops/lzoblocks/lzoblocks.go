@@ -84,6 +84,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Filesystem images, their LZO blocks compressed again"
+}
+
 // Estimate: LZO1X-999 level 8 on every core of a small machine.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 150e6} }
 

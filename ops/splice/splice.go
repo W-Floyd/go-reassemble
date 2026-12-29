@@ -30,6 +30,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Put together from parts: archives, disk images, joined files"
+}
+
 func (Op) RangeCost() string {
 	return "the inputs' bytes in the range, nothing more"
 }

@@ -79,6 +79,11 @@ type Op2 struct{}
 
 func (Op2) ID() reassemble.OpID { return ID2 }
 
+// Describe implements reassemble.Describer.
+func (Op2) Describe() string {
+	return "Compressed databases, their pages compressed again"
+}
+
 func (Op2) Encodes() {}
 
 func (Op2) RangeCost() string { return Op{}.RangeCost() }

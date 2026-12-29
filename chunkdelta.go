@@ -217,7 +217,7 @@ type chunkDelta struct {
 
 // diffChunks diffs the chunks idx of target against their windows of base, into out, on up
 // to workers goroutines. base and target are only read.
-func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []byte, wins [][][2]int, idx []int, out []chunkDelta, workers int, t *Task) error {
+func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []byte, wins [][][2]int, idx []int, out []chunkDelta, workers int, t *Task, cm *chunkMap) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(workers)
 	for _, i := range idx {
@@ -225,6 +225,7 @@ func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []
 			if err := gctx.Err(); err != nil {
 				return err
 			}
+			cm.set(i, ChunkActive)
 			n := 0
 			for _, r := range wins[i] {
 				n += r[1] - r[0]
@@ -251,6 +252,7 @@ func (a *Archive) diffChunks(ctx context.Context, differ Differ, base, target []
 			}
 			out[i] = chunkDelta{wins[i], p, params}
 			t.Add(1)
+			cm.set(i, ChunkDone)
 			return nil
 		})
 	}
@@ -487,11 +489,16 @@ func (a *Archive) diffInChunks(ctx context.Context, differ Differ, d Digests, ba
 	ds := make([]chunkDelta, len(wins))
 	_, ct := a.countTask(ctx, "chunks", base.hash.String(), "windows", int64(len(wins)))
 	defer ct.End()
+	cm := newChunkMap()
+	for i := range wins {
+		cm.add(int64(min(len(target)-i*deltaChunk, deltaChunk)))
+	}
+	ct.setChunks(cm)
 	workers := int(a.chunkWorkers(d.Size, base.size))
 	sample := spread(len(wins), 2*probeSlices)
 	c := chunked{chunks: len(wins)}
 	t = time.Now()
-	err := a.diffChunks(ctx, differ, baseBytes, target, wins, sample, ds, workers, ct)
+	err := a.diffChunks(ctx, differ, baseBytes, target, wins, sample, ds, workers, ct, cm)
 	var patch, alone int64
 	for _, i := range sample {
 		if err != nil {
@@ -515,7 +522,7 @@ func (a *Archive) diffInChunks(ctx context.Context, differ Differ, d Digests, ba
 		}
 	}
 	t = time.Now()
-	err = a.diffChunks(ctx, differ, baseBytes, target, wins, rest, ds, workers, ct)
+	err = a.diffChunks(ctx, differ, baseBytes, target, wins, rest, ds, workers, ct, cm)
 	*diffTime += time.Since(t)
 	if err != nil {
 		return c, err

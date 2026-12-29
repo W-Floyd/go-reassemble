@@ -28,6 +28,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Compressed again (gzip, zip), from a record of the encoder's choices"
+}
+
 func (Op) Encodes() {}
 
 func (Op) Unbuild(_ json.RawMessage, size int64) (int, reassemble.OpID, any, bool) {

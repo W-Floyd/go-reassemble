@@ -163,6 +163,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Compressed again by LZ4"
+}
+
 func (Op) Encodes() {}
 
 // Estimate: HC level 9 on every core of a small machine.

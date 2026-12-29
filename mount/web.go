@@ -123,6 +123,7 @@ type webStats struct {
 
 type webOp struct {
 	Op      string `json:"op"`
+	Does    string `json:"does"` // "" if it does not say (reassemble.Describer)
 	Objects int    `json:"objects"`
 	Bytes   int64  `json:"bytes"`
 }
@@ -165,7 +166,7 @@ func (d *drops) stats(ctx context.Context) (webStats, error) {
 				s.Saved = all.Saved()
 			}
 			for op, o := range all.Recipes {
-				s.Ops = append(s.Ops, webOp{op, o.Recipes, o.Bytes})
+				s.Ops = append(s.Ops, webOp{op, d.a.Registry().Describe(op), o.Recipes, o.Bytes})
 			}
 			slices.SortFunc(s.Ops, func(a, b webOp) int { return cmp.Or(cmp.Compare(b.Bytes, a.Bytes), cmp.Compare(a.Op, b.Op)) })
 			t.mu.Lock()
@@ -187,6 +188,7 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 		s, err := d.status(dir)
 		reply(w, s, err)
 	})
+	mux.HandleFunc("GET /api/mount/chunks", func(w http.ResponseWriter, r *http.Request) { d.serveChunks(ctx, w, r) })
 	mux.HandleFunc("GET /api/mount/history", func(w http.ResponseWriter, _ *http.Request) {
 		h, err := d.history()
 		reply(w, h, err)
@@ -290,6 +292,7 @@ type waitingFile struct {
 }
 
 type webTask struct {
+	ID        uint64                `json:"id,omitempty"` // webChunks.Row
 	Op        string                `json:"op"`
 	Object    string                `json:"object"`
 	Unit      string                `json:"unit"`
@@ -334,7 +337,7 @@ func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 			more.add(o)
 			continue
 		}
-		t := webTask{Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
+		t := webTask{ID: o.ID, Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
 			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Finishing: o.Finishing}
 		if s := o.Step; s != nil {
 			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}

@@ -585,6 +585,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Databases, the zlib data in their rows compressed again"
+}
+
 func (Op) RangeCost() string {
 	return "the pages in it, each with every cell cut on it made whole; plan cached"
 }

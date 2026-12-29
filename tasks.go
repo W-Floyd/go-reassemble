@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +38,8 @@ type Task struct {
 	// finishedBytes is the Total of its ended object subtasks: work done under it that no
 	// subtask in flight shows any more.
 	finishedBytes int64
+
+	chunks atomic.Pointer[chunkMap] // nil if not known
 }
 
 // TaskStatus is a snapshot of a Task, as Archive.Tasks gives it.

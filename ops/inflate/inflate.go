@@ -41,6 +41,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Decompressed from the compressed file kept"
+}
+
 func (Op) RangeCost() string {
 	return "from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start"
 }

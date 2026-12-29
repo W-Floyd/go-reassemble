@@ -213,6 +213,10 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	defer em.release() // before cancel: members ingested meanwhile are as good on any path
 	sized := src.size >= 0
 	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true, em: em, cancel: cancel, group: NewGroup()}
+	if src.size < 0 || src.size >= a.progressMin {
+		p.chunks = newChunkMap()
+		at.setChunks(p.chunks)
+	}
 	defer p.discard()
 	var serr error
 	pprof.Do(ctx, pprof.Labels("analyzer", an.ID().String()), func(ctx context.Context) { serr = st.Stream(ctx, p, src.size, p.span) })
@@ -309,6 +313,9 @@ type pass struct {
 	cur     *passMember
 	mh      *Digester // cur's
 	scratch int       // members held in scratch space
+
+	chunks *chunkMap // the spans; nil if too small to show
+	at     int       // of them, the one being routed
 }
 
 // run is container bytes the pass read at off.
@@ -332,6 +339,7 @@ type passMember struct {
 	tmp      TempFile // its bytes, copied as they were read; nil if probably stored, or too many
 	stored   bool
 	final    bool                      // its span's
+	chunk    int                       // of pass.chunks
 	wait     func() (InputSpec, error) // ingesting it from tmp, once read
 }
 
@@ -376,6 +384,7 @@ func (p *pass) span(s Span) error {
 		p.spanned++
 	}
 	p.queue = append(p.queue, s)
+	p.chunks.add(s.Len)
 	return p.feed(nil)
 }
 
@@ -413,6 +422,9 @@ func (p *pass) route(b []byte) (int, error) {
 	for n < len(b) && len(p.queue) > 0 {
 		s := p.queue[0]
 		k := int(min(int64(len(b)-n), s.Off+s.Len-p.routed))
+		if p.routed == s.Off {
+			p.chunks.set(p.at, ChunkActive)
+		}
 		if err := p.deliver(s, b[n:n+k]); err != nil {
 			return n, err
 		}
@@ -424,7 +436,10 @@ func (p *pass) route(b []byte) (int, error) {
 				if err := p.finish(); err != nil {
 					return n, err
 				}
+			} else {
+				p.chunks.set(p.at, ChunkDone)
 			}
+			p.at++
 		}
 	}
 	return n, nil
@@ -490,7 +505,7 @@ func (p *pass) decide(m *passMember) error {
 // finish names the member just read, and drops its copy if it is stored already.
 func (p *pass) finish() error {
 	m := p.cur
-	p.cur = nil
+	p.cur, m.chunk = nil, p.at
 	p.members = append(p.members, m)
 	m.h = p.mh.Sum().ID
 	ok, err := p.em.stored(m.h)
@@ -503,6 +518,9 @@ func (p *pass) finish() error {
 		p.scratch--
 	}
 	m.stored = ok
+	if ok {
+		p.chunks.set(m.chunk, ChunkReused)
+	}
 	if !ok && m.final && m.tmp != nil {
 		p.scratch--
 		p.ingest(m)
@@ -522,6 +540,9 @@ func (p *pass) ingest(m *passMember) {
 		defer t.End()
 		msrc.ReaderAt = ReportReads(ctx, msrc.ReaderAt, m.len)
 		d, kept, err := p.a.ingestSource(ctx, msrc, md, hint, em.depth, em.s, em.anc)
+		if err == nil {
+			p.chunks.set(m.chunk, ChunkDone)
+		}
 		return em.settle(d, kept, err)
 	})
 }

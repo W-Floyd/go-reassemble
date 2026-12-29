@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>reassemble</title>
 <style>
-:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); }
+:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); --active: light-dark(#d97706, #fbbf24); --done: light-dark(#2563eb, #60a5fa); --reused: light-dark(#0d9488, #2dd4bf); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); font: 14px/1.5 system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
 header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 10px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
@@ -20,12 +20,14 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 section > .head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 14px; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 12px 24px; padding: 14px; }
 .stats b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; } .stats span, .dim { color: var(--dim); }
-table { width: 100%; border-collapse: collapse; } td { padding: 6px 14px; border-top: 1px solid var(--line); vertical-align: top; }
-td.name { overflow-wrap: anywhere; } td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; } td.act { text-align: right; white-space: nowrap; }
+table { width: 100%; border-collapse: collapse; } td, th { padding: 6px 14px; border-top: 1px solid var(--line); vertical-align: top; } th { text-align: left; font-weight: normal; color: var(--dim); } .foot { padding: 8px 14px; border-top: 1px solid var(--line); }
+td.name { overflow-wrap: anywhere; } td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; } td.act { text-align: right; white-space: nowrap; }
 a { color: var(--link); } .bad { color: var(--bad); }
 button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: inherit; cursor: pointer; }
 button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor: default; }
 progress { width: 100%; }
+.strip { margin-top: 6px; } .strip canvas { display: block; width: 100%; height: 18px; border-radius: 3px; background: var(--line); touch-action: pan-y; }
+.key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 12px; vertical-align: -1px; }
 #error { padding: 10px 14px; border: 1px solid var(--bad); border-radius: 8px; color: var(--bad); }
 </style>
 </head>
@@ -46,10 +48,10 @@ progress { width: 100%; }
       <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
-    <section id="work" class="admin" hidden><div class="head"><h2>Working on</h2></div><table><tbody id="tasks"></tbody></table></section>
+    <section id="work" class="admin" hidden><div class="head"><h2>Working on</h2><span class="dim key" id="key" hidden title="Scroll over a strip to zoom, drag to move, double-click to see all of it"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored already</span></div><table><tbody id="tasks"></tbody></table></section>
     <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
     <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
-    <section><div class="head"><h2>How objects are built</h2><span class="dim">an object in a container counts in both</span></div><table><tbody id="ops"></tbody></table></section>
+    <section><div class="head"><h2>What is made again when read</h2><span class="dim">not kept as it is, but built from what is</span></div><table><thead><tr><th>How</th><th class="num">Objects</th><th class="num">Size once built</th></tr></thead><tbody id="ops"></tbody></table><div class="foot dim">A file in an archive in an image counts at each layer, so sizes come to more than was stored. They are not space on disk.</div></section>
   </div>
   <section id="deleted" hidden>
     <div class="head"><h2>Deleted and replaced files</h2><span class="dim">the last 200</span></div>
@@ -96,7 +98,7 @@ function renderTotals(s) {
     stat(bytes(s.stored), 'on disk'),
     stat(s.saved > 0 ? (100 * s.saved).toFixed(0) + '%' : '–', s.saved > 0 ? 'saved' : 'nothing saved yet'),
     stat(s.objects.toLocaleString(), 'objects'));
-  rows('ops', s.ops.map(o => el('tr', {}, el('td', { className: 'name' }, o.op), el('td', { className: 'num' }, o.objects.toLocaleString()), el('td', { className: 'num' }, bytes(o.bytes)))), 'Nothing is built: all is stored as it is.');
+  rows('ops', s.ops.map(o => el('tr', {}, el('td', { className: 'name' }, o.does || o.op, o.does ? el('div', { className: 'dim' }, o.op) : ''), el('td', { className: 'num' }, o.objects.toLocaleString()), el('td', { className: 'num' }, bytes(o.bytes)))), 'Nothing is built: all is stored as it is.');
 }
 // amount is how much of a task is done, in what it counts.
 function amount(t) {
@@ -135,7 +137,8 @@ function taskRow(t, depth) {
   if (t.expected && t.seconds > t.expected) what.push('estimated at ' + left(t.expected));
   const line = el('div', { className: 'dim' });
   what.forEach((w, i) => line.append(i ? '; ' : '', w));
-  return el('tr', {}, el('td', { className: 'name', style: 'padding-left:' + (14 + 20 * depth) + 'px' }, (verbs[t.op] || t.op) + ' ', named(t.object), line, bar ? el('progress', { max: bar[1], value: bar[0] }) : ''),
+  const strips = el('div'); strips.dataset.row = t.id;
+  return el('tr', {}, el('td', { className: 'name', style: 'padding-left:' + (14 + 20 * depth) + 'px' }, (verbs[t.op] || t.op) + ' ', named(t.object), line, bar ? el('progress', { max: bar[1], value: bar[0] }) : '', strips),
     el('td', { className: 'num' }, left(t.seconds), el('div', { className: 'dim' }, t.left && !t.finishing && !early ? 'about ' + left(t.left) + ' left' : '')));
 }
 // taskRows are of s's tasks (or parts, those of a task) and theirs, and what sums up the rest.
@@ -165,6 +168,7 @@ function render(s) {
   const work = taskRows(s, 0);
   $('work').hidden = !work.length;
   rows('tasks', work, '');
+  placeStrips();
   $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
   rows('files', s.files.map(f => {
     const why = { open: 'open for writing', storing: 'being stored', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];
@@ -174,6 +178,142 @@ function render(s) {
   }), 'None: everything is in the store.');
   rows('log', s.log.map(l => el('tr', {}, el('td', { className: 'num dim', style: 'width:1%' }, new Date(l.time).toLocaleString()), el('td', { className: 'name' }, l.id ? objectLink(l.id, l.name, l.text) : l.text))), 'Nothing yet.');
 }
+// strips are the chunks of tasks in hand, by task, kept up to date by the events of watchChunks.
+const strips = new Map(), maxStrips = 4;
+const stateNames = ['waiting', 'under way', 'done', 'stored already'];
+// firstAfter is the first cell that ends after byte at.
+function firstAfter(ends, at) {
+  let lo = 0, hi = ends.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; ends[m] > at ? hi = m : lo = m + 1; }
+  return lo;
+}
+function newStrip() {
+  const s = { ends: [], states: [], total: 0, per: 1, view: null, over: null, label: el('div', { className: 'dim' }), canvas: el('canvas') };
+  s.box = el('div', { className: 'strip' }, s.label, s.canvas);
+  const at = e => { const r = s.canvas.getBoundingClientRect(), [a, b] = viewOf(s); return a + (b - a) * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
+  const look = (a, b) => {
+    const w = Math.min(s.total, Math.max(b - a, Math.min(4096, s.total)));
+    a = Math.max(0, Math.min(a, s.total - w));
+    s.view = w < s.total ? [a, a + w] : null;
+    draw(s);
+  };
+  s.canvas.addEventListener('wheel', e => {
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || e.deltaY > 0 && !s.view) return; // seen whole, the page scrolls
+    e.preventDefault();
+    const x = at(e), [a, b] = viewOf(s), k = Math.exp(Math.max(-50, Math.min(50, e.deltaY)) / 100);
+    look(x - (x - a) * k, x + (b - x) * k);
+  }, { passive: false });
+  s.canvas.addEventListener('pointerdown', e => {
+    if (!s.view) return;
+    // On the window: a poll that redraws the rows moves the canvas, which would lose its capture.
+    const x0 = e.clientX, [a, b] = s.view, wide = s.canvas.clientWidth, ended = new AbortController();
+    addEventListener('pointermove', m => { const d = (x0 - m.clientX) / wide * (b - a); look(a + d, b + d); }, { signal: ended.signal });
+    for (const up of ['pointerup', 'pointercancel']) addEventListener(up, () => ended.abort(), { signal: ended.signal });
+  });
+  s.canvas.addEventListener('dblclick', () => { s.view = null; draw(s); });
+  s.canvas.addEventListener('pointermove', e => { s.over = at(e); say(s); });
+  s.canvas.addEventListener('pointerleave', () => { s.over = null; say(s); });
+  return s;
+}
+const viewOf = s => s.view || [0, s.total || 1];
+// say has s's label tell what is under the pointer, or else of all of it.
+function say(s) {
+  const n = s.states.length, each = s.per > 1 ? ', ' + s.per + ' chunks to a cell' : '';
+  if (s.over !== null) {
+    const i = firstAfter(s.ends, s.over);
+    if (i < n) {
+      const from = i ? s.ends[i - 1] : 0;
+      s.label.textContent = (s.per > 1 ? 'cell ' : 'chunk ') + (i + 1).toLocaleString() + ' of ' + n.toLocaleString() + each + ': ' + bytes(s.ends[i] - from) + ' at ' + bytes(from) + ', ' + stateNames[s.states[i]];
+      return;
+    }
+  }
+  let done = 0;
+  for (const x of s.states) if (x > 1) done++;
+  s.label.replaceChildren(s.op + (against[s.op] || ' '), named(s.name), ': ' + done.toLocaleString() + ' of ' + n.toLocaleString() + (s.per > 1 ? ' cells' : n === 1 ? ' chunk' : ' chunks') + each +
+    (s.view ? '; ' + bytes(s.view[0]) + ' to ' + bytes(s.view[1]) : ''));
+}
+// draw gives each column of pixels a band for each state, as high as its share of the bytes
+// there, and never less than a pixel: one chunk left among thousands still shows.
+function draw(s) {
+  say(s);
+  const c = s.canvas, dpr = devicePixelRatio || 1, W = Math.round(c.clientWidth * dpr), H = Math.round(c.clientHeight * dpr);
+  if (!W || !H) return; // not in the page
+  if (c.width !== W) c.width = W;
+  if (c.height !== H) c.height = H;
+  const g = c.getContext('2d');
+  const probe = el('i'); s.box.append(probe); // resolves light-dark(), which a canvas cannot
+  const color = ['--line', '--active', '--done', '--reused'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
+  probe.remove();
+  g.clearRect(0, 0, W, H);
+  const [a, b] = viewOf(s), each = (b - a) / W;
+  let i = firstAfter(s.ends, a);
+  for (let x = 0; x < W; x++) {
+    const from = a + x * each, to = from + each, share = [0, 0, 0, 0];
+    while (i < s.ends.length && s.ends[i] <= from) i++;
+    for (let j = i; j < s.ends.length; j++) {
+      const start = j ? s.ends[j - 1] : 0;
+      if (start >= to) break;
+      share[s.states[j]] += Math.min(to, s.ends[j]) - Math.max(from, start);
+      i = j;
+    }
+    let y = H;
+    for (const k of [2, 3, 1]) if (share[k] > 0) {
+      let h = Math.max(1, Math.round(H * share[k] / each));
+      if (share[0] > 0 || k !== 1 && share[1] > 0) h = Math.min(h, y - 1);
+      g.fillStyle = color[k]; g.fillRect(x, y - h, 1, h); y -= h;
+    }
+  }
+  // Lines between cells, once wide enough to tell apart.
+  g.fillStyle = color[0];
+  for (let j = firstAfter(s.ends, a); j < s.ends.length && s.ends[j] < b; j++) {
+    if (s.ends[j] - (j ? s.ends[j - 1] : 0) >= 5 * dpr * each) g.fillRect(Math.round((s.ends[j] - a) / each), 0, Math.ceil(dpr), H);
+  }
+}
+// placeStrips puts the strips under their tasks' rows, the largest of each.
+function placeStrips() {
+  const of = new Map();
+  for (const s of strips.values()) of.set(s.row, [...(of.get(s.row) || []), s]);
+  let any = false;
+  for (const at of document.querySelectorAll('[data-row]')) {
+    const all = (of.get(+at.dataset.row) || []).sort((x, y) => y.total - x.total || x.id - y.id), shown = all.slice(0, maxStrips);
+    any ||= shown.length > 0;
+    const kids = shown.map(s => s.box);
+    if (all.length > shown.length) kids.push(el('div', { className: 'dim' }, (all.length - shown.length).toLocaleString() + ' more in hand'));
+    if (kids.length !== at.children.length || kids.some((k, i) => k !== at.children[i])) at.replaceChildren(...kids);
+    shown.forEach(draw);
+  }
+  $('key').hidden = !any;
+}
+let chunks = null, drawing = 0;
+const drawSoon = () => drawing ||= requestAnimationFrame(() => { drawing = 0; placeStrips(); });
+function onChunks(ev) {
+  for (const id of ev.gone || []) strips.delete(id);
+  for (const t of ev.tasks || []) {
+    let s = strips.get(t.id);
+    if (!s) strips.set(t.id, s = newStrip());
+    if (t.reset) s.ends = [], s.states = [];
+    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, per: t.per });
+    s.ends.length = t.from;
+    let at = t.from ? s.ends[t.from - 1] : 0;
+    for (const n of t.lens) s.ends.push(at += n);
+    while (s.states.length < s.ends.length) s.states.push(0);
+    for (const [i, n, state] of t.runs) s.states.fill(state, i, i + n);
+  }
+  drawSoon();
+}
+// watchChunks follows the chunks while they can be seen: a browser has few connections to a host.
+function watchChunks() {
+  const seen = !readOnly && !document.hidden && !$('main').hidden && !$('status').hidden;
+  if (seen && !chunks) {
+    chunks = new EventSource('/api/mount/chunks');
+    chunks.onopen = () => strips.clear(); // each connection is sent them all
+    chunks.onmessage = e => onChunks(JSON.parse(e.data));
+  } else if (!seen && chunks) {
+    chunks.close(); chunks = null; strips.clear();
+  }
+}
+document.addEventListener('visibilitychange', watchChunks);
+addEventListener('resize', drawSoon);
 async function histories() {
   const h = await call('/history');
   rows('history', h.map(c => el('tr', {}, el('td', { className: 'name' }, c.name, el('div', { className: 'dim' }, (c.now ? 'replaced ' : 'deleted or renamed ') + new Date(c.at).toLocaleString() + ' · ' + c.id.slice(0, 12))),
@@ -220,6 +360,7 @@ function route() {
     else if (to === null) keepPlace();
     else if (to !== at) $('browse').contentWindow.location.replace('/browse#' + to); // no step of its own for Back
   }
+  watchChunks();
   if (tab !== 'browse') refresh();
 }
 addEventListener('hashchange', route);

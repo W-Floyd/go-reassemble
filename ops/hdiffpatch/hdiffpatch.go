@@ -35,6 +35,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Kept as the difference from a similar file"
+}
+
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 400e6} }
 
 func parse(params json.RawMessage) error {

@@ -57,6 +57,16 @@ the other not:
 object read to its end still waits for, and under a pack or rescan each blob, its step and its time against
 the estimate. The 8 longest at it, the rest summed up.
 
+Under a task a strip shows each chunk of its object at its place (`Archive.Chunks`): waiting, under way,
+done, or stored already. The chunks are a delta's windows, the files of a container read as a stream and
+what is between them, a joined file's parts as they are hashed, and a build's segments, of objects of 64 MB
+or more (deltas of any size). Containers read at random, such as a zip, have none: where their files are
+is known only once they are done. Scroll over a strip to zoom, drag to move, double-click to see all of it.
+Every chunk is kept up to 65,536 to a task; past that neighbours are merged in twos, and the strip says how
+many a cell is. Where several share a pixel its column is split by their share of the bytes, and any state
+there has at least a pixel. Changes come as server-sent events (`/api/mount/chunks`, admin only) at most
+every 100 ms, while the page is seen.
+
 **Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
 version or secrets changed, those being the ones the mount started with. It is the rescan a mount
 starts with, for when that was turned off, or for objects since imported or stored with less effort.

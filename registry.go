@@ -53,6 +53,20 @@ func (r *Registry) Op(id OpID) (Op, bool) {
 	return op, ok
 }
 
+// Describe is what the op id, as recipes name it, says of itself (Describer): "" if it says
+// nothing, or is not registered.
+func (r *Registry) Describe(id string) string {
+	op, err := ParseOpID(id)
+	if err != nil {
+		return ""
+	}
+	d, ok := r.ops[op].(Describer)
+	if !ok {
+		return ""
+	}
+	return d.Describe()
+}
+
 // Encoded is the object rec's op encodes (Encoding), if it does.
 func (r *Registry) Encoded(rec *Recipe) (Hash, bool) {
 	id, err := rec.OpID()

@@ -49,7 +49,13 @@ type Params struct {
 
 type Op struct{}
 
-func (Op) ID() reassemble.OpID        { return ID }
+func (Op) ID() reassemble.OpID { return ID }
+
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Partition backups, from the filesystem image"
+}
+
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1e9} }
 func (Op) RangeCost() string {
 	return "the range's blocks, the head, and a byte of each stored block since the checkpoint before it"

@@ -78,6 +78,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Encrypted again (zip password)"
+}
+
 func (Op) Encodes()                   {}
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 300e6} }
 

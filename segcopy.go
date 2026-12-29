@@ -38,6 +38,7 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 	for i, f := range firsts {
 		sizes[i+1] = sizes[i] + inputs[f.input].Size()
 	}
+	cm := layChunks(ctx, len(segs), func(i int) int64 { return segs[i].Len })
 	ahead, cur := 0, -1 // firsts opened, and the latest of them begun
 	for k, sg := range segs {
 		if err := ctx.Err(); err != nil {
@@ -52,18 +53,24 @@ func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, 
 				if err := s.open(ctx, env, true); err != nil {
 					return err
 				}
+				if i := firsts[ahead].seg; i > k { // else copied, or about to be
+					cm.set(i, ChunkActive)
+				}
 			}
 		}
+		cm.set(k, ChunkActive)
 		if sg.Input < 0 {
 			if err := writeZeroes(w, sg.Len); err != nil {
 				return err
 			}
+			cm.set(k, ChunkDone)
 			continue
 		}
 		s := st[sg.Input]
 		if err := s.copy(env, w, sg.Off, sg.Off+sg.Len, buf); err != nil {
 			return fmt.Errorf("input %d [%d, +%d): %w", sg.Input, sg.Off, sg.Len, err)
 		}
+		cm.set(k, ChunkDone)
 		if s.last == k {
 			if err := s.release(); err != nil {
 				return err
@@ -132,16 +139,19 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 	for i, p := range pieces {
 		sizes[i+1] = sizes[i] + p.n
 	}
+	cm := layChunks(ctx, len(pieces), func(i int) int64 { return pieces[i].n })
 	ahead := 0
 	for k := range pieces {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		p := &pieces[k]
+		cm.set(k, ChunkActive)
 		if p.input < 0 {
 			if err := writeZeroes(w, p.n); err != nil {
 				return err
 			}
+			cm.set(k, ChunkDone)
 			continue
 		}
 		// A stored input read in many pieces is still opened once: each open is a lookup and
@@ -162,6 +172,7 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 			if cerr := copySection(w, ra, p.off, p.n, buf); cerr != nil {
 				return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, cerr)
 			}
+			cm.set(k, ChunkDone)
 			continue
 		} else {
 			ahead = max(ahead, k) // build-ahead may have been 0: pieces copied then are not opened again
@@ -173,6 +184,7 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 						return fmt.Errorf("input %d [%d, +%d): %w", q.input, q.off, q.n, oerr)
 					}
 					q.r = newAheadReader(ctx, r, q.n)
+					cm.set(ahead, ChunkActive)
 				}
 				ahead++
 			}
@@ -197,6 +209,7 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 		if cerr != nil {
 			return fmt.Errorf("input %d [%d, +%d): %w", p.input, p.off, p.n, cerr)
 		}
+		cm.set(k, ChunkDone)
 	}
 	return nil
 }

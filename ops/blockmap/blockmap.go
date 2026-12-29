@@ -52,6 +52,11 @@ type Op struct{}
 
 func (Op) ID() reassemble.OpID { return ID }
 
+// Describe implements reassemble.Describer.
+func (Op) Describe() string {
+	return "Filesystem images laid out from their files"
+}
+
 func (Op) RangeCost() string {
 	return "the inputs' bytes in the range, reading only the runs that cover it"
 }

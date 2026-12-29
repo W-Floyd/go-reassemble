@@ -145,6 +145,10 @@ func TestWeb(t *testing.T) {
 			t.Errorf("host %s: %d", h, code)
 		}
 	}
+	// The docs refuse to be framed, as this page is.
+	if _, body, _ := ask("GET", "/browse", ""); !strings.Contains(body, `href="/docs" target="_blank"`) {
+		t.Error("the link to the API's docs opens in the frame")
+	}
 	if code, body, h := ask("GET", "/api/objects/"+one.String()+"/content?name=a.html", ""); code != 200 || body != "<script>1</script>" || !strings.Contains(h.Get("Content-Security-Policy"), "sandbox") {
 		t.Errorf("a stored page: %d %q, %v", code, body, h)
 	}

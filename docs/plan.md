@@ -1404,6 +1404,16 @@ an approximate model by `rescan --redo deflate --redo-op rankflate@1 --redo-min-
 is no way back: a build without the model cannot rebuild what is stored with it, nor import or
 unbundle it, and fails with "malformed side information".
 
+A whole build of a layout (`CopySegments`) reads each input that is itself built as one stream,
+less the gaps no segment wants: a delta window of 47 ranges, 4.8 MB in all, streamed 2 GB
+through every level below. If what is wanted is at most half the input, each run of it is a
+range of its own, runs being merged over gaps up to `--tune skip-gap` (1 MiB) in what is laid
+out from blobs and delta chunks, `skip-gap-op` (16 MiB) within what another op builds, whose
+ranges cost tens of ms to start on one core, and any gap within what has no ranges, or takes
+seconds to start one (`lzma@1`). An input smaller than its gap raises none, as no gap that long
+fits in it. Four levels of chunked deltas of 512 MiB, one with windows of 32 ranges, built in
+0.6-1.0 s instead of 3.1-3.9, in memory.
+
 ### Observability and steering
 
 The archive reports progress on every task, and controls when background work

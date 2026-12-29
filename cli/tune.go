@@ -123,6 +123,22 @@ var tunables = []tunable{
 			}
 			return nil, err
 		}},
+	{"skip-gap", "bytes nothing wants, between those a build reads of an input itself built from blobs and delta chunks, that are not built; less builds less, in more reads", "1M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			if err == nil {
+				reassemble.SetSkipGap(n)
+			}
+			return nil, err
+		}},
+	{"skip-gap-op", "skip-gap within what an op costly to start midway builds, such as a deflate stream, where the larger of the two holds", "16M",
+		func(v string) (reassemble.Option, error) {
+			n, err := sizeOrZero(v)
+			if err == nil {
+				reassemble.SetSkipGapOp(n)
+			}
+			return nil, err
+		}},
 	{"zipvfs-hold", "a ZIPVFS file whose plain database is built, not stored, is made reading it in order if the images it holds for their slots peak at most at this, else at random; 0: always at random", "1G",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)

@@ -190,6 +190,12 @@ scoped by recipe ID. Left:
   recipe for its ID (`rangeEnvOf`), so reading every member is quadratic. Keep the parsed layout in
   the archive's cache (`CacheOf`, as `inflate` keeps its index) and the ID with the plan, then raise
   the bound. Reads of any large tar or image a range at a time gain too.
+- `hdiffpatch@1` reads a base that is built through `growingReader`: a cgo callback and a `pread` a
+  read, about 20% of CPU verifying chunked deltas, and a temporary file a window. Read a
+  window-sized one into memory, as a stored base is; it must then be whole before patching
+  starts, and `HoldsBase` and `DecodeMemory` must count it.
+- A whole chunk a window wants goes through `nodeInput.Open`, which joins a build running or kept,
+  but starts one that is not shared, so a neighbouring window may build it again. Not measured.
 - A pack with nothing new still took 26 s on the store: 23,176 blobs skipped at ~1 ms
   each (paths, tried keys, signatures looked up one at a time). Batch the lookups.
 - On Linux, `syncPaths` still fsyncs each file and directory in turn at the end of a batch.

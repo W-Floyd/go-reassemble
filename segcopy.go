@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync/atomic"
 )
 
 // maxStreams is how many inputs built on demand CopySegments streams at once. Each open
@@ -16,10 +17,10 @@ import (
 const maxStreams = 64
 
 // CopySegments writes segs, in order, from inputs: what a Layout op builds. An input built
-// on demand is read once from its start, as a stream; bytes of it that a later segment wants
-// after the stream has passed them are kept aside in env's scratch space as they pass. Each
-// input is let go after its last segment, so its stream, scratch and open blob do not
-// outlive their use.
+// on demand is read once from its start, as a stream, less long stretches no segment wants
+// (SetSkipGap); bytes of it that a later segment wants after the stream has passed them are
+// kept aside in env's scratch space as they pass. Each input is let go after its last segment,
+// so its stream, scratch and open blob do not outlive their use.
 func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, w io.Writer) (err error) {
 	st, firsts := planSegments(inputs, segs)
 	defer func() {
@@ -251,12 +252,15 @@ type segInput struct {
 	in     Input
 	last   int  // index of the last segment reading it
 	stream bool // read through Open; otherwise ReaderAt
-	want   span // all that is read of it
+	// runs is all that is read of it, sorted and apart; once open, what the stream has yet to
+	// give, the first being read.
+	runs []span
 	// saved is what of the stream is read again once passed: sorted, disjoint, and each
 	// later read lies within one span.
 	saved []span
 
 	r       io.ReadCloser
+	ahead   context.Context // set if the stream is read ahead
 	pos     int64
 	next    int // first span of saved not yet all in spool
 	spool   TempFile
@@ -278,10 +282,12 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 		}
 		s := st[sg.Input]
 		if s == nil {
-			s = &segInput{in: inputs[sg.Input], want: span{sg.Off, sg.Off}}
+			s = &segInput{in: inputs[sg.Input]}
 			st[sg.Input] = s
 		}
-		s.want = span{min(s.want.start, sg.Off), max(s.want.end, sg.Off+sg.Len)}
+		if sg.Len > 0 && !s.in.Stored() {
+			s.runs = append(s.runs, span{sg.Off, sg.Off + sg.Len})
+		}
 		s.last = k
 	}
 	open := 0
@@ -316,22 +322,14 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 			continue
 		}
 		s.pos = 0
+		s.runs = union(s.runs, 0)
 		if len(s.saved) == 0 {
 			continue
 		}
-		slices.SortFunc(s.saved, func(a, b span) int { return cmp.Compare(a.start, b.start) })
-		out := s.saved[:1]
-		for _, x := range s.saved[1:] {
-			if l := &out[len(out)-1]; x.start <= l.end {
-				l.end = max(l.end, x.end)
-			} else {
-				out = append(out, x)
-			}
-		}
-		s.saved = out
-		s.spoolAt = make([]int64, len(out))
+		s.saved = union(s.saved, 0)
+		s.spoolAt = make([]int64, len(s.saved))
 		var at int64
-		for i, x := range out {
+		for i, x := range s.saved {
 			s.spoolAt[i] = at
 			at += x.end - x.start
 		}
@@ -339,54 +337,189 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 	return st, firsts
 }
 
-// part is whether to build only the range wanted of the stream: each of a tar's members cut
-// from what a gzip of it inflates to would otherwise inflate all before it. Most of an input
-// is read whole, which ops build on more cores than a range.
+// union sorts spans and merges those no more than gap apart, in place.
+func union(spans []span, gap int64) []span {
+	if len(spans) == 0 {
+		return nil
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+	out := spans[:1]
+	for _, x := range spans[1:] {
+		if l := &out[len(out)-1]; x.start-l.end <= gap {
+			l.end = max(l.end, x.end)
+		} else {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// skipGap is the gap from which what a stream passes is not built, of an input laid out from
+// blobs and delta chunks. Two tars of delta chunks 4-5 levels deep read 12.2 and 8.8 GB with
+// 1 MiB, 12.0 and 8.7 with 0 but in more reads, 19.1 and 10.6 with 16 MiB. The CLI's -tune
+// skip-gap sets it.
+var skipGap atomic.Int64
+
+// skipGapOp is skipGap within what any other Ranged op builds: a range starts from a
+// checkpoint or a frame, on one core, where the stream goes on over all. Ranges of a deflate
+// stream took 40 ms each and the whole 240 MB/s, so that runs 2 MiB apart took 4 times as long
+// as the stream. The CLI's -tune skip-gap-op sets it.
+var skipGapOp atomic.Int64
+
+func init() {
+	skipGap.Store(1 << 20)
+	skipGapOp.Store(16 << 20)
+}
+
+// SetSkipGap sets how many bytes nothing wants, between those a build reads of an input built
+// on demand, are worth not building (1 MiB; 0: any), and returns what it was. It is process-wide,
+// and may be set while builds run, as may SetSkipGapOp.
+func SetSkipGap(n int64) (old int64) { return skipGap.Swap(n) }
+
+// SetSkipGapOp is SetSkipGap within what an op costly to start midway builds, such as a
+// deflate stream (16 MiB), where the larger of the two holds.
+func SetSkipGapOp(n int64) (old int64) { return skipGapOp.Swap(n) }
+
+// slowOp is the throughput under which an op's output is never cut: xz's ranges take seconds
+// to start.
+const slowOp = 10e6
+
+// cutGap is the least gap between ranges of n worth not building, by the ops it is built by:
+// one inside an input of its size or more there cannot be, so an input that is only built from
+// its start is never read twice.
+func cutGap(ctx context.Context, n *node) int64 {
+	return max(skipGap.Load(), inputGap(ctx, n, skipGapOp.Load(), map[*node]int64{}))
+}
+
+func inputGap(ctx context.Context, n *node, opGap int64, seen map[*node]int64) int64 {
+	if g, ok := seen[n]; ok {
+		return g
+	}
+	seen[n] = 0
+	if n.blob || n.isHeld() || n.provisional || isChunk(n) {
+		return 0
+	}
+	g := n.size
+	if _, ok := n.op.(Ranged); ok && n.recipe != nil && n.op.Estimate().Throughput >= slowOp {
+		var in int64
+		for i, c := range n.inputs {
+			sp := n.recipe.Inputs[i]
+			if sp.Ref == nil {
+				continue
+			}
+			if c == nil && sp.Size() > opGap { // planned lazily: smaller ones are not worth choosing now
+				var err error
+				if c, err = n.input(ctx, i); err != nil {
+					in = n.size
+					break
+				}
+			}
+			if c == nil {
+				in = max(in, sp.Size())
+			} else {
+				in = max(in, inputGap(ctx, c, opGap, seen))
+			}
+		}
+		if _, ok := n.op.(Layout); ok {
+			g = min(g, in)
+		} else if in <= opGap {
+			g = min(g, opGap)
+		}
+	}
+	seen[n] = g
+	return g
+}
+
+// part cuts runs to those worth building apart, and is whether to build only them of the
+// stream: each of a tar's members cut from what a gzip of it inflates to would otherwise
+// inflate all before it. Most of an input is read whole, which ops build on more cores than a
+// range.
 func (s *segInput) part() bool {
 	ni, ok := s.in.(*nodeInput)
 	if !ok || innerChecks(ni.ctx) {
-		return false
-	}
-	if sequential(ni.ctx) != nil { // whose long ranges use every core too
-		if s.want.start == 0 {
-			return false
-		}
-	} else if 2*(s.want.end-s.want.start) > ni.Size() {
 		return false
 	}
 	n, err := ni.node()
 	if err != nil {
 		return false
 	}
-	_, ok = n.op.(Ranged)
-	return ok
+	if _, ok := n.op.(Ranged); !ok {
+		return false
+	}
+	if s.runs = union(s.runs, skipGap.Load()); len(s.runs) > 1 {
+		s.runs = union(s.runs, cutGap(ni.ctx, n))
+	}
+	if len(s.runs) > 1 && slices.ContainsFunc(s.runs, func(r span) bool { return wholeForRange(ni.ctx, n, r.start, r.end-r.start) }) {
+		s.runs = union(s.runs, math.MaxInt64)
+	}
+	if sequential(ni.ctx) != nil { // whose long ranges use every core too
+		return s.runs[0].start > 0 || len(s.runs) > 1
+	}
+	var want int64
+	for _, r := range s.runs {
+		want += r.end - r.start
+	}
+	return 2*want <= ni.Size()
 }
 
 // open starts reading the stream, ahead of its first read if ahead.
 func (s *segInput) open(ctx context.Context, env Env, ahead bool) error {
-	n := s.in.Size()
-	var r io.ReadCloser
-	var err error
-	if s.part() {
-		n = s.want.end - s.want.start
-		r, err = s.in.OpenRange(s.want.start, n)
-		s.pos = s.want.start
-	} else {
-		r, err = s.in.Open()
-	}
-	if err != nil {
-		return err
-	}
 	if ahead {
-		r = newAheadReader(ctx, r, n)
+		s.ahead = ctx
 	}
-	s.r = r
+	if len(s.runs) == 0 { // segments of no bytes
+		return nil
+	}
 	if len(s.saved) > 0 {
+		var err error
 		if s.spool, err = env.CreateTemp(); err != nil {
 			return err
 		}
 	}
+	if s.part() {
+		return s.openRun()
+	}
+	r, err := s.in.Open()
+	if err != nil {
+		return err
+	}
+	s.runs = []span{{0, s.in.Size()}}
+	s.start(r)
 	return nil
+}
+
+// openRun starts reading the first of runs.
+func (s *segInput) openRun() error {
+	x := s.runs[0]
+	r, err := s.in.(*nodeInput).inRun().OpenRange(x.start, x.end-x.start)
+	if err != nil {
+		return err
+	}
+	s.pos = x.start
+	s.start(r)
+	return nil
+}
+
+type runKey struct{}
+
+// inRun is the input as read for runs: if the build cache cannot hold it, a delta chunk one
+// starts or ends in is built for it alone, not into a file that would be dropped before the next
+// reader of it. Making and removing the files took longer than the builds.
+func (in *nodeInput) inRun() *nodeInput {
+	if in.Size() <= in.a.BuildCache().Max {
+		return in
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return &nodeInput{a: in.a, ctx: context.WithValue(in.ctx, runKey{}, true), n: in.n, of: in.of, i: in.i}
+}
+
+// start has r give the first of runs.
+func (s *segInput) start(r io.ReadCloser) {
+	if s.ahead != nil {
+		r = newAheadReader(s.ahead, r, s.runs[0].end-s.runs[0].start)
+	}
+	s.r = r
 }
 
 // copy writes input bytes [off, end) to w.
@@ -400,6 +533,9 @@ func (s *segInput) copy(env Env, w io.Writer, off, end int64, buf []byte) error 
 			s.ra = ra
 		}
 		return copySection(w, s.ra, off, end-off, buf)
+	}
+	if off == end {
+		return nil
 	}
 	if s.r == nil {
 		if err := s.open(context.Background(), env, false); err != nil {
@@ -417,10 +553,31 @@ func (s *segInput) copy(env Env, w io.Writer, off, end int64, buf []byte) error 
 	if off == end {
 		return nil
 	}
-	if err := s.read(io.Discard, off-s.pos, buf); err != nil {
+	if err := s.skip(off, buf); err != nil {
 		return err
 	}
 	return s.read(w, end-off, buf)
+}
+
+// skip takes the stream to off, which is in one of runs. What it passes in them may be saved.
+func (s *segInput) skip(off int64, buf []byte) error {
+	for off >= s.runs[0].end {
+		if len(s.saved) > s.next && s.saved[s.next].start < s.runs[0].end {
+			if err := s.read(io.Discard, s.runs[0].end-s.pos, buf); err != nil {
+				return err
+			}
+		}
+		err := s.r.Close()
+		s.r = nil
+		if err != nil {
+			return err
+		}
+		s.runs = s.runs[1:]
+		if err := s.openRun(); err != nil {
+			return err
+		}
+	}
+	return s.read(io.Discard, off-s.pos, buf)
 }
 
 // read copies the next n bytes of the stream to w, keeping aside those saved.

@@ -1179,7 +1179,8 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 	// of it, and kept: a browse reading an object's blocks otherwise built it from the start
 	// for each.
 	if !whole && !innerChecks(ctx) && !node.provisional {
-		g, release, err := a.attachGated(ctx, node, off > 0, true)
+		once := isChunk(node) && ctx.Value(runKey{}) != nil
+		g, release, err := a.attachGated(ctx, node, off > 0 && !once, true)
 		if err != nil {
 			return err
 		}

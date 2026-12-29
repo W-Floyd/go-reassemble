@@ -121,6 +121,11 @@ func (a *Archive) chunkSized(set packSettings, d Digests, windowBase func(Hash) 
 // delta is built whole, but it is a chunk at most, from its window.
 func rangeCheap(n *node) bool { return rangeCheapBut(n, map[*node]bool{}) }
 
+// isChunk is whether n is built as a chunk of a chunked delta.
+func isChunk(n *node) bool {
+	return n.recipe != nil && n.recipe.Meta != nil && n.recipe.Meta.Analyzer == metaChunk && n.size <= deltaChunk
+}
+
 // rangeCheapBut is rangeCheap, taking those in seen to be: one that is not ends the walk.
 func rangeCheapBut(n *node, seen map[*node]bool) bool {
 	if seen[n] {
@@ -133,8 +138,7 @@ func rangeCheapBut(n *node, seen map[*node]bool) bool {
 	if n.recipe == nil {
 		return false
 	}
-	chunk := n.recipe.Meta != nil && n.recipe.Meta.Analyzer == metaChunk && n.size <= deltaChunk
-	if _, ok := n.op.(Ranged); !ok && !chunk {
+	if _, ok := n.op.(Ranged); !ok && !isChunk(n) {
 		return false
 	}
 	for _, c := range n.inputs {

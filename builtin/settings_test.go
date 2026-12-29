@@ -23,6 +23,8 @@ import (
 func TestSettingsWhileInUse(t *testing.T) {
 	defer reassemble.SetBuildAhead(reassemble.SetBuildAhead(0))
 	defer reassemble.SetBuildAheadSmall(reassemble.SetBuildAheadSmall(0))
+	defer reassemble.SetSkipGap(reassemble.SetSkipGap(0))
+	defer reassemble.SetSkipGapOp(reassemble.SetSkipGapOp(0))
 	defer zipvfs.SetMaxHeld(zipvfs.SetMaxHeld(0))
 	defer preflate.SetSequentialUpTo(preflate.SetSequentialUpTo(0))
 	defer deflate.SetParallelWorkers(deflate.SetParallelWorkers(1))
@@ -44,6 +46,8 @@ func TestSettingsWhileInUse(t *testing.T) {
 			on := i % 3 // 0: off
 			reassemble.SetBuildAhead(on << 20)
 			reassemble.SetBuildAheadSmall(on << 20)
+			reassemble.SetSkipGap(on << 10)
+			reassemble.SetSkipGapOp(on << 12)
 			zipvfs.SetMaxHeld(on << 20)
 			preflate.SetSequentialUpTo(on << 10)
 			deflate.SetParallelWorkers(int(on))

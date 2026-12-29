@@ -1,0 +1,17 @@
+{
+  "inputs": [
+    {
+      "id": "9a566a2eab53f9d6222ef8b73e7755c56902cc7c8691ac94719be6bf0a9c2f0d",
+      "size": 356
+    }
+  ],
+  "op": "dtb@1",
+  "params": {
+    "total_size": 1000
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "f84833fae78f30ab1f04f6de57e9e06ca4473214a105131726467331f96a9eae",
+    "size": 4464
+  }
+}

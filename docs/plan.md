@@ -1330,8 +1330,9 @@ hold their own ops to the same rules.
 5. **Embedded image containers** (the first use): uImage and signed boot images (built), Android OTA `payload.bin`,
    Intel HEX and S-record; `aes-cbc@1` with keys from the secrets location (built),
    and `zipcrypto@1` for zip members under the traditional cipher (built). Not yet:
-   WinZip AES members (method 99). Flattened device trees need no analyzer: pack leaves 73 of
-   them, 12.7 MB, at 0.22 MB, and at 0.25 MB if split into structure and strings.
+   WinZip AES members (method 99). Flattened device trees are built (`dtb@1`) to be read and
+   compared as source, not to save space: pack leaves 73 of them, 12.7 MB, at 0.22 MB as they
+   are. A FIT image is one too, whose properties are files: it is kept whole.
    Update files of tagged records are built (`tagrec@1`, a splice): files cut into 1 MiB
    records are whole again, and images of one name, for variants of a device, are numbered.
 6. **Archives and packages**: zip-based formats (jar, apk, docx and the like, which need

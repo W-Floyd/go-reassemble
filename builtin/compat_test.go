@@ -43,6 +43,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
+	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
 	"github.com/W-Floyd/go-reassemble/ops/lzma"
@@ -109,7 +110,25 @@ var (
 	fixBase          = rnd(5, 20_000)
 	fixText          = text(6, 30_000)
 	fixFrames        = text(7, 1_000_000) // several zlib blocks, so several preflate frames
-	fixRuns          = []blockmap.Run{{Block: 1, Input: 1, InputBlock: 0, Count: 3}, {Block: 6, Input: 2, InputBlock: 0, Count: 2}}
+	// Everything dtb@1 reads.
+	fixTree = []byte(`/dts-v1/;
+/memreserve/ 0x80000000 65536; // decimal too
+/ {
+	compatible = "a,board", "a \\ \"b\"\n\r\t";
+	flag;
+	empty = "";
+	/* a label used before it is given */
+	mixed = <&uart0 0xFF 10>, "text", [00 1f2E], <>;
+	clock-names = "a";
+	names = "the end of another name";
+	soc@0 {
+		uart0: uart@100,1 { reg = <0x100>; phandle = <0x7>; };
+		other { };
+	};
+};
+`)
+	fixNames = []byte("unused\x00reg\x00")
+	fixRuns  = []blockmap.Run{{Block: 1, Input: 1, InputBlock: 0, Count: 3}, {Block: 6, Input: 2, InputBlock: 0, Count: 2}}
 )
 
 // fixZlib6 is fixFrames by internal/zlib at -6, raw: regenerated, its test pinning it by hash.
@@ -121,12 +140,25 @@ func fixZlib6() []byte {
 	return b
 }
 
+// makeDTB is source compiled, with pad zeros after it.
+func makeDTB(source, names []byte, p dtb.Params, pad int) []byte {
+	b, err := dtb.Compile(source, names, p, 1<<30)
+	if err != nil {
+		panic(err)
+	}
+	b = append(b, make([]byte, pad)...)
+	if p.TotalSize == 0 {
+		binary.BigEndian.PutUint32(b[4:], uint32(len(b)))
+	}
+	return b
+}
+
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	nzFile, nzPlain, nzResidue := ndscFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
 	for level := 1; level <= 9; level++ {
 		_, inputs := lzoFixture(level)
 		gens = append(gens, inputs...)
@@ -449,6 +481,10 @@ func fixtures(t *testing.T) []fixture {
 	fs = append(fs, lz4Case("empty", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{}, empty),
 		lz4Case("stored", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{BlockChecksum: true}, a))
 	// lzma: by the encoder that ops/lzma's TestEncoder holds to another build's bytes.
+	fs = append(fs,
+		fixture{"dtb-source", recipe(dtb.ID, dtb.Params{}, ref(fixTree)), [][]byte{fixTree}, makeDTB(fixTree, nil, dtb.Params{}, 0), false},
+		fixture{"dtb-strings-padded", recipe(dtb.ID, dtb.Params{BootCPU: 2}, ref(fixTree), ref(fixNames)), [][]byte{fixTree, fixNames}, makeDTB(fixTree, fixNames, dtb.Params{BootCPU: 2}, 100), false},
+		fixture{"dtb-partition", recipe(dtb.ID, dtb.Params{TotalSize: 1000}, ref(fixTree)), [][]byte{fixTree}, append(makeDTB(fixTree, nil, dtb.Params{TotalSize: 1000}, 0), make([]byte, 4096)...), false})
 	lzmaCase := func(name string, header, prefix []byte, s lzma.Settings, plain []byte) fixture {
 		p, err := lzma.ParseProps(header)
 		if err != nil {

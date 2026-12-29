@@ -49,6 +49,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/squashfstest"
 	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
+	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/optest"
@@ -655,6 +656,9 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "zipvfs database of ndsc pages by another encoder", data: nzOther},
 		// The stream is guessed to run to the trailer at the end: wrong for these, and found.
 		{name: "zImage of a gzipped tar", data: makeZImage(makeGzip(makeTar(files))), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "device tree", data: makeDTB(fixTree, nil, dtb.Params{}, 0), wantOp: "dtb@1"},
+		{name: "device tree, its names in another order", data: makeDTB(fixTree, fixNames, dtb.Params{}, 9), wantOp: "dtb@1"},
+		{name: "device tree, cut short", data: makeDTB(fixTree, nil, dtb.Params{}, 0)[:300]},
 		{name: "uImage of a zImage", data: makeUImage(zi, len(zi)), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "uImage, padded", data: append(makeUImage(zi, len(zi)), make([]byte, 700)...), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "uImage, its header checksum wrong", data: flip(file{data: makeUImage(zi, len(zi))}, "", 40).data},

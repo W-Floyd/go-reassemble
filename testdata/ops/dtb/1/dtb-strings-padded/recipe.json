@@ -1,0 +1,21 @@
+{
+  "inputs": [
+    {
+      "id": "9a566a2eab53f9d6222ef8b73e7755c56902cc7c8691ac94719be6bf0a9c2f0d",
+      "size": 356
+    },
+    {
+      "id": "1620ff055cf45e9044340a1563d86ac553ca587b4158b9e03ca59fa7463d072d",
+      "size": 11
+    }
+  ],
+  "op": "dtb@1",
+  "params": {
+    "boot_cpu": 2
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "8891ff031cc52963e092b4a2e67dd933427ac1d1ae46a9ea8411587d84ba1a48",
+    "size": 475
+  }
+}

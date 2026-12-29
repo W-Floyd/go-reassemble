@@ -429,6 +429,13 @@ type KindFingerprinter interface {
 	KindFingerprint(kind string) string
 }
 
+// FingerprintedKinds is a KindFingerprinter that lists the kinds with a fingerprint. Without
+// it, RescanOwed does not see one change.
+type FingerprintedKinds interface {
+	KindFingerprinter
+	FingerprintedKinds() []string
+}
+
 // NoteReader reads what analyzers have remembered in the store (Emitter.Remember).
 type NoteReader interface {
 	Note(ns string) ([]string, error)

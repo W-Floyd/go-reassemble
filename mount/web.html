@@ -43,7 +43,7 @@ progress { width: 100%; }
       <div class="stats" id="totals"><span>Counting…</span></div>
     </section>
     <section class="admin">
-      <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button></span></div>
+      <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
     <section id="work" class="admin" hidden><div class="head"><h2>Working on</h2></div><table><tbody id="tasks"></tbody></table></section>
@@ -100,13 +100,16 @@ function renderTotals(s) {
 function render(s) {
   $('where').textContent = s.dir + ' · store ' + s.store + (s.prefix ? ' · only ' + s.prefix + '/' : '');
   const failed = s.files.filter(f => f.state === 'failed').length;
-  $('state').textContent = s.paused ? 'Paused: new files wait, and can be read' : s.packing ? 'Packing' :
-    s.files.some(f => f.state === 'storing') ? 'Storing files' : failed ? failed + ' failed, to be tried again' : s.files.some(f => f.state === 'waiting') ? 'Waiting for files to settle' : s.waiting ? 'Files are being written' : 'Idle';
+  $('state').textContent = s.paused ? 'Paused: new files wait, and can be read' : s.packing ? 'Packing' : s.rescan === 'running' ? 'Rescanning' :
+    s.files.some(f => f.state === 'storing') ? 'Storing files' : failed ? failed + ' failed, to be tried again' : s.files.some(f => f.state === 'waiting') ? 'Waiting for files to settle' : s.waiting ? 'Files are being written' : s.rescan ? 'Rescan due' : 'Idle';
   $('pause').textContent = s.paused ? 'Resume' : 'Pause';
   $('pause').onclick = e => act(e.target, s.paused ? '/resume' : '/pause');
   $('pack').textContent = s.packing ? 'Stop packing' : 'Pack now';
   $('pack').onclick = e => act(e.target, s.packing ? '/pack/stop' : '/pack');
   $('pack').disabled = s.paused;
+  $('rescan').textContent = s.rescan ? 'Stop rescan' : 'Rescan';
+  $('rescan').onclick = e => act(e.target, s.rescan ? '/rescan/stop' : '/rescan');
+  $('rescan').disabled = s.paused && !s.rescan;
   $('stats').replaceChildren(
     stat(bytes(s.trash), 'in trash, until purge is run'),
     stat(bytes(s.free), 'free of ' + bytes(s.total)),

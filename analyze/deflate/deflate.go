@@ -55,6 +55,8 @@ func (a Analyzer) KindFingerprint(kind string) string {
 	return fingerprint(a.rankflateFrom())
 }
 
+func (Analyzer) FingerprintedKinds() []string { return []string{Kind} }
+
 func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
 	return hint.Kind == Kind && size > 0
 }

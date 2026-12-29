@@ -205,6 +205,8 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 	do("resume", func(request) error { d.pause(false); return nil })
 	do("pack", func(request) error { d.packAsked(true); return nil })
 	do("pack/stop", func(request) error { d.packAsked(false); return nil })
+	do("rescan", func(request) error { d.rescanAsked(true); return nil })
+	do("rescan/stop", func(request) error { d.rescanAsked(false); return nil })
 	do("store", func(in request) error { return d.storeNow(in.Name) })
 	do("restore", func(in request) error { return d.restore(ctx, in.Name, in.ID) })
 	return mux
@@ -264,6 +266,7 @@ type webStatus struct {
 	Prefix   string        `json:"prefix"`
 	Paused   bool          `json:"paused"`
 	Packing  bool          `json:"packing"`
+	Rescan   string        `json:"rescan"`   // running, due, or "" if not asked for
 	PackOwed bool          `json:"packOwed"` // it will be packed, once all is quiet or as asked
 	Unpacked bool          `json:"unpacked"`
 	Waiting  int           `json:"waiting"`
@@ -315,6 +318,11 @@ func (d *drops) status(dir string) (webStatus, error) {
 	defer d.mu.RUnlock()
 	s.Paused, s.Packing, s.Unpacked = d.paused, d.packing != nil, d.unpacked
 	s.PackOwed = d.packNow || d.unpacked && d.o.Pack > 0
+	if d.rescanning != nil {
+		s.Rescan = "running"
+	} else if d.rescan {
+		s.Rescan = "due"
+	}
 	s.Waiting = len(d.waiting)
 	all := make([]*drop, 0, len(d.waiting))
 	for _, w := range d.waiting {
@@ -339,7 +347,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	return s, nil
 }
 
-// pause has no more ingests started, and stops a pack, until it is undone or the mount ends.
+// pause has no more ingests started, and stops a pack or rescan, until it is undone or the mount ends.
 func (d *drops) pause(on bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -347,8 +355,8 @@ func (d *drops) pause(on bool) {
 		return
 	}
 	d.paused = on
-	if on && d.packing != nil {
-		d.packing()
+	if on {
+		d.yield()
 	}
 	d.logf("%s from the web page", map[bool]string{true: "paused", false: "resumed"}[on])
 	d.wake()
@@ -366,6 +374,19 @@ func (d *drops) packAsked(on bool) {
 			d.packing()
 		}
 	}
+	kick(d.packKick)
+}
+
+// rescanAsked has what is stored offered to the analyzers that have not tried it, as they are
+// now, once no ingest runs, or stops that. A pack under way gives way, and goes on after.
+func (d *drops) rescanAsked(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rescan == on {
+		return
+	}
+	d.rescan, d.rescanCut = on, false
+	d.yield()
 	kick(d.packKick)
 }
 

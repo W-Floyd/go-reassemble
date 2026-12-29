@@ -98,7 +98,7 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	ans := a.analyzers()
 	gen, genOK := a.generation()
 	if rep, ok := a.settled.matches(gen, genOK, ans); ok {
-		return rep, nil
+		return rep, a.noteRescanned(ans)
 	}
 	plan, err := a.planRescan(ctx, ans)
 	if err != nil {
@@ -123,7 +123,55 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	if len(plan.blobs) == 0 && len(plan.jobs) == 0 && rep.Joined == 0 { // nothing done: the next pass finds the same
 		a.settled.set(gen, genOK, ans, plan.kinds, rep)
 	}
-	return rep, nil
+	return rep, a.noteRescanned(ans)
+}
+
+// rescannedNote is the store note of the analyzers the last whole Rescan began with, hashed.
+const rescannedNote = "reassemble.rescanned"
+
+// RescanOwed reports whether the analyzers, their versions or fingerprints are not those the
+// last Rescan to finish began with, or none has: Rescan may then find something to do. It
+// does not say whether objects were since stored that no analyzer was offered (imported, or
+// ingested at less effort).
+func (a *Archive) RescanOwed() (bool, error) {
+	noted, err := a.root.Note(rescannedNote)
+	return err == nil && !slices.Contains(noted, a.analyzers().hash()), err
+}
+
+func (a *Archive) noteRescanned(ans analyzers) error {
+	noted, err := a.root.Note(rescannedNote)
+	if err != nil {
+		return err
+	}
+	now := ans.hash()
+	if !slices.Contains(noted, now) {
+		if err := a.root.AddNote(rescannedNote, []string{now}); err != nil {
+			return err
+		}
+	}
+	for _, v := range noted {
+		if v != now {
+			if err := a.root.DeleteNote(rescannedNote, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// hash is of all that could have an analyzer try an object again.
+func (ans analyzers) hash() string {
+	var keys []string
+	for i, an := range ans.list {
+		keys = append(keys, ans.keys[i]+consultedSep+ans.asks[i])
+		if f, ok := an.(FingerprintedKinds); ok {
+			for _, k := range f.FingerprintedKinds() {
+				keys = append(keys, ans.key(i, k))
+			}
+		}
+	}
+	slices.Sort(keys) // the order they are tried in re-tries nothing
+	return consultedHash(keys)
 }
 
 // rescanPlan is what Rescan does: blobs to decompose and decomposed objects to revise.

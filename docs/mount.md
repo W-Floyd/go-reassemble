@@ -4,7 +4,7 @@
 dropped in is readable at once, and is decomposed in the background.
 
 ```
-reassemble --store STORE mount [--prefix REFS] [--settle 5s] [--ingests 4] [--pack 1m] [--http 127.0.0.1:8080] [--http-readonly ADDR] DIR
+reassemble --store STORE mount [--prefix REFS] [--settle 5s] [--ingests 4] [--pack 1m] [--rescan=false] [--http 127.0.0.1:8080] [--http-readonly ADDR] DIR
 getfattr -n user.reassemble.id FILE              # its hash once stored; none while waiting
 ```
 
@@ -26,6 +26,13 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
 - Once files were stored and nothing has happened for `--pack`, the whole store is packed, not only
   the refs mounted. An ingest stops it, keeping the deltas made, and it goes on from them later;
   `STORE/mount/unpacked` says it is owed, across restarts. `--pack 0` turns it off.
+- If the analyzers, their versions or secrets are not those the last whole rescan began with, the
+  store is rescanned from the start of the mount (`--rescan=false`: not), so an upgrade reaches what
+  is stored. The store notes which those were when a rescan finishes, so one cut short is done by
+  the next mount, and a store never rescanned gets one. An ingest stops it, and it starts again once
+  nothing has happened for `--settle`, passing over what it finished. It goes before a pack, and is
+  owed one for what it decomposes. An op replaced without raising its analyzer's version is not
+  noticed (`rescan --redo`), and old recipes stay beside the new.
 - Times and modes are notes in the store (`mount`), without which rsync copies everything again.
   Empty directories are kept in `STORE/mount/files`.
 
@@ -37,11 +44,16 @@ Two, each served only if given an address, and each a server of its own, so one 
 the other not:
 
 - `--http`, admin. **Status**: the store's totals, files waiting, what is being worked on, space, the
-  log; pause, pack now, store a file now. **Deleted**: the last 200 versions deleted or replaced,
+  log; pause, pack now, rescan, store a file now. **Deleted**: the last 200 versions deleted or replaced,
   each put back by a click, from trash if gc took it. **Browse**: `serve`'s page as it is.
 - `--http-readonly`: the totals, and **Browse**. It has no route that changes anything, and of the mount
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.
+
+**Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
+version or secrets changed, those being the ones the mount started with. It is the rescan a mount
+starts with, for when that was turned off, or for objects since imported or stored with less effort.
+`--redo` is the command's only.
 
 Both show the whole store whatever `--prefix`, and ask for no password. Pages of other sites cannot use
 them: requests of another origin are refused, and so is any host name but this machine's or the

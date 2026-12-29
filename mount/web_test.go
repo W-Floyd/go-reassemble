@@ -168,6 +168,7 @@ func TestWeb(t *testing.T) {
 		{"GET", "/api/mount/history", "", 404},
 		{"POST", "/api/mount/pause", "{}", 405},
 		{"POST", "/api/mount/pack", "{}", 405},
+		{"POST", "/api/mount/rescan", "{}", 405},
 		{"POST", "/api/mount/restore", restore, 405},
 		{"POST", "/api/refs", "{}", 405},
 		{"DELETE", "/api/objects/" + one.String(), "", 405},
@@ -216,6 +217,150 @@ func TestWeb(t *testing.T) {
 		}
 	}
 	stop()
+}
+
+// TestRescanAsked asks for a rescan of a file stored whole: a pause holds it, an ingest stops
+// it until all is quiet, and then the file is decomposed.
+func TestRescanAsked(t *testing.T) {
+	st, err := fsstore.Open(newStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	whole := reassemble.New(st, builtin.Registry(), reassemble.WithEffort(reassemble.EffortStore))
+	want := tarOf(t, map[string][]byte{"a": bytes.Repeat([]byte("some text "), 5000)})
+	dg, err := whole.Ingest(t.Context(), bytes.NewReader(want), reassemble.Hint{Path: "x.tar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole.Close()
+	if err := st.SetRef("x.tar", dg.ID); err != nil {
+		t.Fatal(err)
+	}
+	a := reassemble.New(st, builtin.Registry())
+	defer a.Close()
+	d, err := openDrops(st, a, Options{Settle: time.Hour, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.lock.Close()
+	h := d.admin(t.Context(), "")
+	post := func(path string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/api/mount/"+path, strings.NewReader("{}")))
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	is := func(when, want string) {
+		t.Helper()
+		if s, err := d.status(""); err != nil || s.Rescan != want {
+			t.Errorf("%s: rescan %q, want %q: %v", when, s.Rescan, want, err)
+		}
+	}
+	claim := func(when string, want bool) func() {
+		t.Helper()
+		run, _ := d.nextPack(t.Context())
+		if (run != nil) != want {
+			t.Fatalf("%s: something to run: %v, want %v", when, run != nil, want)
+		}
+		return run
+	}
+	claim("not asked", false)
+	post("pause")
+	post("rescan")
+	is("paused", "due")
+	claim("paused", false)
+	post("resume")
+	post("rescan/stop")
+	is("stopped before it ran", "")
+	claim("stopped before it ran", false)
+
+	post("rescan")
+	run := claim("asked", true)
+	is("claimed", "running")
+	if err := os.WriteFile(d.file("new"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.waiting["new"] = &drop{name: "new"}
+	ingest, _ := d.next(t.Context())
+	run()
+	is("stopped by an ingest", "due")
+	claim("while it runs", false)
+	ingest()
+	claim("just after it", false)
+	d.changed = time.Now().Add(-2 * time.Hour)
+	d.unpacked = false // the ingest's
+	claim("all quiet", true)()
+	is("done", "")
+	claim("done", false)
+	if !d.unpacked {
+		t.Error("what was decomposed is not owed a pack")
+	}
+	if ok, err := st.StoredBlob(dg.ID); err != nil || ok {
+		t.Errorf("still stored whole: %v, %v", ok, err)
+	}
+	var got bytes.Buffer
+	if err := a.Build(t.Context(), dg.ID, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+		t.Errorf("built %d bytes, want %d: %v", got.Len(), len(want), err)
+	}
+}
+
+// TestRescanAtMount has the mount decompose what was stored whole, and the next not try again.
+func TestRescanAtMount(t *testing.T) {
+	store, dir := newStore(t), t.TempDir()
+	st, err := fsstore.Open(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := reassemble.New(st, builtin.Registry(), reassemble.WithEffort(reassemble.EffortStore))
+	want := tarOf(t, map[string][]byte{"a": bytes.Repeat([]byte("some text "), 5000)})
+	dg, err := whole.Ingest(t.Context(), bytes.NewReader(want), reassemble.Hint{Path: "x.tar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRef("x.tar", dg.ID); err != nil {
+		t.Fatal(err)
+	}
+	whole.Close()
+	st.Close()
+	for _, tt := range []struct {
+		name  string
+		on    bool
+		says  int // that it rescans
+		whole bool
+	}{
+		{"turned off", false, 0, true},
+		{"never rescanned", true, 1, false},
+		{"again", true, 0, false},
+	} {
+		says, done := 0, make(chan struct{}, 1)
+		st, stop := mounted(t, store, dir, Options{Rescan: tt.on, Logf: func(format string, args ...any) {
+			if s := fmt.Sprintf(format, args...); strings.HasSuffix(s, ": rescanning") {
+				says++
+			} else if strings.HasPrefix(s, "rescanned: ") {
+				done <- struct{}{}
+			}
+		}})
+		if tt.says > 0 {
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				t.Fatalf("%s: no rescan", tt.name)
+			}
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "x.tar")); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: read %d bytes, want %d: %v", tt.name, len(got), len(want), err)
+		}
+		if ok, err := st.StoredBlob(dg.ID); err != nil || ok != tt.whole {
+			t.Errorf("%s: stored whole %v, want %v: %v", tt.name, ok, tt.whole, err)
+		}
+		stop()
+		if says != tt.says {
+			t.Errorf("%s: said %d times that it rescans, want %d", tt.name, says, tt.says)
+		}
+	}
 }
 
 // TestReadOnlyKeepsKeys looks for the key of a decrypted file in all the read-only page says of it.

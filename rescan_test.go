@@ -51,6 +51,22 @@ func (catOp) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, input
 	return nil
 }
 
+// kindAna takes nothing, and has a fingerprint for one kind.
+type kindAna struct{ fp string }
+
+func (kindAna) ID() reassemble.OpID                       { return reassemble.OpID{Name: "kind", Version: 1} }
+func (kindAna) Sniff([]byte, int64, reassemble.Hint) bool { return false }
+func (kindAna) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, nil
+}
+func (kindAna) FingerprintedKinds() []string { return []string{"k"} }
+func (a kindAna) KindFingerprint(kind string) string {
+	if kind != "k" {
+		return ""
+	}
+	return a.fp
+}
+
 // pkgAna decomposes a "PKG"-headed object into its header plus the body split into parts: at
 // version 2 it splits the body finer than version 1 did, so a rescan with it improves what
 // version 1 stored.
@@ -383,12 +399,13 @@ func TestRescanSettled(t *testing.T) {
 			steps := []struct {
 				name    string
 				change  func(t *testing.T)
+				owed    bool // before it
 				planned bool
 				revised int
 				trashed int64
 			}{
-				{"first", func(*testing.T) {}, true, 0, 0},
-				{"nothing changed", func(*testing.T) {}, false, 0, 0},
+				{"first", func(*testing.T) {}, true, true, 0, 0},
+				{"nothing changed", func(*testing.T) {}, false, false, 0, 0},
 				{"a pin and a note", func(t *testing.T) {
 					if err := st.Pin("x", []reassemble.Hash{sha256of([]byte("xxxx"))}, time.Now().Add(time.Hour)); err != nil {
 						t.Fatal(err)
@@ -396,23 +413,45 @@ func TestRescanSettled(t *testing.T) {
 					if err := st.AddNote("ns", []string{"v"}); err != nil {
 						t.Fatal(err)
 					}
-				}, false, 0, 0},
-				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, true, 0, 0},
-				{"after a pass that tried it", func(*testing.T) {}, true, 0, 0},
-				{"settled again", func(*testing.T) {}, false, 0, 0},
+				}, false, false, 0, 0},
+				{"a blob added", func(t *testing.T) { putBlob(t, st, []byte("opaque")) }, false, true, 0, 0},
+				{"after a pass that tried it", func(*testing.T) {}, false, true, 0, 0},
+				{"settled again", func(*testing.T) {}, false, false, 0, 0},
 				{"a newer analyzer", func(t *testing.T) {
 					if err := reg.RegisterAnalyzer(pkgAna{version: 2, parts: 2}, 11); err != nil {
 						t.Fatal(err)
 					}
-				}, true, 1, 0},
-				{"a blob it decomposes", func(t *testing.T) { putBlob(t, st, []byte("PKGaaaabbbb")) }, true, 0, 11},
+				}, true, true, 1, 0},
+				{"a blob it decomposes", func(t *testing.T) { putBlob(t, st, []byte("PKGaaaabbbb")) }, false, true, 0, 11},
+				{"a kind's fingerprint", func(t *testing.T) {
+					if err := reg.RegisterAnalyzer(kindAna{"1"}, 12); err != nil {
+						t.Fatal(err)
+					}
+				}, true, true, 0, 0},
+				{"another", func(t *testing.T) {
+					if err := reg.ReplaceAnalyzer(kindAna{"2"}); err != nil {
+						t.Fatal(err)
+					}
+				}, true, true, 0, 0},
+				{"settled after it", func(*testing.T) {}, false, false, 0, 0},
+				{"one of a kind nothing has", func(t *testing.T) {
+					if err := reg.ReplaceAnalyzer(kindAna{"3"}); err != nil {
+						t.Fatal(err)
+					}
+				}, true, false, 0, 0},
 			}
 			for _, s := range steps {
 				s.change(t)
+				if owed, err := a.RescanOwed(); err != nil || owed != s.owed {
+					t.Errorf("%s: owed %v, want %v: %v", s.name, owed, s.owed, err)
+				}
 				before := pc.walks
 				rep, err := a.Rescan(ctx)
 				if err != nil {
 					t.Fatalf("%s: %v", s.name, err)
+				}
+				if owed, err := a.RescanOwed(); err != nil || owed {
+					t.Errorf("%s: still owed: %v", s.name, err)
 				}
 				if planned := pc.walks > before; planned != s.planned {
 					t.Errorf("%s: planned %v, want %v", s.name, planned, s.planned)

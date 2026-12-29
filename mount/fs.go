@@ -32,7 +32,10 @@ type Options struct {
 	// SkipVerify deletes a file's copy, the only one, without first rebuilding it from the store.
 	SkipVerify bool
 	Pack       time.Duration // how long nothing must happen before what was stored is packed; 0: never
-	AllowOther bool          // let other users in
+	// Rescan has the store rescanned at the start, as the admin page can ask, if it is owed one
+	// (Archive.RescanOwed): the analyzers or their secrets changed.
+	Rescan     bool
+	AllowOther bool // let other users in
 	// Where to serve the pages, HOST:PORT; "": nowhere. Neither asks for a password.
 	HTTP         string // admin
 	HTTPReadOnly string
@@ -61,6 +64,13 @@ func Serve(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir st
 		return err
 	}
 	defer d.lock.Close()
+	owed := false
+	if o.Rescan {
+		if owed, err = a.RescanOwed(); err != nil {
+			return err
+		}
+		d.rescan = owed
+	}
 	for _, p := range []struct {
 		addr, what, risk string
 		handler          func() http.Handler
@@ -100,6 +110,9 @@ func Serve(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir st
 		return err
 	}
 	o.Logf("%s mounted at %s, %d files waiting (Ctrl-C stops)", st.Dir(), dir, len(d.waiting))
+	if owed {
+		d.logf("the analyzers or their secrets are not those of the last rescan: rescanning")
+	}
 	wctx, stop := context.WithCancel(ctx)
 	worked := make(chan struct{})
 	go func() { d.work(wctx); close(worked) }()

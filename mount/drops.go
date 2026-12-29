@@ -48,8 +48,12 @@ type drops struct {
 	unpacked bool      // files were stored since the last whole pack; so says unpackedFile, across mounts
 	packing  context.CancelFunc
 	packNow  bool // asked for
-	paused   bool // nothing is ingested or packed
+	paused   bool // nothing is ingested, packed or rescanned
 	packKick chan struct{}
+
+	rescan     bool // asked for, and not done
+	rescanCut  bool // an ingest stopped it: it goes on once all is quiet
+	rescanning context.CancelFunc
 
 	totals totals
 
@@ -724,9 +728,7 @@ func (d *drops) next(ctx context.Context) (run func(), wait time.Duration) {
 	gen, name := w.gen, w.name
 	ctx, w.cancel = context.WithCancel(ctx)
 	d.running++
-	if d.packing != nil {
-		d.packing()
-	}
+	d.yield()
 	return func() {
 		start := time.Now()
 		id, size, err := d.store(ctx, w, gen, name)
@@ -799,19 +801,38 @@ func (d *drops) name(w *drop, gen int, h reassemble.Hash) error {
 	if err != nil {
 		return err
 	}
-	if !d.unpacked {
-		if err := os.WriteFile(d.unpackedFile(), nil, 0o644); err != nil {
-			return err
-		}
-		d.unpacked = true
+	if err := d.owePack(); err != nil {
+		return err
 	}
 	t := attr{w.name, h.String(), fi.ModTime().UnixNano(), uint32(fi.Mode().Perm())}
 	return d.move(func(st reassemble.Store) error { return st.SetRef(w.name, h) }, "", &t)
 }
 
+// owePack records that there is something to pack. d.mu is held.
+func (d *drops) owePack() error {
+	if d.unpacked {
+		return nil
+	}
+	if err := os.WriteFile(d.unpackedFile(), nil, 0o644); err != nil {
+		return err
+	}
+	d.unpacked = true
+	return nil
+}
+
+// yield stops the pack or rescan under way, to go on later. d.mu is held.
+func (d *drops) yield() {
+	if d.packing != nil {
+		d.packing()
+	}
+	if d.rescanning != nil {
+		d.rescanning()
+	}
+}
+
 // packs packs the store each time files have been stored and then nothing has happened for
-// o.Pack, or when asked to, until ctx is done. An ingest stops it: the deltas made are kept, and it goes on from
-// them once all is quiet again.
+// o.Pack, or when asked to, and rescans it when asked to, one at a time, until ctx is done. An
+// ingest stops either: what it did is kept, and it goes on from there once all is quiet again.
 func (d *drops) packs(ctx context.Context) {
 	for {
 		run, wait := d.nextPack(ctx)
@@ -832,8 +853,14 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	due := d.o.Pack > 0 && d.unpacked
-	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow {
+	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan {
 		return nil, max(d.o.Pack, time.Second)
+	}
+	if d.rescan { // before a pack, which takes what it stores
+		if wait := time.Until(d.changed.Add(d.o.Settle)); wait > 0 && d.rescanCut {
+			return nil, wait
+		}
+		return d.rescanRun(ctx), 0
 	}
 	if wait := time.Until(d.changed.Add(d.o.Pack)); wait > 0 && !d.packNow {
 		return nil, wait
@@ -865,6 +892,38 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 			}
 		}
 	}, 0
+}
+
+// rescanRun claims the rescan asked for. d.mu is held.
+func (d *drops) rescanRun(ctx context.Context) func() {
+	ctx, d.rescanning = context.WithCancel(ctx)
+	d.rescanCut = false
+	return func() {
+		start := time.Now()
+		rep, err := d.a.Rescan(ctx)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		stopped := ctx.Err() != nil
+		d.rescanning()
+		d.rescanning = nil
+		if rep.Decomposed+rep.Revised+rep.Joined > 0 {
+			if err := d.owePack(); err != nil {
+				d.logf("%v", err)
+			}
+		}
+		if !stopped || rep.Tried > 0 {
+			d.logf("rescanned: %d blobs tried, %d decomposed, %d revised, %d joined, %d bytes moved to trash, %d objects do not build, in %s",
+				rep.Tried, rep.Decomposed, rep.Revised, rep.Joined, rep.Trashed, len(rep.Unbuildable), time.Since(start).Round(time.Millisecond))
+		}
+		if stopped {
+			d.rescanCut = d.rescan
+			return
+		}
+		d.rescan = false
+		if err != nil {
+			d.logf("rescan: %v", err)
+		}
+	}
 }
 
 // syncLog syncs the store's write-ahead log, which holds every commit not yet synced to

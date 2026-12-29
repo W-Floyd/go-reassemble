@@ -314,6 +314,7 @@ func TestTrashBlobs(t *testing.T) {
 			}
 			s := &trashStore{st, t, tt.data, reassemble.DefaultHash.Digests(tt.data)}
 			defer func() { s.Close() }()
+			st.db.stopBackground() // its reads can hold back a move
 			tt.do(s)
 
 			live, err := s.StoredBlob(s.d.ID)
@@ -388,6 +389,7 @@ func TestTrashDurable(t *testing.T) {
 	data := stream(2, LargeBlob)
 	s := &trashStore{st, t, data, reassemble.DefaultHash.Digests(data)}
 	defer func() { s.Close() }()
+	st.db.stopBackground() // its reads can hold back a move
 	s.put()
 	tx, err := s.db.rd.DB.Begin()
 	s.check(err)

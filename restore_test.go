@@ -254,6 +254,19 @@ func TestRestoreMissing(t *testing.T) {
 					putBlob(t, st, y)
 				}
 				w.check(st.TrashBlob(h, "test"))
+				// The store's own reads on opening can hold the move back; stored again before
+				// it, y would share a file with its copy in trash.
+				for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+					_, err := st.FindTrash(ctx)
+					w.check(err)
+					moved, err := filepath.Glob(filepath.Join(dir, "trash", "*", "*"))
+					w.check(err)
+					if len(moved) == i+1 {
+						break
+					} else if time.Now().After(end) {
+						t.Fatalf("files in trash after %d deletions: %v", i+1, moved)
+					}
+				}
 			}
 			w.check(st.Close())
 			copies, err := filepath.Glob(filepath.Join(dir, "trash", "*", "*"))

@@ -50,6 +50,10 @@ the other not:
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.
 
+**Working on** lists what is in hand (`Archive.Status`): how much is done and the time left, what an
+object read to its end still waits for, and under a pack or rescan each blob, its step and its time against
+the estimate. The 8 longest at it, the rest summed up.
+
 **Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
 version or secrets changed, those being the ones the mount started with. It is the rescan a mount
 starts with, for when that was turned off, or for objects since imported or stored with less effort.

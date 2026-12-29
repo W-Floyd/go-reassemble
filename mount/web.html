@@ -62,6 +62,7 @@ const $ = id => document.getElementById(id);
 // el makes an element; strings go in as text, so names are never markup.
 const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 const bytes = n => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++; } return (i ? n.toFixed(1) : n) + ' ' + u[i]; };
+const left = s => s < 90 ? Math.ceil(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
 const secs = s => s < 60 ? Math.ceil(s) + ' s' : Math.ceil(s / 60) + ' min';
 const objectLink = (id, name, text) => el('a', { href: '#browse=' + encodeURIComponent(id + ':' + name) }, text);
 const readOnly = document.documentElement.dataset.page === 'readonly';
@@ -97,6 +98,53 @@ function renderTotals(s) {
     stat(s.objects.toLocaleString(), 'objects'));
   rows('ops', s.ops.map(o => el('tr', {}, el('td', { className: 'name' }, o.op), el('td', { className: 'num' }, o.objects.toLocaleString()), el('td', { className: 'num' }, bytes(o.bytes)))), 'Nothing is built: all is stored as it is.');
 }
+// amount is how much of a task is done, in what it counts.
+function amount(t) {
+  const n = t.unit === 'bytes' ? bytes : v => v.toLocaleString() + (t.unit ? ' ' + t.unit : '');
+  if (!t.total) return t.done ? n(t.done) : '';
+  return (t.unit === 'bytes' ? bytes(t.done) : t.done.toLocaleString()) + ' of ' + n(t.total) + ' (' + Math.floor(100 * Math.min(1, t.done / t.total)) + '%)';
+}
+const count = (n, one, many) => n ? [n.toLocaleString() + ' ' + (n === 1 ? one : many)] : [];
+function finishing(f) {
+  const now = [...count(f.Objects, 'file inside being worked on', 'files inside being worked on'), ...count(f.Indexes, 'stream being indexed', 'streams being indexed'), ...count(f.Checks, 'recipe being checked by a rebuild', 'recipes being checked by rebuilds')];
+  return 'read to its end; ' + (now.join(', ') || 'finishing') + (f.Total ? ': ' + amount({ unit: 'bytes', done: f.Done, total: f.Total }) + ', and more may follow' : '');
+}
+// An object is known by its name, or by its ID, which links to it.
+const named = name => /^[0-9a-f]{64}$/.test(name) ? objectLink(name, name.slice(0, 12), name.slice(0, 12)) : name;
+const against = { probe: ' against ', diff: ' against ', chunks: ' against ' };
+// What a task's bar shows: what of it is left once read, its own progress, its step's, or its time
+// against what it should take. Past that there is none: a full bar would say it is nearly done.
+function barOf(t) {
+  const f = t.finishing, st = t.step;
+  if (f && f.Total) return [f.Done, f.Total];
+  if (!f && t.done && t.total) return [t.done, t.total];
+  if (st && st.done && st.done < st.total) return [st.done, st.total];
+  return t.expected > t.seconds ? [t.seconds, t.expected] : null;
+}
+const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for' };
+function taskRow(t, depth) {
+  const what = [], st = t.step, bar = barOf(t);
+  const early = t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
+  if (t.finishing) what.push(finishing(t.finishing));
+  else if (t.done) what.push(amount(t));
+  else if (t.total && t.unit === 'bytes') what.push(bytes(t.total));
+  if (st && !(t.finishing && t.finishing.Total)) {
+    const of = amount(st);
+    what.push(el('span', {}, st.op + (against[st.op] || ' '), named(st.object), of ? ', ' + of : ''));
+  }
+  if (t.expected && t.seconds > t.expected) what.push('estimated at ' + left(t.expected));
+  const line = el('div', { className: 'dim' });
+  what.forEach((w, i) => line.append(i ? '; ' : '', w));
+  return el('tr', {}, el('td', { className: 'name', style: 'padding-left:' + (14 + 20 * depth) + 'px' }, (verbs[t.op] || t.op) + ' ', named(t.object), line, bar ? el('progress', { max: bar[1], value: bar[0] }) : ''),
+    el('td', { className: 'num' }, left(t.seconds), el('div', { className: 'dim' }, t.left && !t.finishing && !early ? 'about ' + left(t.left) + ' left' : '')));
+}
+// taskRows are of s's tasks (or parts, those of a task) and theirs, and what sums up the rest.
+function taskRows(s, depth) {
+  const out = (s.tasks || s.parts || []).flatMap(t => [taskRow(t, depth), ...taskRows(t, depth + 1)]);
+  const rest = (r, text) => r.n && out.push(el('tr', {}, el('td', { className: 'dim', colSpan: 2, style: 'padding-left:' + (14 + 20 * depth) + 'px' }, r.n.toLocaleString() + text + (r.bytes ? ' (' + bytes(r.bytes) + ')' : ''))));
+  rest(s.more, ' more in hand'); rest(s.idle, ' in hand, with no progress to report yet');
+  return out;
+}
 function render(s) {
   $('where').textContent = s.dir + ' · store ' + s.store + (s.prefix ? ' · only ' + s.prefix + '/' : '');
   const failed = s.files.filter(f => f.state === 'failed').length;
@@ -114,8 +162,9 @@ function render(s) {
     stat(bytes(s.trash), 'in trash, until purge is run'),
     stat(bytes(s.free), 'free of ' + bytes(s.total)),
     stat(s.packing ? 'now' : s.packOwed ? 'due' : s.unpacked ? 'off' : 'done', 'packing what was stored'));
-  $('work').hidden = !s.tasks.length;
-  rows('tasks', s.tasks.map(t => el('tr', {}, el('td', { className: 'name' }, t.op + ' ' + t.object, el('progress', t.total ? { max: t.total, value: t.done } : {})), el('td', { className: 'num' }, secs(t.seconds)))), '');
+  const work = taskRows(s, 0);
+  $('work').hidden = !work.length;
+  rows('tasks', work, '');
   $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
   rows('files', s.files.map(f => {
     const why = { open: 'open for writing', storing: 'being stored', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];

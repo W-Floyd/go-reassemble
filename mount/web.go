@@ -272,6 +272,8 @@ type webStatus struct {
 	Waiting  int           `json:"waiting"`
 	Files    []waitingFile `json:"files"` // the first of them to be stored
 	Tasks    []webTask     `json:"tasks"`
+	More     webRest       `json:"more"` // tasks not in Tasks
+	Idle     webRest       `json:"idle"`
 	Trash    int64         `json:"trash"` // on disk
 	Free     int64         `json:"free"`
 	Total    int64         `json:"total"`
@@ -287,17 +289,63 @@ type waitingFile struct {
 }
 
 type webTask struct {
-	Op      string  `json:"op"`
-	Object  string  `json:"object"`
-	Done    int64   `json:"done"`
-	Total   int64   `json:"total"`
-	Seconds float64 `json:"seconds"`
+	Op        string                `json:"op"`
+	Object    string                `json:"object"`
+	Unit      string                `json:"unit"`
+	Done      int64                 `json:"done"`
+	Total     int64                 `json:"total"`
+	Seconds   float64               `json:"seconds"`
+	Expected  float64               `json:"expected"` // seconds in all; 0: unknown
+	Left      float64               `json:"left"`     // seconds; 0: unknown
+	Step      *webTask              `json:"step,omitempty"`
+	Finishing *reassemble.Finishing `json:"finishing,omitempty"`
+	Parts     []webTask             `json:"parts,omitempty"`
+	More      webRest               `json:"more"` // parts not in Parts
+	Idle      webRest               `json:"idle"` // and those with nothing to show for themselves yet
 }
 
-const maxListed = 200
+// webRest sums up tasks not listed.
+type webRest struct {
+	N     int   `json:"n"`
+	Bytes int64 `json:"bytes"`
+}
+
+func (r *webRest) add(o reassemble.OpStatus) {
+	r.N++
+	if o.Unit == "bytes" {
+		r.Bytes += o.Total
+	}
+}
+
+const maxListed, maxTasks = 200, 8
+
+// webTasks lists the maxTasks of ops longest at it, and sums up the rest.
+func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
+	ts = []webTask{}
+	for _, o := range ops { // oldest first
+		switch {
+		case o.Done == 0 && o.Step == nil && len(o.Parts) == 0:
+			if o.Op != "aliases" { // beside each ingest, waiting for what it finds
+				idle.add(o)
+			}
+			continue
+		case len(ts) == maxTasks:
+			more.add(o)
+			continue
+		}
+		t := webTask{Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
+			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Finishing: o.Finishing}
+		if s := o.Step; s != nil {
+			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}
+		}
+		t.Parts, t.More, t.Idle = webTasks(o.Parts)
+		ts = append(ts, t)
+	}
+	return ts, more, idle
+}
 
 func (d *drops) status(dir string) (webStatus, error) {
-	s := webStatus{Store: d.st.Dir(), Dir: dir, Prefix: d.o.Prefix, Files: []waitingFile{}, Tasks: []webTask{}}
+	s := webStatus{Store: d.st.Dir(), Dir: dir, Prefix: d.o.Prefix, Files: []waitingFile{}}
 	trash, err := d.st.TrashTotals()
 	if err != nil {
 		return s, err
@@ -306,9 +354,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	if s.Free, s.Total, err = d.st.DiskSpace(); err != nil {
 		return s, err
 	}
-	for _, o := range d.a.Status().Ops {
-		s.Tasks = append(s.Tasks, webTask{o.Op, o.Object, o.Done, o.Total, time.Since(o.Started).Seconds()})
-	}
+	s.Tasks, s.More, s.Idle = webTasks(d.a.Status().Ops)
 	d.logMu.Lock()
 	s.Log = append([]event{}, d.log...)
 	d.logMu.Unlock()

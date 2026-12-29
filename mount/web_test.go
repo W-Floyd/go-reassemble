@@ -219,6 +219,43 @@ func TestWeb(t *testing.T) {
 	stop()
 }
 
+func TestWebTasks(t *testing.T) {
+	op := func(name string, done, total int64) reassemble.OpStatus {
+		return reassemble.OpStatus{Op: "pack", Object: name, Unit: "bytes", Done: done, Total: total}
+	}
+	many := []reassemble.OpStatus{op("not begun", 0, 5), op("nor this", 0, 6)}
+	for i := range 10 {
+		many = append(many, op(fmt.Sprint(i), 1, 100))
+	}
+	stepped := op("only its step", 0, 7)
+	stepped.Step = &reassemble.Step{Kind: "diff", Name: "base", Unit: "bytes"}
+	for _, tt := range []struct {
+		name       string
+		ops        []reassemble.OpStatus
+		want       string
+		more, idle webRest
+	}{
+		{"none", nil, "", webRest{}, webRest{}},
+		{"more than are listed", many, "0 1 2 3 4 5 6 7", webRest{2, 200}, webRest{2, 11}},
+		{"no progress but its step's", []reassemble.OpStatus{stepped}, "only its step", webRest{}, webRest{}},
+		{"counted, not bytes", []reassemble.OpStatus{{Op: "plan", Object: "recipes", Unit: "recipes", Total: 9}}, "", webRest{}, webRest{1, 0}},
+		{"aliases waiting on their ingest", []reassemble.OpStatus{{Op: "aliases", Object: "x", Unit: "bytes"}}, "", webRest{}, webRest{}},
+	} {
+		// As the parts of a pass, too.
+		ts, more, idle := webTasks(tt.ops)
+		pass, _, _ := webTasks([]reassemble.OpStatus{{Op: "packing", Unit: "bytes", Done: 1, Total: 2, Parts: tt.ops}})
+		for _, got := range []webTask{{Parts: ts, More: more, Idle: idle}, pass[0]} {
+			var names []string
+			for _, p := range got.Parts {
+				names = append(names, p.Object)
+			}
+			if s := strings.Join(names, " "); s != tt.want || got.More != tt.more || got.Idle != tt.idle {
+				t.Errorf("%s: %q, more %v, idle %v, want %q, %v, %v", tt.name, s, got.More, got.Idle, tt.want, tt.more, tt.idle)
+			}
+		}
+	}
+}
+
 // TestRescanAsked asks for a rescan of a file stored whole: a pause holds it, an ingest stops
 // it until all is quiet, and then the file is decomposed.
 func TestRescanAsked(t *testing.T) {

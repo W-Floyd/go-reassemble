@@ -782,6 +782,7 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 		}), err
 	}
 	ok, err := opened()
+	t.End() // what follows shows for itself
 	if err == nil && !ok {
 		if err = a.decomposeParts(ctx, ans, j, d); err == nil {
 			ok, err = opened()
@@ -807,17 +808,9 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 	}, j.parts, d, id, j.path, rep, pp)
 }
 
-// thenLetGo is record and letGo in one batch; but with pp the rebuild comes between, too long
-// to keep other writers waiting.
+// thenLetGo is record, committed, and letGo: what that checks takes too long to keep other
+// writers waiting.
 func (a *Archive) thenLetGo(ctx context.Context, record func(a *Archive) error, parts []Digests, d Digests, id Hash, path string, rep *RescanReport, pp *partsProof) error {
-	if pp == nil {
-		return a.batch(func(a *Archive) error {
-			if err := record(a); err != nil {
-				return err
-			}
-			return a.letGo(ctx, parts, d, id, path, rep, nil)
-		})
-	}
 	if err := a.batch(record); err != nil {
 		return err
 	}
@@ -903,7 +896,7 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 	return concurrently(ctx, a, "joining", []Hash{d.ID}, func(h Hash) Hash { return h }, map[Hash]int64{d.ID: d.Size}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, h)
 		defer claimed.release()
-		octx, t := a.withTask(ctx, "object", j.path, d.Size)
+		octx, t := a.withTask(objParent(ctx, prog, false), "object", j.path, d.Size)
 		defer t.End()
 		prog.track(h, t)
 		obj := &partsObject{a: a, ctx: octx, parts: j.parts, starts: starts, d: d, hint: hint}
@@ -985,10 +978,35 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 	if len(todo) == 0 {
 		return 0, nil
 	}
-	builds := func() (bool, error) {
-		return (&buildCheck{ctx: ctx, gone: gone, dropped: dropped}).builds(a, d.ID)
+	var c *buildCheck
+	var at Generation
+	logged := false // whether the store will say what changed since at
+	// Reads every recipe under d: without the write lock, unless a is in a batch already.
+	builds := func(a *Archive) (bool, error) {
+		at, logged = a.committed()
+		_, t := a.countTask(ctx, "freeing", path, "recipes", 0)
+		defer t.End()
+		c = &buildCheck{ctx: ctx, gone: gone, dropped: dropped, task: t}
+		return c.builds(a, d.ID)
 	}
-	if ok, err := builds(); err != nil || !ok {
+	// With the write lock: whether what builds found holds, by what was committed since.
+	holds := func(a *Archive) (bool, error) {
+		pc, ok := a.root.(PlanChanger)
+		if !ok || !logged {
+			return false, nil
+		}
+		now, ok := a.committed()
+		if !ok {
+			return false, nil
+		}
+		changed, ok := pc.PlanChanges(at, now)
+		if !ok {
+			return false, nil
+		}
+		return c.stands(a, changed)
+	}
+	inBatch := a.work != nil || a.uncommitted() // others' writes in it are in no commit yet
+	if ok, err := builds(a); err != nil || !ok {
 		return 0, err
 	}
 	if err := a.batch(func(a *Archive) error {
@@ -1037,11 +1055,11 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 		}
 	}
 	var freed int64
-	each := maxMembers // each group checks all that d builds from
+	each := maxMembers
 	if a.keepsCopies() {
 		each = 64 // files open at once
 	}
-	for tries := 0; len(todo) > 0; {
+	for tries, checks := 0, 1; len(todo) > 0; {
 		group := todo[:min(each, len(todo))]
 		kept := make([]Blob, len(group)) // for retain
 		for i, p := range group {
@@ -1049,15 +1067,26 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 				kept[i] = a.openToRetain(p.ID, path)
 			}
 		}
-		ok, stands := false, true
+		ok, stands, held := false, true, true
 		err := a.batch(func(a *Archive) error { // as free does, one check for them all
 			defer a.lockFrees()()
 			if err := a.store.DropPins(a.now()); err != nil {
 				return err
 			}
 			var err error
-			if ok, err = builds(); err != nil || !ok {
-				return err
+			if !inBatch {
+				if ok, err = holds(a); err != nil {
+					return err
+				}
+			}
+			if !ok && !inBatch && checks < checkTries {
+				held = false
+				return nil
+			}
+			if !ok {
+				if ok, err = builds(a); err != nil || !ok {
+					return err
+				}
 			}
 			if pr != nil {
 				if stands, err = pr.stands(a); err != nil || !stands {
@@ -1084,7 +1113,7 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 			}
 			return nil
 		})
-		done := err == nil && ok && stands
+		done := err == nil && ok && stands && held
 		for i, p := range group {
 			if done && p.blob {
 				own := pp != nil && pp.own[p.ID]
@@ -1100,6 +1129,12 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 					err = a.retain(ctx, p.ID, p.Size, path, b)
 				}
 				b.Close()
+			}
+		}
+		if err == nil && !held {
+			checks++
+			if ok, err = builds(a); err == nil && ok {
+				continue
 			}
 		}
 		if err != nil || !ok {
@@ -1126,6 +1161,10 @@ func (a *Archive) joinRecipe(d Digests, segs [][3]int64, ins []InputSpec, by str
 	}
 	return &Recipe{Schema: SchemaVersion, Target: TargetOf(d), Op: spliceOp.String(), Params: params, Inputs: ins, Meta: &Meta{Analyzer: by, Tool: a.tool}}, nil
 }
+
+// checkTries is how often freeParts checks what d builds from without the write lock, the store
+// changing under it, before it does with it.
+const checkTries = 3
 
 var errProofChanging = errors.New("reassemble: join: what the parts are built from kept changing: join them again when less is going on")
 

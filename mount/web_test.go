@@ -230,6 +230,11 @@ func TestWebTasks(t *testing.T) {
 	}
 	stepped := op("only its step", 0, 7)
 	stepped.Step = &reassemble.Step{Kind: "diff", Name: "base", Unit: "bytes"}
+	aliases := func(done int64) []reassemble.OpStatus {
+		o := op("beside", done, 5)
+		o.Op = "aliases"
+		return []reassemble.OpStatus{o}
+	}
 	for _, tt := range []struct {
 		name       string
 		ops        []reassemble.OpStatus
@@ -237,6 +242,9 @@ func TestWebTasks(t *testing.T) {
 		more, idle webRest
 	}{
 		{"none", nil, "", webRest{}, webRest{}},
+		{"aliases waiting", aliases(0), "", webRest{}, webRest{}},
+		{"aliases at it", aliases(4), "beside", webRest{}, webRest{}},
+		{"aliases caught up", aliases(5), "", webRest{}, webRest{}},
 		{"more than are listed", many, "0 1 2 3 4 5 6 7", webRest{2, 200}, webRest{2, 11}},
 		{"no progress but its step's", []reassemble.OpStatus{stepped}, "only its step", webRest{}, webRest{}},
 		{"counted, not bytes", []reassemble.OpStatus{{Op: "plan", Object: "recipes", Unit: "recipes", Total: 9}}, "", webRest{}, webRest{1, 0}},

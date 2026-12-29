@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -19,8 +20,9 @@ type buildCheck struct {
 	barred  map[Hash]bool // objects taken as not to be had at all
 	dropped map[Hash]bool // recipes, by ID, taken as deleted
 	proven  bool          // gone's provisional recipes count: they are about to be settled
+	task    *Task         // counts the recipes read; may be nil
 
-	ok    map[Hash]bool
+	ok    map[Hash]int  // what builds, numbered from 1 as found: each from what is numbered below it
 	seen  map[Hash]bool // looked up, or in todo
 	todo  []Hash
 	waits map[Hash][]*waitingRecipe
@@ -46,7 +48,7 @@ func (c *buildCheck) builds(a *Archive, h Hash) (bool, error) {
 		c.start()
 	}
 	c.want(h)
-	for !c.ok[h] && len(c.todo) > 0 {
+	for c.ok[h] == 0 && len(c.todo) > 0 {
 		if c.ctx != nil {
 			if err := context.Cause(c.ctx); err != nil {
 				return false, err
@@ -59,11 +61,11 @@ func (c *buildCheck) builds(a *Archive, h Hash) (bool, error) {
 			return false, err
 		}
 	}
-	return c.ok[h], nil
+	return c.ok[h] > 0, nil
 }
 
 func (c *buildCheck) start() {
-	c.ok, c.seen, c.waits = map[Hash]bool{}, map[Hash]bool{}, map[Hash][]*waitingRecipe{}
+	c.ok, c.seen, c.waits = map[Hash]int{}, map[Hash]bool{}, map[Hash][]*waitingRecipe{}
 }
 
 func (c *buildCheck) want(h Hash) {
@@ -118,25 +120,16 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 			c.found(h)
 			continue
 		}
+		c.task.Add(int64(len(recipes[h])))
 		for _, r := range recipes[h] {
-			if len(c.dropped) > 0 {
-				id, err := r.ID()
-				if err != nil {
-					return err
-				}
-				if c.dropped[id] {
-					continue
-				}
-			}
-			if !(c.proven && c.gone[h]) && a.isProvisional(r, blobs[h]) {
-				continue
-			}
-			if _, err := a.checkOp(r); err != nil {
+			if ok, err := c.usable(a, r, blobs[h]); err != nil {
+				return err
+			} else if !ok {
 				continue
 			}
 			w := &waitingRecipe{target: h}
 			for _, in := range r.Inputs {
-				if in.Ref != nil && !c.ok[in.Ref.ID] {
+				if in.Ref != nil && c.ok[in.Ref.ID] == 0 {
 					w.left++
 					c.waits[in.Ref.ID] = append(c.waits[in.Ref.ID], w)
 				}
@@ -153,6 +146,62 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 		}
 	}
 	return nil
+}
+
+// usable reports whether r can build its object, a blob too if blob, from its inputs.
+func (c *buildCheck) usable(a *Archive, r *Recipe, blob bool) (bool, error) {
+	if len(c.dropped) > 0 {
+		id, err := r.ID()
+		if err != nil {
+			return false, err
+		}
+		if c.dropped[id] {
+			return false, nil
+		}
+	}
+	if !(c.proven && c.gone[r.Target.ID]) && a.isProvisional(r, blob) {
+		return false, nil
+	}
+	_, err := a.checkOp(r)
+	return err == nil, nil
+}
+
+// stands reports whether all c found to build still does, changed being every object whose blob
+// or recipes changed since it began. That is each of those by what was found before it, so not
+// by itself, some way round; false may only mean that it now builds from something else.
+func (c *buildCheck) stands(a *Archive, changed []Hash) (bool, error) {
+	hs := slices.DeleteFunc(slices.Clone(changed), func(h Hash) bool { return c.ok[h] == 0 || c.given[h] })
+	slices.SortFunc(hs, func(x, y Hash) int { return cmp.Compare(c.ok[x], c.ok[y]) })
+	for _, h := range slices.Compact(hs) {
+		blob, err := a.storedBlob(h)
+		if err != nil {
+			return false, err
+		}
+		if blob && !c.gone[h] {
+			continue
+		}
+		rs, err := a.store.Recipes(h)
+		if err != nil {
+			return false, err
+		}
+		built := false
+		for _, r := range rs {
+			if slices.ContainsFunc(r.Inputs, func(in InputSpec) bool {
+				return in.Ref != nil && (c.ok[in.Ref.ID] == 0 || c.ok[in.Ref.ID] >= c.ok[h])
+			}) {
+				continue
+			}
+			if built, err = c.usable(a, r, blob); err != nil {
+				return false, err
+			} else if built {
+				break
+			}
+		}
+		if !built {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // damaged is those of hs that are blobs only by the store's index (BlobChecker).
@@ -185,10 +234,10 @@ func (c *buildCheck) found(h Hash) {
 	for len(stack) > 0 {
 		h := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if c.ok[h] {
+		if c.ok[h] > 0 {
 			continue
 		}
-		c.ok[h] = true
+		c.ok[h] = len(c.ok) + 1
 		for _, w := range c.waits[h] {
 			if w.left--; w.left == 0 {
 				stack = append(stack, w.target)

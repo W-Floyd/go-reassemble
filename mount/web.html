@@ -129,7 +129,7 @@ function barOf(t) {
   if (st && st.done && st.done < st.total) return [st.done, st.total];
   return t.expected > t.seconds ? [t.seconds, t.expected] : null;
 }
-const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for' };
+const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for', freeing: 'checking nothing needs the parts of' };
 // A lane shows one task, and those under it in lanes of their own.
 function newLane() {
   const what = el('span'), time = el('span'), text = el('span'), about = el('span', { className: 'dim' }), fill = el('i'), over = el('span', { hidden: true }), count = el('span');
@@ -158,7 +158,7 @@ function fillLane(l, t) {
   else if (t.total && t.unit === 'bytes') say(bytes(t.total));
   if (st && !(t.finishing && t.finishing.Total)) {
     const of = amount(st);
-    say(st.op + (against[st.op] || ' '), named(st.object), of ? ', ' + of : '');
+    say(st.op + (st.object ? against[st.op] || ' ' : ''), named(st.object), of ? ', ' + of : '');
   }
   if (t.expected && t.seconds > t.expected) say('estimated at ' + left(t.expected));
   const rest = restOf(t);

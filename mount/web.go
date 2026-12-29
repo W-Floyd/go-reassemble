@@ -328,6 +328,8 @@ func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 	ts = []webTask{}
 	for _, o := range ops { // oldest first
 		switch {
+		case o.Op == "aliases" && o.Done > 0 && o.Done >= o.Total && o.Step == nil: // caught up
+			continue
 		case o.Done == 0 && o.Step == nil && len(o.Parts) == 0:
 			if o.Op != "aliases" { // beside each ingest, waiting for what it finds
 				idle.add(o)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
@@ -576,6 +578,130 @@ func TestJoinAfterWhole(t *testing.T) {
 	}
 	if _, err := a.Join(ctx, append(hs[:1:1], reassemble.Hash{1}), reassemble.Hint{}, reassemble.JoinOptions{}); !errors.Is(err, reassemble.ErrNotFound) {
 		t.Errorf("a part not stored: %v", err)
+	}
+}
+
+func putBlob(st reassemble.Store, b []byte) error {
+	f, err := st.CreateBlobTemp()
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	return st.AdoptBlob(f, reassemble.Digests{ID: reassemble.DefaultHash.Sum(b), Size: int64(len(b))})
+}
+
+// TestJoinBeside: what others commit while Join checks that its file builds without the parts,
+// which it does without holding them up, neither loses the parts nor needlessly keeps them.
+func TestJoinBeside(t *testing.T) {
+	member := rnd(314, 60_000)
+	parts := splitZip([]file{{"a", member}}, splitOpts{stored: true}, every(9_000))
+	h := reassemble.DefaultHash.Sum(member)
+	lose := func(st *fsstore.Store) error { return st.TrashBlob(h, reassemble.ReasonDecomposed) }
+	// rebuild has member built from what holds it, whole or in halves.
+	rebuild := func(st *fsstore.Store, from ...[]byte) error {
+		r := &reassemble.Recipe{Schema: 1, Target: reassemble.Target{ID: h, Size: int64(len(member))}, Op: splice.ID.String()}
+		segs, at := []string{}, 0
+		for i, f := range from {
+			off := bytes.Index(f, member[at:at+1000])
+			n := min(len(f)-off, len(member)-at)
+			segs = append(segs, fmt.Sprintf("[%d,%d,%d]", i, off, n))
+			at += n
+			r.Inputs = append(r.Inputs, reassemble.RefTo(reassemble.DefaultHash.Sum(f), int64(len(f))))
+		}
+		r.Params = json.RawMessage(`{"segments":[` + strings.Join(segs, ",") + `]}`)
+		if _, err := st.PutRecipe(r); err != nil {
+			return err
+		}
+		return lose(st)
+	}
+	whole := bytes.Join(parts, nil)
+	for _, tt := range []struct {
+		name   string
+		beside func(st, other *fsstore.Store) error // other: another process, to st
+		every  bool                                 // at each check, not the first alone
+		checks int
+		kept   bool // the parts' bytes
+	}{
+		{name: "nothing", beside: func(_, _ *fsstore.Store) error { return nil }, checks: 1},
+		{name: "another object stored", checks: 1, beside: func(st, _ *fsstore.Store) error {
+			return putBlob(st, []byte("another"))
+		}},
+		{name: "its member lost", checks: 2, kept: true, beside: func(st, _ *fsstore.Store) error { return lose(st) }},
+		{name: "its member lost, by another process", checks: 2, kept: true, beside: func(_, other *fsstore.Store) error { return lose(other) }},
+		{name: "its member built from the file itself", checks: 2, kept: true, beside: func(st, _ *fsstore.Store) error { return rebuild(st, whole) }},
+		{name: "its member stored in halves", checks: 2, beside: func(st, _ *fsstore.Store) error {
+			for _, b := range [][]byte{member[:30_000], member[30_000:]} {
+				if err := putBlob(st, b); err != nil {
+					return err
+				}
+			}
+			return rebuild(st, member[:30_000], member[30_000:])
+		}},
+		{name: "another process storing", checks: 2, beside: func(_, other *fsstore.Store) error {
+			return putBlob(other, []byte("another"))
+		}},
+		{name: "another process always storing", checks: 4, every: true, beside: func(_, other *fsstore.Store) error {
+			return putBlob(other, []byte(time.Now().String()))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := filepath.Join(t.TempDir(), "s")
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			other, err := fsstore.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			checks := 0
+			a := newArchive(t, st, Registry(), reassemble.WithObserver(func(e reassemble.Event) {
+				x, ok := e.(reassemble.TaskEnded)
+				if !ok || x.Status.Kind != "freeing" {
+					return
+				}
+				if checks++; checks > 3 || checks > 1 && !tt.every {
+					return
+				}
+				done := make(chan error, 1)
+				go func() { done <- tt.beside(st, other) }()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Error("the check holds up others' writes")
+				}
+			}))
+			var hs []reassemble.Hash
+			for _, p := range parts {
+				d, err := a.Ingest(ctx, bytes.NewReader(p), reassemble.Hint{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				hs = append(hs, d.ID)
+			}
+			if _, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"}, reassemble.JoinOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if checks != tt.checks {
+				t.Errorf("checked %d times, want %d", checks, tt.checks)
+			}
+			for i, h := range hs {
+				if _, err := st.BlobSize(h); (err == nil) != tt.kept {
+					t.Errorf("part %d: blob: %v, want kept %v", i, err, tt.kept)
+				}
+				if _, err := a.Verify(ctx, h, false); err != nil {
+					t.Error(err)
+				}
+			}
+		})
 	}
 }
 

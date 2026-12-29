@@ -46,6 +46,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
+	"github.com/W-Floyd/go-reassemble/ops/lz4blocks"
 	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
@@ -167,6 +168,10 @@ func synthetic() optest.Source {
 	gens = append(gens, inputs...)
 	for _, p := range zlibBlocksParams {
 		_, inputs := zlibBlocksFixture(p)
+		gens = append(gens, inputs...)
+	}
+	for _, l := range lz4Fills {
+		_, inputs := lz4BlocksFixture(l)
 		gens = append(gens, inputs...)
 	}
 	for _, p := range zlibSeqParams {
@@ -447,6 +452,14 @@ func fixtures(t *testing.T) []fixture {
 			specs[i] = ref(b)
 		}
 		fs = append(fs, fixture{fmt.Sprintf("blocks-%d-%d-%d-%d", p.Level, p.WindowBits, p.MemLevel, p.Strategy), recipe(ID("zlibblocks", 1), p, specs...), inputs, file, false})
+	}
+	for _, l := range lz4Fills {
+		file, inputs := lz4BlocksFixture(l)
+		specs := make([]reassemble.InputSpec, len(inputs))
+		for i, b := range inputs {
+			specs[i] = ref(b)
+		}
+		fs = append(fs, fixture{fmt.Sprintf("fill-%d-%d", l.Release, l.Level), recipe(ID("lz4blocks", 1), l, specs...), inputs, file, false})
 	}
 	for _, p := range zlibSeqParams {
 		file, inputs := zlibSeqFixture(p)
@@ -973,6 +986,49 @@ var zlibBlocksParams = []izlib.Params{
 	{Level: 9, WindowBits: 15, MemLevel: 8}, {Level: 9, WindowBits: 8, MemLevel: 8}, {Level: 9, WindowBits: 15, MemLevel: 9},
 	{Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 1}, {Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 2},
 	{Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 3}, {Level: 9, WindowBits: 15, MemLevel: 8, Strategy: 4},
+}
+
+// lz4Fills has one of each set of releases that fill a size with the same bytes.
+var lz4Fills = []lz4.Library{
+	{Release: 129}, {Release: 10703}, {Release: 10802}, {Release: 10902}, {Release: 10903}, {Release: 11100},
+	{Release: 10800, Level: 9}, {Release: 10801, Level: 9}, {Release: 10802, Level: 9}, {Release: 10803, Level: 9},
+	{Release: 10900, Level: 9}, {Release: 10902, Level: 9}, {Release: 10904, Level: 9}, {Release: 11000, Level: 9}, {Release: 11100, Level: 9},
+	{Release: 10904, Level: 1}, {Release: 10904, Level: 3}, {Release: 10904, Level: 10}, {Release: 10904, Level: 12},
+}
+
+// lz4BlocksFixture is a file of blocks l fills: of 4 KiB, then of 64, each at the end of its
+// place, and some bytes as they are.
+func lz4BlocksFixture(l lz4.Library) (file []byte, inputs [][]byte) {
+	v := golz4.Version{Release: golz4.Release(l.Release)}
+	plain, noise := text(80, 150_000), rnd(81, 9000)
+	for _, b := range rnd(80, 60_000) {
+		plain = append(plain, b%5)
+	}
+	var runs []lz4blocks.Run
+	var residue []byte
+	size := 4096
+	for off := 0; off < len(plain); {
+		if off > 60_000 {
+			size = 65536
+		}
+		ahead := min(len(plain), off+20*size)
+		var b []byte
+		n := 0
+		if l.Level == 0 {
+			b, n = v.CompressDestSize(nil, plain[off:ahead], size)
+		} else {
+			b, n = v.CompressHCDestSize(nil, plain[off:ahead], size, l.Level)
+		}
+		gap := bytes.Repeat([]byte{0xee}, size-len(b))
+		residue = append(residue, gap...)
+		file = append(file, gap...)
+		runs = append(runs, lz4blocks.Run{Off: int64(len(file)), Input: 2, From: int64(off), Len: int64(n), Ahead: int64(ahead - off - n), Size: size, Packed: len(b)})
+		file = append(file, b...)
+		off += n
+	}
+	runs = append(runs, lz4blocks.Run{Off: int64(len(file)), Input: 3, From: 1, Len: 8000}, lz4blocks.Run{Off: int64(len(file)) + 8000, Input: 2, From: 5, Len: 700})
+	file = append(append(file, noise[1:8001]...), plain[5:705]...)
+	return file, [][]byte{residue, lz4blocks.EncodeRuns(runs), plain, noise}
 }
 
 // zlibBlocksFixture is a file of blocks by p: of one source, 16 KiB each, one of the ends of

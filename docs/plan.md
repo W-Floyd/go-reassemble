@@ -1288,7 +1288,11 @@ hold their own ops to the same rules.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found until a rescan
    joins them all (Joins). Android super images are built (`super@1`): a splice of the
-   logical partitions, and the rest. EROFS, which newer ones hold, is not read yet.
+   logical partitions, and the rest. EROFS, which newer ones hold,
+   is read too (`lz4blocks@1`): the LZ4 functions that fill a given size, as mkfs.erofs calls
+   them, give each of the 5,153 blocks of two real partitions, and all that mkfs.erofs 1.5 and
+   1.8.6 make. They look past what they take: 95% of the blocks come out the same without
+   that, and the rest with up to 256 bytes more, so each run says how many.
    UBI images are built: a splice of the volumes. So is UBIFS (`lzoblocks@2`): each file's
    4 KiB blocks compressed again by LZO1X-999, level 8 in the three images seen first, to the
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.

@@ -50,7 +50,7 @@ func find(ctx context.Context, obj reassemble.Object) (op.Params, error) {
 	if !ok {
 		return op.Params{}, fmt.Errorf("lz4: machine %d", r.Encoder.Version.Machine)
 	}
-	p := op.Params{Header: hex.EncodeToString(r.HeaderBytes), Release: int(r.Encoder.Version.Release), Machine: m, Level: r.Encoder.Level}
+	p := op.Params{Header: hex.EncodeToString(r.HeaderBytes), Library: op.Library{Release: int(r.Encoder.Version.Release), Machine: m, Level: r.Encoder.Level}}
 	_, err = p.Encoder() // go-lz4 may know releases that the op does not
 	return p, err
 }

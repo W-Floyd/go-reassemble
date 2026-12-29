@@ -44,6 +44,7 @@ import (
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
+	"github.com/W-Floyd/go-reassemble/internal/erofstest"
 	"github.com/W-Floyd/go-reassemble/internal/f3stest"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/internal/squashfstest"
@@ -500,6 +501,15 @@ func makeSquashFS(files []file) []byte {
 	return m.Bytes()
 }
 
+func makeEROFS(files []file) (data []byte, inode int) {
+	var m erofstest.Image
+	for _, f := range files {
+		m.File(f.name, f.data)
+	}
+	data = m.Bytes()
+	return data, m.At[files[0].name]
+}
+
 func makeF3S(files []file) []byte {
 	m := f3stest.Image{Log: 15, Mount: "/fs"}
 	for _, f := range files {
@@ -724,6 +734,7 @@ func TestIngestRebuild(t *testing.T) {
 	tests = append(tests, ingestCase{name: "tar in a UBI volume", data: makeUBI(makeTar(files)), wantOp: "splice@1", members: 3, passes: 1})
 	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@2", members: 3})
 	sq, tr, f3 := makeSquashFS(files), makeTagrec(files), makeF3S(files)
+	er, erInode := makeEROFS(files)
 	ef := makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, makeTar(files), corpus(9)[1].data)
 	tests = append(tests,
 		ingestCase{name: "efd, a tar in it", data: ef, wantOp: "splice@1", members: 3, passes: 1},
@@ -734,6 +745,9 @@ func TestIngestRebuild(t *testing.T) {
 		ingestCase{name: "squashfs", data: sq, wantOp: "zlibblocks@1", members: 3},
 		ingestCase{name: "squashfs, a byte of its inodes wrong", data: flip(file{data: sq}, "", int(binary.LittleEndian.Uint64(sq[64:]))+9).data},
 		ingestCase{name: "squashfs, cut short", data: sq[:len(sq)-4096]},
+		ingestCase{name: "erofs", data: er, wantOp: "lz4blocks@1", members: 3},
+		ingestCase{name: "erofs, an inode's format wrong", data: flip(file{data: er}, "", erInode+1).data},
+		ingestCase{name: "erofs, cut short", data: er[:len(er)-4096]},
 		ingestCase{name: "tagged records", data: tr, wantOp: "splice@1", members: 3},
 		ingestCase{name: "tagged records, a length wrong", data: flip(file{data: tr}, "", 13).data},
 		ingestCase{name: "tagged records, cut short", data: tr[:len(tr)-1]},

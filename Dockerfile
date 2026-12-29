@@ -50,8 +50,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 	&& mkdir /out && cp dist/reassemble-$TARGETOS-$TARGETARCH /out/reassemble
 
 FROM debian:bookworm-slim AS test
-# Test fixtures build ext4 images with mke2fs, and compress with the system gzip.
-RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs gzip && rm -rf /var/lib/apt/lists/*
+# Test fixtures build ext4 images with mke2fs and EROFS ones with mkfs.erofs, and compress with
+# the system gzip.
+RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs erofs-utils gzip && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src /src
 RUN set -e; for t in $(find /src -name pkg.test); do (cd "$(dirname "$t")" && ./pkg.test -test.count=1); done
 

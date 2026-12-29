@@ -198,9 +198,10 @@ scoped by recipe ID. Left:
     Count them in the archive first.
   - Sparse image parts that no container holds (`overlays.go`): nothing in them tells that the last is
     missing. Parts under one directory of refs could be a set, if that is found some other way.
-- EROFS: the logical partitions of newer super images, opaque without it. In the one set seen
-  (5.5 GB in 42 parts) all seven that hold anything are EROFS, LZ4-compressed: files need an op that
-  compresses their clusters to the same bytes, as `zlibblocks@1` does squashfs's.
+- EROFS images made with `-Eztailpacking`, `-Efragments` or `-Ededupe`, or by LZMA, DEFLATE or zstd,
+  are refused (`analyze/erofs`). The first three need only the reader to know them; the others an op
+  each. So are those whose blocks start their clusters (`-Elegacy-compress` of mkfs.erofs 1.8): how
+  long such a block is has to come from decoding it.
 - Gzips of more than 4,096 members (`maxMembers`; bgzip makes one for each 64 KiB) are not joined.
   Each range read of the joined file decodes its recipe's whole JSON (`splice.parse`) and encodes the
   recipe for its ID (`rangeEnvOf`), so reading every member is quadratic. Keep the parsed layout in

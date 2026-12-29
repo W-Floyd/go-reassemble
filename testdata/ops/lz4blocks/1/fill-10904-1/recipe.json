@@ -1,0 +1,30 @@
+{
+  "inputs": [
+    {
+      "id": "203a5ab6292eecf1f7bcdb51d175f8696a979e53b205ee89db247cb7dc510d15",
+      "size": 4378
+    },
+    {
+      "id": "d6a76a8be6f8b2f70dc38b5e1ad5e7ef769a1bd9032d8e6799a3847a8285593e",
+      "size": 61
+    },
+    {
+      "id": "0aae22f276080098a6d8376c9debe651d4dc297eb9adea7749bb06d40ca6592d",
+      "size": 210000
+    },
+    {
+      "id": "42c69c6931f498428dacd1a2ec6f3643353376cbe1c79cd9810f6fdd03c2f3b5",
+      "size": 9000
+    }
+  ],
+  "op": "lz4blocks@1",
+  "params": {
+    "level": 1,
+    "release": 10904
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "b92833a9813e2fd1367b18ea0a77a8d60af4a129e5ccce67844da7e3b37dc02f",
+    "size": 90620
+  }
+}

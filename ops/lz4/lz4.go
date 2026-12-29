@@ -79,7 +79,12 @@ func ParseHeader(b []byte) (Header, error) {
 }
 
 type Params struct {
-	Header  string `json:"header"`
+	Header string `json:"header"`
+	Library
+}
+
+// Library is the release of the LZ4 library that compressed something, and how.
+type Library struct {
 	Release int    `json:"release"`
 	Machine string `json:"machine,omitempty"` // a key of machines
 	Level   int    `json:"level"`
@@ -99,7 +104,7 @@ type Encoder struct {
 	level int
 }
 
-func (p Params) Encoder() (Encoder, error) {
+func (p Library) Encoder() (Encoder, error) {
 	m, ok := machines[p.Machine]
 	switch {
 	case !slices.Contains(Releases, p.Release):
@@ -118,6 +123,23 @@ func (e Encoder) Compress(dst, plain []byte) []byte {
 		return e.v.Compress(dst, plain)
 	}
 	return e.v.CompressHC(dst, plain, e.level)
+}
+
+// Fills reports whether the release has a function that fills a given size.
+func (e Encoder) Fills() bool {
+	if e.level == 0 {
+		return e.v.Release >= lz4.R129
+	}
+	return e.v.Release >= lz4.V1_8_0
+}
+
+// Fill appends to dst as much of the start of plain as compresses to at most size bytes, and
+// returns how much that is (LZ4_compress_destSize, LZ4_compress_HC_destSize).
+func (e Encoder) Fill(dst, plain []byte, size int) ([]byte, int) {
+	if e.level == 0 {
+		return e.v.CompressDestSize(dst, plain, size)
+	}
+	return e.v.CompressHCDestSize(dst, plain, size, e.level)
 }
 
 // AppendBlock appends plain to dst as a block of h's frame: its length, its bytes, compressed

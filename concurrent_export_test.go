@@ -17,3 +17,15 @@ func SetSignCommit(n int) (restore func()) {
 	signCommit = n
 	return func() { signCommit = old }
 }
+
+// Batch is Archive.batch.
+func (a *Archive) Batch(fn func(a *Archive) error) error { return a.batch(fn) }
+
+func (a *Archive) MarkSynthetic(h Hash) error { return a.markSynthetic(h) }
+
+func (a *Archive) FoundReal(h Hash) (bool, error) { return a.foundReal(h) }
+
+func (a *Archive) SyntheticSet() (map[Hash]bool, error) { return a.syntheticSet() }
+
+// WriterWaits is sent to while a's batch holds up another writer.
+func (a *Archive) WriterWaits() <-chan struct{} { return a.store.(Yielder).Wanted() }

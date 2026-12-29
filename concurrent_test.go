@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -1084,4 +1085,80 @@ type noDiffer struct{}
 func (noDiffer) Op() reassemble.OpID { return reassemble.OpID{Name: "nodiff", Version: 1} }
 func (noDiffer) Diff(_, target []byte) ([]byte, any, error) {
 	return slices.Clone(target), struct{}{}, nil
+}
+
+// TestSyntheticBesideBatch has a batch that commits only at its end, as pack's do, note an
+// object while another batch's note waits for the write lock the first holds: a lock both
+// take, held over the write, would stop them for good.
+func TestSyntheticBesideBatch(t *testing.T) {
+	mark := func(a *reassemble.Archive, h reassemble.Hash) error { return a.MarkSynthetic(h) }
+	found := func(a *reassemble.Archive, h reassemble.Hash) error {
+		was, err := a.FoundReal(h)
+		if err == nil && !was {
+			err = errors.New("not synthetic")
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second func(*reassemble.Archive, reassemble.Hash) error
+		want          []reassemble.Hash // synthetic after
+	}{
+		{"mark, mark", mark, mark, []reassemble.Hash{{1}, {2}, {3}}},
+		{"mark, found", mark, found, []reassemble.Hash{{1}, {3}}},
+		{"found, mark", found, mark, []reassemble.Hash{{2}, {3}}},
+		{"found, found", found, found, []reassemble.Hash{{3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := fsstore.Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := reassemble.New(st, reassemble.NewRegistry())
+			for _, h := range []reassemble.Hash{{1}, {2}} {
+				if err := a.MarkSynthetic(h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 2)
+			go func() {
+				done <- a.Batch(func(b *reassemble.Archive) error {
+					if err := b.MarkSynthetic(reassemble.Hash{3}); err != nil { // takes the write lock
+						return err
+					}
+					go func() {
+						done <- a.Batch(func(c *reassemble.Archive) error { return tc.second(c, reassemble.Hash{2}) })
+					}()
+					<-b.WriterWaits()
+					return tc.first(b, reassemble.Hash{1})
+				})
+			}()
+			for range 2 {
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(20 * time.Second):
+					t.Fatal("the batches wait for each other")
+				}
+			}
+			for name, a := range map[string]*reassemble.Archive{"cached": a, "stored": reassemble.New(st, reassemble.NewRegistry())} {
+				got, err := a.SyntheticSet()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := map[reassemble.Hash]bool{}
+				for _, h := range tc.want {
+					want[h] = true
+				}
+				if !maps.Equal(got, want) {
+					t.Errorf("%s: synthetic %v, want %v", name, got, want)
+				}
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

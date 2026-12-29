@@ -17,7 +17,7 @@ const (
 
 // synthetics caches the store's synthetic objects not since found real.
 type synthetics struct {
-	mu   sync.Mutex
+	mu   sync.Mutex    // never held over a store write: a batch with the write lock may want it
 	m    map[Hash]bool // nil until loaded
 	real map[Hash]bool // found real: never synthetic again
 }
@@ -79,15 +79,18 @@ func (a *Archive) isSynthetic(h Hash) (bool, error) {
 // meanwhile, by work that did not find h stored either. If its container is not stored yet,
 // storing that finds it real (realMembers); if it is another transaction's, findReal does.
 func (a *Archive) markSynthetic(h Hash) error {
+	// Loaded first: another batch loading it before this one commits would miss h.
+	if _, err := a.isSynthetic(h); err != nil {
+		return err
+	}
+	if err := a.store.AddNote(SyntheticNote, []string{h.String()}); err != nil {
+		return err
+	}
 	a.synth.mu.Lock()
-	err := a.store.AddNote(SyntheticNote, []string{h.String()})
-	if err == nil && a.synth.m != nil && !a.synth.real[h] {
+	if !a.synth.real[h] {
 		a.synth.m[h] = true
 	}
 	a.synth.mu.Unlock()
-	if err != nil {
-		return err
-	}
 	real, err := a.isFile(h)
 	if err == nil && real {
 		_, err = a.foundReal(h)
@@ -174,20 +177,18 @@ func (a *Archive) findReal(ctx context.Context) error {
 }
 
 // foundReal notes h, already stored, as found as a real file, and reports whether it was
-// synthetic: whether its aliases are still to be made.
+// synthetic: whether its aliases are still to be made. Of calls at once, one is told so.
 func (a *Archive) foundReal(h Hash) (bool, error) {
-	a.synth.mu.Lock()
-	defer a.synth.mu.Unlock()
-	if err := a.loadSynthetic(); err != nil {
+	if syn, err := a.isSynthetic(h); err != nil || !syn {
 		return false, err
-	}
-	if !a.synth.m[h] {
-		return false, nil
 	}
 	if err := a.store.AddNote(RealNote, []string{h.String()}); err != nil {
 		return false, err
 	}
+	a.synth.mu.Lock()
+	defer a.synth.mu.Unlock()
+	was := a.synth.m[h]
 	delete(a.synth.m, h)
 	a.synth.real[h] = true
-	return true, nil
+	return was, nil
 }

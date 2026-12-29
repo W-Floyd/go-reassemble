@@ -44,7 +44,8 @@ type session struct {
 	sources []*source
 	hash    reassemble.HashAlgo
 	blobs   map[reassemble.Hash]placed
-	want    *reassemble.ParcelHead
+	want    *wanted
+	found   int // objects in files the person has
 }
 
 func newSession() *session {
@@ -102,19 +103,86 @@ const (
 	batchBytes = 64 << 20
 )
 
-// plan takes the parcel whose recipes build what the page wants, and says which blobs are
-// still to be fetched, in batches.
+// plan takes the parcel whose recipes build what the page wants.
 func (s *session) plan(v js.Value) (any, error) {
 	hd, _, err := s.source(v).head()
 	if err != nil {
 		return nil, err
 	}
-	if hd.Target == nil {
-		return nil, errors.New("parcel builds nothing")
+	if s.want, err = newWanted(hd); err != nil {
+		return nil, err
 	}
-	s.want = hd
-	var blobs, held int
-	var bytes, heldBytes int64
+	if s.hash != "" && hd.Hash != s.hash { // kept from another store
+		s.blobs = map[reassemble.Hash]placed{}
+	}
+	s.hash = hd.Hash
+	return map[string]any{"id": hd.Target.ID.String(), "size": hd.Target.Size, "recipes": len(hd.Recipes), "blobs": len(hd.Blobs)}, nil
+}
+
+func (s *session) held(h reassemble.Hash) bool { _, ok := s.blobs[h]; return ok }
+
+// basis looks for what the plan wants in a file the person has: {file, spill}, spill giving
+// somewhere to write: write(Uint8Array), and finish(), a source of what was written.
+func (s *session) basis(v js.Value) (any, error) {
+	if s.want == nil {
+		return nil, errors.New("nothing planned")
+	}
+	b := &basis{algo: s.hash, names: s.want.names,
+		sizes: func() map[int64]bool { _, sizes := s.want.lacks(s.held); return sizes },
+		spill: func() spill {
+			sp := v.Call("spill")
+			return &spilled{Writer: bufio.NewWriterSize(&sink{v: sp}, pageSize), v: sp, s: s}
+		},
+		found: func(id reassemble.Hash, in io.ReaderAt, off, n int64) {
+			if !s.held(id) {
+				s.found++
+				s.blobs[id] = placed{reassemble.ParcelBlob{ID: id, Size: n, Stored: n}, in.(*source), off}
+			}
+		}}
+	src := s.source(v.Get("file"))
+	return nil, b.look(context.Background(), src, 0, src.size, 0)
+}
+
+type spilled struct {
+	*bufio.Writer
+	v js.Value
+	s *session
+}
+
+func (s *spilled) Write(p []byte) (int, error) {
+	n, err := s.Writer.Write(p)
+	if err != nil {
+		err = spillError{err}
+	}
+	return n, err
+}
+
+// ReadFrom hides bufio.Writer's, whose errors could be the reader's.
+func (s *spilled) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(struct{ io.Writer }{s}, r)
+}
+
+func (s *spilled) Finish() (io.ReaderAt, error) {
+	if err := s.Flush(); err != nil {
+		return nil, err
+	}
+	v, err := await(s.v.Call("finish"))
+	if err != nil {
+		return nil, err
+	}
+	return s.s.source(v), nil
+}
+
+// lacks says which blobs are still to be fetched, in batches, and how much that spares.
+func (s *session) lacks(js.Value) (any, error) {
+	if s.want == nil {
+		return nil, errors.New("nothing planned")
+	}
+	need, _ := s.want.lacks(s.held)
+	var bytes, all int64
+	for _, b := range s.want.blobs {
+		all += b.Size
+	}
 	batches := []any{}
 	var ids []byte
 	var size int64
@@ -126,22 +194,14 @@ func (s *session) plan(v js.Value) (any, error) {
 		}
 		ids, size = nil, 0
 	}
-	for _, b := range hd.Blobs {
-		blobs++
-		bytes += b.Size
-		if _, ok := s.blobs[b.ID]; ok {
-			held++
-			heldBytes += b.Size
-			continue
-		}
+	for _, b := range need {
 		if len(ids) >= batchBlobs*len(b.ID) || size >= batchBytes {
 			flush()
 		}
-		ids, size = append(ids, b.ID[:]...), size+b.Size
+		ids, size, bytes = append(ids, b.ID[:]...), size+b.Size, bytes+b.Size
 	}
 	flush()
-	return map[string]any{"id": hd.Target.ID.String(), "size": hd.Target.Size, "recipes": len(hd.Recipes), "batches": batches,
-		"blobs": blobs, "bytes": bytes, "heldBlobs": held, "heldBytes": heldBytes}, nil
+	return map[string]any{"batches": batches, "bytes": bytes, "heldBlobs": len(s.want.blobs) - len(need), "heldBytes": all - bytes, "found": s.found}, nil
 }
 
 // archive is one that builds what the page wants.
@@ -149,12 +209,8 @@ func (s *session) archive() (*reassemble.Archive, error) {
 	if s.want == nil {
 		return nil, errors.New("nothing planned")
 	}
-	st := &store{Store: memstore.NewWith(s.want.Hash), blobs: s.blobs, frames: lru{max: 48}}
-	for _, enc := range s.want.Recipes {
-		r, err := reassemble.DecodeStoredRecipe(enc)
-		if err != nil {
-			return nil, err
-		}
+	st := &store{Store: memstore.NewWith(s.hash), blobs: s.blobs, frames: lru{max: 48}}
+	for _, r := range s.want.recipes {
 		if _, err := st.PutRecipe(r); err != nil {
 			return nil, err
 		}
@@ -196,7 +252,7 @@ func (s *session) build(outV js.Value) (any, error) {
 	}
 	out := &sink{v: outV}
 	w := bufio.NewWriterSize(out, pageSize)
-	if err := a.Build(context.Background(), s.want.Target.ID, w); err != nil {
+	if err := a.Build(context.Background(), s.want.target.ID, w); err != nil {
 		return nil, err
 	}
 	if err := w.Flush(); err != nil {
@@ -245,6 +301,8 @@ func main() {
 	export("reassembleReset", func(js.Value) (any, error) { s = newSession(); return nil, nil })
 	export("reassembleAdd", func(v js.Value) (any, error) { return s.add(v) })
 	export("reassemblePlan", func(v js.Value) (any, error) { return s.plan(v) })
+	export("reassembleBasis", func(v js.Value) (any, error) { return s.basis(v) })
+	export("reassembleLacks", func(v js.Value) (any, error) { return s.lacks(v) })
 	export("reassembleBuild", func(v js.Value) (any, error) { return s.build(v) })
 	js.Global().Call("reassembleReady")
 	select {}

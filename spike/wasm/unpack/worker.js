@@ -1,5 +1,6 @@
 // Builds an object from its plan and blobs, fetching those not kept from before:
-//   postMessage(object id) -> {phase, done, total}..., then {blob, report} or {error}
+//   postMessage({id, files}) -> {phase, done, total}..., then {blob, report} or {error}
+// files are ones the person has that may hold some of it: they are read here, and not sent.
 importScripts('wasm_exec.js', 'native.js', 'blobs.js');
 
 const load = async name => {
@@ -41,7 +42,7 @@ const fetching = 3; // batches at once
 
 // attempt builds id from what kept has and what it fetches. Its error's stale says that
 // what was kept, or planned, may be why.
-async function attempt(id, kept) {
+async function attempt(id, files, kept) {
   const rep = { fetched: 0, requests: 0 }, keys = new Map(); // a parcel's number: its key
   let t = performance.now();
   const lap = name => { const now = performance.now(); rep[name] = Math.round(now - t); t = now; };
@@ -54,10 +55,15 @@ async function attempt(id, kept) {
   rep.fetched += head.size;
   const plan = await reassemblePlan(source(head));
   lap('planMs');
-  const { batches, ...sizes } = plan;
-  Object.assign(rep, sizes, { requests: batches.length });
+  for (const file of files) {
+    postMessage({ phase: 'Reading ' + file.name });
+    const spill = () => { const p = new Parts(); return { write(b) { p.add(b); }, finish: () => source(p.blob()) }; };
+    try { await reassembleBasis({ file: source(file), spill }); } catch (e) { console.warn(file.name + ':', e); }
+  }
+  lap('basisMs');
+  const { batches, bytes: total, ...lacks } = await reassembleLacks();
+  Object.assign(rep, plan, lacks, { requests: batches.length });
   let done = 0, next = 0;
-  const total = plan.bytes - plan.heldBytes;
   const some = async () => {
     while (next < batches.length) {
       const b = batches[next++];
@@ -76,7 +82,7 @@ async function attempt(id, kept) {
     Object.assign(rep, await reassembleBuild({ write(b) { out.add(b); postMessage({ phase: 'Rebuilding', done: out.n, total: plan.size }); } }));
   } catch (e) {
     await kept.drop([...keys.values()]); // one of them may be damaged
-    e.stale = plan.heldBlobs > 0;
+    e.stale = lacks.heldBlobs > 0;
     throw e;
   }
   await kept.touch(rep.used.map(n => keys.get(n)).filter(k => k !== undefined));
@@ -84,16 +90,17 @@ async function attempt(id, kept) {
   return { blob: out.blob(), report: rep };
 }
 
-onmessage = async ({ data: id }) => {
+onmessage = async ({ data: { id, files = [] } }) => {
   const t = performance.now();
   try {
     await started;
     const kept = await openKept();
     let r;
-    try { r = await attempt(id, kept); } catch (e) {
+    try { r = await attempt(id, files, kept); } catch (e) {
       if (!e.stale) throw e;
       console.warn('trying again:', e);
-      r = await attempt(id, kept);
+      // A file changed while it was read is as good a reason as a damaged blob: do without.
+      r = await attempt(id, e.status === 404 ? files : [], kept);
     }
     r.report.totalMs = Math.round(performance.now() - t);
     postMessage(r);

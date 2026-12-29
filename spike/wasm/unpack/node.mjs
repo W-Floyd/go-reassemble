@@ -11,7 +11,7 @@ await ready;
 const parcel = await fs.openAsBlob(file), out = dest && fs.openSync(dest, 'w');
 const src = { size: parcel.size, read: async (off, n) => new Uint8Array(await parcel.slice(off, off + n).arrayBuffer()) };
 await reassembleAdd(src);
-const { batches, ...plan } = await reassemblePlan(src);
+const plan = await reassemblePlan(src), { batches } = await reassembleLacks();
 if (batches.length) throw new Error('the parcel lacks blobs');
 const rep = await reassembleBuild({ write(b) { if (dest) fs.writeSync(out, b); } });
 console.log(JSON.stringify({ ...plan, ...rep, parcel: parcel.size, rssMiB: process.resourceUsage().maxRSS >> 10 }));

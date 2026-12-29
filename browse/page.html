@@ -91,6 +91,7 @@
             <a :href="contentURL(false)" target="_blank" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200">Open</a>
             <a :href="contentURL(true)" class="px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700">Download</a>
             <button type="button" x-show="unpacker" @click="rebuildHere()" :disabled="!!rebuild.phase" class="px-3 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60" title="Fetch what it is stored as, and rebuild it in this browser, not on the server" x-text="rebuild.phase || 'Rebuild here'"></button>
+            <label x-show="unpacker && !rebuild.phase" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200 cursor-pointer" title="Pick an older version you have: only what differs is fetched. It is read in this browser, and not sent">Rebuild from my copy…<input type="file" multiple class="hidden" @change="rebuildHere([...$event.target.files]); $event.target.value = ''"></label>
             <button type="button" @click="copy(new URL(contentURL(true), location.href).href)" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200" x-text="copied ? 'Copied' : 'Copy link'" title="Copy the download link"></button>
           </div>
         </div>
@@ -255,14 +256,15 @@ function browse() {
       const name = (this.current().name || '').split('/').pop();
       return '/api/objects/' + this.obj.id + '/content?name=' + encodeURIComponent(name) + (download ? '&download=true' : '');
     },
-    // rebuildHere builds the object in a worker (spike/wasm/unpack), from blobs it fetches and keeps.
-    rebuildHere() {
+    // rebuildHere builds the object in a worker (spike/wasm/unpack), from files the person has, and
+    // blobs it fetches and keeps.
+    rebuildHere(files = []) {
       const name = (this.current().name || this.obj.id).split('/').pop(), w = new Worker('/unpack/worker.js');
       const end = () => { this.rebuild = {}; w.terminate(); };
       this.rebuild = { phase: 'Starting…' };
       w.onerror = e => { this.error = e.message || 'the worker failed'; end(); };
       w.onmessage = ({ data: m }) => {
-        if (m.phase) { this.rebuild = { phase: m.phase + ' ' + (m.total ? Math.floor(100 * m.done / m.total) + '%' : this.bytes(m.done)) }; return; }
+        if (m.phase) { this.rebuild = { phase: m.phase + (m.total ? ' ' + Math.floor(100 * m.done / m.total) + '%' : '…') }; return; }
         if (m.error) { this.error = m.error; end(); return; }
         const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(m.blob), download: name });
         a.click();
@@ -270,7 +272,7 @@ function browse() {
         console.log('rebuilt', name, JSON.stringify(m.report));
         end();
       };
-      w.postMessage(this.obj.id);
+      w.postMessage({ id: this.obj.id, files });
     },
     async loadPlan() {
       try { this.plan = await this.get('/api/objects/' + this.obj.id + '/plan?depth=4&fanout=100'); }

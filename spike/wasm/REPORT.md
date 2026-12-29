@@ -130,6 +130,22 @@ http by a name that is not localhost:
 | first ext4, of the tar.gz's files | 1.2 MB | | 11,806 of 11,808 |
 | one already fetched | 0.8 MB | all | all |
 
+**From a file the person has** (`basis.go`; **Rebuild from my copy…**): the browser reads it where it is, and
+looks in zips, tars and gzips, six deep, for what the plan names, compressed streams included. It hashes only
+what is of a size the plan has, runs no analysis, and does not fetch or build what only makes something found. With
+nothing kept from before (Firefox, loopback, one run each, the second release from the first):
+
+| | fetched, no file | with it | reading it | build |
+|---|---|---|---|---|
+| zip from the older zip | 13.4 MB | 0.59 MB | 0.5 s | 0.8 s, from 4.7 s |
+| tar.gz from the older tar.gz | 65.8 MB | 28.8 MB | 7.2 s | 9.9 s |
+| ext4 from the older tar.gz of its files | 38.8 MB | 2.3 MB | 6.2 s | 0.8 s |
+
+The first column is measured for the zip, and the parcel and its plan added up for the others. The tar.gz's 28.8 MB
+are 133 changed files, 91.6 MB unpacked and mostly large binaries, sent whole: the store has the older as deltas of
+the newer, not the other way. Deltas made for the receiver, as `Export`'s `reverse` does, would cut them, at the server's cost.
+A file is not kept, and is picked again each time. ext4 and other images are not looked in.
+
 CPU is of a whole process, opening the store included. What is left of the parcel's is choosing recipes, a
 query an object: 0.07-0.25 s, the same for every download of an object until its recipes change, so
 it could be kept.

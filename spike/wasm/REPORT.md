@@ -100,6 +100,59 @@ Go's one core.
 6. A choice about keys. `upload/` exports with `Keys`, so the recipes the receiver gets hold the sender's
    AES keys. Without it, what only those recipes build is sent whole, still encrypted. The sender should choose.
 
+## Rebuilding in the browser, to download
+
+`unpack/`: the server sends a plan (`Archive.ParcelPlan`: the recipes, and which blobs they need), then those
+blobs the browser lacks, byte for byte as stored, still compressed (`Archive.ParcelBlobs`, up to 4,096 a request). The
+browser keeps each response and builds the file, checked against its hash. The browse page, so also both of
+`mount`'s, has a **Rebuild here** button when `REASSEMBLE_UNPACK_DIR` names what `unpack/build.sh` made.
+
+**It works** for `splice`, `blockmap`, `hdiffpatch`, `preflate` and `zlib`, which these files use. The other ops but
+the keyed ones are compiled in and untried, among them all that call zlib's `DeflateEach`. Two releases each of three files, ingested and
+packed; all six rebuilt byte-exact under node, and the second release's in Firefox (2026-12-29,
+M4 Max, loopback, one run each):
+
+| | file | parcel | bundle | server CPU, `get` | server CPU, parcel | Firefox, build |
+|---|---|---|---|---|---|---|
+| tar.gz, level 6 | 66.7 MB | 64.5 MB | 53.9 MB | 6.3 s | 0.31 s | 11.2 s |
+| zip | 22.8 MB | 13.4 MB | 9.6 MB | 2.4 s | 0.09 s | 3.7 s |
+| ext4 | 167.8 MB | 37.5 MB | 29.1 MB | 0.6 s | 0.21 s | 1.7 s |
+
+A parcel is plan and blobs in one, all a first download fetches. Later ones, one after another in Firefox, over
+http by a name that is not localhost:
+
+| | fetched | of which plan | blobs kept from before |
+|---|---|---|---|
+| first tar.gz | 67.4 MB | | 0 of 12,394 |
+| second release's | 2.2 MB | 1.3 MB | 12,266 of 12,368 |
+| first zip | 13.3 MB | | 0 of 2,009 |
+| second release's | 0.5 MB | 0.26 MB | 1,984 of 2,037 |
+| first ext4, of the tar.gz's files | 1.2 MB | | 11,806 of 11,808 |
+| one already fetched | 0.8 MB | all | all |
+
+CPU is of a whole process, opening the store included. What is left of the parcel's is choosing recipes, a
+query an object: 0.07-0.25 s, the same for every download of an object until its recipes change, so
+it could be kept.
+
+- `hdiffpatch@1` is patched in Go (`hdiff.go`), tested against the C differ. zlib and preflate-rs, unchanged,
+  are modules beside Go's; recreation alone does not need the line analysis does.
+- A delta brings its whole base, so a parcel can be larger than its file. The page does not compare them yet.
+- What only a recipe with a key builds is refused (409): the parcel would hold the key. Download it as before.
+- The mounted folder cannot use this: the kernel wants bytes, which something on that machine must build.
+
+- Kept in IndexedDB, as OPFS and the Cache API want https; to 4 GB, the longest unused deleted first. Without
+  it nothing is kept. If a build from kept blobs fails they are dropped and fetched again, and if a blob is gone since the plan,
+  planned again: both tried, as was a kept response cut short. Eviction and a full quota are untried.
+- Compressing small blobs together as they are sent would save 7-18% of a first download for 0.05-0.28 s of CPU,
+  but by request, not by blob. A trained zstd dictionary saved less. LZ4 made them larger.
+
+**Missing, in order:**
+
+1. Preflate on several workers: most of the tar.gz's time, on one core of the browser's.
+2. Memory: temporaries are on Go's heap, 0.4-0.6 GB here, and wasm32 ends at 4 GiB. They could be OPFS files. A
+   file of many GB is untried.
+3. Plans kept by the server, 0.1 s each for the tar.gz, and smaller: they are most of what a later download fetches.
+
 ## Next, if wanted
 
 1. The preflate-rs line, and a `js` backend for `ops/preflate`: makes stores' `preflate@1` recipes

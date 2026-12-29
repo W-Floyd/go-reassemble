@@ -59,6 +59,7 @@ func (d *drops) pages(ctx context.Context, page []byte) (mux *http.ServeMux, sto
 	mux = http.NewServeMux()
 	store = browse.Handler(d.a) // its page is at /, its API and their docs at paths of their own
 	mux.Handle("GET /", store)
+	mux.Handle("POST "+browse.BlobsPath, store) // a read, its list of blobs too long for a URL
 	mux.HandleFunc("GET /browse", func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = "/"
 		store.ServeHTTP(w, r)

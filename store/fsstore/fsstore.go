@@ -284,6 +284,22 @@ func (s *Store) BlobFile(h reassemble.Hash) (path string, zstd bool, err error) 
 	return s.blobPath(h), false, nil
 }
 
+// BlobAsStored is what holds blob h, for sending it on without decoding it: its file, as
+// BlobFile, or, path being "", its row's bytes, one zstd stream if zstd. size is the blob's.
+func (s *Store) BlobAsStored(h reassemble.Hash) (path string, data []byte, zstd bool, size int64, err error) {
+	var file bool
+	err = s.db.rowOf([]reassemble.Hash{h}, `SELECT zstd, data IS NULL, data, size FROM blobs WHERE id = ?`, []any{h[:]}, &zstd, &file, &data, &size)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", nil, false, 0, fmt.Errorf("%w: blob %s", reassemble.ErrNotFound, h)
+	case err != nil || !file:
+		return "", data, zstd, size, err
+	case zstd:
+		return s.blobPath(h) + zstSuffix, nil, true, size, nil
+	}
+	return s.blobPath(h), nil, false, size, nil
+}
+
 // BlobFiles calls fn with every blob held in a file, as BlobFile gives it.
 func (s *Store) BlobFiles(fn func(h reassemble.Hash, path string, zstd bool) error) error {
 	return s.db.rows(`SELECT id, zstd FROM blobs WHERE data IS NULL`, nil, func(rows *sql.Rows) error {

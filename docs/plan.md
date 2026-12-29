@@ -719,8 +719,15 @@ a gzip and its contents may. J is offered to later analyzer versions as a blob p
 is. A set that failed is recorded on its first part (kind `#join`), under the analyzer's key,
 and tried again only once that changes. Ingest does not join: parts may come in any order.
 Not joined: parts of three or more where several releases have middle parts of one size, as
-nothing says which go together; sparse image parts, which overlay; gzip, whose length only a
-full read would show.
+nothing says which go together; gzip, whose length only a full read would show.
+
+Parts of a split sparse image (`X_sparsechunk.0`, `.1`, …) are each a whole sparse image of a span of
+the file, and say where it goes (`Overlayer`). J is a `splice@1` of the spans, zeros between them,
+and is a view of the first span (`overlays.go`). The set is what one container holds, not whatever
+has the names: every release calls its parts the same, and nothing in the parts tells that the last
+is missing, but a container is whole. So loose files are not joined. The parts must be numbered from
+0 without a gap, declare one size, and their spans follow each other; and an analyzer must decompose
+J, or the set is tried again once any analyzer changes.
 
 A split zip (`X.z01`, `X.z02`, …, `X.zip`; APPNOTE 8.5) says how it was cut (`Splittable`): its last
 part says how many there are, and its directory which part, and where in it, each member starts.
@@ -1279,8 +1286,9 @@ hold their own ops to the same rules.
      flex_bg images until 3eb0cf4; Android's are built without.
    FAT, ISO 9660, GPT/MBR, qcow2, JFFS2.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
-   of a split image gives its span alone, so the files in it are not found: an analyzer sees
-   one object, and joining the parts needs them all.
+   of a split image gives its span alone, so the files in it are not found until a rescan
+   joins them all (Joins). Android super images are built (`super@1`): a splice of the
+   logical partitions, and the rest. EROFS, which newer ones hold, is not read yet.
    UBI images are built: a splice of the volumes. So is UBIFS (`lzoblocks@2`): each file's
    4 KiB blocks compressed again by LZO1X-999, level 8 in the three images seen first, to the
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.

@@ -33,7 +33,8 @@ putting the container back together lets that content be shared. The design is i
 | EFD update packages of partition images (version 5) | `splice@1`: each image's LZMA stream, an `lzma@1` of the image, decomposed in turn, as liblzma compresses it; the rest as it is | working (sections that write an image whole; not those of other kinds, nor the bytes of no known meaning between them, a third of a package) |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |
-| Android sparse images | `splice@1`: the raw image they expand to, decomposed in turn, and the chunk headers; a part of a split image gives only its own span | working |
+| Android sparse images | `splice@1`: the raw image they expand to, decomposed in turn, and the chunk headers; a part of a split image gives only its own span, and `rescan` lays those of one container out as the image | working |
+| Android `super` partition images | `splice@1`: each logical partition, its extents in order, decomposed in turn, and the metadata and what no partition holds | working (on one block device; not EROFS partitions' files) |
 | UBI images (raw NAND) | `splice@1`: each volume, its eraseblocks in order, decomposed in turn, and the headers and free blocks | working |
 | UBIFS image | `lzoblocks@2`: the files, their blocks compressed again by LZO as `mkfs.ubifs` and the kernel do, and the rest in one metadata object | working (zlib and zstd blocks, and a few of kernels up to 3.8, are read, but kept twice; not encrypted) |
 | squashfs image (4.0, zlib) | `zlibblocks@1`: the files, their blocks compressed again as `mksquashfs` does, and the rest in one metadata object | working (not other compressors or versions; a block another strategy or encoder made is read, but kept twice) |
@@ -122,7 +123,8 @@ reassemble --store DIR doctor                  # objects nothing stored builds, 
                                                # file that holds one again
 reassemble --store DIR rescan                  # decompose what older versions stored whole, and join files
                                                # stored cut into parts (x.db, x.001; x.001, x.002;
-                                               # x.z01, x.zip) or held in a gzip of several members
+                                               # x.z01, x.zip; an archive's
+                                               # x_sparsechunk.0, .1) or held in a gzip of several members
 reassemble --store DIR rescan --redo aes       # re-propose what an analyzer decomposed, in its current form
 reassemble --store DIR rescan --redo deflate --redo-op rankflate@1 --redo-min-side 1
                                                # streams rankflate stored at 1% or more, if now smaller;

@@ -931,6 +931,7 @@ Containers whose analyzer now lists more of their files (empty ones, hard links)
 again first, from their recipes alone. Files stored cut into numbered parts (x.db, x.001,
 x.002, or x.001, x.002), in one container or several, are joined last, if the joined file says
 it is of just that length and decomposes; the parts are then kept as ranges of it.
+So are the parts of a split sparse image (x_sparsechunk.0, x_sparsechunk.1) in one container.
 --redo ANALYZER instead offers everything that analyzer (aes, or aes@1) decomposed to it again,
 replacing its recipes with what it proposes now: what a newer form of its recipe adds, such
 as an index for range reads, reaches what was stored before. --redo-op OP narrows it to the

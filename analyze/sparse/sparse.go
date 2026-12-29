@@ -4,7 +4,8 @@
 //
 // An image split to flash in parts is files that each declare all of it and hold a span: one
 // becomes that span alone, not the image with most of it zeros, which would cost its whole
-// size each and could be taken for a file system whose files are zeros.
+// size each and could be taken for a file system whose files are zeros. A rescan lays the
+// spans of a container's parts out as the image (Overlay).
 package sparse
 
 import (
@@ -61,11 +62,12 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 type header struct {
 	fileHdr, chunkHdr, block int64
 	chunks                   uint32
+	blocks                   int64 // of the image
 }
 
 func parseHeader(b []byte) (header, error) {
 	le := binary.LittleEndian
-	h := header{int64(le.Uint16(b[8:])), int64(le.Uint16(b[10:])), int64(le.Uint32(b[12:])), le.Uint32(b[20:])}
+	h := header{int64(le.Uint16(b[8:])), int64(le.Uint16(b[10:])), int64(le.Uint32(b[12:])), le.Uint32(b[20:]), int64(le.Uint32(b[16:]))}
 	switch {
 	case le.Uint32(b) != magic || le.Uint16(b[4:]) != 1:
 		return h, errors.New("not a version 1 sparse image")
@@ -238,4 +240,51 @@ func (f *filled) ReadAt(p []byte, off int64) (int, error) {
 		p[i] = v[(off+int64(i))%4]
 	}
 	return len(p), nil
+}
+
+// Overlay is of a part: its span starts where Analyze has it start.
+func (Analyzer) Overlay(r io.ReaderAt, size int64, name string) (reassemble.Overlay, error) {
+	var o reassemble.Overlay
+	buf := make([]byte, min(size, 64<<10))
+	if _, err := r.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return o, err
+	}
+	if len(buf) < headerLen {
+		return o, errors.New("too short")
+	}
+	h, err := parseHeader(buf)
+	if err != nil {
+		return o, err
+	}
+	if o.Whole = h.blocks * h.block; o.Whole > maxRaw {
+		return o, fmt.Errorf("expands past %d bytes", int64(maxRaw))
+	}
+	le := binary.LittleEndian
+	lead := int64(0)
+	for at := h.fileHdr; ; {
+		if at+chunkLen > int64(len(buf)) {
+			return o, errors.New("no data near its start")
+		}
+		c := buf[at:]
+		kind, n := le.Uint16(c), int64(le.Uint32(c[4:]))
+		if n > 0 && (kind == chunkRaw || kind == chunkFill) {
+			break
+		}
+		if kind == chunkDontCare {
+			if lead += n * h.block; lead > o.Whole {
+				return o, errors.New("its data starts past the image's end")
+			}
+		}
+		at += max(int64(le.Uint32(c[8:])), chunkLen)
+	}
+	if lead >= splitGap {
+		o.At = lead
+	}
+	o.Name = strings.TrimSuffix(name, path.Ext(name))
+	if n := len(o.Name) - len("sparsechunk"); n > 0 && strings.EqualFold(o.Name[n:], "sparsechunk") {
+		if s := strings.TrimRight(o.Name[:n], "_.-"); path.Base(s) != "." && !strings.HasSuffix(s, "/") {
+			o.Name = s
+		}
+	}
+	return o, nil
 }

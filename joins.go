@@ -114,8 +114,10 @@ type splitSet struct {
 // partSets finds them from the paths recorded. A file's first part is X.000 or X.001, or, the
 // rest being numbered from 1, X itself or X with an extension, as SQLite's multiplexor names
 // the parts of X.db: X.db, X.001, X.002.
-func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, map[string]*splitSet, error) {
-	sets, splits := map[string]*partSet{}, map[string]*splitSet{}
+//
+// firsts is the objects at each path numbered 0, as an Overlayer's parts are.
+func (a *Archive) partSets(ctx context.Context) (sets map[string]*partSet, splits map[string]*splitSet, firsts map[string][]Hash, err error) {
+	sets, splits, firsts = map[string]*partSet{}, map[string]*splitSet{}, map[string][]Hash{}
 	add := func(hs []Hash, h Hash) []Hash {
 		if slices.Contains(hs, h) {
 			return hs
@@ -131,6 +133,10 @@ func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, map[string
 		})
 	}
 	if err := rows(func(p string, h Hash) {
+		if strings.HasSuffix(p, ".0") {
+			firsts[p] = add(firsts[p], h)
+			return
+		}
 		if stem, n, ok := splitPart(p); ok {
 			s := splits[stem]
 			if s == nil {
@@ -151,14 +157,14 @@ func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, map[string
 		}
 		s.numbered[n] = add(s.numbered[n], h)
 	}); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	maps.DeleteFunc(sets, func(_ string, s *partSet) bool { return s.numbered[1] == nil })
 	maps.DeleteFunc(splits, func(_ string, s *splitSet) bool { return s.numbered[1] == nil })
 	if len(sets)+len(splits) == 0 {
-		return nil, nil, nil
+		return nil, nil, firsts, nil
 	}
-	err := rows(func(p string, h Hash) {
+	err = rows(func(p string, h Hash) {
 		if _, _, ok := partName(p); ok {
 			return
 		}
@@ -173,7 +179,7 @@ func (a *Archive) partSets(ctx context.Context) (map[string]*partSet, map[string
 			}
 		}
 	})
-	return sets, splits, err
+	return sets, splits, firsts, err
 }
 
 // joinSet is parts that make a file, in order, and the analyzer that says so.
@@ -184,6 +190,11 @@ type joinSet struct {
 	i     int                   // by's index
 	key   string                // its triedJoin key
 	proof func(io.Reader) error // Splittable's, nil if by is only Joinable
+
+	// overlaid says the parts are an Overlayer's spans, and gaps (gapPart): any analyzer may
+	// decompose the file, by not being its own. failed is then the key if none does.
+	overlaid bool
+	failed   string
 }
 
 func newJoinSet(ans analyzers, i int, path string, parts []Digests) joinSet {
@@ -200,6 +211,7 @@ func newJoinSet(ans analyzers, i int, path string, parts []Digests) joinSet {
 // with the same first are left: nothing says which is the file.
 func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error) {
 	var by, splitBy []int
+	overlays := false
 	for i, an := range ans.list {
 		if _, ok := an.(Joinable); ok {
 			by = append(by, i)
@@ -207,11 +219,13 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 		if _, ok := an.(Splittable); ok {
 			splitBy = append(splitBy, i)
 		}
+		_, ok := an.(Overlayer)
+		overlays = overlays || ok
 	}
-	if _, ok := a.reg.Op(spliceOp); !ok || len(by)+len(splitBy) == 0 {
+	if _, ok := a.reg.Op(spliceOp); !ok || len(by)+len(splitBy) == 0 && !overlays {
 		return nil, nil
 	}
-	sets, splits, err := a.partSets(ctx)
+	sets, splits, firsts, err := a.partSets(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +277,11 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 		ferr = cmp.Or(ferr, err)
 		return slices.Contains(tried, j.key)
 	})
-	return out, ferr
+	if ferr != nil || !overlays {
+		return out, ferr
+	}
+	os, err := a.overlaySets(ctx, ans, firsts)
+	return append(out, os...), err
 }
 
 // setsFrom is every set that starts with first, of path p, and goes on with the parts numbered
@@ -478,11 +496,13 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 		return err
 	}
 	for _, j := range sets {
+		key := j.key
 		_, err := a.join(ctx, ans, j, rep, nil)
 		var u *UnbuildableError
 		var no *UnjoinableError
 		if errors.As(err, &no) {
 			a.logf("%s %s: %v", j.parts[0].ID, j.path, no)
+			key = cmp.Or(j.failed, key)
 		} else if errors.As(err, &u) || errors.Is(err, ErrNotFound) { // a part lost: no reason to leave the rest
 			a.logf("%s %s: not joined: %v", j.parts[0].ID, j.path, err)
 			continue
@@ -491,7 +511,7 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 		} else {
 			rep.Joined++
 		}
-		if err := a.store.AddTried(j.parts[0].ID, triedJoin, []string{j.key}); err != nil {
+		if err := a.store.AddTried(j.parts[0].ID, triedJoin, []string{key}); err != nil {
 			return err
 		}
 	}
@@ -718,9 +738,14 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 		return d, err
 	}
 	segs := make([][3]int64, len(j.parts))
-	ins := make([]InputSpec, len(j.parts))
+	ins := make([]InputSpec, 0, len(j.parts))
 	for i, p := range j.parts {
-		segs[i], ins[i] = [3]int64{int64(i), 0, p.Size}, RefTo(p.ID, p.Size)
+		if isGap(p) {
+			segs[i] = [3]int64{-1, 0, p.Size}
+			continue
+		}
+		segs[i] = [3]int64{int64(len(ins)), 0, p.Size}
+		ins = append(ins, RefTo(p.ID, p.Size))
 	}
 	rec, err := a.joinRecipe(d, segs, ins, metaJoin)
 	if err != nil {
@@ -742,7 +767,7 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 				return false
 			}
 			by, err := ParseOpID(r.Meta.Analyzer)
-			return err == nil && by.Name == j.by.ID().Name
+			return err == nil && (j.overlaid || by.Name == j.by.ID().Name)
 		}), err
 	}
 	ok, err := opened()
@@ -759,6 +784,9 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 			if err := a.batch(func(a *Archive) error { return a.store.TrashRecipe(d.ID, id, ReasonRedone) }); err != nil {
 				return d, err
 			}
+		}
+		if j.overlaid {
+			return d, &UnjoinableError{errNotOverlaid}
 		}
 		return d, &UnjoinableError{fmt.Errorf("%s does not decompose the %d parts", j.by.ID(), len(j.parts))}
 	}
@@ -827,6 +855,12 @@ func (a *Archive) readParts(ctx context.Context, j joinSet) (Digests, []byte, er
 	}
 	var err error
 	for _, p := range j.parts {
+		if isGap(p) {
+			if err = writeZeroes(w, p.Size); err != nil {
+				break
+			}
+			continue
+		}
 		if err = a.Build(ctx, p.ID, w); err != nil {
 			break
 		}
@@ -855,7 +889,12 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 		octx, t := a.withTask(ctx, "object", j.path, d.Size)
 		defer t.End()
 		prog.track(h, t)
-		obj := &partsObject{a: a, ctx: octx, parts: j.parts, starts: starts, d: d, hint: hint, again: ans.key(j.i, "")}
+		obj := &partsObject{a: a, ctx: octx, parts: j.parts, starts: starts, d: d, hint: hint}
+		if j.overlaid {
+			obj.zero = map[Hash]bool{{}: true}
+		} else {
+			obj.again = ans.key(j.i, "")
+		}
 		defer obj.close()
 		s := a.newSession(ans)
 		s.idle, s.barred = pool, setOf(h)
@@ -890,7 +929,7 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 	for _, p := range parts {
 		x := part{Digests: p, at: off}
 		off += p.Size
-		if seen[p.ID] || p.Size == 0 {
+		if seen[p.ID] || p.Size == 0 || isGap(p) {
 			continue
 		}
 		seen[p.ID] = true

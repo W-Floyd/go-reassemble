@@ -1,0 +1,190 @@
+package builtin
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
+)
+
+// overlayPart is raw's bytes from from to to as a part of it split to be flashed, its zero
+// blocks left out within.
+func overlayPart(raw []byte, from, to int) []byte {
+	const bs = 4096
+	le := binary.LittleEndian
+	p := makeSparse(raw[from:to])
+	body, chunks := p[28:], le.Uint32(p[20:])
+	skip := func(n int) []byte {
+		if n == 0 {
+			return nil
+		}
+		chunks++
+		b := le.AppendUint32(le.AppendUint32([]byte{0xc3, 0xca, 0, 0}, uint32(n/bs)), 12)
+		return b
+	}
+	before, after := skip(from), skip(len(raw)-to)
+	h := bytes.Clone(p[:28])
+	le.PutUint32(h[16:], uint32(len(raw)/bs))
+	le.PutUint32(h[20:], chunks)
+	return slices.Concat(h, before, body, after)
+}
+
+// TestOverlay: a rescan lays the spans of the parts one container holds out as their file, if
+// they are all there and something decomposes it. All that was ingested still builds.
+func TestOverlay(t *testing.T) {
+	const mib = 1 << 20
+	random := func(seed byte, n int) []byte {
+		b := make([]byte, n)
+		rand.NewChaCha8([32]byte{seed}).Read(b)
+		return b
+	}
+	if mke2fs() == "" {
+		t.Skip("no mke2fs")
+	}
+	// Its large file has blocks in every part.
+	raw := makeExt4(t, append(corpus(1), file{"large", random(1, 6*mib+mib/4)}), "8M", "-t", "ext4", "-O", "^has_journal", "-b", "4096")
+	raw2 := makeExt4(t, []file{{"large", random(2, 3*mib)}}, "8M", "-t", "ext4", "-O", "^has_journal", "-b", "4096")
+	copy(raw2[8*mib-4096:], random(4, 4096)) // the last part's span is this alone, after a gap
+	noise := random(3, 8*mib)
+	parts := func(raw []byte, ats ...int) []file {
+		var fs []file
+		for i := range len(ats) - 1 {
+			fs = append(fs, file{fmt.Sprintf("img/system.img_sparsechunk.%d", i), overlayPart(raw, ats[i], ats[i+1])})
+		}
+		return fs
+	}
+	set := parts(raw, 0, 2*mib, 3*mib, 6*mib, 8*mib)
+	swapped := slices.Clone(set)
+	swapped[1].data, swapped[2].data = set[2].data, set[1].data
+	other := slices.Clone(set)
+	other[2].data = overlayPart(append(bytes.Clone(raw), make([]byte, mib)...), 3*mib, 6*mib)
+	renamed := slices.Clone(set)
+	renamed[3].name = "img/system.img_sparsechunk.4"
+	overlap := slices.Clone(set)
+	overlap[2].data = overlayPart(raw, 2*mib, 6*mib)
+	for _, tt := range []struct {
+		name  string
+		tars  [][]file
+		zips  [][]file
+		loose []file
+		want  [][]byte
+	}{
+		{name: "in a tar", tars: [][]file{set}, want: [][]byte{raw}},
+		{name: "deflated in a zip", zips: [][]file{set}, want: [][]byte{raw}},
+		{name: "a gap between two", tars: [][]file{parts(raw2, 0, 2*mib, 4*mib, 8*mib)}, want: [][]byte{raw2}},
+		{name: "two releases of one name", tars: [][]file{set, parts(raw2, 0, 2*mib, 4*mib, 8*mib)}, want: [][]byte{raw, raw2}},
+		{name: "one set in two containers", tars: [][]file{set}, zips: [][]file{set}, want: [][]byte{raw}},
+
+		{name: "loose", loose: set},
+		{name: "a middle part missing", tars: [][]file{{set[0], set[2], set[3]}}},
+		{name: "a number missing", tars: [][]file{renamed}},
+		{name: "the first part missing", tars: [][]file{set[1:]}},
+		{name: "one part", tars: [][]file{set[:1]}},
+		{name: "parts in another order", tars: [][]file{swapped}},
+		{name: "a part of a larger file", tars: [][]file{other}},
+		{name: "one over another", tars: [][]file{overlap}},
+		{name: "two parts of a number", tars: [][]file{append(slices.Clone(set), file{set[1].name, set[2].data})}},
+		{name: "a part that is no part", tars: [][]file{{set[0], {set[1].name, []byte("text")}, set[2], set[3]}}},
+		{name: "parts over two containers", tars: [][]file{set[:2], set[2:]}},
+		{name: "no format's", tars: [][]file{parts(noise, 0, 2*mib, 8*mib)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			reg := Registry()
+			fs, err := fsstore.Init(filepath.Join(t.TempDir(), "s"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fs.Close()
+			for _, st := range []reassemble.Store{memstore.New(), fs} {
+				a := newArchive(t, st, reg, reassemble.WithLog(t.Logf))
+				id := func(b []byte) reassemble.Hash { return reassemble.DefaultHash.Sum(b) }
+				all := map[reassemble.Hash][]byte{}
+				ingest := func(name string, b []byte) {
+					d, err := a.Ingest(ctx, bytes.NewReader(b), reassemble.Hint{Path: name})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := st.SetRef(d.ID.String()[:8]+"/"+name, d.ID); err != nil {
+						t.Fatal(err)
+					}
+					all[d.ID] = b
+				}
+				for _, fs := range tt.tars {
+					ingest("p.tar", makeTar(fs))
+				}
+				for _, fs := range tt.zips {
+					ingest("p.zip", makeZip(fs, zip.Deflate))
+				}
+				for _, f := range tt.loose {
+					ingest(f.name, f.data)
+				}
+				rep, err := a.Rescan(ctx)
+				if err != nil || rep.Joined != len(tt.want) {
+					t.Fatalf("rescan: %+v, %v; want %d joined", rep, err, len(tt.want))
+				}
+				if rep, err := newArchive(t, st, reg).Rescan(ctx); err != nil || rep.Joined+rep.Tried+rep.Revised != 0 {
+					t.Errorf("rescan again: %+v, %v; want nothing done", rep, err)
+				}
+				if err := a.ReleasePins(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.GC(ctx, reassemble.GCOptions{PruneRecipes: true}); err != nil {
+					t.Fatal(err)
+				}
+				joined := map[reassemble.Hash]string{}
+				if err := st.ViewRows(func(v reassemble.View) error {
+					if v.By == "join@1" {
+						joined[v.ID] = v.Name
+					}
+					return nil
+				}); err != nil || len(joined) != len(tt.want) {
+					t.Errorf("%d joined files are views, %v; want %d", len(joined), err, len(tt.want))
+				}
+				for _, w := range tt.want {
+					if joined[id(w)] != "system.img" {
+						t.Errorf("joined %v, not system.img of %s", joined, id(w))
+					}
+					if l, err := st.(reassemble.MemberLister).MembersIn(ctx, id(w), ""); err != nil || l.Analyzer != "ext4@4" {
+						t.Errorf("lists %+v, %v", l, err)
+					}
+					all[id(w)] = w
+				}
+				b := newArchive(t, st, reg)
+				for h, want := range all {
+					var got bytes.Buffer
+					if err := b.Build(ctx, h, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+						t.Errorf("%s of %d bytes does not build: %v", h, len(want), err)
+					}
+				}
+				// Joined, no span is kept beside the file it is of.
+				if err := st.Blobs(func(h reassemble.Hash, size int64) error {
+					if len(tt.want) > 0 && size >= mib {
+						var got bytes.Buffer
+						if err := b.Build(ctx, h, &got); err != nil {
+							return err
+						}
+						for _, w := range tt.want {
+							if bytes.Contains(w, got.Bytes()) {
+								t.Errorf("a span of %d bytes is still a blob", size)
+							}
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}

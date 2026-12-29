@@ -195,9 +195,12 @@ scoped by recipe ID. Left:
     already, but reads each set whole, so it is run only on a set nothing else rivals.
   - Split gzip: nothing in it says its length, so proof is inflating to the CRC and size at the
     end, a full read per set tried. Bound the sets first.
-  - Sparse image parts: each is a whole sparse image, to be overlaid, not spliced, so not a join
-    but an op or a `blockmap` of their contents.
-  Count the last two in the archive before building either.
+    Count them in the archive first.
+  - Sparse image parts that no container holds (`overlays.go`): nothing in them tells that the last is
+    missing. Parts under one directory of refs could be a set, if that is found some other way.
+- EROFS: the logical partitions of newer super images, opaque without it. In the one set seen
+  (5.5 GB in 42 parts) all seven that hold anything are EROFS, LZ4-compressed: files need an op that
+  compresses their clusters to the same bytes, as `zlibblocks@1` does squashfs's.
 - Gzips of more than 4,096 members (`maxMembers`; bgzip makes one for each 64 KiB) are not joined.
   Each range read of the joined file decodes its recipe's whole JSON (`splice.parse`) and encodes the
   recipe for its ID (`rangeEnvOf`), so reading every member is quadratic. Keep the parsed layout in

@@ -148,7 +148,7 @@ function taskRows(s, depth) {
 function render(s) {
   $('where').textContent = s.dir + ' · store ' + s.store + (s.prefix ? ' · only ' + s.prefix + '/' : '');
   const failed = s.files.filter(f => f.state === 'failed').length;
-  $('state').textContent = s.paused ? 'Paused: new files wait, and can be read' : s.packing ? 'Packing' : s.rescan === 'running' ? 'Rescanning' :
+  $('state').textContent = s.paused ? 'Paused: new files wait, and can be read' : s.packing ? 'Packing' : s.joining ? 'Joining split files' : s.rescan === 'running' ? 'Rescanning' :
     s.files.some(f => f.state === 'storing') ? 'Storing files' : failed ? failed + ' failed, to be tried again' : s.files.some(f => f.state === 'waiting') ? 'Waiting for files to settle' : s.waiting ? 'Files are being written' : s.rescan ? 'Rescan due' : 'Idle';
   $('pause').textContent = s.paused ? 'Resume' : 'Pause';
   $('pause').onclick = e => act(e.target, s.paused ? '/resume' : '/pause');

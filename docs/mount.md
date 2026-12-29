@@ -26,6 +26,9 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
 - Once files were stored and nothing has happened for `--pack`, the whole store is packed, not only
   the refs mounted. An ingest stops it, keeping the deltas made, and it goes on from them later;
   `STORE/mount/unpacked` says it is owed, across restarts. `--pack 0` turns it off.
+- Once files were stored and nothing has happened for `--settle`, files stored cut into parts, on their
+  own or in an archive, are joined, as a rescan joins them (`Archive.JoinParts`). An ingest stops it,
+  and it starts again after. It goes before a pack. Parts not all there are left for when more is stored.
 - If the analyzers, their versions or secrets are not those the last whole rescan began with, the
   store is rescanned from the start of the mount (`--rescan=false`: not), so an upgrade reaches what
   is stored. The store notes which those were when a rescan finishes, so one cut short is done by

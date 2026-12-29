@@ -486,6 +486,17 @@ func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+// JoinParts joins the files stored cut into parts, as Rescan does last, and does nothing else of
+// it: for once files were ingested, as Ingest does not join, their parts coming in any order. Of
+// the report only Joined, Trashed and Unbuildable are set. With nothing to join it costs a read
+// of the paths recorded, and a few small ones of what is named as a part.
+func (a *Archive) JoinParts(ctx context.Context) (RescanReport, error) {
+	defer a.writing()()
+	var rep RescanReport
+	err := a.joinParts(ctx, a.analyzers(), &rep)
+	return rep, err
+}
+
 // joinParts joins the files stored cut into parts (joinSets), reporting how many. A joined file is
 // kept only if the analyzer that said it is whole decomposes it: stored as a splice of its
 // parts, it is a view of the first. The parts are then ranges of it, and their bytes go, if

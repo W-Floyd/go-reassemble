@@ -22,7 +22,8 @@ func (c *command) mount() []*cobra.Command {
 renamed and deleted, until interrupted or unmounted. A file written is kept as it is under
 STORE/mount, and read from there, until no one has had it open for writing for --settle; it is
 then ingested, rebuilt from the store to check it, named by a ref, and its copy deleted. What a
-stopped mount had not got to, the next one does. Once files have been stored and nothing has
+stopped mount had not got to, the next one does. Split files are joined once their parts are
+stored, as rescan does. Once files have been stored and nothing has
 happened for --pack, the whole store is packed, as pack does, until the next file is ingested;
 what deltas replace is in trash until purge. If the analyzers or --secrets are not those of the
 last whole rescan, the store is rescanned, as rescan does, while it is mounted, giving way to files

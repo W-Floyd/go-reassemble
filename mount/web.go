@@ -266,6 +266,7 @@ type webStatus struct {
 	Prefix   string        `json:"prefix"`
 	Paused   bool          `json:"paused"`
 	Packing  bool          `json:"packing"`
+	Joining  bool          `json:"joining"`
 	Rescan   string        `json:"rescan"`   // running, due, or "" if not asked for
 	PackOwed bool          `json:"packOwed"` // it will be packed, once all is quiet or as asked
 	Unpacked bool          `json:"unpacked"`
@@ -362,7 +363,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	s.Paused, s.Packing, s.Unpacked = d.paused, d.packing != nil, d.unpacked
+	s.Paused, s.Packing, s.Joining, s.Unpacked = d.paused, d.packing != nil, d.joining != nil, d.unpacked
 	s.PackOwed = d.packNow || d.unpacked && d.o.Pack > 0
 	if d.rescanning != nil {
 		s.Rescan = "running"
@@ -393,7 +394,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	return s, nil
 }
 
-// pause has no more ingests started, and stops a pack or rescan, until it is undone or the mount ends.
+// pause has no more ingests started, and stops a pack, join or rescan, until it is undone or the mount ends.
 func (d *drops) pause(on bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

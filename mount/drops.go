@@ -48,12 +48,15 @@ type drops struct {
 	unpacked bool      // files were stored since the last whole pack; so says unpackedFile, across mounts
 	packing  context.CancelFunc
 	packNow  bool // asked for
-	paused   bool // nothing is ingested, packed or rescanned
+	paused   bool // nothing is ingested, joined, packed or rescanned
 	packKick chan struct{}
 
 	rescan     bool // asked for, and not done
 	rescanCut  bool // an ingest stopped it: it goes on once all is quiet
 	rescanning context.CancelFunc
+
+	unjoined bool // files were stored since parts were last looked for (Archive.JoinParts)
+	joining  context.CancelFunc
 
 	totals totals
 
@@ -133,7 +136,7 @@ func openDrops(st *fsstore.Store, a *reassemble.Archive, o Options) (_ *drops, e
 		return nil, err
 	}
 	if _, err := os.Stat(d.unpackedFile()); err == nil {
-		d.unpacked = true
+		d.unpacked, d.unjoined = true, true // joined before packed: it may not have got to either
 	}
 	notes, err := st.Note(attrNote)
 	if err != nil {
@@ -804,6 +807,7 @@ func (d *drops) name(w *drop, gen int, h reassemble.Hash) error {
 	if err := d.owePack(); err != nil {
 		return err
 	}
+	d.unjoined = true
 	t := attr{w.name, h.String(), fi.ModTime().UnixNano(), uint32(fi.Mode().Perm())}
 	return d.move(func(st reassemble.Store) error { return st.SetRef(w.name, h) }, "", &t)
 }
@@ -820,7 +824,7 @@ func (d *drops) owePack() error {
 	return nil
 }
 
-// yield stops the pack or rescan under way, to go on later. d.mu is held.
+// yield stops the pack, join or rescan under way, to go on later. d.mu is held.
 func (d *drops) yield() {
 	if d.packing != nil {
 		d.packing()
@@ -828,11 +832,14 @@ func (d *drops) yield() {
 	if d.rescanning != nil {
 		d.rescanning()
 	}
+	if d.joining != nil {
+		d.joining()
+	}
 }
 
 // packs packs the store each time files have been stored and then nothing has happened for
-// o.Pack, or when asked to, and rescans it when asked to, one at a time, until ctx is done. An
-// ingest stops either: what it did is kept, and it goes on from there once all is quiet again.
+// o.Pack, or when asked to, joins the split files among them after o.Settle, and rescans the
+// store when asked to, one at a time, until ctx is done. An ingest stops any: what it did is kept, and it goes on from there once all is quiet again.
 func (d *drops) packs(ctx context.Context) {
 	for {
 		run, wait := d.nextPack(ctx)
@@ -853,7 +860,7 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	due := d.o.Pack > 0 && d.unpacked
-	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan {
+	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan && !d.unjoined {
 		return nil, max(d.o.Pack, time.Second)
 	}
 	if d.rescan { // before a pack, which takes what it stores
@@ -861,6 +868,12 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 			return nil, wait
 		}
 		return d.rescanRun(ctx), 0
+	}
+	if d.unjoined {
+		if wait := time.Until(d.changed.Add(d.o.Settle)); wait > 0 && !d.packNow {
+			return nil, wait
+		}
+		return d.joinRun(ctx), 0
 	}
 	if wait := time.Until(d.changed.Add(d.o.Pack)); wait > 0 && !d.packNow {
 		return nil, wait
@@ -922,6 +935,35 @@ func (d *drops) rescanRun(ctx context.Context) func() {
 		d.rescan = false
 		if err != nil {
 			d.logf("rescan: %v", err)
+		} else {
+			d.unjoined = false
+		}
+	}
+}
+
+// joinRun claims the join of what was stored in parts. d.mu is held.
+func (d *drops) joinRun(ctx context.Context) func() {
+	ctx, d.joining = context.WithCancel(ctx)
+	return func() {
+		start := time.Now()
+		rep, err := d.a.JoinParts(ctx)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		stopped := ctx.Err() != nil
+		d.joining()
+		d.joining = nil
+		if rep.Joined > 0 {
+			if err := d.owePack(); err != nil {
+				d.logf("%v", err)
+			}
+			d.logf("split files joined: %d, %d bytes moved to trash, in %s", rep.Joined, rep.Trashed, time.Since(start).Round(time.Millisecond))
+		}
+		if stopped {
+			return
+		}
+		d.unjoined = false
+		if err != nil { // tried again once more is stored, or at the next rescan
+			d.logf("join: %v", err)
 		}
 	}
 }

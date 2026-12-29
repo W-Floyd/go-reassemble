@@ -718,6 +718,7 @@ The joined file J is then a `splice@1` of its parts and a view of the first, and
 a gzip and its contents may. J is offered to later analyzer versions as a blob pack replaced
 is. A set that failed is recorded on its first part (kind `#join`), under the analyzer's key,
 and tried again only once that changes. Ingest does not join: parts may come in any order.
+The mount does, once all is quiet (`JoinParts`).
 Not joined: parts of three or more where several releases have middle parts of one size, as
 nothing says which go together; gzip, whose length only a full read would show.
 

@@ -48,6 +48,8 @@ func containerOf(target byte, params string, files []file) *reassemble.Recipe {
 // TestListings lists awkward paths alike from rows, from recipes, before the store's rows are
 // made, and across changes by this build and by one that knows nothing of listings.
 func TestListings(t *testing.T) {
+	defer func(n int) { maxRows = n }(maxRows)
+	maxRows = 7 // the awkward ones over several groups
 	var deep []file
 	for i := range 100 { // more than skipAfter in one subdirectory
 		deep = append(deep, file{path: fmt.Sprintf("d/e/%03d", i)}, file{path: fmt.Sprintf("d/%03d/x", i)})
@@ -58,6 +60,7 @@ func TestListings(t *testing.T) {
 		{path: "case/Image"}, {path: "Case/image"}, {path: "deep/deep/deep"}, {path: "s/deep/x"}, {path: "blank", data: ""},
 		{path: "twice", data: "1"}, {path: "twice"}, {path: "twice", none: true}, {path: "zip/"}, {path: "zip/f", kind: "deflate", empty: true},
 		{path: ""}, {path: "%_"}, {path: "x/y/image#ext4-metadata", kind: "ext4-metadata"}, {path: "in/line", kind: "deflate", data: "z"}, {path: "e/m/pty", none: true},
+		{path: "bad/\xff\xfe"}, {path: "nul/a\x00b"}, {path: `quote/"\'`, kind: `"'`},
 	}, deep...)
 	containers := []*reassemble.Recipe{
 		containerOf(1, `{}`, awkward),

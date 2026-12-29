@@ -119,8 +119,12 @@ func postingsLacked(ctx context.Context, on querier, container reassemble.Hash) 
 	return lacked, drop, nil
 }
 
-// maxPostings is how many rows of named are written at once.
-var maxPostings = 5000
+// maxRows is how many rows of members or named are written at once: a statement each costs
+// more than the row.
+var maxRows = 5000
+
+// hexOf is s as it goes in JSON, which has only UTF-8.
+func hexOf(s string) string { return hex.EncodeToString([]byte(s)) }
 
 // writePostings makes the changes postingsLacked found.
 func (s *Store) writePostings(add, drop []posting) error {
@@ -130,10 +134,10 @@ func (s *Store) writePostings(add, drop []posting) error {
 		}
 	}
 	for len(add) > 0 {
-		n := min(len(add), maxPostings)
+		n := min(len(add), maxRows)
 		rows := make([][3]any, n)
 		for i, p := range add[:n] {
-			rows[i] = [3]any{hex.EncodeToString([]byte(p.name)), p.seq, p.upto} // hex: JSON has only UTF-8
+			rows[i] = [3]any{hexOf(p.name), p.seq, p.upto}
 		}
 		b, err := json.Marshal(rows)
 		if err != nil {
@@ -226,7 +230,7 @@ func (s *Store) fillNamesOf(ctx context.Context, container reassemble.Hash) (don
 		if err := ctx.Err(); err != nil {
 			return false, wrote, err
 		}
-		a, d := add[:min(len(add), maxPostings)], drop[:min(len(drop), maxPostings)]
+		a, d := add[:min(len(add), maxRows)], drop[:min(len(drop), maxRows)]
 		add, drop = add[len(a):], drop[len(d):]
 		last, changed := len(add)+len(drop) == 0, false
 		if err := s.BatchScope(func(v reassemble.Store) error {
@@ -320,7 +324,7 @@ func (s *Store) NamesMatching(ctx context.Context, sub string, fn func(name stri
 func (s *Store) MembersNamed(ctx context.Context, names []string, fn func(reassemble.HeldMember) bool) error {
 	list := make([]string, len(names))
 	for i, n := range names {
-		list[i] = hex.EncodeToString([]byte(n)) // JSON has only UTF-8
+		list[i] = hexOf(n)
 	}
 	b, err := json.Marshal(list)
 	if err != nil {

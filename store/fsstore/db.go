@@ -40,8 +40,11 @@ import (
 //   - a 256 MB page cache: digest keys are random, so every insert lands on a different page.
 //   - journal_size_limit=256 MB: what a WAL grew to under readers is cut back to that when
 //     it next starts over, not kept. Writers that leave it no pause are cutWAL's.
+//   - temp_store=MEMORY: what undoes one statement is otherwise written to a file, by each
+//     that fires a trigger: 7% of ingesting 12,000 small files. Not in spilling.
 const dsnPragmas = "?_pragma=busy_timeout(600000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
-	"&_pragma=wal_autocheckpoint(0)&_pragma=cache_size(-262144)&_pragma=journal_size_limit(268435456)&_txlock=immediate"
+	"&_pragma=wal_autocheckpoint(0)&_pragma=cache_size(-262144)&_pragma=journal_size_limit(268435456)" +
+	"&_pragma=temp_store(MEMORY)&_txlock=immediate"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS blobs (id BLOB PRIMARY KEY, size INTEGER NOT NULL, zstd INTEGER NOT NULL, data BLOB, stored INTEGER); -- data NULL: a file; stored: its bytes on disk, NULL until known
@@ -920,6 +923,29 @@ func (d *db) rowOf(hs []reassemble.Hash, q string, args []any, dest ...any) erro
 	return d.read(hs, func(on querier) error { return on.QueryRowContext(ctx, q, args...).Scan(dest...) })
 }
 
+// spilling runs fn in a transaction whose sorts go to disk past the page cache: an index of
+// all a store has does not fit in memory.
+func (d *db) spilling(ctx context.Context, fn func(*sql.Tx) error) error {
+	c, err := d.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, `PRAGMA temp_store=FILE`); err != nil {
+		return err
+	}
+	defer c.ExecContext(context.Background(), `PRAGMA temp_store=MEMORY`) // dsnPragmas'
+	tx, err := c.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // init checks the file is a store, creating one with settings create if it is empty and
 // create is not nil.
 func (d *db) init(create *Settings) error {
@@ -972,36 +998,30 @@ func (d *db) init(create *Settings) error {
 	}
 	// Every statement is IF NOT EXISTS: a table added since the store was made is created.
 	// The blobs table is not recreated, so a store from before stored sizes is migrated.
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(schema); err != nil {
-		return err
-	}
-	if err := migrateTotals(tx); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(planGenSchema + recipeChangesSchema); err != nil {
-		return err
-	}
-	if err := migrateMembers(tx); err != nil {
-		return err
-	}
-	if err := migrateListings(tx); err != nil {
-		return err
-	}
-	if err := migrateNames(tx); err != nil {
-		return err
-	}
-	if err := migrateRefNames(tx); err != nil {
-		return err
-	}
-	if err := migrateKeep(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return d.spilling(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(schema); err != nil {
+			return err
+		}
+		if err := migrateTotals(tx); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(planGenSchema + recipeChangesSchema); err != nil {
+			return err
+		}
+		if err := migrateMembers(tx); err != nil {
+			return err
+		}
+		if err := migrateListings(tx); err != nil {
+			return err
+		}
+		if err := migrateNames(tx); err != nil {
+			return err
+		}
+		if err := migrateRefNames(tx); err != nil {
+			return err
+		}
+		return migrateKeep(tx)
+	})
 }
 
 func (d *db) exec(q string, args ...any) error {
@@ -1558,11 +1578,8 @@ func (s *Store) AllTried(ctx context.Context, total func(int64), fn func(h reass
 }
 
 func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
+	var old sql.NullString // most often there is no row: read only once one is in the way
 	for {
-		old, err := s.triedRow(h, kind)
-		if err != nil {
-			return err
-		}
 		tried := slices.Clone(keys)
 		if old.Valid {
 			tried = append(tried, strings.Split(old.String, "\n")...)
@@ -1572,6 +1589,9 @@ func (s *Store) AddTried(h reassemble.Hash, kind string, keys []string) error {
 		n, err := s.execCount(`INSERT INTO analyzed VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET tried = excluded.tried WHERE tried = ?`,
 			h[:], kind, strings.Join(slices.Compact(tried), "\n"), old)
 		if err != nil || n > 0 {
+			return err
+		}
+		if old, err = s.triedRow(h, kind); err != nil {
 			return err
 		}
 	}

@@ -400,17 +400,28 @@ func (p *pins) endWork(a *Archive, w *work, ok bool) {
 	}
 }
 
-// pin is Archive.pin for work: written through a, in the work's batch.
+// pin is Archive.pin for work: written through a, in the work's batch, each once, as renew
+// keeps them.
 func (w *work) pin(a *Archive, hs []Hash) (fresh []Hash, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	seen := map[Hash]bool{}
 	for _, h := range hs {
-		if !w.mine[h] {
-			w.mine[h] = true
+		if !w.mine[h] && !seen[h] {
+			seen[h] = true
 			fresh = append(fresh, h)
 		}
 	}
-	return fresh, a.store.Pin(w.owner, hs, a.now().Add(max(pinTTL, a.pins.linger)))
+	if len(fresh) == 0 {
+		return nil, nil
+	}
+	if err := a.store.Pin(w.owner, fresh, a.now().Add(max(pinTTL, a.pins.linger))); err != nil {
+		return nil, err
+	}
+	for _, h := range fresh {
+		w.mine[h] = true
+	}
+	return fresh, nil
 }
 
 // pinRead pins h for the work, once: a read inside write work is covered like what it

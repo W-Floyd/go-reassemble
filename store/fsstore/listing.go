@@ -3,6 +3,8 @@ package fsstore
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -197,16 +199,11 @@ func (s *Store) indexListings(ctx context.Context) error {
 	slog.Info("making the indexes of listings", "store", s.dir)
 	s.db.wlock.Lock()
 	defer s.db.wlock.Unlock()
-	tx, err := s.db.DB.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.db.spilling(ctx, func(tx *sql.Tx) error {
+		s.db.writes.Add(1)
+		_, err := tx.ExecContext(ctx, listingIndexes)
 		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, listingIndexes); err != nil {
-		return err
-	}
-	s.db.writes.Add(1)
-	if err := tx.Commit(); err != nil {
+	}); err != nil {
 		return err
 	}
 	slog.Info("made the indexes of listings", "store", s.dir, "elapsed", time.Since(start).Round(time.Millisecond))
@@ -421,11 +418,19 @@ func (s *Store) syncRows(container reassemble.Hash, ms []reassemble.ListedMember
 			return false, err
 		}
 	}
+	var add [][5]any
 	for _, m := range ms {
-		if _, ok := want[m.Name]; !ok {
-			continue
+		if _, ok := want[m.Name]; ok {
+			add = append(add, [5]any{hexOf(m.Name), hex.EncodeToString(memberID(m.Member)), m.Size, hexOf(m.Kind), flagsOf(m)})
 		}
-		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags) VALUES (?, ?, ?, ?, ?, ?)`, container[:], m.Name, memberID(m.Member), m.Size, m.Kind, flagsOf(m)); err != nil {
+	}
+	for rows := range slices.Chunk(add, maxRows) {
+		b, err := json.Marshal(rows)
+		if err != nil {
+			return false, err
+		}
+		if err := s.exec(`INSERT INTO members (container, path, member, size, kind, flags)
+SELECT ?, CAST(unhex(value ->> 0) AS TEXT), unhex(value ->> 1), value ->> 2, CAST(unhex(value ->> 3) AS TEXT), value ->> 4 FROM json_each(?) ORDER BY key`, container[:], string(b)); err != nil {
 			return false, err
 		}
 	}

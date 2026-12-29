@@ -57,8 +57,8 @@ func namesOnly(t *testing.T, s *Store) {
 // TestFillNames stops the making of a store's names at each of its steps, or writes to its
 // containers there: this build, or one that knows no names.
 func TestFillNames(t *testing.T) {
-	defer func(n int) { maxPostings = n }(maxPostings)
-	maxPostings = 100
+	defer func(n int) { maxRows = n }(maxRows)
+	maxRows = 100
 	var many, less []file
 	for i := range 300 {
 		many = append(many, file{path: fmt.Sprintf("dir %d/sub/name %d", i%50, i)})
@@ -76,7 +76,7 @@ func TestFillNames(t *testing.T) {
 		b := c.Target.ID[0]
 		changed[b] = containerOf(b, `{"changed":1}`, less)
 	}
-	const steps = 6 // of maxPostings rows at most: one, four of the second's 400, one
+	const steps = 6 // of maxRows rows at most: one, four of the second's 400, one
 	for _, tt := range []struct {
 		name string
 		do   func(t *testing.T, s *Store, stop func())

@@ -98,6 +98,9 @@ func ingestAs(t *testing.T, a *reassemble.Archive, ref, content string) reassemb
 	if err := a.Store().SetRef(ref, d.ID); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.ReleasePins(); err != nil {
+		t.Fatal(err)
+	}
 	return d.ID
 }
 

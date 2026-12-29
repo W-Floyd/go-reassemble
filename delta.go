@@ -1133,7 +1133,8 @@ const triedDelta = "#delta"
 // they found by content; the rest run in parallel, up to the archive's concurrency and delta
 // memory. Searches write nothing but signatures; each delta found is stored in a batch of
 // its own, one at a time. A blob searched in vain is recorded with its bases, and not
-// searched again until they change.
+// searched again until they change. Compact skips it by compactVersions too: raise its when a
+// change here could find more.
 func (a *Archive) Pack(ctx context.Context) (PackReport, error) {
 	defer a.writing()()
 	defer a.trimCopies()

@@ -14,6 +14,7 @@ type GCReport struct {
 	Swept        int   // objects no ref reaches, removed
 	SweptRecipes int   // their recipes
 	Trashed      int64 // bytes of their blobs
+	Held         int   // objects no ref reaches, but a pin does: a later GC may sweep them
 }
 
 // GCOptions chooses what GC does.
@@ -246,7 +247,6 @@ func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []H
 	if err != nil {
 		return nil, err
 	}
-	live := map[Hash]bool{}
 	stack := slices.Clone(roots)
 	for _, h := range refs {
 		stack = append(stack, h)
@@ -256,10 +256,16 @@ func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []H
 			stack = append(stack, c.Old)
 		}
 	}
+	live := map[Hash]bool{}
+	return live, reachFrom(ctx, live, inputs, stack)
+}
+
+// reachFrom adds to live what stack, which it uses up, reaches through inputs.
+func reachFrom(ctx context.Context, live map[Hash]bool, inputs map[Hash][]Hash, stack []Hash) error {
 	for n := 0; len(stack) > 0; n++ {
 		if n%(1<<16) == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		h := stack[len(stack)-1]
@@ -270,7 +276,7 @@ func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []H
 		live[h] = true
 		stack = append(stack, inputs[h]...)
 	}
-	return live, nil
+	return nil
 }
 
 // readGraph reads g afresh, under a task of ctx's.
@@ -348,10 +354,15 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, drop
 		if err != nil {
 			return err
 		}
-		live, err := a.reached(ctx, inputs, pinned)
+		live, err := a.reached(ctx, inputs, nil)
 		if err != nil {
 			return err
 		}
+		byRef := len(live)
+		if err := reachFrom(ctx, live, inputs, pinned); err != nil {
+			return err
+		}
+		rep.Held = len(live) - byRef
 		if empty := a.id.Sum(nil); !live[empty] {
 			if live[empty], err = a.listsEmpty(live); err != nil {
 				return err
@@ -413,6 +424,7 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, drop
 		return collect(a)
 	}
 	if err := a.batch(collect); err != nil {
+		rep.Swept, rep.SweptRecipes, rep.Trashed, rep.Held = 0, 0, 0, 0 // rolled back
 		return err
 	}
 	for _, h := range g.large {

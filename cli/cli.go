@@ -889,36 +889,54 @@ func (c *command) packBlobs(args []string, mem string, verbose bool) error {
 	if len(args) != 0 {
 		return usageError{"pack takes no arguments"}
 	}
-	var opts []reassemble.Option
-	if mem != "" {
-		n, err := parseSize(mem)
-		if err != nil {
-			return usageError{"pack --mem: " + err.Error()}
-		}
-		opts = append(opts, reassemble.WithDeltaMemory(n))
+	opts, err := packMemory("pack", mem)
+	if err != nil {
+		return err
 	}
 	if err := c.addLogger(&opts, verbose); err != nil {
 		return err
 	}
-	// Pack's heap is mostly large buffers without pointers, cheap to collect often: at the
-	// default GOGC it grew to twice the delta memory budget (7.5 GB against 4 GiB, live
-	// under 4), at 10 to as much as the budget, in the same time.
-	if os.Getenv("GOGC") == "" {
-		defer debug.SetGCPercent(debug.SetGCPercent(10))
-	}
+	defer packHeap()()
 	st, a, err := c.open(opts...)
 	if err != nil {
 		return err
 	}
 	rep, err := a.Pack(c.ctx)
-	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d with no base yet, %d stored as deltas, %d bytes moved to trash for %d bytes of deltas, %d whole deltas rechunked, %s\n",
-		rep.Tried, rep.Skipped, rep.Alone, rep.Deltas, rep.Trashed, rep.Added, rep.Rechunked, rep.Elapsed.Round(time.Millisecond))
-	fmt.Fprintf(c.stdout, "cascade: %d sized out, %d screened out (%d candidates dropped), %d anchored out, %d probed out, %d encoded; at most %d MB budgeted at once\n",
-		rep.Sized, rep.Screened, rep.Dropped, rep.Anchored, rep.Probed, rep.Encoded, rep.MemoryPeak>>20)
+	c.packed(rep)
 	if err != nil {
 		return err
 	}
 	return c.syncTrees(st, a, tree.Storage)
+}
+
+func packMemory(cmd, mem string) ([]reassemble.Option, error) {
+	if mem == "" {
+		return nil, nil
+	}
+	n, err := parseSize(mem)
+	if err != nil {
+		return nil, usageError{cmd + " --mem: " + err.Error()}
+	}
+	return []reassemble.Option{reassemble.WithDeltaMemory(n)}, nil
+}
+
+// packHeap has the heap collected often until what it returns is called. Pack's is mostly large
+// buffers without pointers, cheap to collect: at the default GOGC it grew to twice the delta
+// memory budget (7.5 GB against 4 GiB, live under 4), at 10 to as much as the budget, in the
+// same time.
+func packHeap() func() {
+	if os.Getenv("GOGC") != "" {
+		return func() {}
+	}
+	was := debug.SetGCPercent(10)
+	return func() { debug.SetGCPercent(was) }
+}
+
+func (c *command) packed(rep reassemble.PackReport) {
+	fmt.Fprintf(c.stdout, "%d blobs tried, %d already tried against the same bases, %d with no base yet, %d stored as deltas, %d bytes moved to trash for %d bytes of deltas, %d whole deltas rechunked, %s\n",
+		rep.Tried, rep.Skipped, rep.Alone, rep.Deltas, rep.Trashed, rep.Added, rep.Rechunked, rep.Elapsed.Round(time.Millisecond))
+	fmt.Fprintf(c.stdout, "cascade: %d sized out, %d screened out (%d candidates dropped), %d anchored out, %d probed out, %d encoded; at most %d MB budgeted at once\n",
+		rep.Sized, rep.Screened, rep.Dropped, rep.Anchored, rep.Probed, rep.Encoded, rep.MemoryPeak>>20)
 }
 
 func (c *command) rescan() *cobra.Command {
@@ -1051,6 +1069,14 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 		return c.syncTrees(st, a, tree.Full)
 	}
 	rep, err := a.Rescan(c.ctx)
+	c.rescanned(rep, time.Since(start))
+	if err != nil {
+		return err
+	}
+	return c.syncTrees(st, a, tree.Full)
+}
+
+func (c *command) rescanned(rep reassemble.RescanReport, took time.Duration) {
 	c.passedOver(rep)
 	if rep.Relisted > 0 {
 		fmt.Fprintf(c.stdout, "%d containers' files listed again\n", rep.Relisted)
@@ -1059,11 +1085,7 @@ func (c *command) rescanBlobs(args []string, redo string, o reassemble.RedoOptio
 		fmt.Fprintf(c.stdout, "%d files joined from their parts or members\n", rep.Joined)
 	}
 	fmt.Fprintf(c.stdout, "%d blobs tried, %d decomposed, %d already tried, %d revised, %d bytes moved to trash, %s\n",
-		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Trashed, time.Since(start).Round(time.Millisecond))
-	if err != nil {
-		return err
-	}
-	return c.syncTrees(st, a, tree.Full)
+		rep.Tried, rep.Decomposed, rep.Skipped, rep.Revised, rep.Trashed, took.Round(time.Millisecond))
 }
 
 // passedOver says which objects a rescan left because they do not build.
@@ -1080,7 +1102,8 @@ func (c *command) compact() *cobra.Command {
 		Long: `Rescan stored blobs at full effort, which decomposes what ingest at --effort expose or store
 left whole (a ZIPVFS map database into its pages and rows), then prove the provisional
 recipes ingest left (releasing the bytes kept for them), then pack: what saves space, done
-when time allows. Flags as rescan's and pack's.`,
+when time allows. Proving and packing are skipped if nothing changed since they last finished.
+Flags as rescan's and pack's.`,
 	}
 	aliases := cmd.Flags().Bool("aliases", false, "also compute aliases, on idle cores")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
@@ -1090,32 +1113,75 @@ when time allows. Flags as rescan's and pack's.`,
 			return usageError{"compact takes no arguments"}
 		}
 		c.effort = reassemble.EffortFull
-		if err := c.rescanBlobs(nil, "", reassemble.RedoOptions{}, *aliases, *verbose); err != nil {
-			return err
-		}
-		c.closeStore()
-		if err := c.proveRecipes(*verbose); err != nil {
-			return err
-		}
-		c.closeStore()
-		return c.packBlobs(nil, *mem, *verbose)
+		return c.compactStore(*aliases, *verbose, *mem)
 	})
 	return cmd
 }
 
-// proveRecipes proves the store's provisional recipes.
-func (c *command) proveRecipes(verbose bool) error {
-	var opts []reassemble.Option
-	if err := c.addLogger(&opts, verbose); err != nil {
-		return err
-	}
-	_, a, err := c.open(opts...)
+func (c *command) compactStore(aliases, verbose bool, mem string) error {
+	opts, err := packMemory("compact", mem)
 	if err != nil {
 		return err
 	}
-	rep, err := a.Prove(c.ctx)
+	opts = append(opts, reassemble.WithIngestAliases(aliases))
+	if err := c.addLogger(&opts, verbose); err != nil {
+		return err
+	}
+	st, a, err := c.open(opts...)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	said := "" // the last step reported
+	// report prints what each step did as the next starts, and once more at the end.
+	report := func(rep reassemble.CompactReport) {
+		if rep.Rescan != nil && said == "" {
+			said = "rescan"
+			c.rescanned(*rep.Rescan, time.Since(start))
+		}
+		if rep.Prove != nil && said == "rescan" {
+			said = "prove"
+			c.proven(*rep.Prove)
+		}
+		if rep.Pack != nil {
+			c.packed(*rep.Pack)
+		}
+	}
+	restore := func() {}
+	defer func() { restore() }()
+	synced := false
+	sync := func() error { // rescan's files, before what may take long
+		if synced {
+			return nil
+		}
+		synced = true
+		return c.syncTrees(st, a, tree.Full)
+	}
+	rep, err := a.Compact(c.ctx, reassemble.CompactOptions{Step: func(step string, done reassemble.CompactReport) error {
+		report(done)
+		if step == "rescan" {
+			return nil
+		}
+		if step == "pack" {
+			restore = packHeap()
+		}
+		return sync()
+	}})
+	report(rep)
+	if err != nil {
+		return err
+	}
+	if rep.Prove == nil && rep.Pack == nil {
+		fmt.Fprintln(c.stdout, "nothing to prove or pack since the last compact")
+	}
+	if err := sync(); err != nil || rep.Pack == nil {
+		return err
+	}
+	return c.syncTrees(st, a, tree.Storage)
+}
+
+func (c *command) proven(rep reassemble.ProveReport) {
 	fmt.Fprintf(c.stdout, "%d provisional recipes proven (%d bytes released, %d moved to trash), %d disproven, %s\n", rep.Proven, rep.Released, rep.Trashed, rep.Disproven, rep.Elapsed.Round(time.Millisecond))
-	return err
 }
 
 func (c *command) gc() *cobra.Command {

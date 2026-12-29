@@ -238,3 +238,37 @@ func TestTasksAsPassesStart(t *testing.T) {
 	close(quit)
 	<-gone
 }
+
+// TestPassOfOneTimeLeft has a pass over one object take its time left from how far it has got: half
+// of 10 GB at once is not the minutes 10 GB is assumed to take.
+func TestPassOfOneTimeLeft(t *testing.T) {
+	for _, tt := range []struct {
+		n       int
+		assumed bool
+	}{{1, false}, {2, true}} {
+		a := &Archive{archive: &archive{jobs: 1}}
+		a.progressEvery.Store(int64(time.Hour))
+		WithLogger(discardLog)(a)
+		items := []Hash{{1}, {2}}[:tt.n]
+		first := true
+		if err := concurrently(t.Context(), a, "joining", items, func(h Hash) Hash { return h }, map[Hash]int64{{1}: 10e9, {2}: 10e9}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, _ *idlePool) error {
+			if !first {
+				return nil
+			}
+			first = false
+			_, o := a.withTask(objParent(t.Context(), prog, false), "object", "x", 10e9)
+			defer o.End()
+			prog.track(h, o)
+			o.Set(5e9, 0)
+			time.Sleep(time.Millisecond)
+			prog.log() // as every few seconds
+			left := prog.task.status(time.Now()).ETA
+			if left <= 0 || (left > 30*time.Second) != tt.assumed {
+				t.Errorf("of %d: %v left", tt.n, left)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

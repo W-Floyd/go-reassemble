@@ -798,7 +798,9 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 	}
 	prog := newProgress(a, verb, ids, sizes)
 	prog.mix = newMixEstimator(ids, a.jobs, sizes, kindOf)
-	prog.estimateBy(prog.mix.estimate)
+	if len(items) > 1 { // of one there is no mix to learn, and how far it has got tells more
+		prog.estimateBy(prog.mix.estimate)
+	}
 	defer prog.stop()
 	_, scoped := a.store.(ScopedBatcher)
 	_, batcher := a.store.(Batcher)

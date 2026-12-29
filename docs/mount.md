@@ -57,7 +57,7 @@ the other not:
 read to its end still waits for, and under a pack or rescan each blob, its step and its time against the
 estimate. The 8 longest at it, the rest summed up. Each keeps its lane, all of one size: one ended stays,
 greyed, until another takes it, and goes a minute after if none does, so the page does not move under the
-pointer.
+pointer. A pass over one object is one row with it.
 
 Under a task a strip shows each chunk of its object at its place (`Archive.Chunks`): waiting, under way,
 done, or stored already. The chunks are the objects of a pass (a pack, a rescan), a delta's windows, the

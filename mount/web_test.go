@@ -230,6 +230,12 @@ func TestWebTasks(t *testing.T) {
 	}
 	stepped := op("only its step", 0, 7)
 	stepped.Step = &reassemble.Step{Kind: "diff", Name: "base", Unit: "bytes"}
+	joining := func(total int64, parts ...reassemble.OpStatus) []reassemble.OpStatus {
+		for i := range parts {
+			parts[i].Op = "object"
+		}
+		return []reassemble.OpStatus{{Op: "joining", Unit: "bytes", Done: 1, Total: total, Parts: parts}}
+	}
 	aliases := func(done int64) []reassemble.OpStatus {
 		o := op("beside", done, 5)
 		o.Op = "aliases"
@@ -248,6 +254,9 @@ func TestWebTasks(t *testing.T) {
 		{"more than are listed", many, "0 1 2 3 4 5 6 7", webRest{2, 200}, webRest{2, 11}},
 		{"no progress but its step's", []reassemble.OpStatus{stepped}, "only its step", webRest{}, webRest{}},
 		{"counted, not bytes", []reassemble.OpStatus{{Op: "plan", Object: "recipes", Unit: "recipes", Total: 9}}, "", webRest{}, webRest{1, 0}},
+		{"a pass over one object", joining(9, op("super.img", 1, 9)), "joining super.img", webRest{}, webRest{}},
+		{"a pass's last object", joining(20, op("super.img", 1, 9)), "joining ", webRest{}, webRest{}},
+		{"two of a pass's", joining(9, op("a", 1, 9), op("empty", 1, 0)), "joining ", webRest{}, webRest{}},
 		{"aliases waiting on their ingest", []reassemble.OpStatus{{Op: "aliases", Object: "x", Unit: "bytes"}}, "", webRest{}, webRest{}},
 	} {
 		// As the parts of a pass, too.
@@ -256,6 +265,9 @@ func TestWebTasks(t *testing.T) {
 		for _, got := range []webTask{{Parts: ts, More: more, Idle: idle}, pass[0]} {
 			var names []string
 			for _, p := range got.Parts {
+				if p.Op == "joining" {
+					p.Object = "joining " + p.Object
+				}
 				names = append(names, p.Object)
 			}
 			if s := strings.Join(names, " "); s != tt.want || got.More != tt.more || got.Idle != tt.idle {

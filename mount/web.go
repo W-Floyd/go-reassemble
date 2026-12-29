@@ -328,6 +328,11 @@ const maxListed, maxTasks = 200, 8
 func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 	ts = []webTask{}
 	for _, o := range ops { // oldest first
+		if len(o.Parts) == 1 && o.Object == "" && o.Parts[0].Op == "object" && o.Total > 0 && o.Parts[0].Total == o.Total {
+			verb := o.Op // a pass over one object: they are one row
+			o = o.Parts[0]
+			o.Op = verb
+		}
 		switch {
 		case o.Op == "aliases" && o.Done > 0 && o.Done >= o.Total && o.Step == nil: // caught up
 			continue

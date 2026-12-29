@@ -555,10 +555,17 @@ type partsProof struct {
 // joined file's own, if it was stored before, always goes to trash. A store that cannot destroy
 // has them all in trash: Joined says which it was.
 //
+// The scratch space of processes killed since the store was opened is freed first.
+//
 // It may be repeated, and returns the same. Stopped, even killed, it loses nothing: run again,
 // it starts over, but finds the objects it stored, and lets go of the parts it had not yet.
 func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint, opts JoinOptions) (Joined, error) {
 	defer a.writing()()
+	if o, ok := a.root.(OrphanRemover); ok { // a caller may have reserved space for this Join alone
+		if err := o.RemoveOrphans(); err != nil {
+			a.logf("join: scratch space of dead processes: %v", err)
+		}
+	}
 	no := func(format string, args ...any) (Joined, error) {
 		return Joined{}, &UnjoinableError{fmt.Errorf(format, args...)}
 	}

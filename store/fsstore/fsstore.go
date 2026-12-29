@@ -4,7 +4,9 @@
 //	store.db              SQLite: settings, every blob's size, small blobs' bytes, recipes, alias and path index, refs (see db.go)
 //	blobs/9f/9f2c…[.zst]  bytes of blobs of LargeBlob bytes or more, raw or compressed (see seekable.go)
 //	trash/9f/9f2c….WHEN.RANDOM.WHY[.zst]  those of blobs deleted, until purged (see trash.go)
-//	tmp/                  files on their way in
+//	tmp/run-N/            files on their way in, of one open of the store (see tempfiles.go)
+//	tmp/run-N.lock        locked for as long as that lives
+//	tmp.lock              locked while those are made and removed
 //
 // store.db alone says which blobs exist, their sizes and encodings; a large blob's file only
 // holds its bytes. A file without a row is left by an adoption that never committed, or by a
@@ -58,7 +60,8 @@ type Store struct {
 // core is what a store and its views share.
 type core struct {
 	dir     string
-	tmp     string // scratch space: the store's tmp, or one of its own for a read-only store
+	tmp     string      // scratch space: scratch's, or one of its own for a read-only store
+	scratch *scratchDir // nil for a read-only store
 	id      reassemble.HashAlgo
 	written atomic.Int64
 	dropped atomic.Int64
@@ -140,7 +143,8 @@ func open(dir string, create *Settings, ro bool) (s *Store, err error) {
 			return nil, fmt.Errorf("fsstore: %s is not a store: %w", dir, err)
 		}
 	}
-	tmp := filepath.Join(dir, "tmp")
+	var tmp string
+	var scratch *scratchDir
 	if ro {
 		if tmp, err = os.MkdirTemp("", "fsstore-ro-*"); err != nil {
 			return nil, err
@@ -156,16 +160,22 @@ func open(dir string, create *Settings, ro bool) (s *Store, err error) {
 				return nil, err
 			}
 		}
-		if err := removeOrphans(tmp); err != nil {
+		if scratch, err = openScratch(dir); err != nil {
 			return nil, err
 		}
+		defer func() {
+			if err != nil {
+				scratch.close()
+			}
+		}()
+		tmp = scratch.path
 		removeStaleJournals(filepath.Join(dir, journalsDir))
 	}
 	db, err := openDB(dir, create, ro)
 	if err != nil {
 		return nil, err
 	}
-	s = &Store{core: &core{dir: dir, tmp: tmp}, db: db}
+	s = &Store{core: &core{dir: dir, tmp: tmp, scratch: scratch}, db: db}
 	v, err := s.setting("hash")
 	if err == nil {
 		s.id, err = reassemble.ParseHashAlgo(v)
@@ -194,6 +204,9 @@ func (s *Store) Close() error {
 	// back, it leaves the log to the next.
 	_, err := s.db.Exec(`PRAGMA busy_timeout=1000; PRAGMA wal_checkpoint(TRUNCATE)`)
 	if cerr := s.db.Close(); err == nil {
+		err = cerr
+	}
+	if cerr := s.scratch.close(); err == nil {
 		err = cerr
 	}
 	return err

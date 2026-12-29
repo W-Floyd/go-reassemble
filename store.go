@@ -464,6 +464,12 @@ type Checkpointer interface {
 	Checkpoint() error
 }
 
+// OrphanRemover is a Store whose scratch space outlives a process that is killed.
+type OrphanRemover interface {
+	// RemoveOrphans frees what processes now dead left there, and nothing of a live one's.
+	RemoveOrphans() error
+}
+
 // TempFile is a store's scratch space: a file on disk, or a buffer in memory.
 type TempFile interface {
 	io.Writer

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -762,70 +763,300 @@ func TestSettings(t *testing.T) {
 	}
 }
 
-// Opening a store removes the temporary files no process holds, once they are old enough
-// that their creator has had time to lock them.
+// Opening a store removes the temporary files of dead processes, and so does RemoveOrphans on
+// one already open; read-only, a store removes nothing. Ends of a scratch lock's file stand for
+// deaths: the kernel lets go of either alike.
 func TestOrphans(t *testing.T) {
+	flat := func(t *testing.T, dir string) (string, io.Closer) { // as versions before scratchDir
+		f, err := createTemp(filepath.Join(dir, "tmp"), "blob-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.Name(), f
+	}
+	scratch := func(t *testing.T, dir string) (string, io.Closer) { // not locked itself
+		d, err := openScratch(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(d.path, "reassemble-op-1")
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p, d.lock
+	}
+	journaled := func(t *testing.T, dir string) (string, io.Closer) {
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		j, err := s.Journal("k")
+		if err != nil || j == nil {
+			t.Fatal(j, err)
+		}
+		return j.(*journal).f.Name(), j
+	}
+	for _, tt := range []struct {
+		name       string
+		make       func(t *testing.T, dir string) (string, io.Closer)
+		held       bool
+		aged       time.Duration
+		opening    bool // kept if a store is opened
+		removing   bool // or RemoveOrphans called
+		alsoRemove string
+	}{
+		{"orphan of an old version", flat, false, 2 * staleAfter, false, false, ""},
+		{"held by an old version", flat, true, 2 * staleAfter, true, true, ""},
+		{"new, not yet locked by an old version", flat, false, 0, true, true, ""},
+		{"of a process just killed", scratch, false, 0, false, false, ""},
+		{"of one killed long ago", scratch, false, 2 * staleAfter, false, false, ""},
+		{"of a live one, not locked", scratch, true, 0, true, true, ""},
+		{"of a live one, long unwritten", scratch, true, 2 * staleAfter, true, true, ""},
+		{"of one killed as its directory went", scratch, false, 0, false, false, "lock"},
+		{"of one killed as it opened", scratch, false, 0, false, false, "dir"},
+		{"journal unused for long", journaled, false, 2 * journalTTL, false, true, ""},
+		{"journal in use", journaled, true, 2 * journalTTL, true, true, ""},
+		{"journal of a process gone", journaled, false, 0, true, true, ""},
+	} {
+		for _, how := range []string{"opening", "removing", "read-only"} {
+			t.Run(tt.name+"/"+how, func(t *testing.T) {
+				dir := t.TempDir()
+				s, err := InitWith(dir, Settings{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if how != "removing" {
+					s.Close()
+				}
+				name, closer := tt.make(t, dir)
+				if tt.held {
+					defer closer.Close()
+				} else {
+					closer.Close()
+				}
+				if tt.aged > 0 {
+					old := time.Now().Add(-tt.aged)
+					if err := os.Chtimes(name, old, old); err != nil {
+						t.Fatal(err)
+					}
+				}
+				run := filepath.Dir(name)
+				switch tt.alsoRemove {
+				case "lock":
+					err = os.Remove(run + ".lock")
+				case "dir":
+					err = os.RemoveAll(run)
+					name = run + ".lock"
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				kept := true
+				switch how {
+				case "opening":
+					kept = tt.opening
+					s, err = Open(dir)
+				case "removing":
+					kept = tt.removing
+					err = s.RemoveOrphans()
+				case "read-only":
+					if s, err = OpenReadOnly(dir); err == nil {
+						err = s.RemoveOrphans()
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				if _, err := os.Stat(name); (err == nil) != kept {
+					t.Errorf("kept %v, want %v (%v)", err == nil, kept, err)
+				}
+				if strings.HasPrefix(filepath.Base(run), "run-") && !kept {
+					if left, _ := filepath.Glob(run + "*"); len(left) > 0 {
+						t.Errorf("left: %v", left)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Closed, a store leaves nothing in tmp, but for files a caller has yet to discard: those stay,
+// whoever opens the store.
+func TestCloseScratch(t *testing.T) {
 	dir := t.TempDir()
-	s, err := InitWith(dir, Settings{})
+	s, err := Init(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Close()
-	// A journal outlives its process, unless unused for long.
-	for _, tt := range []struct {
-		name       string
-		journal    bool
-		held, aged bool
-		kept       bool
-	}{
-		{"orphan", false, false, true, false},
-		{"held", false, true, true, true},
-		{"new, not yet locked", false, false, false, true},
-		{"journal unused for long", true, false, true, false},
-		{"journal in use", true, true, true, true},
-		{"journal of a process gone", true, false, false, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var name string
-			var closer io.Closer
-			old := time.Now().Add(-2 * staleAfter)
-			if tt.journal {
-				s, err := Open(dir)
+	tf, err := s.CreateTemp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tf.Write(stream(7, LargeBlob)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC() // which closes a file nothing holds
+	runtime.GC()
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tf.(*tempFile).f.Name()); err != nil {
+		t.Errorf("a file not discarded: %v", err)
+	}
+	if err := errors.Join(tf.Discard(), s.Close()); err != nil {
+		t.Fatal(err)
+	}
+	dir = t.TempDir()
+	if s, err = Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if left := files(t, filepath.Join(dir, "tmp")); len(left) > 0 {
+		t.Errorf("left once closed: %v", left)
+	}
+}
+
+// TestScratchMade makes scratch directories, several at once, each removing the dead's: none
+// is taken for one between its lock's creation and its locking.
+func TestScratchMade(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var g errgroup.Group
+	for range 8 {
+		g.Go(func() error {
+			for range 300 {
+				d, err := openScratch(dir)
 				if err != nil {
-					t.Fatal(err)
+					return err
 				}
-				j, err := s.Journal(strings.ReplaceAll(tt.name, " ", "-"))
-				if err != nil || j == nil {
-					t.Fatal(j, err)
+				_, err = os.Stat(d.path)
+				_, lerr := os.Stat(d.lock.Name())
+				if err := errors.Join(err, lerr, d.close()); err != nil {
+					return err
 				}
-				name, closer, old = j.(*journal).f.Name(), j, time.Now().Add(-2*journalTTL)
-				s.Close()
-			} else {
-				f, err := createTemp(s.TempDir(), "blob-*")
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Error(err)
+	}
+	if left := files(t, filepath.Join(dir, "tmp")); len(left) > 0 {
+		t.Errorf("left: %v", left)
+	}
+}
+
+const scratchChild = "FSSTORE_TEST_SCRATCH_DIR"
+
+// TestScratchKept has one process make files all the while, in every state they pass through,
+// and this one open and close the store over and over, several at once: none is lost.
+func TestScratchKept(t *testing.T) {
+	if dir := os.Getenv(scratchChild); dir != "" {
+		makeScratch(t, dir)
+		return
+	}
+	dir := t.TempDir()
+	s, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestScratchKept$", "-test.v")
+	cmd.Env = append(os.Environ(), scratchChild+"="+dir)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var opens atomic.Int64
+	var g errgroup.Group
+	stop := make(chan struct{})
+	for range 4 {
+		g.Go(func() error {
+			for {
+				select {
+				case <-stop:
+					return nil
+				default:
+				}
+				o, err := Open(dir)
 				if err != nil {
-					t.Fatal(err)
+					return err
 				}
-				name, closer = f.Name(), f
-			}
-			if !tt.held {
-				closer.Close() // as the death of its process would
-			} else {
-				defer closer.Close()
-			}
-			if tt.aged {
-				if err := os.Chtimes(name, old, old); err != nil {
-					t.Fatal(err)
+				opens.Add(1)
+				p := filepath.Join(o.TempDir(), "x")
+				err = os.WriteFile(p, nil, 0o600)
+				if err == nil {
+					err = o.RemoveOrphans()
 				}
-			}
-			s, err := Open(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.Close()
-			if _, err := os.Stat(name); (err == nil) != tt.kept {
-				t.Errorf("kept %v, want %v (%v)", err == nil, tt.kept, err)
+				if err := errors.Join(err, os.Remove(p), o.Close()); err != nil {
+					return err
+				}
 			}
 		})
+	}
+	err = <-done
+	close(stop)
+	if gerr := g.Wait(); gerr != nil {
+		t.Error(gerr)
+	}
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out.Bytes())
+	}
+	if n := opens.Load(); n < 20 {
+		t.Errorf("opened only %d times beside it", n)
+	} else {
+		t.Logf("opened %d times beside it", n)
+	}
+}
+
+// makeScratch is TestScratchKept's other process.
+func makeScratch(t *testing.T, dir string) {
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old := time.Now().Add(-time.Hour)
+	for i, end := 0, time.Now().Add(3*time.Second); time.Now().Before(end); i++ {
+		// Closed, and unwritten for long, as one about to be renamed into place may be.
+		p := filepath.Join(s.TempDir(), "closed")
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		data := binary.LittleEndian.AppendUint64(stream(8, LargeBlob), uint64(i))
+		tf, err := s.CreateTemp()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tf.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		d := reassemble.DefaultHash.Digests(data)
+		if err := s.AdoptBlob(tf, d); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(s.blobPath(d.ID)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

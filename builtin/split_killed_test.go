@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 const (
 	joinDir = "REASSEMBLE_TEST_JOIN_DIR" // the child's store
 	joinAt  = "REASSEMBLE_TEST_JOIN_AT"  // the write it dies at
+	joinTmp = "REASSEMBLE_TEST_JOIN_TMP" // set, it dies once it has scratch files
 	joinDel = "REASSEMBLE_TEST_JOIN_DEL" // set, it destroys the parts
 )
 
@@ -135,7 +137,84 @@ func joinKilled(t *testing.T, del string) {
 	t.Logf("killed %d times", killed)
 }
 
-// TestJoinKilledChild is TestJoinKilled's process.
+// scratch is the files of LargeBlob bytes or more under dir.
+func scratch(t *testing.T, dir string) (out []string) {
+	if err := filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) { // gone since it was listed
+			return nil
+		} else if err != nil || e.IsDir() {
+			return err
+		}
+		if fi, err := e.Info(); err == nil && fi.Size() >= fsstore.LargeBlob {
+			out = append(out, p)
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
+	return out
+}
+
+// TestJoinKilledScratch kills a Join that has scratch files: they are gone once the store is
+// opened, at once, or before the next Join of one open all along, whose own stay.
+func TestJoinKilledScratch(t *testing.T) {
+	ctx := context.Background()
+	parts, _ := splitParts()
+	hs := partHashes(parts)
+	for _, how := range []string{"opened again", "open already"} {
+		t.Run(how, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "s")
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			a := newArchive(t, st, Registry())
+			for i, p := range parts {
+				d, err := a.Ingest(ctx, bytes.NewReader(p), reassemble.Hint{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetRef(fmt.Sprintf("parts/%04d", i), d.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mine := filepath.Join(st.TempDir(), "mine") // no lock on it
+			if err := os.WriteFile(mine, make([]byte, fsstore.LargeBlob), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(mine)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestJoinKilledChild$", "-test.v")
+			cmd.Env = append(os.Environ(), joinDir+"="+dir, joinAt+"=0", joinTmp+"=1", joinDel+"=1")
+			out, err := cmd.CombinedOutput()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("not killed: %v\n%s", err, out)
+			}
+			tmp := filepath.Join(dir, "tmp")
+			if left := scratch(t, tmp); len(left) < 2 {
+				t.Fatalf("scratch files once killed: %v", left)
+			}
+			if how == "opened again" {
+				o, err := fsstore.Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer o.Close()
+			} else if _, err := a.Join(ctx, hs[:1], reassemble.Hint{}, reassemble.JoinOptions{}); err == nil { // which writes none itself
+				t.Fatal("one part joined")
+			}
+			if left := scratch(t, tmp); !slices.Equal(left, []string{mine}) {
+				t.Errorf("left: %v, want %s alone", left, mine)
+			}
+			if j, err := a.Join(ctx, hs, reassemble.Hint{Path: "x.zip"}, reassemble.JoinOptions{Destroy: hs}); err != nil || j.Destroyed == 0 {
+				t.Errorf("join again: %+v, %v", j, err)
+			}
+		})
+	}
+}
+
+// TestJoinKilledChild is TestJoinKilled's process, and TestJoinKilledScratch's.
 func TestJoinKilledChild(t *testing.T) {
 	dir := os.Getenv(joinDir)
 	if dir == "" {
@@ -162,6 +241,13 @@ func TestJoinKilledChild(t *testing.T) {
 	var opts reassemble.JoinOptions
 	if os.Getenv(joinDel) != "" {
 		opts.Destroy = partHashes(parts)
+	}
+	if os.Getenv(joinTmp) != "" {
+		go func() {
+			for len(scratch(t, st.TempDir())) == 0 {
+			}
+			syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		}()
 	}
 	if _, err := a.Join(context.Background(), partHashes(parts), reassemble.Hint{Path: "x.zip"}, opts); err != nil {
 		t.Fatal(err)

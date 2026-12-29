@@ -296,8 +296,15 @@ STORE/
                            costs      measured build speed per op@N; access history per object
   blobs/9f/9f2c…[.zst]   blobs of 64 KiB or more, raw or seekable zstd
   cache/9f/9f2c…         copies of what is slow to build, evictable (see below)
-  tmp/                   files on their way in
+  tmp/run-N/             files on their way in, of one open of the store
 ```
+
+Each open of the store has a directory of its own under `tmp/`, and holds a lock beside it
+(`tmp/run-N.lock`) for as long as it lives; directories are made and removed under another
+(`tmp.lock`). So a directory whose lock is free is a dead process's, however recent, and goes when the
+store is next opened, or before a `Join`. A lock on each file did not tell: a file has none between
+its creation and its locking, nor between being closed and renamed into place. Files directly in
+`tmp/`, of versions before this, still wait until unwritten for a minute.
 
 One file per small object cost a 4 KiB block and a directory walk to list. At a million
 objects (`spike/storebench`) files took 13.3 GB and 4 minutes to list every recipe; this

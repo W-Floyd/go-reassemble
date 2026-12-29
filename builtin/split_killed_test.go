@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -214,6 +215,54 @@ func TestJoinKilledScratch(t *testing.T) {
 	}
 }
 
+// dyingStore's process dies as a scratch file is about to go, if one of LargeBlob bytes is
+// there: files go only under mu, so it still is once the process is dead.
+type dyingStore struct {
+	*fsstore.Store
+	t  *testing.T
+	mu *sync.Mutex
+}
+
+type dyingTemp struct {
+	reassemble.TempFile
+	s dyingStore
+}
+
+func (s dyingStore) BatchScope(fn func(reassemble.Store) error) error {
+	return s.Store.BatchScope(func(v reassemble.Store) error { return fn(dyingStore{v.(*fsstore.Store), s.t, s.mu}) })
+}
+
+func (s dyingStore) CreateBlobTemp() (reassemble.TempFile, error) {
+	f, err := s.Store.CreateBlobTemp()
+	return dyingTemp{f, s}, err
+}
+
+func (s dyingStore) AdoptBlob(f reassemble.TempFile, d reassemble.Digests) error {
+	t, ok := f.(dyingTemp)
+	if !ok {
+		return s.Store.AdoptBlob(f, d)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t.die()
+	return s.Store.AdoptBlob(t.TempFile, d)
+}
+
+func (t dyingTemp) Discard() error {
+	t.s.mu.Lock()
+	defer t.s.mu.Unlock()
+	t.die()
+	return t.TempFile.Discard()
+}
+
+func (t dyingTemp) die() {
+	t.ReadAt(make([]byte, 1), 0) // writes out what it holds in memory
+	if len(scratch(t.s.t, t.s.TempDir())) > 0 {
+		syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
+	}
+}
+
 // TestJoinKilledChild is TestJoinKilled's process, and TestJoinKilledScratch's.
 func TestJoinKilledChild(t *testing.T) {
 	dir := os.Getenv(joinDir)
@@ -229,7 +278,11 @@ func TestJoinKilledChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	a := newArchive(t, st, Registry())
+	var rst reassemble.Store = st
+	if os.Getenv(joinTmp) != "" {
+		rst = dyingStore{st, t, new(sync.Mutex)}
+	}
+	a := newArchive(t, rst, Registry())
 	parts, _ := splitParts()
 	var writes atomic.Int64
 	killpoint.Hook = func() {
@@ -241,13 +294,6 @@ func TestJoinKilledChild(t *testing.T) {
 	var opts reassemble.JoinOptions
 	if os.Getenv(joinDel) != "" {
 		opts.Destroy = partHashes(parts)
-	}
-	if os.Getenv(joinTmp) != "" {
-		go func() {
-			for len(scratch(t, st.TempDir())) == 0 {
-			}
-			syscall.Kill(os.Getpid(), syscall.SIGKILL)
-		}()
 	}
 	if _, err := a.Join(context.Background(), partHashes(parts), reassemble.Hint{Path: "x.zip"}, opts); err != nil {
 		t.Fatal(err)

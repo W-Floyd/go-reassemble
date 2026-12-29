@@ -174,7 +174,7 @@ function render(s) {
   }), 'None: everything is in the store.');
   rows('log', s.log.map(l => el('tr', {}, el('td', { className: 'num dim', style: 'width:1%' }, new Date(l.time).toLocaleString()), el('td', { className: 'name' }, l.id ? objectLink(l.id, l.name, l.text) : l.text))), 'Nothing yet.');
 }
-async function history() {
+async function histories() {
   const h = await call('/history');
   rows('history', h.map(c => el('tr', {}, el('td', { className: 'name' }, c.name, el('div', { className: 'dim' }, (c.now ? 'replaced ' : 'deleted or renamed ') + new Date(c.at).toLocaleString() + ' · ' + c.id.slice(0, 12))),
     el('td', { className: 'act' }, c.kept ? el('button', { onclick: async e => { if (!c.now || confirm('Put this version of ' + c.name + ' in place of the one there now? That one is then listed here.')) await act(e.target, '/restore', { name: c.name, id: c.id }); } }, c.now ? 'Put back' : 'Restore') : el('span', { className: 'dim' }, 'past the retention')))), 'Nothing deleted or replaced.');
@@ -190,17 +190,36 @@ async function refresh() {
     if (!r.ok) throw new Error((await r.text()).trim() || r.statusText);
     const text = await r.text();
     if (text !== totals) { totals = text; renderTotals(JSON.parse(text)); }
-    if (!$('deleted').hidden) await history();
+    if (!$('deleted').hidden) await histories();
     show(null, 'poll');
   } catch (e) { show(e, 'poll'); }
 }
+// place is where the store's browser is, the hash of its frame: null if it is not open.
+function place() {
+  try { const l = $('browse').contentWindow.location; return l.pathname === '/browse' ? l.hash.slice(1) : null; } catch (e) { return null; }
+}
+// keepPlace has this page's address say it, to reload, bookmark or send.
+function keepPlace() {
+  const at = place();
+  if (at !== null && /^#browse(=|$)/.test(location.hash)) history.replaceState(null, '', '#browse' + (at ? '=' + at : ''));
+}
+$('browse').addEventListener('load', () => {
+  if (place() === null) return;
+  $('browse').contentWindow.addEventListener('hashchange', keepPlace);
+  keepPlace();
+});
 function route() {
   let h = location.hash.slice(1) || 'status', tab = h.split('=')[0];
   if (tab !== 'browse' && !(tab === 'deleted' && !readOnly)) h = tab = 'status';
   for (const a of document.querySelectorAll('nav a')) a.hash === '#' + tab ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
   $('main').hidden = tab === 'browse'; $('browse').hidden = tab !== 'browse';
   $('status').hidden = tab !== 'status'; $('deleted').hidden = tab !== 'deleted';
-  if (tab === 'browse' && (h.includes('=') || !$('browse').src)) $('browse').src = '/browse' + (h.includes('=') ? '#' + h.slice(7) : '');
+  if (tab === 'browse') {
+    const to = h.includes('=') ? h.slice(7) : null, at = place();
+    if (at === null) $('browse').src = '/browse' + (to ? '#' + to : '');
+    else if (to === null) keepPlace();
+    else if (to !== at) $('browse').contentWindow.location.replace('/browse#' + to); // no step of its own for Back
+  }
   if (tab !== 'browse') refresh();
 }
 addEventListener('hashchange', route);

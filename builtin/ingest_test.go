@@ -580,7 +580,8 @@ type ingestCase struct {
 }
 
 func TestIngestRebuild(t *testing.T) {
-	defer func(f func(lzma.Props) int64) { efd.IndexSpacing = f }(efd.IndexSpacing)
+	spacing := efd.IndexSpacing
+	t.Cleanup(func() { efd.IndexSpacing = spacing }) // once the parallel subtests end, as a defer is not
 	efd.IndexSpacing = func(lzma.Props) int64 { return 1 << 20 }
 	files := corpus(1)
 	nested := makeZip([]file{{"inner.tar", makeTar(files)}, {"readme", []byte("hello")}}, zip.Store)
@@ -783,273 +784,276 @@ func TestIngestRebuild(t *testing.T) {
 			return s
 		}
 	}
-	tables := 0 // objects checked for a range table
-	defer func() {
-		if tables == 0 && !t.Failed() {
+	var tables atomic.Int64 // objects checked for a range table
+	t.Cleanup(func() {
+		if tables.Load() == 0 && !t.Failed() {
 			t.Error("no object large enough for a range table: the check is vacuous")
 		}
-	}()
+	})
 	for sname, newStore := range stores {
-		for _, tt := range tests {
-			t.Run(sname+"/"+tt.name, func(t *testing.T) {
-				reg := Registry()
-				if tt.failStream {
-					if err := reg.ReplaceAnalyzer(failingStreamer{}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				ctx := context.Background()
-				// ingest ingests the row into a's store, returning the bytes read of data, and
-				// written to scratch space meanwhile; writes are what an fsstore wrote to disk.
-				var writes func() (written, dropped, stored int64)
-				var passes atomic.Int64 // of the row's data
-				ingest := func(st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) (*reassemble.Archive, reassemble.Digests, int64, int64) {
-					cs := &scratchCounter{Store: st}
-					a := newArchive(t, cs, reg, opts...)
-					hint := reassemble.Hint{}
-					if tt.before != nil {
-						if _, err := a.Ingest(ctx, bytes.NewReader(tt.before), reassemble.Hint{Path: "release1.tar"}); err != nil {
+		t.Run(sname, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					reg := Registry()
+					if tt.failStream {
+						if err := reg.ReplaceAnalyzer(failingStreamer{}); err != nil {
 							t.Fatal(err)
 						}
-						hint.Path = "release2.tar"
 					}
-					r := &countingReader{Reader: bytes.NewReader(tt.data)}
-					cs.n.Store(0)
-					passes.Store(0)
-					writes = diskWrites(t, st)
-					d, err := a.Ingest(ctx, r, hint)
+					ctx := context.Background()
+					// ingest ingests the row into a's store, returning the bytes read of data, and
+					// written to scratch space meanwhile; writes are what an fsstore wrote to disk.
+					var writes func() (written, dropped, stored int64)
+					var passes atomic.Int64 // of the row's data
+					ingest := func(st reassemble.Store, reg *reassemble.Registry, opts ...reassemble.Option) (*reassemble.Archive, reassemble.Digests, int64, int64) {
+						cs := &scratchCounter{Store: st}
+						a := newArchive(t, cs, reg, opts...)
+						hint := reassemble.Hint{}
+						if tt.before != nil {
+							if _, err := a.Ingest(ctx, bytes.NewReader(tt.before), reassemble.Hint{Path: "release1.tar"}); err != nil {
+								t.Fatal(err)
+							}
+							hint.Path = "release2.tar"
+						}
+						r := &countingReader{Reader: bytes.NewReader(tt.data)}
+						cs.n.Store(0)
+						passes.Store(0)
+						writes = diskWrites(t, st)
+						d, err := a.Ingest(ctx, r, hint)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return a, d, r.n.Load(), cs.n.Load()
+					}
+					st := newStore(t)
+					logf := func(format string, args ...any) {
+						if strings.Contains(format, "proven from one pass") {
+							passes.Add(1)
+						}
+						t.Logf(format, args...)
+					}
+					a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf), reassemble.WithProofHold(0),
+						reassemble.WithBuildCache(0)) // whose files are no leftovers
+					if n := passes.Load(); n != int64(tt.passes) {
+						t.Errorf("%d objects stored from one pass, want %d", n, tt.passes)
+					}
+					if want := int64(len(tt.data) + tt.reread); tt.streamed && read != want {
+						t.Errorf("read %d bytes of the original, want %d", read, want)
+					} else if !tt.streamed && len(tt.data) > 0 && read <= want {
+						t.Errorf("read %d bytes of the original, want more than once", read)
+					}
+					if tt.before != nil && scratch != int64(tt.scratch) {
+						t.Errorf("wrote %d bytes to scratch space, want %d", scratch, tt.scratch)
+					}
+					// Every byte written to disk is a blob's as stored, or scratch dropped: a blob
+					// is written once, in its stored form.
+					if w, dropped, stored := writes(); w-dropped != stored {
+						t.Errorf("wrote %d bytes to disk, %d of them dropped, for %d bytes of blobs", w, dropped, stored)
+					}
+					checkHeads(t, a, st)
+					if fs, ok := st.(interface{ TempDir() string }); ok {
+						if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
+							t.Errorf("ingest left temporary files: %v", left)
+						}
+					}
+					var got bytes.Buffer
+					built := &scratchCounter{Store: st}
+					if err := newArchive(t, built, reg).Build(ctx, d.ID, &got); err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got.Bytes(), tt.data) {
+						t.Fatal("rebuild differs from the original")
+					}
+					if n := built.n.Load(); n != int64(tt.buildScratch) {
+						t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
+					}
+					// Ingested any other way, the store is the same: children one at a time, not
+					// streamed, streamed and built as well as proven, with aliases taken as
+					// objects are stored, which leaves ingest's alias step nothing to do, with every
+					// object hashed across cores, with the top object hashed as it is decomposed,
+					// or with deflate streams held for their proofs once they are proven.
+					for _, other := range []struct {
+						name    string
+						reg     *reassemble.Registry
+						opt     reassemble.Option
+						aliased bool // in a store of the row's kind
+						held    bool // proof hold left at its default, then proven
+						later   bool // proven after the ingest, not by it
+					}{
+						{"one at a time", reg, reassemble.WithConcurrency(1), false, false, false},
+						{"in place", inPlace(t), reassemble.WithLog(t.Logf), false, false, false},
+						{"rebuilt", reg, reassemble.WithRebuildAll(true), false, false, false},
+						{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true, false, false},
+						{"hashed across cores", reg, reassemble.WithWideHash(1), false, false, false},
+						// Reported, as a large object is: a new top object is hashed as it is
+						// decomposed, not before.
+						{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false, false, false},
+						{"held, then proven", reg, reassemble.WithIngestProofs(false), false, true, true},
+						// The ingest proves them on idle cores, leaving Prove nothing: alone, and
+						// from the builds that take aliases.
+						{"held, proven at ingest", reg, reassemble.WithLog(t.Logf), false, true, false},
+						{"held, proven with aliases at ingest", reg, reassemble.WithIngestAliases(true), true, true, false},
+					} {
+						var o reassemble.Store = memstore.NewWith(st.Identity())
+						if other.aliased {
+							o = newStore(t)
+						}
+						hold := reassemble.WithProofHold(0)
+						if other.held {
+							hold = reassemble.WithProofHold(reassemble.DefaultProofHold)
+						}
+						oa, od, _, _ := ingest(o, other.reg, other.opt, hold, reassemble.WithLog(t.Logf))
+						if other.held {
+							streams := 0 // what the hold applies to
+							st.AllRecipes(func(r *reassemble.Recipe) error {
+								if r.Op == "preflate@1" || r.Op == "rankflate@1" {
+									streams++
+								}
+								return nil
+							})
+							if !other.later {
+								streams = 0
+							}
+							if rep, err := oa.Prove(ctx); err != nil || rep.Disproven != 0 || rep.Proven != streams {
+								t.Errorf("%s: %d proven, %d disproven, %v; want %d proven", other.name, rep.Proven, rep.Disproven, err, streams)
+							}
+						}
+						if got, want := storeShape(t, st), storeShape(t, o); !slices.Equal(got, want) {
+							t.Errorf("stored %v, %s %v", got, other.name, want)
+						}
+						if !other.aliased {
+							continue
+						}
+						// It took every kind it waits for; optional ones, if taken, verify below.
+						if rep, err := oa.AliasesFrom(ctx, []reassemble.Hash{od.ID}, nil); err != nil || rep.Objects != 0 {
+							t.Errorf("alias step after ingest took them: %+v, %v", rep, err)
+						}
+						if _, err := oa.Verify(ctx, od.ID, true); err != nil {
+							t.Error(err)
+						}
+					}
+					if fs, ok := st.(interface{ TempDir() string }); ok {
+						if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
+							t.Errorf("building left temporary files: %v", left)
+						}
+					}
+
+					rs, err := st.Recipes(d.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
-					return a, d, r.n.Load(), cs.n.Load()
-				}
-				st := newStore(t)
-				logf := func(format string, args ...any) {
-					if strings.Contains(format, "proven from one pass") {
-						passes.Add(1)
+					_, blobErr := st.BlobSize(d.ID)
+					switch {
+					case tt.wantOp == "" && (len(rs) != 0 || blobErr != nil):
+						t.Errorf("want the original stored as a blob, got %d recipes, blob: %v", len(rs), blobErr)
+					case tt.wantOp != "" && (len(rs) != 1 || rs[0].Op != tt.wantOp):
+						t.Errorf("want one %s recipe, got %d", tt.wantOp, len(rs))
+					case tt.wantOp != "" && blobErr == nil:
+						t.Error("the decomposed original's bytes are still stored")
 					}
-					t.Logf(format, args...)
-				}
-				a, d, read, scratch := ingest(st, reg, reassemble.WithLog(logf), reassemble.WithProofHold(0),
-					reassemble.WithBuildCache(0)) // whose files are no leftovers
-				if n := passes.Load(); n != int64(tt.passes) {
-					t.Errorf("%d objects stored from one pass, want %d", n, tt.passes)
-				}
-				if want := int64(len(tt.data) + tt.reread); tt.streamed && read != want {
-					t.Errorf("read %d bytes of the original, want %d", read, want)
-				} else if !tt.streamed && len(tt.data) > 0 && read <= want {
-					t.Errorf("read %d bytes of the original, want more than once", read)
-				}
-				if tt.before != nil && scratch != int64(tt.scratch) {
-					t.Errorf("wrote %d bytes to scratch space, want %d", scratch, tt.scratch)
-				}
-				// Every byte written to disk is a blob's as stored, or scratch dropped: a blob
-				// is written once, in its stored form.
-				if w, dropped, stored := writes(); w-dropped != stored {
-					t.Errorf("wrote %d bytes to disk, %d of them dropped, for %d bytes of blobs", w, dropped, stored)
-				}
-				checkHeads(t, a, st)
-				if fs, ok := st.(interface{ TempDir() string }); ok {
-					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
-						t.Errorf("ingest left temporary files: %v", left)
+
+					stored := 0
+					for _, f := range files {
+						if _, err := st.BlobSize(st.Identity().Sum(f.data)); err == nil && len(f.data) > 0 {
+							stored++
+						}
 					}
-				}
-				var got bytes.Buffer
-				built := &scratchCounter{Store: st}
-				if err := newArchive(t, built, reg).Build(ctx, d.ID, &got); err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(got.Bytes(), tt.data) {
-					t.Fatal("rebuild differs from the original")
-				}
-				if n := built.n.Load(); n != int64(tt.buildScratch) {
-					t.Errorf("wrote %d bytes to scratch space building, want %d", n, tt.buildScratch)
-				}
-				// Ingested any other way, the store is the same: children one at a time, not
-				// streamed, streamed and built as well as proven, with aliases taken as
-				// objects are stored, which leaves ingest's alias step nothing to do, with every
-				// object hashed across cores, with the top object hashed as it is decomposed,
-				// or with deflate streams held for their proofs once they are proven.
-				for _, other := range []struct {
-					name    string
-					reg     *reassemble.Registry
-					opt     reassemble.Option
-					aliased bool // in a store of the row's kind
-					held    bool // proof hold left at its default, then proven
-					later   bool // proven after the ingest, not by it
-				}{
-					{"one at a time", reg, reassemble.WithConcurrency(1), false, false, false},
-					{"in place", inPlace(t), reassemble.WithLog(t.Logf), false, false, false},
-					{"rebuilt", reg, reassemble.WithRebuildAll(true), false, false, false},
-					{"aliases at ingest", reg, reassemble.WithIngestAliases(true), true, false, false},
-					{"hashed across cores", reg, reassemble.WithWideHash(1), false, false, false},
-					// Reported, as a large object is: a new top object is hashed as it is
-					// decomposed, not before.
-					{"hashed alongside decomposition", reg, reassemble.WithProgressMin(0), false, false, false},
-					{"held, then proven", reg, reassemble.WithIngestProofs(false), false, true, true},
-					// The ingest proves them on idle cores, leaving Prove nothing: alone, and
-					// from the builds that take aliases.
-					{"held, proven at ingest", reg, reassemble.WithLog(t.Logf), false, true, false},
-					{"held, proven with aliases at ingest", reg, reassemble.WithIngestAliases(true), true, true, false},
-				} {
-					var o reassemble.Store = memstore.NewWith(st.Identity())
-					if other.aliased {
-						o = newStore(t)
+					if stored != tt.members {
+						t.Errorf("%d of the files are stored, want %d", stored, tt.members)
 					}
-					hold := reassemble.WithProofHold(0)
-					if other.held {
-						hold = reassemble.WithProofHold(reassemble.DefaultProofHold)
+
+					// Ingest recorded the range table of every object of more than one group (Verify,
+					// below, would record a missing one).
+					sizes := map[reassemble.Hash]int64{}
+					st.Blobs(func(h reassemble.Hash, n int64) error { sizes[h] = n; return nil })
+					st.AllRecipes(func(r *reassemble.Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil })
+					for h, n := range sizes {
+						if chunktree.Groups(n) < 2 {
+							continue
+						}
+						tables.Add(1)
+						if tb, err := st.ChunkTable(h); err != nil || tb == nil {
+							t.Errorf("%s (%d bytes) has no range table: %v", h, n, err)
+						} else if _, err := chunktree.Parse(tb, n, st.Identity() == reassemble.HashBLAKE3, h); err != nil {
+							t.Errorf("%s: %v", h, err)
+						}
 					}
-					oa, od, _, _ := ingest(o, other.reg, other.opt, hold, reassemble.WithLog(t.Logf))
-					if other.held {
-						streams := 0 // what the hold applies to
-						st.AllRecipes(func(r *reassemble.Recipe) error {
-							if r.Op == "preflate@1" || r.Op == "rankflate@1" {
-								streams++
+					// Any range reads as the original's bytes there: through ops' BuildRange with the
+					// range cache (each archive kept across its ranges, so later ones hit it), and, in
+					// one kind of store (neither depends on it), without the cache and through builds
+					// from the start.
+					ras := []*reassemble.Archive{newArchive(t, st, reg)}
+					if sname == "fs/"+string(reassemble.HashBLAKE3) {
+						ras = append(ras, newArchive(t, st, reg, reassemble.WithRangeCache(0)),
+							newArchive(t, st, optest.Unranged(reg), reassemble.WithRangeCache(0)))
+					}
+					for _, ra := range ras {
+						optest.RandomRanges(t, ra, d.ID, tt.data, 1, 16)
+					}
+
+					// Once the alias step has run, every object stored, the original and each member,
+					// is found by its aliases, which verify against its bytes.
+					if _, err := a.Aliases(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := a.Verify(ctx, d.ID, true); err != nil {
+						t.Fatal(err)
+					}
+					all := [][]byte{tt.data}
+					for _, f := range files {
+						if ok, _ := a.Exists(st.Identity().Sum(f.data)); ok {
+							all = append(all, f.data)
+						}
+					}
+					for _, b := range all {
+						h := st.Identity().Sum(b)
+						for _, dg := range digestsOf(b) {
+							hs, err := a.Lookup(dg)
+							if err != nil || !slices.Contains(hs, h) {
+								t.Errorf("lookup %s: %v, %v", dg, hs, err)
 							}
+						}
+						if rows, _ := st.Aliases(h); len(rows) != len(reassemble.AllAliasKinds())-btoi(st.Identity() == reassemble.HashSHA256) {
+							t.Errorf("%s has %d aliases", h, len(rows))
+						}
+					}
+					// Objects decomposing made up have none, and every other object has them all.
+					syn, _ := st.Note("reassemble:synthetic")
+					isSyn := map[reassemble.Hash]bool{}
+					for _, s := range syn {
+						h, _ := reassemble.ParseHash(s)
+						isSyn[h] = true
+					}
+					if (tt.wantOp == "zipvfs@1" || tt.wantOp == "zipvfs@2" || tt.wantOp == "sqliteblob@1") && len(isSyn) == 0 {
+						t.Errorf("%s stored nothing synthetic", tt.wantOp)
+					}
+					objects := map[reassemble.Hash]bool{}
+					st.Blobs(func(h reassemble.Hash, _ int64) error { objects[h] = true; return nil })
+					st.AllRecipes(func(r *reassemble.Recipe) error { objects[r.Target.ID] = true; return nil })
+					for h := range objects {
+						rows, _ := st.Aliases(h)
+						if isSyn[h] != (len(rows) == 0) {
+							t.Errorf("%s, synthetic %v, has %d aliases", h, isSyn[h], len(rows))
+						}
+					}
+					// sqliteblob's inputs are stored as data: no analyzer tried, rescan leaves them.
+					st.AllRecipes(func(r *reassemble.Recipe) error {
+						if !strings.HasPrefix(r.Op, "sqliteblob@") {
 							return nil
-						})
-						if !other.later {
-							streams = 0
 						}
-						if rep, err := oa.Prove(ctx); err != nil || rep.Disproven != 0 || rep.Proven != streams {
-							t.Errorf("%s: %d proven, %d disproven, %v; want %d proven", other.name, rep.Proven, rep.Disproven, err, streams)
-						}
-					}
-					if got, want := storeShape(t, st), storeShape(t, o); !slices.Equal(got, want) {
-						t.Errorf("stored %v, %s %v", got, other.name, want)
-					}
-					if !other.aliased {
-						continue
-					}
-					// It took every kind it waits for; optional ones, if taken, verify below.
-					if rep, err := oa.AliasesFrom(ctx, []reassemble.Hash{od.ID}, nil); err != nil || rep.Objects != 0 {
-						t.Errorf("alias step after ingest took them: %+v, %v", rep, err)
-					}
-					if _, err := oa.Verify(ctx, od.ID, true); err != nil {
-						t.Error(err)
-					}
-				}
-				if fs, ok := st.(interface{ TempDir() string }); ok {
-					if left, _ := filepath.Glob(filepath.Join(fs.TempDir(), "*")); len(left) != 0 {
-						t.Errorf("building left temporary files: %v", left)
-					}
-				}
-
-				rs, err := st.Recipes(d.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, blobErr := st.BlobSize(d.ID)
-				switch {
-				case tt.wantOp == "" && (len(rs) != 0 || blobErr != nil):
-					t.Errorf("want the original stored as a blob, got %d recipes, blob: %v", len(rs), blobErr)
-				case tt.wantOp != "" && (len(rs) != 1 || rs[0].Op != tt.wantOp):
-					t.Errorf("want one %s recipe, got %d", tt.wantOp, len(rs))
-				case tt.wantOp != "" && blobErr == nil:
-					t.Error("the decomposed original's bytes are still stored")
-				}
-
-				stored := 0
-				for _, f := range files {
-					if _, err := st.BlobSize(st.Identity().Sum(f.data)); err == nil && len(f.data) > 0 {
-						stored++
-					}
-				}
-				if stored != tt.members {
-					t.Errorf("%d of the files are stored, want %d", stored, tt.members)
-				}
-
-				// Ingest recorded the range table of every object of more than one group (Verify,
-				// below, would record a missing one).
-				sizes := map[reassemble.Hash]int64{}
-				st.Blobs(func(h reassemble.Hash, n int64) error { sizes[h] = n; return nil })
-				st.AllRecipes(func(r *reassemble.Recipe) error { sizes[r.Target.ID] = r.Target.Size; return nil })
-				for h, n := range sizes {
-					if chunktree.Groups(n) < 2 {
-						continue
-					}
-					tables++
-					if tb, err := st.ChunkTable(h); err != nil || tb == nil {
-						t.Errorf("%s (%d bytes) has no range table: %v", h, n, err)
-					} else if _, err := chunktree.Parse(tb, n, st.Identity() == reassemble.HashBLAKE3, h); err != nil {
-						t.Errorf("%s: %v", h, err)
-					}
-				}
-				// Any range reads as the original's bytes there: through ops' BuildRange with the
-				// range cache (each archive kept across its ranges, so later ones hit it), and, in
-				// one kind of store (neither depends on it), without the cache and through builds
-				// from the start.
-				ras := []*reassemble.Archive{newArchive(t, st, reg)}
-				if sname == "fs/"+string(reassemble.HashBLAKE3) {
-					ras = append(ras, newArchive(t, st, reg, reassemble.WithRangeCache(0)),
-						newArchive(t, st, optest.Unranged(reg), reassemble.WithRangeCache(0)))
-				}
-				for _, ra := range ras {
-					optest.RandomRanges(t, ra, d.ID, tt.data, 1, 16)
-				}
-
-				// Once the alias step has run, every object stored, the original and each member,
-				// is found by its aliases, which verify against its bytes.
-				if _, err := a.Aliases(ctx); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := a.Verify(ctx, d.ID, true); err != nil {
-					t.Fatal(err)
-				}
-				all := [][]byte{tt.data}
-				for _, f := range files {
-					if ok, _ := a.Exists(st.Identity().Sum(f.data)); ok {
-						all = append(all, f.data)
-					}
-				}
-				for _, b := range all {
-					h := st.Identity().Sum(b)
-					for _, dg := range digestsOf(b) {
-						hs, err := a.Lookup(dg)
-						if err != nil || !slices.Contains(hs, h) {
-							t.Errorf("lookup %s: %v, %v", dg, hs, err)
-						}
-					}
-					if rows, _ := st.Aliases(h); len(rows) != len(reassemble.AllAliasKinds())-btoi(st.Identity() == reassemble.HashSHA256) {
-						t.Errorf("%s has %d aliases", h, len(rows))
-					}
-				}
-				// Objects decomposing made up have none, and every other object has them all.
-				syn, _ := st.Note("reassemble:synthetic")
-				isSyn := map[reassemble.Hash]bool{}
-				for _, s := range syn {
-					h, _ := reassemble.ParseHash(s)
-					isSyn[h] = true
-				}
-				if (tt.wantOp == "zipvfs@1" || tt.wantOp == "zipvfs@2" || tt.wantOp == "sqliteblob@1") && len(isSyn) == 0 {
-					t.Errorf("%s stored nothing synthetic", tt.wantOp)
-				}
-				objects := map[reassemble.Hash]bool{}
-				st.Blobs(func(h reassemble.Hash, _ int64) error { objects[h] = true; return nil })
-				st.AllRecipes(func(r *reassemble.Recipe) error { objects[r.Target.ID] = true; return nil })
-				for h := range objects {
-					rows, _ := st.Aliases(h)
-					if isSyn[h] != (len(rows) == 0) {
-						t.Errorf("%s, synthetic %v, has %d aliases", h, isSyn[h], len(rows))
-					}
-				}
-				// sqliteblob's inputs are stored as data: no analyzer tried, rescan leaves them.
-				st.AllRecipes(func(r *reassemble.Recipe) error {
-					if !strings.HasPrefix(r.Op, "sqliteblob@") {
-						return nil
-					}
-					for i, kind := range []string{"sqlite-blobs", "sqlite-skeleton"} {
-						if in := r.Inputs[i].Ref; in != nil {
-							if tried, _ := st.Tried(in.ID, kind); !slices.Equal(tried, []string{"raw"}) {
-								t.Errorf("%s (%s) tried by %v", in.ID, kind, tried)
+						for i, kind := range []string{"sqlite-blobs", "sqlite-skeleton"} {
+							if in := r.Inputs[i].Ref; in != nil {
+								if tried, _ := st.Tried(in.ID, kind); !slices.Equal(tried, []string{"raw"}) {
+									t.Errorf("%s (%s) tried by %v", in.ID, kind, tried)
+								}
 							}
 						}
-					}
-					return nil
+						return nil
+					})
 				})
-			})
-		}
+			}
+		})
 	}
 }
 

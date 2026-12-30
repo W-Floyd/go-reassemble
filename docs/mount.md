@@ -92,7 +92,9 @@ are is known only once they are done. A file joined from a container's members, 
 no one place in it: it is a strip of its own, "joining" and then "joined", below all of them and as wide as the container.
 
 Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up; scroll
-to zoom, drag to move, Esc or the button under it, there while zoomed in, to see all. The pointer names a block and all it is in, with how far it is, and
+to zoom, drag to move, Esc or the button under it, there while zoomed in, to see all. Drag the grip under it to make the view higher or lower, kept in
+the browser: the strips fill it, and where they would be too low for a name, drag it to see the rest.
+A double-click puts it back. The pointer names a block and all it is in, with how far it is, and
 picks a chunk too narrow to see when it is beside it. Every chunk is kept up to 65,536 to a task; past that
 neighbours are merged in twos, and the page says how many a cell is. Where several share a pixel its column is
 split by their share of the bytes, and any state there has at least a pixel. Under a delta's strip is its

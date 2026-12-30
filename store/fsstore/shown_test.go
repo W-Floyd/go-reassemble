@@ -194,21 +194,6 @@ func (c countedConn) QueryContext(ctx context.Context, q string, args []driver.N
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, q, args)
 }
 
-func (c countedConn) Prepare(q string) (driver.Stmt, error) {
-	st, err := c.Conn.Prepare(q)
-	return countedStmt{st, c.n}, err
-}
-
-type countedStmt struct {
-	driver.Stmt
-	n *atomic.Int64
-}
-
-func (s countedStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	s.n.Add(1)
-	return s.Stmt.(driver.StmtQueryContext).QueryContext(ctx, args)
-}
-
 // TestShownQueries has a directory cost as many queries of 1,000 entries as of 10.
 func TestShownQueries(t *testing.T) {
 	var ns []int64
@@ -221,10 +206,7 @@ func TestShownQueries(t *testing.T) {
 		defer s.Close()
 		var n atomic.Int64
 		rd := s.db.rd
-		s.db.rd = &readDB{DB: sql.OpenDB(counted{rd.Driver(), sqliteuri.File(filepath.Join(s.dir, "store.db")) + readPragmas, &n})}
-		if err := s.db.rd.keep(); err != nil {
-			t.Fatal(err)
-		}
+		s.db.rd = sql.OpenDB(counted{rd.Driver(), sqliteuri.File(filepath.Join(s.dir, "store.db")) + readPragmas, &n})
 		l, err := s.MembersIn(t.Context(), c, "dir0000")
 		if err != nil || len(l.Entries) != entries {
 			t.Fatalf("%d entries, want %d: %v", len(l.Entries), entries, err)

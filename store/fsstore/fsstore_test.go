@@ -557,7 +557,7 @@ func TestWALCut(t *testing.T) {
 			}
 			defer s.Close()
 			hold := func() *sql.Tx {
-				tx, err := s.db.rd.DB.Begin()
+				tx, err := s.db.rd.Begin()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -583,7 +583,7 @@ func TestWALCut(t *testing.T) {
 								return
 							default:
 							}
-							tx, err := s.db.rd.DB.Begin()
+							tx, err := s.db.rd.Begin()
 							if err != nil {
 								t.Error(err)
 								return

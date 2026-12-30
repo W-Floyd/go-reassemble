@@ -391,7 +391,7 @@ func TestTrashDurable(t *testing.T) {
 	defer func() { s.Close() }()
 	st.db.stopBackground() // its reads can hold back a move
 	s.put()
-	tx, err := s.db.rd.DB.Begin()
+	tx, err := s.db.rd.Begin()
 	s.check(err)
 	var n int
 	s.check(tx.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n))
@@ -436,7 +436,7 @@ func TestDestroyDurable(t *testing.T) {
 			s := &trashStore{st, t, data, reassemble.DefaultHash.Digests(data)}
 			defer func() { s.Close() }()
 			s.put()
-			tx, err := s.db.rd.DB.Begin()
+			tx, err := s.db.rd.Begin()
 			s.check(err)
 			var n int
 			s.check(tx.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n))
@@ -507,7 +507,7 @@ func TestFlushTrash(t *testing.T) {
 	s.check(s.FlushTrash(purge.Grant()))
 	left(1)
 
-	tx, err := s.db.rd.DB.Begin()
+	tx, err := s.db.rd.Begin()
 	s.check(err)
 	var n int
 	s.check(tx.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n))

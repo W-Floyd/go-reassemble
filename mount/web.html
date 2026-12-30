@@ -56,7 +56,7 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
       <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
-    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess. A pack's blocks are files, in about the order it gets to them: one that became a delta is pink by what of it is still kept"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored or tried already<i style="background:var(--new)"></i>new bytes in a delta<i style="background:var(--alone)"></i>kept whole, nothing like it<i style="background:var(--whole)"></i>kept whole, no gain <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div class="dim" id="hover"></div><button id="whole" title="Or Esc">Zoomed in: see all</button></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
+    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. A file joined from parts in it is below them, as wide as all of it. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess. A pack's blocks are files, in about the order it gets to them: one that became a delta is pink by what of it is still kept"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored or tried already<i style="background:var(--new)"></i>new bytes in a delta<i style="background:var(--alone)"></i>kept whole, nothing like it<i style="background:var(--whole)"></i>kept whole, no gain <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div class="dim" id="hover"></div><button id="whole" title="Or Esc">Zoomed in: see all</button></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
     <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
     <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
     <section><div class="head"><h2>What is made again when read</h2><span class="dim">not kept as it is, but built from what is</span></div><table><thead><tr><th>How</th><th class="num">Objects</th><th class="num">Size once built</th></tr></thead><tbody id="ops"></tbody></table><div class="foot dim">A file in an archive in an image counts at each layer, so sizes come to more than was stored. They are not space on disk.</div></section>
@@ -289,29 +289,53 @@ function firstAfter(ends, at) {
 // delta's, or else the nearest, the largest of them, kept while it lasts. With no chunks known, the
 // one with something at a place in it; one all of one chunk says less than that. One under way goes before any ended, whose chunks say nothing
 // of what is being done: a file is read through to name it, then again to go on with it.
-function shownFor(s, under) {
+// What was joined from its members (joinedIn) is left to blocksOf, unless there is nothing else.
+function shownFor(s, under, all) {
   let best = null, rank = null;
   const walk = (w, depth) => {
     const kids = under.get(w.id) || [];
     const live = w.state === 1 ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
-    for (const k of kids) if (!k.len) walk(k, depth + 1);
+    for (const k of kids) if (!k.len && (all || !joinedIn(kids, k))) walk(k, depth + 1);
   };
   walk(s, 0);
+  if (!all && !rank[0]) return shownFor(s, under, true);
   s.shown = best.id;
   return best;
 }
+// joinedIn is whether k, of kids, is of a file joined from a container's members, which is at no one
+// place in it: the joining, or the file, gone on with.
+const joinedIn = (kids, k) => !k.len && (k.op === 'join' || k.op === 'object' && kids.some(j => j.op === 'join' && !j.len && j.name === k.name));
+// joinedOf is the files joined from what is in s, each the task that says most of it now.
+function joinedOf(s, under) {
+  const kids = under.get(s.id) || [], out = [];
+  for (const k of kids) {
+    if (k.len) continue;
+    if (!joinedIn(kids, k)) out.push(...joinedOf(k, under));
+    else if (k.op === 'object' || !kids.some(o => o.op === 'object' && !o.len && o.name === k.name)) out.push(k);
+  }
+  return out;
+}
 // blocksOf lays out s, all of a job, and what is under it: each block's task, whose chunks it shows,
-// its level, and where across the job it is.
+// its level, and where across the job it is. A file joined from its members goes below all of them, as
+// wide as what holds them.
 function blocksOf(s, under) {
   const out = [];
-  const lay = (s, level, lo, hi, up) => {
-    const of = shownFor(s, under), b = { s, of, level, lo, hi, up };
+  const lay = (s, level, lo, hi, up, joined) => { // the first level below it
+    const of = shownFor(s, under), b = { s, of, level, lo, hi, up, joined };
     out.push(b);
-    if (!of.total || basesOf(b)) return;
-    const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
-    for (const k of under.get(of.id) || []) if (k.len) lay(k, level + 1, at(k.at), at(k.at + k.len), b);
+    let next = level + (basesOf(b) ? 3 : 1);
+    if (of.total && !basesOf(b)) {
+      const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
+      for (const k of under.get(of.id) || []) if (k.len) next = Math.max(next, lay(k, level + 1, at(k.at), at(k.at + k.len), b));
+    }
+    for (const k of joinedOf(s, under)) if (!inside(k, of)) next = lay(k, next, lo, hi, b, true);
+    return next;
+  };
+  const inside = (k, of) => { // shown already, there being nothing else to
+    for (let u = of; u; u = strips.get(u.under)) if (u === k) return true;
+    return false;
   };
   lay(s, 0, 0, 1, null);
   return out;
@@ -390,7 +414,7 @@ function overCell() {
 }
 const nameOf = t => (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
-const labelOf = b => b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+const labelOf = b => b.joined ? b.s.name + ', joined' : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
 // asked for once the pointer rests there.
 const packed = new Map();
@@ -544,7 +568,7 @@ function drawStack() {
       if (X1 - X0 === 1 && past[k.level] === X0) continue; // one of many in a pixel
       past[k.level] = X1 - 1;
       g.globalAlpha = alpha;
-      if (k.level) { // what ties it to the chunk it is of
+      if (k.level && !k.joined) { // what ties it to the chunk it is of
         const gap = Math.round((levelHigh - stripHigh) * dpr);
         g.globalAlpha = .35 * alpha; g.fillStyle = color[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = alpha;
       }

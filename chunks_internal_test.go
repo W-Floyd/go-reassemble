@@ -155,6 +155,11 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"  0+0", "x pass 10+50 done", "b x 0+25 done"}},
 		{"ended, its place unknown", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"row", "object", "y", 9, 0, 0, true}, {kind: "end", name: "x"}, {kind: "end", name: "y"}},
 			[]string{"row  0+0"}},
+		{"ended, decoded, all there is", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "m", 50, 20, 50, false}, {"m", "analyze", "an", 50, 0, 0, false}, {"an", "object", "plain", 90, 0, 0, false},
+			{"plain", "analyze", "in", 90, 0, 0, false}, {"in", "object", "p", 30, 10, 30, false}, {kind: "end", name: "p"}, {kind: "end", name: "in"}, {kind: "end", name: "plain"}, {"an", "build", "check", 50, 0, 0, true}, {kind: "end", name: "check"}, {kind: "end", name: "an"}, {kind: "end", name: "m"}},
+			[]string{"row  0+0", "m row 20+50 done", "an m 0+0 done", "plain an 0+0 done", "in plain 0+0 done", "p in 10+30 done", "check an 0+0 done"}},
+		{"ended, decoded, then not all there is", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "analyze", "an", 100, 0, 0, true}, {"an", "object", "x", 90, 0, 0, true}, {kind: "end", name: "x"}, {"an", "object", "y", 9, 0, 0, true}, {kind: "end", name: "y"}},
+			[]string{"row  0+0", "an row 0+0"}},
 	} {
 		a := &Archive{archive: &archive{progressMin: 1 << 40}}
 		ctxs, ids := map[string]context.Context{"": context.Background()}, map[uint64]string{}

@@ -72,6 +72,9 @@ func (t *Task) takeGhost(p *Task) {
 	p.mu.Lock()
 	var was *ghost
 	p.ghosts = slices.DeleteFunc(slices.Clone(p.ghosts), func(g *ghost) bool {
+		if g.kind == "object" && g.at.len() == 0 && g.state != ChunkWaiting && p.objects > 1 {
+			return true // not all p's holds after all, so somewhere unknown in it
+		}
 		if g.at != at || at.len() == 0 && (g.state != ChunkWaiting || g.name != t.name) {
 			return false
 		}

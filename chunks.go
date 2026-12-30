@@ -393,9 +393,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 			x.c.At, x.c.Len = t.at.off, t.at.n
 			x.of *= float64(t.at.n) / float64(max(up.c.Total, t.at.n))
 		} else if t.kind == "object" {
-			p.mu.Lock()
-			x.lost = x.lost || p.children > 1 // else all its parent holds, decoded
-			p.mu.Unlock()
+			x.lost = x.lost || !p.only()
 		}
 		return x
 	}

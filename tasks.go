@@ -37,6 +37,7 @@ type Task struct {
 	cost     int64 // ReportCost's
 	children int   // subtasks started: what is known so far of its shape
 	finished int   // of them, ended
+	objects  int   // of them, objects
 	// finishedBytes is the Total of its ended object subtasks: work done under it that no
 	// subtask in flight shows any more.
 	finishedBytes int64
@@ -226,6 +227,9 @@ func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, 
 		if !t.small {
 			p.mu.Lock()
 			p.children++
+			if kind == "object" {
+				p.objects++
+			}
 			p.mu.Unlock()
 		}
 		t.takeGhost(p)
@@ -372,6 +376,14 @@ func (t *Task) Expect(d time.Duration) {
 	t.mu.Unlock()
 }
 
+// only is whether t has had no more than one object under it: one at no known place is then all
+// that t's holds, decoded.
+func (t *Task) only() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.objects <= 1
+}
+
 // End ends the task.
 func (t *Task) End() {
 	if t == nil {
@@ -398,7 +410,7 @@ func (t *Task) End() {
 			share = float64(t.at.n) / float64(max(findTotal(p), t.at.n))
 			shown = share >= leastShown
 		}
-	} else if unit == "bytes" && t.at.n > 0 || t.kind != "object" && !t.a.tasks.isRow(p) {
+	} else if unit == "bytes" && t.at.n > 0 || !t.a.tasks.isRow(p) && (t.kind != "object" || p.only()) {
 		var depth int
 		share, depth = t.a.tasks.within(t)
 		shown = share >= leastShown && depth <= ghostDepth

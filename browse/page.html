@@ -139,7 +139,7 @@
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
         <span class="min-w-0 break-all">
           <template x-for="(c, i) in mapCrumbs()" :key="i"><span><span x-show="i"> / </span><a :href="c.hash" class="text-blue-700 hover:underline" x-text="c.name"></a></span></template>
-          <span class="text-slate-500" x-show="map.root" x-text="map.root ? '· ' + bytes(map.root.size) + ' unpacked, ' + (map.root.files || 1).toLocaleString() + ' files' : ''"></span>
+          <span class="text-slate-500" x-show="map.root" x-text="map.root ? '· ' + bytes(map.root.size) + (map.root.held ? ', ' + bytes(map.root.held) + ' unpacked' : '') + (map.root.files ? ', ' + map.root.files.toLocaleString() + ' files' : '') : ''"></span>
         </span>
         <a :href="listHash(map.at)" class="text-blue-700 hover:underline">List</a>
         <label class="ml-auto">Colour by
@@ -151,8 +151,8 @@
       <div class="flex gap-3" style="height: calc(100vh - 11rem); min-height: 20rem">
         <div class="relative flex-1 min-w-0" x-ref="map">
           <canvas class="absolute inset-0 w-full h-full cursor-pointer" @mousemove="hoverMap($event)" @mouseleave="mapHot = null; drawMap()" @click="clickMap($event)"></canvas>
-          <p x-show="map.busy" class="absolute inset-x-0 top-1/3 mx-auto w-fit rounded bg-white border border-slate-300 shadow px-4 py-2 text-slate-700" x-text="'Adding up: ' + (map.read || 0).toLocaleString() + ' containers read' + (map.left ? ', at least ' + map.left.toLocaleString() + ' to go' : '') + '…'"></p>
-          <p x-show="map.root && !map.root.size && !map.busy" class="absolute inset-x-0 top-1/3 text-center text-slate-500">No files in it.</p>
+          <p x-show="map.busy" :class="map.draft ? 'bottom-2 opacity-90 pointer-events-none' : 'top-1/3'" class="absolute inset-x-0 mx-auto w-fit rounded bg-white border border-slate-300 shadow px-4 py-2 text-slate-700" x-text="'Looking in containers: ' + (map.read || 0).toLocaleString() + ' read' + (map.left ? ', at least ' + map.left.toLocaleString() + ' to go' : '') + '…'"></p>
+          <p x-show="map.root && !map.root.kids && !map.busy" class="absolute inset-x-0 top-1/3 text-center text-slate-500">No files in it.</p>
           <div x-show="mapHot" x-ref="tip" class="fixed z-10 pointer-events-none max-w-md rounded border border-slate-300 bg-white shadow p-2 break-all">
             <template x-for="(l, i) in mapTip()" :key="i"><div :class="i ? 'text-slate-600' : 'font-medium'" x-text="l"></div></template>
           </div>
@@ -160,8 +160,8 @@
         <div class="w-80 shrink-0 overflow-auto border border-slate-200 rounded hidden md:block">
           <template x-for="k in (map.root && map.root.kids || []).slice(0, 500)" :key="k.name + k.id + k.size">
             <a :href="mapGo(k)" class="flex justify-between gap-2 px-2 py-1 border-b border-slate-100" :class="mapGo(k) && 'hover:bg-slate-50'" :title="k.name">
-              <span class="truncate" :class="mapGo(k) && 'text-blue-700'" x-text="(k.kids ? '▸ ' : '') + (k.name || '(content)')"></span>
-              <span class="whitespace-nowrap tabular-nums text-slate-600" x-text="bytes(k.size) + ' · ' + (100 * k.size / map.root.size).toFixed(1) + '%'"></span>
+              <span class="truncate" :class="mapGo(k) && 'text-blue-700'" x-text="(k.kids || k.container ? '▸ ' : '') + (k.name || '(content)')"></span>
+              <span class="whitespace-nowrap tabular-nums text-slate-600" x-text="bytes(k.size) + ' · ' + (100 * k.size / (map.root.held || map.root.size || 1)).toFixed(1) + '%'"></span>
             </a>
           </template>
         </div>
@@ -323,17 +323,24 @@ function browse() {
     async loadMap(h) {
       const seq = this.seq, [where, dir] = h.split('&dir=');
       const at = where.startsWith('refs=') ? { prefix: decodeURIComponent(where.slice(5)) } : { trail: this.trailOf(where), dir: dir ? decodeURIComponent(dir) : '' };
-      this.map = { at, root: this.map && this.map.root, busy: false, read: 0, left: 0 };
+      this.map = { at, root: this.map && this.map.root, draft: 0, busy: false, read: 0, left: 0 };
       this.mapHot = null;
       const late = setTimeout(() => { if (seq === this.seq && this.map) this.map.busy = true; }, 300);
       try {
         for (;;) {
           const m = await this.get('/api/map?' + new URLSearchParams(at.trail ? { id: at.trail[at.trail.length - 1].id, dir: at.dir } : { prefix: at.prefix }));
           if (seq !== this.seq) return;
-          if (m.root) { this.map = { at, root: m.root, busy: false }; break; }
+          if (m.root) { this.map = { at, root: m.root, draft: 0, busy: false }; break; }
           Object.assign(this.map, { busy: true, read: m.read, left: m.left });
+          const count = n => 1 + (n.kids || []).reduce((sum, k) => sum + count(k), 0), nodes = m.draft && count(m.draft);
+          if (nodes && nodes !== this.map.draft) { // laid out again, it would lose the box pointed at
+            Object.assign(this.map, { root: m.draft, draft: nodes });
+            this.mapHot = null;
+            this.$nextTick(() => this.layMap());
+          }
         }
       } catch (e) { if (seq === this.seq) { this.error = e.message; this.map = null; } } finally { clearTimeout(late); }
+      this.mapHot = null;
       this.$nextTick(() => this.layMap());
     },
     mapCrumbs() {
@@ -355,16 +362,17 @@ function browse() {
       if (k.small) return null;
       let at = this.mapInto(this.map.at, k);
       while (k.kids && k.kids.length === 1 && k.kids[0].kids) { k = k.kids[0]; at = this.mapInto(at, k); }
-      return k.kids ? this.mapHash(at) : k.id ? this.listHash(at) : null;
+      return k.kids || k.container ? this.mapHash(at) : k.id ? this.listHash(at) : null;
     },
     // The boxes are not of the page's state: watched, tens of thousands would be slow.
     layMap() {
       if (!this.map || !this.map.root || !this.$refs.map || !window.d3) return;
       const box = this.$refs.map.getBoundingClientRect(), dpr = window.devicePixelRatio || 1, cv = this.$refs.map.querySelector('canvas');
       cv.width = box.width * dpr; cv.height = box.height * dpr;
-      const data = Alpine.raw(this.map).root, least = 8 * data.size / (box.width * box.height); // of 8 px at least
-      const root = d3.hierarchy(data, n => n.size < least ? null : n.kids);
-      root.each(n => { n.value = n.data.size; });
+      const data = Alpine.raw(this.map).root;
+      const root = d3.hierarchy(data, n => n.kids);
+      // What a container holds is drawn as shares of its own size.
+      root.eachBefore(n => { n.value = n.parent ? n.parent.value * n.data.size / (n.parent.data.held || n.parent.data.size) : data.size; });
       const wide = n => n.x1 - n.x0 > 50 && n.y1 - n.y0 > 34;
       const side = n => Math.min(n.x1 - n.x0, n.y1 - n.y0), gap = n => side(n) > 30 ? 1 : 0; // gaps in many small boxes would leave nothing of them
       d3.treemap().size([box.width, box.height]).round(true).paddingInner(gap).paddingLeft(gap).paddingRight(gap).paddingBottom(gap).paddingTop(n => !n.depth ? 0 : wide(n) ? 17 : gap(n))(root);
@@ -376,19 +384,19 @@ function browse() {
     mapColor(n) {
       const last = this.mapKeys[this.mapBy].length - 1, by = this.mapBy;
       const of = (d, else_) => {
-        if (d.small) return last;
+        if (d.small || this.map.draft && by !== 'type') return last; // a draft says no more
         if (by === 'stored') return ['bytes', 'difference', 'built'].indexOf(d.stored);
         if (by === 'places') return else_ || d.places > 1 ? 1 : 0;
         const ext = (d.name.match(/\.([a-z0-9]{1,8})(?:\.\d+)?$/i) || ['', ''])[1].toLowerCase();
         return programs.has(ext) ? 0 : media.has(ext) ? 1 : 2;
       };
-      const most = (d, else_, sums) => {
+      const most = (d, else_, sums, scale) => {
         else_ = else_ || d.places > 1;
-        if (d.kids) d.kids.forEach(k => most(k, else_, sums));
-        else sums[Math.max(of(d, else_), 0)] += d.size;
+        if (d.kids) d.kids.forEach(k => most(k, else_, sums, d.held ? scale * d.size / d.held : scale));
+        else sums[Math.max(of(d, else_), 0)] += d.size * scale;
         return sums;
       };
-      const sums = most(n.data, n.ancestors().some(a => a.parent && a.data.places > 1), [0, 0, 0, 0]);
+      const sums = most(n.data, n.ancestors().some(a => a.parent && a.data.places > 1), [0, 0, 0, 0], 1);
       return sums.indexOf(Math.max(...sums));
     },
     drawMap() {
@@ -444,7 +452,7 @@ function browse() {
       const n = hotBox, d = n.data, up = n.ancestors().reverse().slice(1);
       const shared = up.slice(0, -1).reverse().find(a => a.data.places > 1);
       return [d.name || '(content)',
-        this.bytes(d.size) + ' · ' + (100 * d.size / boxes.root.data.size).toFixed(1) + '%' + (d.files > 1 ? ' · ' + d.files.toLocaleString() + ' files' : '') + (d.packed ? ' · ' + this.bytes(d.packed) + ' packed' : ''),
+        this.bytes(d.size) + ' · ' + (100 * n.value / boxes.root.value).toFixed(1) + '%' + (d.files > 1 ? ' · ' + d.files.toLocaleString() + ' files' : '') + (d.held ? ' · ' + this.bytes(d.held) + ' unpacked' : ''),
         up.length > 1 ? 'in ' + up.slice(0, -1).map(a => a.data.name || '(content)').join(' / ') : '',
         { bytes: 'Stored as its bytes', difference: 'Stored as the difference from a similar file', built: 'Built from other files stored' }[d.stored] || '',
         d.places > 1 ? 'In ' + d.places.toLocaleString() + ' places, stored once' : shared ? (shared.data.name || 'What it is in') + ' is in ' + shared.data.places.toLocaleString() + ' places, stored once' : '',
@@ -452,7 +460,7 @@ function browse() {
     },
     clickMap(e) {
       let n = this.boxAt(e);
-      if (!n || !n.depth || this.map.busy) return;
+      if (!n || !n.depth || this.map.busy && !this.map.draft) return;
       while (n.depth > 1) n = n.parent;
       const to = this.mapGo(n.data);
       if (to) location.hash = to;

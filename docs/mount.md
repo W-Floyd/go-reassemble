@@ -61,10 +61,11 @@ the other not:
   not stored yet too, to be downloaded as they are. One being stored lists what is found in it so far,
   and says the list is not complete; what is stored of that opens as anything else does.
   What a container holds is listed a folder at a time, or with **folders** off as every path.
-  **Map** draws a folder, a ref or a container as nested boxes as large as the files are, through
-  every container in it, coloured by how each is stored, its type, or how many places hold it. Click to
-  go in. A size is the file's own, so what is held in several places counts in each. The first map of a
-  large store reads every container's list, and says how far it is; later ones take what was read.
+  **Map** draws a folder, a ref or a container as nested boxes as large as the files are themselves,
+  coloured by how each is stored, its type, or how many places hold it. What a container holds is drawn
+  as shares of the container's own size. Click to go in. What is held in several places counts in each.
+  Only containers that are 1/1000 of the whole or more are looked in, the largest 1000 at most: go in
+  for what is in the rest.
 - `--http-readonly`: the totals, and **Browse**. It has no route that changes anything, and of the mount
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.

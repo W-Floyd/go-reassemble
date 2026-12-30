@@ -1,9 +1,11 @@
 package browse
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"path"
@@ -23,22 +25,35 @@ import (
 // MapNode is a file or folder of a map, or several files too small to be shown apart.
 type MapNode struct {
 	Name  string `json:"name"`
-	Size  int64  `json:"size" doc:"of all the files in it, unpacked, each as often as it is there"`
-	Files int64  `json:"files,omitempty" doc:"how many those are, if not one"`
+	Size  int64  `json:"size" doc:"a file's or container's own, or of all the files in a folder"`
+	Files int64  `json:"files,omitempty" doc:"how many are in it, of a folder or a container; those in containers in it are not counted"`
 	ID    string `json:"id,omitempty" doc:"the object it is; empty for a folder"`
-	// Packed is a container's own size.
-	Packed int64      `json:"packed,omitempty" doc:"a container's own size"`
-	Stored string     `json:"stored,omitempty" enum:"bytes,difference,built" doc:"how a file is stored; empty for a container"`
-	Places int        `json:"places,omitempty" doc:"how many places in the store hold the object, if more than one"`
-	Small  bool       `json:"small,omitempty" doc:"several files, each too small to be shown"`
-	Kids   []*MapNode `json:"kids,omitempty" doc:"what it holds, largest first"`
+	// Container may have no Kids: what is in a small one is not looked up.
+	Container bool       `json:"container,omitempty" doc:"it can be mapped itself"`
+	Held      int64      `json:"held,omitempty" doc:"the sizes of the files in a container added up: kids are shares of this"`
+	Stored    string     `json:"stored,omitempty" enum:"bytes,difference,built" doc:"how a file, or a container without kids, is stored"`
+	Places    int        `json:"places,omitempty" doc:"how many places in the store hold the object, if more than one"`
+	Small     bool       `json:"small,omitempty" doc:"several files, each too small to be shown"`
+	Kids      []*MapNode `json:"kids,omitempty" doc:"what it holds, largest first"`
 
 	as [][2]reassemble.Hash // the objects it is in its container, and the files those decode to
+}
+
+// clone is a copy of n as it is now.
+func (n *MapNode) clone() *MapNode {
+	c := *n
+	c.Kids = make([]*MapNode, len(n.Kids))
+	for i, k := range n.Kids {
+		c.Kids[i] = k.clone()
+	}
+	return &c
 }
 
 // Map is a map, or how far making it has got.
 type Map struct {
 	Root *MapNode `json:"root,omitempty" doc:"absent while it is being made: ask again"`
+	// Draft has the sizes Root will: only what is in containers not read yet is missing.
+	Draft *MapNode `json:"draft,omitempty" doc:"while it is being made, as much as there is, but not how anything is stored"`
 	// Read and Left count containers.
 	Read int64 `json:"read" doc:"containers read so far"`
 	Left int64 `json:"left" doc:"those found and still to be read"`
@@ -48,54 +63,47 @@ type mapInput struct {
 	Prefix string `query:"prefix" doc:"the folder of refs to map; empty for all"`
 	ID     string `query:"id" doc:"the object to map, instead of refs"`
 	Dir    string `query:"dir" doc:"the folder in that object"`
-	Parts  int64  `query:"parts" default:"50000" minimum:"1" maximum:"400000" doc:"files under one such part of the whole are shown together"`
+	Parts  int64  `query:"parts" default:"10000" minimum:"1" maximum:"400000" doc:"what is under one such part of the whole is shown together"`
 }
 
 type mapOutput struct{ Body Map }
 
 const (
-	// mapWait is how long a request waits for a map before it says how far it is.
-	mapWait = time.Second
+	// mapFirst is how long the first request for a map waits for it, and mapWait how long the
+	// next do, before they say how far it is.
+	mapFirst = 200 * time.Millisecond
+	mapWait  = time.Second
 	// mapLeft is how long after it was last asked for a map is given up.
 	mapLeft = 5 * time.Second
-	// mapKept is how long what containers hold is trusted once the store has changed.
-	mapKept   = 10 * time.Minute
+	// mapDraft is how often a draft is made.
+	mapDraft = 500 * time.Millisecond
+	// mapOpen is the part of the whole a container is at least, for what is in it to be read,
+	// and mapOpens how many are read at most, the largest first: what a map costs.
+	mapOpen   = 1. / 1000
+	mapOpens  = 1000
 	mapReads  = 4 // at once: ingests come first
 	mapLookup = 2000
 )
 
 func registerMap(api huma.API, s *server) {
-	s.maps = &mapMaker{jobs: map[mapInput]*mapJob{}, turn: make(chan struct{}, 1)}
-	huma.Register(api, huma.Operation{OperationID: "map", Method: http.MethodGet, Path: "/api/map", Summary: "Add up the sizes of all that refs or an object hold, however deep"}, s.mapOf)
+	s.maps = &mapMaker{jobs: map[mapInput]*mapJob{}}
+	huma.Register(api, huma.Operation{OperationID: "map", Method: http.MethodGet, Path: "/api/map", Summary: "The sizes of what refs or an object hold, and of what is in the larger containers there"}, s.mapOf)
 }
 
-// mapMaker makes maps, one at a time.
+// mapMaker makes maps.
 type mapMaker struct {
 	mu   sync.Mutex
 	jobs map[mapInput]*mapJob
-
-	turn  chan struct{} // held by what uses the rest
-	since time.Time
-	news  reassemble.News
-	held  map[reassemble.Hash]*holds
 }
-
-// holds is what a container holds.
-type holds struct {
-	own  sum // of its files that hold nothing
-	kids map[reassemble.Hash]holding
-	all  *sum // once added up
-}
-
-type holding struct{ n, size int64 }
 
 type sum struct{ size, files int64 }
 
-func (s *sum) add(o sum, times int64) { s.size += o.size * times; s.files += o.files * times }
+func (s *sum) add(o sum) { s.size += o.size; s.files += o.files }
 
 type mapJob struct {
 	asked      atomic.Int64 // Unix ns
 	read, left atomic.Int64
+	draft      atomic.Pointer[MapNode]
 	done       chan struct{}
 	root       *MapNode
 	err        error
@@ -111,21 +119,21 @@ func (s *server) mapOf(ctx context.Context, in *mapInput) (*mapOutput, error) {
 		}
 	}
 	s.maps.mu.Lock()
-	j := s.maps.jobs[*in]
+	j, patience := s.maps.jobs[*in], mapWait
 	if j == nil {
-		j = &mapJob{done: make(chan struct{})}
+		j, patience = &mapJob{done: make(chan struct{})}, mapFirst
 		s.maps.jobs[*in] = j
 		go s.runMap(*in, j)
 	}
 	j.asked.Store(time.Now().UnixNano())
 	s.maps.mu.Unlock()
-	wait := time.NewTimer(mapWait)
+	wait := time.NewTimer(patience)
 	defer wait.Stop()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-wait.C:
-		return &mapOutput{Map{Read: j.read.Load(), Left: j.left.Load()}}, nil
+		return &mapOutput{Map{Draft: j.draft.Load(), Read: j.read.Load(), Left: j.left.Load()}}, nil
 	case <-j.done:
 	}
 	if j.err != nil {
@@ -156,12 +164,24 @@ func (s *server) runMap(in mapInput, j *mapJob) {
 }
 
 type mapper struct {
-	s     *server
-	a     *reassemble.Archive
-	st    reassemble.Store
-	ml    reassemble.MemberLister
-	j     *mapJob
-	least int64
+	s    *server
+	a    *reassemble.Archive
+	st   reassemble.Store
+	ml   reassemble.MemberLister
+	j    *mapJob
+	part float64 // of the whole, under which things are shown together
+
+	shown []*MapNode // each file and container
+	boxes []*mapBox  // those not looked up yet
+	todo  []*mapBox  // the containers to read, largest first
+}
+
+// mapBox is a file as drawn.
+type mapBox struct {
+	n     *MapNode
+	file  reassemble.Hash
+	part  float64 // of the whole it is drawn as
+	above map[reassemble.Hash]bool
 }
 
 // mapEntry is a file a container, or a folder of refs, holds.
@@ -174,91 +194,145 @@ type mapEntry struct {
 }
 
 func (m *mapper) make(ctx context.Context, in mapInput) (*MapNode, error) {
-	select {
-	case m.s.maps.turn <- struct{}{}:
-		defer func() { <-m.s.maps.turn }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if err := m.refresh(); err != nil {
-		return nil, err
-	}
-	root := &MapNode{Name: in.Prefix}
-	var es []mapEntry
-	above := map[reassemble.Hash]bool{}
+	root, above := &MapNode{Name: in.Prefix}, map[reassemble.Hash]bool{}
+	m.part = 1 / float64(in.Parts)
+	var t *mapDir
 	if in.ID != "" {
 		h, err := reassemble.ParseHash(in.ID)
 		if err != nil {
 			return nil, err
 		}
-		size, err := m.a.Size(h)
-		if err != nil {
+		if root.Size, err = m.a.Size(h); err != nil {
 			return nil, err
 		}
-		root.Name, root.ID, root.Packed = "", in.ID, size
-		if es, err = m.list(ctx, h); err != nil {
+		root.Name, root.ID = "", in.ID
+		if t, above, err = m.open(ctx, h, above); err != nil {
 			return nil, err
+		}
+		if len(t.files)+len(t.dirs) > 0 {
+			root.Container, root.Held, root.Files = true, t.sum.size, t.sum.files
 		}
 	} else {
 		if in.Prefix != "" && !strings.HasSuffix(in.Prefix, "/") {
 			in.Prefix += "/"
 		}
-		refs, err := m.st.RefsWithPrefix(in.Prefix)
+		es, err := m.refs(ctx, in.Prefix)
 		if err != nil {
 			return nil, err
 		}
-		for _, name := range slices.Sorted(maps.Keys(refs)) {
-			size, err := m.a.Size(refs[name])
-			if err != nil {
-				return nil, err
-			}
-			es = append(es, mapEntry{name: name[len(in.Prefix):], file: refs[name], size: size, as: [][2]reassemble.Hash{{refs[name], refs[name]}}})
-		}
-		if es, err = m.join(es); err != nil {
-			return nil, err
-		}
-	}
-	if err := m.discover(ctx, es); err != nil {
-		return nil, err
-	}
-	var t *mapDir
-	if h, err := reassemble.ParseHash(in.ID); err == nil {
-		if t, above, err = m.open(ctx, h, above); err != nil {
-			return nil, err
-		}
-	} else {
-		t = m.tree(es, above)
+		t = tree(es)
+		root.Size, root.Files = t.sum.size, t.sum.files
 	}
 	for _, el := range elements(in.Dir) {
 		if t = t.dirs[el]; t == nil {
 			return nil, reassemble.ErrNotFound
 		}
-		root.Name = el
+		root = &MapNode{Name: el, Size: t.sum.size, Files: t.sum.files}
 	}
-	m.least = t.sum.size / in.Parts
-	var shown []*MapNode
-	if err := m.show(ctx, root, t, above, &shown); err != nil {
+	m.show(root, t, 1, above)
+	if err := m.fill(ctx, root); err != nil {
 		return nil, err
 	}
-	return root, m.describe(ctx, shown)
+	m.j.draft.Store(root.clone()) // describe writes to root
+	return root, m.describe(ctx, m.shown)
 }
 
-// refresh forgets what containers hold if it is old, and the store has changed since.
-func (m *mapper) refresh() error {
-	c := m.s.maps
-	if c.held != nil && time.Since(c.since) < mapKept {
-		return nil
+// refs is the refs under prefix.
+func (m *mapper) refs(ctx context.Context, prefix string) ([]mapEntry, error) {
+	refs, err := m.st.RefsWithPrefix(prefix)
+	if err != nil {
+		return nil, err
 	}
-	var n reassemble.News
-	if nc, ok := m.st.(reassemble.NewsCounter); ok {
-		var err error
-		if n, err = nc.News(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+	infos, err := m.infos(ctx, slices.Collect(maps.Values(refs)))
+	if err != nil {
+		return nil, err
+	}
+	es := make([]mapEntry, 0, len(refs))
+	for _, name := range slices.Sorted(maps.Keys(refs)) {
+		h := refs[name]
+		i, ok := infos[h]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", reassemble.ErrNotFound, h)
+		}
+		es = append(es, mapEntry{name: name[len(prefix):], file: h, size: i.Size, as: [][2]reassemble.Hash{{h, h}}})
+	}
+	return m.join(es)
+}
+
+// infos is ObjectInfos of any number of objects.
+func (m *mapper) infos(ctx context.Context, hs []reassemble.Hash) (map[reassemble.Hash]reassemble.ObjectInfo, error) {
+	slices.SortFunc(hs, func(x, y reassemble.Hash) int { return bytes.Compare(x[:], y[:]) })
+	out := map[reassemble.Hash]reassemble.ObjectInfo{}
+	for some := range slices.Chunk(slices.Compact(hs), mapLookup) {
+		infos, err := m.ml.ObjectInfos(ctx, some)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, infos)
+	}
+	return out, nil
+}
+
+// fill puts what containers hold in those of root's boxes that are, the largest first.
+func (m *mapper) fill(ctx context.Context, root *MapNode) error {
+	var drafted time.Time
+	for read := 0; ; {
+		if err := m.sort(ctx); err != nil {
 			return err
-		} else if err == nil && c.held != nil && n == c.news {
+		}
+		now := m.todo[:min(len(m.todo), mapReads, mapOpens-read)]
+		m.todo = m.todo[len(now):]
+		m.j.left.Store(int64(min(len(now)+len(m.todo), mapOpens-read)))
+		if len(now) == 0 {
 			return nil
 		}
+		if time.Since(drafted) >= mapDraft {
+			m.j.draft.Store(root.clone())
+			drafted = time.Now()
+		}
+		type opened struct {
+			t     *mapDir
+			above map[reassemble.Hash]bool
+			err   error
+		}
+		in := make([]opened, len(now))
+		var wg sync.WaitGroup
+		for i, b := range now {
+			wg.Go(func() { in[i].t, in[i].above, in[i].err = m.open(ctx, b.file, b.above) })
+		}
+		wg.Wait()
+		for i, b := range now {
+			if err := in[i].err; err != nil {
+				return err
+			}
+			b.n.Held, b.n.Files = in[i].t.sum.size, in[i].t.sum.files
+			m.show(b.n, in[i].t, b.part, in[i].above)
+		}
+		read += len(now)
+		m.j.read.Store(int64(read))
 	}
-	c.held, c.since, c.news = map[reassemble.Hash]*holds{}, time.Now(), n
+}
+
+// sort looks up m.boxes, and puts the containers among them that are to be read in m.todo.
+func (m *mapper) sort(ctx context.Context) error {
+	hs := make([]reassemble.Hash, len(m.boxes))
+	for i, b := range m.boxes {
+		hs[i] = b.file
+	}
+	infos, err := m.infos(ctx, hs)
+	if err != nil {
+		return err
+	}
+	for _, b := range m.boxes {
+		if !infos[b.file].Lists || b.above[b.file] {
+			continue
+		}
+		if b.n.Container = true; b.part >= mapOpen {
+			m.todo = append(m.todo, b)
+		}
+	}
+	m.boxes = nil
+	slices.SortStableFunc(m.todo, func(x, y *mapBox) int { return cmp.Compare(y.part, x.part) })
 	return nil
 }
 
@@ -401,146 +475,6 @@ func (m *mapper) partsOf(h reassemble.Hash) ([]reassemble.Hash, error) {
 	return out, nil
 }
 
-// discover reads every container under es not read before, each once.
-func (m *mapper) discover(ctx context.Context, es []mapEntry) error {
-	held := m.s.maps.held
-	seen := map[reassemble.Hash]bool{}
-	todo, err := m.containers(ctx, es, seen)
-	if err != nil {
-		return err
-	}
-	for len(todo) > 0 {
-		m.j.left.Store(int64(len(todo)))
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		var first error
-		var next []reassemble.Hash
-		work := make(chan reassemble.Hash)
-		for range mapReads {
-			wg.Go(func() {
-				for h := range work {
-					mu.Lock()
-					x, bad := held[h], first != nil
-					mu.Unlock()
-					if bad {
-						continue
-					}
-					if x == nil {
-						var err error
-						if x, err = m.holdsOf(ctx, h); err != nil {
-							mu.Lock()
-							first = cmp.Or(first, err)
-							mu.Unlock()
-							continue
-						}
-					}
-					mu.Lock()
-					held[h] = x
-					for k := range x.kids {
-						if !seen[k] {
-							seen[k] = true
-							next = append(next, k)
-						}
-					}
-					mu.Unlock()
-					m.j.read.Add(1)
-					m.j.left.Add(-1)
-				}
-			})
-		}
-		for _, h := range todo {
-			work <- h
-		}
-		close(work)
-		wg.Wait()
-		if err := cmp.Or(ctx.Err(), first); err != nil {
-			return err
-		}
-		todo = next
-	}
-	m.j.left.Store(0)
-	return nil
-}
-
-// containers is those of es' files that are containers, each once and not in seen.
-func (m *mapper) containers(ctx context.Context, es []mapEntry, seen map[reassemble.Hash]bool) ([]reassemble.Hash, error) {
-	lists, err := m.lists(ctx, es)
-	if err != nil {
-		return nil, err
-	}
-	var out []reassemble.Hash
-	for h := range lists {
-		if !seen[h] {
-			seen[h] = true
-			out = append(out, h)
-		}
-	}
-	return out, nil
-}
-
-// lists is those of es' files that are containers.
-func (m *mapper) lists(ctx context.Context, es []mapEntry) (map[reassemble.Hash]bool, error) {
-	asked, out := map[reassemble.Hash]bool{{}: true}, map[reassemble.Hash]bool{}
-	var hs []reassemble.Hash
-	for _, e := range es {
-		if !asked[e.file] {
-			asked[e.file] = true
-			hs = append(hs, e.file)
-		}
-	}
-	for some := range slices.Chunk(hs, mapLookup) {
-		infos, err := m.ml.ObjectInfos(ctx, some)
-		if err != nil {
-			return nil, err
-		}
-		for h, i := range infos {
-			if i.Lists {
-				out[h] = true
-			}
-		}
-	}
-	return out, nil
-}
-
-func (m *mapper) holdsOf(ctx context.Context, h reassemble.Hash) (*holds, error) {
-	es, err := m.list(ctx, h)
-	if err != nil {
-		return nil, err
-	}
-	lists, err := m.lists(ctx, es)
-	if err != nil {
-		return nil, err
-	}
-	x := &holds{kids: map[reassemble.Hash]holding{}}
-	for _, e := range es {
-		if lists[e.file] {
-			x.kids[e.file] = holding{x.kids[e.file].n + 1, e.size}
-		} else {
-			x.own.add(sum{e.size, 1}, 1)
-		}
-	}
-	return x, nil
-}
-
-// totalOf adds up what h, of size bytes, holds. One of those above it, in itself, is a file.
-func (m *mapper) totalOf(h reassemble.Hash, size int64, above map[reassemble.Hash]bool) sum {
-	x := m.s.maps.held[h]
-	if x == nil || above[h] {
-		return sum{size, 1}
-	}
-	if x.all != nil {
-		return *x.all
-	}
-	above[h] = true
-	all := x.own
-	for k, n := range x.kids {
-		all.add(m.totalOf(k, n.size, above), n.n)
-	}
-	delete(above, h)
-	x.all = &all
-	return all
-}
-
 // mapDir is a folder in a container.
 type mapDir struct {
 	sum   sum
@@ -551,7 +485,6 @@ type mapDir struct {
 type mapFile struct {
 	mapEntry
 	base string
-	sum  sum
 }
 
 // elements is p split; "." and ".." are names, not steps: archives have folders so named.
@@ -559,11 +492,11 @@ func elements(p string) []string {
 	return strings.FieldsFunc(p, func(r rune) bool { return r == '/' })
 }
 
-func (m *mapper) tree(es []mapEntry, above map[reassemble.Hash]bool) *mapDir {
+func tree(es []mapEntry) *mapDir {
 	root := &mapDir{}
 	for _, e := range es {
-		at, f := root, mapFile{mapEntry: e, base: e.name, sum: m.totalOf(e.file, e.size, above)}
-		root.sum.add(f.sum, 1)
+		at, f, one := root, mapFile{mapEntry: e, base: e.name}, sum{e.size, 1}
+		root.sum.add(one)
 		if els := elements(e.name); !e.apart && len(els) > 0 {
 			f.base = els[len(els)-1]
 			for _, el := range els[:len(els)-1] {
@@ -574,7 +507,7 @@ func (m *mapper) tree(es []mapEntry, above map[reassemble.Hash]bool) *mapDir {
 					at.dirs[el] = &mapDir{}
 				}
 				at = at.dirs[el]
-				at.sum.add(f.sum, 1)
+				at.sum.add(one)
 			}
 		}
 		at.files = append(at.files, f)
@@ -582,43 +515,40 @@ func (m *mapper) tree(es []mapEntry, above map[reassemble.Hash]bool) *mapDir {
 	return root
 }
 
-// show makes n what t is, down to files of m.least bytes. shown gets each file and container.
-func (m *mapper) show(ctx context.Context, n *MapNode, t *mapDir, above map[reassemble.Hash]bool, shown *[]*MapNode) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	n.Size, n.Files = t.sum.size, t.sum.files
+// show puts what is in t in n, drawn as part of the whole.
+func (m *mapper) show(n *MapNode, t *mapDir, part float64, above map[reassemble.Hash]bool) {
 	var small sum
+	// of is the part of the whole size is, or 0 if that is too small to be shown.
+	of := func(size int64) float64 {
+		if size == 0 {
+			return 0
+		}
+		if p := part * float64(size) / float64(t.sum.size); p >= m.part {
+			return p
+		}
+		return 0
+	}
 	for name, d := range t.dirs {
-		if d.sum.size < m.least || d.sum.size == 0 {
-			small.add(d.sum, 1)
+		p := of(d.sum.size)
+		if p == 0 {
+			small.add(d.sum)
 			continue
 		}
-		k := &MapNode{Name: name}
-		if err := m.show(ctx, k, d, above, shown); err != nil {
-			return err
-		}
+		k := &MapNode{Name: name, Size: d.sum.size, Files: d.sum.files}
+		m.show(k, d, p, above)
 		n.Kids = append(n.Kids, k)
 	}
 	for _, f := range t.files {
-		if f.sum.size < m.least || f.sum.size == 0 {
-			small.add(f.sum, 1)
+		p := of(f.size)
+		if p == 0 {
+			small.add(sum{f.size, 1})
 			continue
 		}
-		k := &MapNode{Name: f.base, Size: f.sum.size, as: f.as}
+		k := &MapNode{Name: f.base, Size: f.size, as: f.as}
 		if f.file != (reassemble.Hash{}) {
 			k.ID = f.file.String()
-			*shown = append(*shown, k)
-		}
-		if m.s.maps.held[f.file] != nil && !above[f.file] {
-			in, within, err := m.open(ctx, f.file, above)
-			if err != nil {
-				return err
-			}
-			k.Packed = f.size
-			if err := m.show(ctx, k, in, within, shown); err != nil {
-				return err
-			}
+			m.shown = append(m.shown, k)
+			m.boxes = append(m.boxes, &mapBox{k, f.file, p, above})
 		}
 		n.Kids = append(n.Kids, k)
 	}
@@ -626,7 +556,6 @@ func (m *mapper) show(ctx context.Context, n *MapNode, t *mapDir, above map[reas
 	if small.files > 0 {
 		n.Kids = append(n.Kids, &MapNode{Name: strconv.FormatInt(small.files, 10) + " small", Size: small.size, Files: small.files, Small: true})
 	}
-	return nil
 }
 
 // open is what container h holds, and above with it. One file with no name, as a gzip's may be, that
@@ -639,8 +568,15 @@ func (m *mapper) open(ctx context.Context, h reassemble.Hash, above map[reassemb
 			return nil, nil, err
 		}
 		above[h] = true
-		if len(es) != 1 || es[0].name != "" || m.s.maps.held[es[0].file] == nil || above[es[0].file] {
-			return m.tree(es, above), above, nil
+		if len(es) != 1 || es[0].name != "" || above[es[0].file] {
+			return tree(es), above, nil
+		}
+		infos, err := m.ml.ObjectInfos(ctx, []reassemble.Hash{es[0].file})
+		if err != nil {
+			return nil, nil, err
+		}
+		if !infos[es[0].file].Lists {
+			return tree(es), above, nil
 		}
 		h = es[0].file
 	}
@@ -653,7 +589,7 @@ func (m *mapper) describe(ctx context.Context, ns []*MapNode) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if n.Packed > 0 {
+		if len(n.Kids) > 0 {
 			continue
 		}
 		how, ok := stored[n.ID]

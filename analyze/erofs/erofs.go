@@ -338,6 +338,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	}
 	lib := libraries()[0]
 	if len(packed) > 0 {
+		reassemble.ReportBehind(ctx, 0, obj.Size()) // read or not, no block is compared
 		if lib, err = img.library(ctx, packed); err != nil {
 			return nil, err
 		}
@@ -345,14 +346,16 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err != nil {
 			return nil, err
 		}
-		var same atomic.Int64
-		if err := img.each(ctx, packed, func(b *block, packed, plain []byte) {
-			if b.check(e, packed, plain) {
+		var same, done atomic.Int64
+		if err := img.each(ctx, packed, func(b *block, want, plain []byte) {
+			if b.check(e, want, plain) {
 				same.Add(1)
 			}
+			reassemble.ReportBehind(ctx, int64(float64(obj.Size())*float64(done.Add(1))/float64(len(packed))), 0)
 		}); err != nil {
 			return nil, err
 		}
+		reassemble.ReportBehind(ctx, obj.Size(), 0) // the last two may have reported out of turn
 		reassemble.LogOf(ctx).Info("erofs: blocks compressed again", "same", same.Load(), "of", len(packed), "release", lib.Release, "level", lib.Level)
 	}
 

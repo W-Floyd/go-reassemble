@@ -10,7 +10,7 @@ import (
 
 func TestOpsOf(t *testing.T) {
 	task := func(id, parent uint64, kind, name string, done, total int64) TaskStatus {
-		return TaskStatus{ID: id, Parent: parent, Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
+		return TaskStatus{ID: id, Parent: parent, Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total, gateFor: math.MaxInt64}
 	}
 	timed := func(t TaskStatus) TaskStatus {
 		t.ETA, t.Rate, t.RateOver = time.Minute, 2.5, 40*time.Second
@@ -18,6 +18,11 @@ func TestOpsOf(t *testing.T) {
 	}
 	staged := func(t TaskStatus) TaskStatus { t.stages = true; return t }
 	tiny := func(t TaskStatus) TaskStatus { t.small = true; return t }
+	behind := func(t TaskStatus) TaskStatus { t.behind = true; return t }
+	gated := func(t TaskStatus, waits, holds int, since time.Duration) TaskStatus {
+		t.gateWaits, t.gateHolds, t.gateFor = waits, holds, since
+		return t
+	}
 	step := func(kind, name string, done, total int64) *Step {
 		return &Step{Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
 	}
@@ -65,6 +70,16 @@ func TestOpsOf(t *testing.T) {
 			}}, {}}},
 		{"an object's stage", []TaskStatus{staged(task(1, 0, "storing", "x", 9950, 20000)), task(2, 1, "ingest", "x", 9950, 10000), task(3, 2, "check", "cat@1", 5, 9)},
 			[]OpStatus{{Parts: []OpStatus{{ID: 2, Op: "ingest", Object: "x", Unit: "bytes", Done: 9950, Total: 10000, Step: step("check", "cat@1", 5, 9), Finishing: &Finishing{Checks: 1, Done: 5, Total: 9}}}}}},
+		{"read to its end, its analysis behind", []TaskStatus{task(1, 0, "ingest", "x", 100, 100), task(2, 1, "object", "y", 90, 90), behind(task(3, 2, "analyze", "erofs@2", 30, 90)), behind(task(4, 2, "analyze", "xz@1", 90, 90))},
+			[]OpStatus{{Step: step("analyze", "xz@1", 90, 90), Finishing: &Finishing{Objects: 1, Done: 30, Total: 90}}}},
+		{"all waiting for idle cores", []TaskStatus{timed(task(1, 0, "verifying", "x", 5, 100)), gated(task(2, 1, "verify", "x", 5, 100), 2, 0, 3*time.Second)},
+			[]OpStatus{{Rate: 2.5, RateOver: 40 * time.Second, Waiting: true, Step: step("verify", "x", 5, 100)}}},
+		{"waiting not for long", []TaskStatus{timed(task(1, 0, "verifying", "x", 5, 100)), gated(task(2, 1, "verify", "x", 5, 100), 2, 0, 3*time.Second-1)},
+			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second, Step: step("verify", "x", 5, 100)}}},
+		{"some waiting, some not", []TaskStatus{gated(timed(task(1, 0, "aliases", "x", 5, 100)), 3, 0, time.Minute), gated(task(2, 1, "alias", "y", 5, 100), 0, 1, time.Minute)},
+			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second, Step: step("alias", "y", 5, 100)}}},
+		{"one has just had its turn", []TaskStatus{gated(timed(task(1, 0, "aliases", "x", 5, 100)), 3, 0, time.Minute), gated(task(2, 1, "alias", "y", 5, 100), 0, 0, time.Second)},
+			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second, Step: step("alias", "y", 5, 100)}}},
 		{"but for what is too small to report", []TaskStatus{task(1, 0, "verify", "x", 5, 100), tiny(task(2, 1, "build", "cat@1", 1, 2))}, []OpStatus{{}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

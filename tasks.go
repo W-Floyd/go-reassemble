@@ -50,6 +50,11 @@ type Task struct {
 	stages bool // of Stages
 	small  bool // too small to report, there to be shown by Chunks alone
 
+	// gateWaits is how much of what is under it waits for idle cores (idleGate), gateHolds how much
+	// has some, and gateAt when that last changed but by one more waiting.
+	gateWaits, gateHolds int
+	gateAt               time.Time
+
 	chunks atomic.Pointer[chunkMap]  // nil if not known
 	packed atomic.Pointer[packTally] // a pack's
 }
@@ -73,7 +78,9 @@ type TaskStatus struct {
 	// Packed is what a pack has come to so far, nil of any other task.
 	Packed *PackTotals
 
-	stages, small bool
+	stages, small, behind bool
+	gateWaits, gateHolds  int
+	gateFor               time.Duration // since gateAt
 }
 
 type taskKey struct{}
@@ -164,6 +171,30 @@ func ReportCost(ctx context.Context, cost int64) {
 		t.cost = cost
 		t.mu.Unlock()
 	}
+}
+
+// gateWait says something under t, nil if none is known, starts to wait for idle cores.
+func (t *Task) gateWait() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.gateWaits++; t.gateWaits == 1 {
+		t.gateAt = time.Now()
+	}
+}
+
+// gateMove says waits more of what is under t wait for idle cores, and holds more have them.
+func (t *Task) gateMove(waits, holds int) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.gateWaits += waits
+	t.gateHolds += holds
+	t.gateAt = time.Now()
 }
 
 // UsualPace is the bytes a second that ReportCost's are taken at.
@@ -447,7 +478,8 @@ func (t *Task) status(now time.Time) TaskStatus {
 	t.bringUpToDate()
 	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
-		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small, Packed: t.packed.Load().sum()}
+		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small, behind: t.behind,
+		gateWaits: t.gateWaits, gateHolds: t.gateHolds, gateFor: now.Sub(t.gateAt), Packed: t.packed.Load().sum()}
 	s.Rate, s.RateOver = t.rate.rate(now, t.done-t.from)
 	eta, from := t.eta, t.from
 	t.mu.Unlock()

@@ -340,6 +340,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	type shown struct {
 		c    TaskChunks
 		m    *chunkMap
+		work bool    // it has no chunks, and reports work behind its reads (ReportBehind)
 		lost bool    // it, or one it is under, is somewhere unknown in its parent's object
 		of   float64 // how much of its row's object it is over
 		want bool
@@ -373,6 +374,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 				x.c.Front = t.done
 			}
 		}
+		x.work = x.m == nil && t.behind && t.done < t.total
 		t.mu.Unlock()
 		if x.m != nil {
 			x.m.mu.Lock()
@@ -419,7 +421,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		gs := t.ghosts
 		t.mu.Unlock()
-		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 || x.of < leastShown) {
+		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 && !x.work || x.of < leastShown) {
 			continue
 		}
 		for ; x != nil && !x.want; x = all[x.c.Under] {
@@ -435,7 +437,12 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	var out []TaskChunks
 	for _, x := range shows {
 		c := &x.c
-		if c.Version = uint64(c.Total)<<2 | uint64(c.State); x.m != nil {
+		c.Version = uint64(c.Total)<<3 | uint64(c.State)
+		if x.work { // its object is read, which says nothing of how far it is
+			c.Version |= 1 << 2
+			c.Ends, c.States = []int64{c.Total}, []ChunkState{ChunkActive}
+		}
+		if x.m != nil {
 			v, ok := have[c.ID]
 			m := x.m
 			m.mu.Lock()

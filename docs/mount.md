@@ -75,7 +75,7 @@ wide as its size, 8% at least: a file from its start until it is verified, a pac
 of a job is what that is made of, at its place in it, and so on down, as deep as it goes: a file stored in
 an image, a delta in the blob a pack is at. The stack gets deeper as levels are reached, and no shallower
 until all has ended. Below it each job has one line: how much is done, what an object read to its end still
-waits for, and the time left. The 8 longest at it are shown, the rest summed up. One ended stays, greyed,
+waits for, and the time left, or that it waits for cores the files being stored leave idle. The 8 longest at it are shown, the rest summed up. One ended stays, greyed,
 saying how far it had got, until another takes its place, and goes a minute after if none does. A pass over
 one object is one job with it.
 

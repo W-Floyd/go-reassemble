@@ -225,7 +225,9 @@ func (p *idlePool) work() {
 		p.queue = p.queue[1:]
 		p.mu.Unlock()
 		if p.takes != nil {
+			p.task.gateWait() // those that hold them do so at the gate, mostly
 			p.takes <- struct{}{}
+			p.task.gateMove(-1, 0)
 		}
 		r := p.take(it)
 		if p.takes != nil {
@@ -457,18 +459,32 @@ func (g *idleGate) watch() {
 	}
 }
 
+// admit waits until ok, or the gate is open, and has the task ctx carries say so. g.mu is held.
+func (g *idleGate) admit(ctx context.Context, ok func() bool) error {
+	t, waits := TaskOf(ctx), 0
+	for {
+		if err := ctx.Err(); err != nil {
+			t.gateMove(-waits, 0)
+			return err
+		}
+		if g.opened || ok() {
+			t.gateMove(-waits, 1)
+			return nil
+		}
+		if waits == 0 {
+			t.gateWait()
+			waits = 1
+		}
+		g.cond.Wait() // woken each tick
+	}
+}
+
 // acquire waits until cost more cores may be used.
 func (g *idleGate) acquire(ctx context.Context, cost int) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if g.opened || float64(g.inUse+cost) <= g.limit {
-			break
-		}
-		g.cond.Wait() // woken each tick
+	if err := g.admit(ctx, func() bool { return float64(g.inUse+cost) <= g.limit }); err != nil {
+		return err
 	}
 	g.account(time.Now())
 	g.inUse += cost
@@ -479,14 +495,8 @@ func (g *idleGate) acquire(ctx context.Context, cost int) error {
 func (g *idleGate) acquireUpTo(ctx context.Context, want int) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if g.opened || g.limit-float64(g.inUse) >= 1 {
-			break
-		}
-		g.cond.Wait()
+	if err := g.admit(ctx, func() bool { return g.limit-float64(g.inUse) >= 1 }); err != nil {
+		return 0, err
 	}
 	n := want
 	if !g.opened {
@@ -497,7 +507,9 @@ func (g *idleGate) acquireUpTo(ctx context.Context, want int) (int, error) {
 	return n, nil
 }
 
-func (g *idleGate) release(cost int) {
+// release gives back what acquire or acquireUpTo gave ctx.
+func (g *idleGate) release(ctx context.Context, cost int) {
+	TaskOf(ctx).gateMove(0, -1)
 	g.mu.Lock()
 	g.account(time.Now())
 	g.inUse -= cost
@@ -610,7 +622,7 @@ func (w *gatedWriter) Write(p []byte) (int, error) {
 func (w *gatedWriter) end() {
 	if w.held {
 		w.ah.m.wait()
-		w.g.release(w.cost)
+		w.g.release(w.ctx, w.cost)
 		w.held, w.n = false, 0
 	}
 }

@@ -35,6 +35,9 @@ type OpStatus struct {
 	// asked or did not meanwhile. RateOver 0: not known yet, for the first 30 s.
 	Rate     float64
 	RateOver time.Duration
+	// Waiting is set while all that is left of it to do waits for cores the ingests under way leave
+	// idle, and has for a while: when it will be done is not known then.
+	Waiting bool `json:",omitempty"`
 	// Step is what an op on one object is at. nil: nothing under it.
 	Step *Step `json:",omitempty"`
 	// Finishing is set once an object is read to its end, or as good as: Done stands still
@@ -57,7 +60,7 @@ type Step struct {
 
 // Finishing is what is in hand of an object read to its end: Objects in it, Checks of
 // recipes, by building them, and Indexes being made of streams. Done of Total are the bytes
-// of the checks and indexes. More may follow.
+// of the checks and indexes, and of the analyses that say (ReportBehind). More may follow.
 type Finishing struct {
 	Objects, Checks, Indexes int
 	Done, Total              int64
@@ -108,7 +111,27 @@ func (kids subtasks) op(t TaskStatus) OpStatus {
 	if op.Finishing != nil {
 		op.ETA = 0 // the reading's
 	}
+	if op.Waiting = kids.waiting(t); op.Waiting {
+		op.ETA = 0
+	}
 	return op
+}
+
+// waitShown is how long all of an op waits for idle cores before that is said of it: it takes them a
+// chunk at a time.
+const waitShown = 3 * time.Second
+
+func (kids subtasks) waiting(t TaskStatus) bool {
+	waits, holds, since := 0, 0, t.gateFor
+	var walk func(t TaskStatus)
+	walk = func(t TaskStatus) {
+		waits, holds, since = waits+t.gateWaits, holds+t.gateHolds, min(since, t.gateFor)
+		for _, k := range kids[t.ID] {
+			walk(k)
+		}
+	}
+	walk(t)
+	return waits > 0 && holds == 0 && since >= waitShown
 }
 
 func (kids subtasks) step(t TaskStatus) *Step {
@@ -152,6 +175,9 @@ func (kids subtasks) finishing(t TaskStatus) *Finishing {
 				found = true
 				continue
 			default:
+				if k.behind && k.Done < k.Total {
+					f.Done, f.Total = f.Done+k.Done, f.Total+k.Total
+				}
 				found = walk(k.ID) || found
 				continue
 			}

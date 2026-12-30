@@ -150,7 +150,7 @@ function restOf(s) {
 // stageOf is what tells how far t is: a file's stage, of its own.
 const stageOf = t => t.object && t.parts && t.parts.length ? t.parts.at(-1) : t;
 const early = t => t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
-const leftOf = t => t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
+const leftOf = t => t.waiting ? 'waiting for idle cores' : t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
 // savedBy is what a pack has come to.
 function savedBy(p) {
   if (!p) return [];
@@ -287,13 +287,13 @@ function firstAfter(ends, at) {
 }
 // shownFor is the task whose chunks to show for s: its own, or those of one over the whole of it: a
 // delta's, or else the nearest, the largest of them, kept while it lasts. With no chunks known, the
-// one with something at a place in it. One under way goes before any ended, whose chunks say nothing
+// one with something at a place in it; one all of one chunk says less than that. One under way goes before any ended, whose chunks say nothing
 // of what is being done: a file is read through to name it, then again to go on with it.
 function shownFor(s, under) {
   let best = null, rank = null;
   const walk = (w, depth) => {
     const kids = under.get(w.id) || [];
-    const live = w.state === 1 ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
+    const live = w.state === 1 ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
     for (const k of kids) if (!k.len) walk(k, depth + 1);

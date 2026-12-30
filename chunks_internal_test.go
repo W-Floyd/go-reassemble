@@ -138,6 +138,11 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"row  0+0", "b row 300+255", "c row 600+256"}},
 		{"decoded, all there is", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "object", "plain", 900, 0, 0, true}},
 			[]string{"row  0+0", "plain row 0+0"}},
+		{"behind its reads", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "behind", "an", 100, 0, 0, false}},
+			[]string{"row  0+0", "an row 0+0 [100] 1 to 50"}},
+		{"behind its reads, too little to show", []task{{"", "object", "row", 1 << 20, 0, 0, true}, {"row", "object", "m", 255, 0, 255, false}, {"m", "behind", "an", 255, 0, 0, false}},
+			[]string{"row  0+0"}},
+		{"behind its reads no more", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "caught up", "an", 100, 0, 0, false}}, nil},
 		{"somewhere in it", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"x", "build", "y", 9, 1, 8, true}, {"row", "object", "z", 9, 4, 9, false}},
 			[]string{"row  0+0", "z row 4+9"}},
 		{"ended", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, true}, {"c", "build", "d", 5, 3, 5, false}, {kind: "end", name: "d"}, {kind: "end", name: "c"}, {kind: "end", name: "b"}},
@@ -179,6 +184,12 @@ func TestChunksPlaced(t *testing.T) {
 				m.add(x.total)
 				k.setChunks(m)
 			}
+			switch x.kind {
+			case "behind":
+				ReportBehind(ctx, x.total/2, 0)
+			case "caught up":
+				ReportBehind(ctx, x.total, 0)
+			}
 			ctxs[x.name], ids[k.id] = ctx, cmp.Or(x.name, "pass")
 			top = cmp.Or(top, k.id)
 		}
@@ -187,6 +198,9 @@ func TestChunksPlaced(t *testing.T) {
 			s := fmt.Sprintf("%s %s %d+%d", c.Name, ids[c.Under], c.At, c.Len)
 			if c.State != ChunkActive {
 				s += map[ChunkState]string{ChunkDone: " done"}[c.State]
+			}
+			if c.Kind == "behind" {
+				s += fmt.Sprintf(" %d %d to %d", c.Ends, c.States[0], c.Front)
 			}
 			got = append(got, s)
 			if c.Op != top {

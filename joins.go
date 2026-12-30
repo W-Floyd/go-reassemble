@@ -234,13 +234,11 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 		return nil, err
 	}
 	n := len(sets) + len(splits)
-	if overlays {
-		n += len(firsts)
-	}
-	next := func() context.Context { return ctx }
+	next, end := func() context.Context { return ctx }, func() {}
+	defer func() { end() }()
 	if n > 0 { // telling reads the parts, which may be builds
 		tctx, t := a.countTask(ctx, "finding", "split files", "names", int64(n))
-		defer t.End()
+		end = t.End
 		t.setETA(func() (time.Duration, bool) { return 0, true }) // one name may take as long as all the others
 		next = countSteps(tctx, n)
 	}
@@ -307,14 +305,15 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	next()
+	end()
 	if overlays {
-		os, err := a.overlaySets(next, ans, firsts)
+		os, err := a.overlaySets(ctx, ans, firsts)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, os...)
 	}
-	next()
 	return out, nil
 }
 
@@ -537,6 +536,7 @@ type joinedReader struct {
 	ctx    context.Context
 	a      *Archive
 	parts  []Digests
+	name   string      // the one part's, if known
 	failed atomic.Bool // a read short of the end did
 }
 
@@ -564,9 +564,28 @@ func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+// calledAt is a name for h to be shown by: where it is found (FoundAt), or its hash.
+func (a *Archive) calledAt(h Hash) string {
+	key := "called " + h.String()
+	if v, ok := a.overlays.Get(key); ok {
+		return v.(string)
+	}
+	name, ref, err := a.FoundAt(h)
+	if err != nil {
+		return h.String()
+	}
+	name = cmp.Or(name, ref, h.String())
+	a.overlays.Put(key, name, int64(len(key)+len(name))+128)
+	return name
+}
+
 // readPart is a task, for what is built to read it to be under.
 func (r *joinedReader) readPart(p []byte, h Hash, off int64) (int, error) {
-	ctx, t := StartTask(r.ctx, "read", h.String(), int64(len(p)))
+	name := r.name
+	if name == "" {
+		name = r.a.calledAt(h)
+	}
+	ctx, t := StartTask(r.ctx, "read", name, int64(len(p)))
 	defer t.End()
 	rc, err := r.a.OpenRange(ctx, h, off, int64(len(p)))
 	if err != nil {

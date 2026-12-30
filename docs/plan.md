@@ -728,7 +728,9 @@ and is a view of the first span (`overlays.go`). The set is what one container h
 has the names: every release calls its parts the same, and nothing in the parts tells that the last
 is missing, but a container is whole. So loose files are not joined. The parts must be numbered from
 0 without a gap, declare one size, and their spans follow each other; and an analyzer must decompose
-J, or the set is tried again once any analyzer changes.
+J, or the set is tried again once any analyzer changes. Reading where each part goes may rebuild much of
+an image, so what the parts came to is recorded on their container (kind `#overlay`) at once: a search reads
+only those of containers not looked at before, and one cut short goes on from there.
 
 As a container is whole once read, ingest joins these itself (`joinSpans`): a span is stored as it
 is, not analyzed, and once the container's recipe is, the spans are laid out and J decomposed, so

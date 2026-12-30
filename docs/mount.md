@@ -79,12 +79,13 @@ delta's windows, the files of a container read as a stream and what is between t
 as they are hashed, and a build's segments, of objects of 8 MB or more (deltas of any size). What is done
 stays until its job ends, and a build (a verify's, say) shows all it is to do from the start, as its recipes
 say; looking for split files shows each name it is to look at, and under it the last part read and what is built for that, with no time
-left, as one name may take as long as all the others; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
+left, as one name may take as long as all the others; looking for split images shows each part it is to read, of
+the containers not looked at before, and is not done where there are none; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
 it is opened. Containers read at random, not as a stream, show only the files under way: where the others
 are is known only once they are done.
 
 Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up; scroll
-to zoom, drag to move, Esc to see all. The pointer names a block and all it is in, with how far it is, and
+to zoom, drag to move, Esc or the button under it, there while zoomed in, to see all. The pointer names a block and all it is in, with how far it is, and
 picks a chunk too narrow to see when it is beside it. Every chunk is kept up to 65,536 to a task; past that
 neighbours are merged in twos, and the page says how many a cell is. Where several share a pixel its column is
 split by their share of the bytes, and any state there has at least a pixel. Under a delta's strip is its

@@ -12,6 +12,7 @@ import (
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Overlayer is an Analyzer of a format that carries a span of a file, which a set of such
@@ -35,6 +36,13 @@ type Overlay struct {
 // overlaidBy starts the triedJoin keys of overlaid sets.
 const overlaidBy = "overlay@1"
 
+const (
+	// triedOverlay is the hint kind a container's numbered parts are recorded under, on it, once
+	// read: overlayAsked of them, and the key of the set they make, or notOverlaid.
+	triedOverlay = "#overlay"
+	notOverlaid  = "-"
+)
+
 // gapPart stands for n zero bytes among a joinSet's parts.
 func gapPart(n int64) Digests { return Digests{Size: n} }
 
@@ -53,16 +61,30 @@ func overlayPart(p string) (stem string, n int, ok bool) {
 	return p[:len(p)-len(ext)], n, true
 }
 
+// numberedParts are the parts of one stem a container lists, from 0 on, that the Overlayer i of the
+// analyzers decomposed.
+type numberedParts struct {
+	i     int
+	c     Hash
+	stem  string
+	spans []Digests // what each carries
+	files []Digests // each, decoded
+	asked string    // overlayAsked
+}
+
 // overlaySets finds the sets of spans not yet tried that make up a file, from firsts, the
 // objects recorded at each path numbered 0. A set is what one container holds: releases call
 // their parts the same, and a container is known to be whole, where of loose files the last
 // may be missing with nothing to show it. The parts are numbered without a gap, declare one
 // size, and their spans follow each other.
-func (a *Archive) overlaySets(next func() context.Context, ans analyzers, firsts map[string][]Hash) ([]joinSet, error) {
-	var out []joinSet
-	seen := map[string]bool{}
+//
+// Only a container not asked before has its parts read, and it is recorded at once: cut short, a
+// search goes on from there.
+func (a *Archive) overlaySets(ctx context.Context, ans analyzers, firsts map[string][]Hash) ([]joinSet, error) {
+	var asks []*numberedParts
+	total := 0
 	for _, p := range slices.Sorted(maps.Keys(firsts)) {
-		ctx := next()
+		of := map[Hash]bool{}
 		for _, h := range firsts[p] {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -79,25 +101,89 @@ func (a *Archive) overlaySets(next func() context.Context, ans analyzers, firsts
 				return nil, err
 			}
 			for _, c := range cs {
-				j, ok, err := a.overlaySet(ctx, ans, i, c, p)
-				if err != nil {
-					return nil, err
-				}
-				if !ok || seen[j.key] {
+				if of[c] {
 					continue
 				}
-				seen[j.key] = true
-				tried, err := a.store.Tried(j.parts[0].ID, triedJoin)
+				of[c] = true
+				ps, err := a.numberedParts(ans, i, c, p)
 				if err != nil {
 					return nil, err
 				}
-				if !slices.Contains(tried, j.key) && !slices.Contains(tried, j.failed) {
-					out = append(out, j)
+				if ps == nil {
+					continue
+				}
+				if done, err := a.overlayDone(ans, ps); err != nil {
+					return nil, err
+				} else if !done {
+					asks = append(asks, ps)
+					total += len(ps.files)
 				}
 			}
 		}
 	}
+	if total == 0 {
+		return nil, nil
+	}
+	tctx, t := a.countTask(ctx, "finding", "split images", "parts", int64(total))
+	defer t.End()
+	next := countSteps(tctx, total)
+	var out []joinSet
+	seen := map[string]bool{}
+	for _, ps := range asks {
+		left := len(ps.files)
+		j, ok, err := a.overlaySet(func() context.Context { left--; return next() }, ans, ps)
+		if err != nil {
+			return nil, err
+		}
+		for ; left > 0; left-- { // not looked at, those before making no file
+			next()
+		}
+		if !ok || seen[j.key] {
+			continue
+		}
+		seen[j.key] = true
+		if tried, err := a.overlayTried(ans, j.parts[0].ID, j.key); err != nil {
+			return nil, err
+		} else if !tried {
+			out = append(out, j)
+		}
+	}
+	next()
 	return out, nil
+}
+
+// overlayTried is whether the set of key, whose first span is first, was joined, or could not be by
+// the analyzers there are.
+func (a *Archive) overlayTried(ans analyzers, first Hash, key string) (bool, error) {
+	tried, err := a.store.Tried(first, triedJoin)
+	return slices.Contains(tried, key) || slices.Contains(tried, failedKey(ans, key)), err
+}
+
+// failedKey is recorded of an overlaid set that no analyzer of ans decomposes: it is tried again
+// once any changes.
+func failedKey(ans analyzers, key string) string {
+	all := sha256.New()
+	for k := range ans.list {
+		io.WriteString(all, ans.key(k, "")+"\n")
+	}
+	return key + " " + hex.EncodeToString(all.Sum(nil)[:16])
+}
+
+// overlayDone is whether nothing is left to do of ps, by what was recorded when they were read.
+func (a *Archive) overlayDone(ans analyzers, ps *numberedParts) (bool, error) {
+	tried, err := a.store.Tried(ps.c, triedOverlay)
+	if err != nil {
+		return false, err
+	}
+	for _, k := range tried {
+		if key, ok := strings.CutPrefix(k, ps.asked+" "); ok {
+			if key == notOverlaid {
+				return true, nil
+			}
+			return a.overlayTried(ans, ps.spans[0].ID, key)
+		}
+	}
+	return false, nil
 }
 
 // spanOf is the span h carries, and the index of the Overlayer that decomposed it: -1 if none.
@@ -176,18 +262,24 @@ const maxOverlays = 4 << 20
 
 // overlayOf is what the Overlayer i of ans says of part d, called name. It is kept: a part may be
 // in many containers, each asked again by every search, and the little read of it can take builds
-// of far more.
+// of far more. A noPartError is lasting; any other is of the read.
 func (a *Archive) overlayOf(ctx context.Context, ans analyzers, i int, d Digests, name string) (Overlay, error) {
 	key := overlayKey(ans, i, d.ID, name)
 	if o, ok := a.overlays.Get(key); ok {
 		return o.(Overlay), nil
 	}
-	o, err := ans.list[i].(Overlayer).Overlay(&joinedReader{ctx: ctx, a: a, parts: []Digests{d}}, d.Size, name)
+	r := &joinedReader{ctx: ctx, a: a, parts: []Digests{d}, name: name}
+	o, err := ans.list[i].(Overlayer).Overlay(r, d.Size, name)
 	if err == nil {
 		a.keepOverlay(key, o)
+	} else if !r.failed.Load() {
+		err = &noPartError{err}
 	}
 	return o, err
 }
+
+// noPartError is an Overlayer's of a part it read.
+type noPartError struct{ error }
 
 func overlayKey(ans analyzers, i int, h Hash, name string) string {
 	return ans.keys[i] + " " + h.String() + " " + name
@@ -259,12 +351,18 @@ func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member 
 	if err != nil || i < 0 {
 		return err
 	}
-	j, ok, err := a.overlaySet(ctx, s.analyzers, i, c, first)
+	ps, err := a.numberedParts(s.analyzers, i, c, first)
+	if err != nil || ps == nil {
+		return err
+	}
+	if done, err := a.overlayDone(s.analyzers, ps); err != nil || done {
+		return err
+	}
+	j, ok, err := a.overlaySet(func() context.Context { return ctx }, s.analyzers, ps)
 	if err != nil || !ok {
 		return err
 	}
-	tried, err := a.store.Tried(j.parts[0].ID, triedJoin)
-	if err != nil || slices.Contains(tried, j.key) || slices.Contains(tried, j.failed) {
+	if tried, err := a.overlayTried(s.analyzers, j.parts[0].ID, j.key); err != nil || tried {
 		return err
 	}
 	key := j.key
@@ -310,20 +408,24 @@ func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member 
 	return a.store.AddTried(j.parts[0].ID, triedJoin, []string{key})
 }
 
-// overlaySet is the set container c holds whose first part is at path first, by the
-// Overlayer i of ans: not ok if they do not make up a file.
-func (a *Archive) overlaySet(ctx context.Context, ans analyzers, i int, c Hash, first string) (j joinSet, ok bool, err error) {
+// numberedParts are those of container c whose first is at path first, by the Overlayer i of ans: nil
+// if they are no set, which takes no read of them to tell.
+func (a *Archive) numberedParts(ans analyzers, i int, c Hash, first string) (*numberedParts, error) {
 	stem, _, _ := overlayPart(first)
-	no := func(format string, args ...any) (joinSet, bool, error) {
+	no := func(format string, args ...any) (*numberedParts, error) {
 		a.logf("%s %s: not joined: "+format, append([]any{c, stem}, args...)...)
-		return joinSet{}, false, nil
+		return nil, nil
 	}
 	rs, err := a.store.Recipes(c)
 	if err != nil {
-		return j, false, err
+		return nil, err
+	}
+	l := ListMembers(rs)
+	if l == nil {
+		return nil, nil
 	}
 	numbered := map[int]Hash{}
-	for _, m := range ListMembers(rs).Members {
+	for _, m := range l.Members {
 		s, n, ok := overlayPart(m.Name)
 		if !ok || s != stem {
 			continue
@@ -334,14 +436,14 @@ func (a *Archive) overlaySet(ctx context.Context, ans analyzers, i int, c Hash, 
 		numbered[n] = m.Member
 	}
 	if len(numbered) < 2 {
-		return j, false, nil
+		return nil, nil
 	}
 	if len(numbered) > maxParts/2 { // a gap may follow each
 		return no("%d parts", len(numbered))
 	}
-	var whole Overlay
-	var parts []Digests
-	end := int64(0)
+	ps := &numberedParts{i: i, c: c, stem: stem}
+	asked := sha256.New()
+	io.WriteString(asked, ans.keys[i]+"\n"+stem+"\n")
 	for n := range len(numbered) {
 		m, ok := numbered[n]
 		if !ok {
@@ -349,25 +451,55 @@ func (a *Archive) overlaySet(ctx context.Context, ans analyzers, i int, c Hash, 
 		}
 		h, err := a.decodedFile(m)
 		if err != nil {
-			return j, false, err
+			return nil, err
 		}
 		by, span, err := a.spanOf(ans, h)
 		if err != nil {
-			return j, false, err
+			return nil, err
 		}
 		if by != i {
 			return no("part %d is not decomposed as the first is", n)
 		}
 		size, err := a.Size(h)
 		if err != nil {
+			return nil, err
+		}
+		ps.files, ps.spans = append(ps.files, Digests{h, size}), append(ps.spans, span)
+		asked.Write(h[:])
+		asked.Write(span.ID[:])
+	}
+	ps.asked = overlaidBy + " " + hex.EncodeToString(asked.Sum(nil)[:16])
+	return ps, nil
+}
+
+// overlaySet is the set ps make, reading each under the context next gives for it: not ok if they do
+// not make up a file. Either is recorded, unless a read failed.
+func (a *Archive) overlaySet(next func() context.Context, ans analyzers, ps *numberedParts) (j joinSet, ok bool, err error) {
+	record := func(answer string) error {
+		return a.store.AddTried(ps.c, triedOverlay, []string{ps.asked + " " + answer})
+	}
+	no := func(format string, args ...any) (joinSet, bool, error) {
+		a.logf("%s %s: not joined: "+format, append([]any{ps.c, ps.stem}, args...)...)
+		return joinSet{}, false, record(notOverlaid)
+	}
+	var whole Overlay
+	var parts []Digests
+	end := int64(0)
+	for n, span := range ps.spans {
+		ctx := next()
+		if err := ctx.Err(); err != nil {
 			return j, false, err
 		}
-		o, err := a.overlayOf(ctx, ans, i, Digests{h, size}, stem+"."+strconv.Itoa(n))
+		o, err := a.overlayOf(ctx, ans, ps.i, ps.files[n], ps.stem+"."+strconv.Itoa(n))
 		if ctx.Err() != nil {
 			return j, false, ctx.Err()
 		}
-		if err != nil {
+		var lasting *noPartError
+		if errors.As(err, &lasting) {
 			return no("part %d: %v", n, err)
+		} else if err != nil {
+			a.logf("%s %s: not joined: part %d: %v", ps.c, ps.stem, n, err)
+			return j, false, nil
 		}
 		if n == 0 {
 			whole = o
@@ -388,18 +520,17 @@ func (a *Archive) overlaySet(ctx context.Context, ans analyzers, i int, c Hash, 
 	if end < whole.Whole {
 		parts = append(parts, gapPart(whole.Whole-end))
 	}
-	// It may fail for want of an analyzer: tried again once any changes.
-	set, all := sha256.New(), sha256.New()
+	set := sha256.New()
 	for _, d := range parts {
 		set.Write(d.ID[:])
 		set.Write(binary.LittleEndian.AppendUint64(nil, uint64(d.Size)))
 	}
-	for k := range ans.list {
-		io.WriteString(all, ans.key(k, "")+"\n")
-	}
 	key := overlaidBy + " " + hex.EncodeToString(set.Sum(nil)[:16])
-	return joinSet{path: whole.Name, parts: parts, by: ans.list[i], i: i, overlaid: true,
-		key: key, failed: key + " " + hex.EncodeToString(all.Sum(nil)[:16])}, true, nil
+	if err := record(key); err != nil {
+		return j, false, err
+	}
+	return joinSet{path: whole.Name, parts: parts, by: ans.list[ps.i], i: ps.i, overlaid: true,
+		key: key, failed: failedKey(ans, key)}, true, nil
 }
 
 // errNotOverlaid is of spans that no analyzer decomposes laid out as one file.

@@ -137,6 +137,63 @@ func TestRescanEstimate(t *testing.T) {
 	}
 }
 
+// The slow blobs left at the end of thousands of quick ones are told by the pace of those that move,
+// though the rest only wait for them.
+func TestMixEstimatorPace(t *testing.T) {
+	const gb = 1e9
+	for _, tt := range []struct {
+		name    string
+		blobs   int
+		atOnce  int
+		first   float64 // of each, done in its first 2 s; then nothing until its turn
+		takes   float64 // seconds each then has
+		asked   []int   // when, in seconds
+		against []float64
+	}{
+		{"one", 1, 1, 0.1, 90, []int{20, 50, 80}, []float64{70, 40, 10}},
+		{"all at once", 4, 4, 0.1, 90, []int{20, 50, 80}, []float64{70, 40, 10}},
+		{"one at a time", 6, 1, 0.1, 20, []int{20, 60, 110}, []float64{100, 60, 10}},
+		{"two at a time, nothing done before their turns", 6, 2, 0.001, 20, []int{10, 30, 50}, []float64{50, 30, 10}},
+		{"done but for one, too early to tell", 1, 1, 0.5, 90, []int{3}, []float64{0.1}},
+	} {
+		start := time.Now()
+		var ids []Hash
+		sizes := map[Hash]int64{}
+		for i := range tt.blobs {
+			ids = append(ids, Hash{byte(i + 1)})
+			sizes[ids[i]] = gb
+		}
+		e := newMixEstimator(ids, 8, sizes, func(Hash) string { return "" })
+		e.mixes[""] = &mix{seenBytes: 1e15, decompBytes: 1e15, decompTook: 1e6 * time.Second} // 1 s for each
+		for _, h := range ids {
+			e.started[h] = start
+		}
+		for s := 0; s <= tt.asked[len(tt.asked)-1]; s++ {
+			now := start.Add(time.Duration(s) * time.Second)
+			shares := map[Hash]float64{}
+			for i, h := range ids {
+				turn := float64(i/tt.atOnce) * tt.takes
+				work := min(max((float64(s)-turn)/tt.takes, 0), 1)
+				if work == 1 {
+					if !e.done[h] {
+						e.end(h)
+					}
+					continue
+				}
+				shares[h] = min(float64(s)/2, 1)*tt.first + (1-tt.first)*work
+			}
+			if s%5 == 0 {
+				e.reached(now, shares)
+			}
+			if k := slices.Index(tt.asked, s); k >= 0 {
+				if got, _ := e.estimateAt(now); got.Seconds() < tt.against[k]*0.75 || got.Seconds() > tt.against[k]*1.35 {
+					t.Errorf("%s: after %d s, %v left, want %v", tt.name, s, got, tt.against[k])
+				}
+			}
+		}
+	}
+}
+
 // Ready blobs run the longest chain first, then the oldest: pack must not end on one long
 // diff it could have started at once, with the other workers idle.
 func TestPackOrder(t *testing.T) {

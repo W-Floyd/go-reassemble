@@ -145,6 +145,36 @@ func TestWorkDone(t *testing.T) {
 			Report(ectx, 200, 0)
 			return []*Task{e, plain, d, m, an}
 		}, 0.75, 0},
+		// 10 bytes that cost 110: 90 of 200, then 145, then all but nothing.
+		{"the rest done, what costs most just begun", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "kimage@1", 100)
+			_, rest := StartTask(actx, "object", "rest", 90)
+			rest.End()
+			mctx, m := StartTask(actx, "object", "a.xz", 10)
+			Report(mctx, 10, 0)
+			xctx, x := StartTask(mctx, "analyze", "xz@1", 10)
+			ReportBehind(xctx, 0, 10)
+			ReportCost(xctx, 110)
+			return []*Task{x, m, an}
+		}, 0.45, 0},
+		{"what costs most halfway", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "kimage@1", 100)
+			_, rest := StartTask(actx, "object", "rest", 90)
+			rest.End()
+			mctx, m := StartTask(actx, "object", "a.xz", 10)
+			xctx, x := StartTask(mctx, "analyze", "xz@1", 10)
+			ReportCost(xctx, 110)
+			ReportBehind(xctx, 5, 10)
+			return []*Task{x, m, an}
+		}, 0.725, 0},
+		{"a cost under its size changes nothing", func(ctx context.Context) []*Task {
+			actx, an := StartTask(ctx, "analyze", "zip@1", 100)
+			mctx, m := StartTask(actx, "object", "a", 100)
+			xctx, x := StartTask(mctx, "analyze", "xz@1", 100)
+			ReportCost(xctx, 7)
+			ReportBehind(xctx, 50, 100)
+			return []*Task{x, m, an}
+		}, 0.5, 0},
 		{"decoded to more than it was, halfway through that", func(ctx context.Context) []*Task {
 			actx, an := StartTask(ctx, "analyze", "gzip@1", 100)
 			pctx, plain := StartTask(actx, "object", "plain", 300)

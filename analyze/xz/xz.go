@@ -11,6 +11,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	golzma "github.com/W-Floyd/go-lzma/lzma"
 	goxz "github.com/W-Floyd/go-lzma/xz"
@@ -37,6 +38,9 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 // maxWorkers is how many blocks of a file are compressed at once. The encoders are tried on one
 // core for each block: more shorten a search by a twentieth, each with memory of its own.
 const maxWorkers = 8
+
+// pace is about how many bytes a second an encoder takes at level 6.
+const pace = 5e6
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	if obj.Size() > op.MaxPlain {
@@ -90,13 +94,22 @@ func find(ctx context.Context, file []byte) (p op.Params, plain, index []byte, e
 		return p, nil, nil, err
 	}
 	reassemble.ReportBehind(ctx, 0, size) // it was read, and nothing done
+	// All it holds is compressed twice, to find the encoder and to make the index.
+	reassemble.ReportCost(ctx, 2*shape.Plain*reassemble.UsualPace/pace)
+	pass := func(i int64) context.Context {
+		var n atomic.Int64
+		return golzma.WithProgress(ctx, func(more int) {
+			done := i*shape.Plain + min(n.Add(int64(more)), shape.Plain)
+			reassemble.ReportBehind(ctx, int64(float64(size)*float64(done)/float64(2*shape.Plain)), size)
+		})
+	}
 	workers := int64(max(1, min(maxWorkers, shape.Blocks)))
 	release, err := op.Reserve(ctx, 2*shape.Plain+size+workers*op.EncoderMemory(shape.Dict, shape.Plain))
 	if err != nil {
 		return p, nil, nil, err
 	}
 	defer release()
-	r, plain, err := goxz.Search{Search: golzma.Search{Workers: int(workers)}, Limit: op.MaxPlain}.Find(ctx, file)
+	r, plain, err := goxz.Search{Search: golzma.Search{Workers: int(workers)}, Limit: op.MaxPlain}.Find(pass(0), file)
 	if errors.Is(err, golzma.ErrNotFound) {
 		return p, nil, nil, errors.New("xz: no known encoder makes it")
 	} else if err != nil {
@@ -109,7 +122,7 @@ func find(ctx context.Context, file []byte) (p op.Params, plain, index []byte, e
 		return p, nil, nil, err
 	}
 	reassemble.ReportBehind(ctx, size/2, size)
-	again, index, err := op.Compress(ctx, p, plain)
+	again, index, err := op.Compress(pass(1), p, plain)
 	reassemble.ReportBehind(ctx, size, size)
 	if err == nil && !bytes.Equal(again, file) {
 		err = errors.New("xz: its encoder makes another file")

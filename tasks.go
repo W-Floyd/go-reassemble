@@ -33,9 +33,10 @@ type Task struct {
 	eta      func() (time.Duration, bool) // set by passes with an estimator of their own
 	refresh  func()                       // brings done up to date, for a pass that sums others'
 	ended    bool
-	behind   bool // done counts work its reads ran ahead of (ReportBehind)
-	children int  // subtasks started: what is known so far of its shape
-	finished int  // of them, ended
+	behind   bool  // done counts work its reads ran ahead of (ReportBehind)
+	cost     int64 // ReportCost's
+	children int   // subtasks started: what is known so far of its shape
+	finished int   // of them, ended
 	// finishedBytes is the Total of its ended object subtasks: work done under it that no
 	// subtask in flight shows any more.
 	finishedBytes int64
@@ -152,6 +153,20 @@ func ReportBehind(ctx context.Context, done, total int64) {
 	}
 	t.mu.Unlock()
 }
+
+// ReportCost says that what the task ctx carries does takes as long as decomposing cost bytes
+// usually does (UsualPace), for one that takes far longer than its object's size tells: a
+// container is no further done than that much of it is.
+func ReportCost(ctx context.Context, cost int64) {
+	if t := TaskOf(ctx); t != nil {
+		t.mu.Lock()
+		t.cost = cost
+		t.mu.Unlock()
+	}
+}
+
+// UsualPace is the bytes a second that ReportCost's are taken at.
+const UsualPace = priorDecomp
 
 // owed is the bytes read but not yet worked through by tasks under top that ReportBehind.
 // Their bytes are their own objects', not top's: under one stored as it is, or behind a
@@ -520,9 +535,11 @@ func (a *Archive) Tasks() []TaskStatus {
 // work beside its children's, those streamed out by what is written so far: their size is
 // known only at the end, and their work waits for it. Its children weigh its own size at
 // most, so a stream's plain text, several times its size, does not hold its bar back.
+// What costs more than its size (ReportCost) weighs that in each container it is in.
 func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 	type node struct {
 		done, total, finished int64
+		extra                 int64 // of its cost, past its size
 		bytes, object, behind bool
 		kids                  []uint64
 	}
@@ -533,7 +550,7 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 			continue
 		}
 		t.mu.Lock()
-		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes", object: t.kind == "object", behind: t.behind}
+		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes", object: t.kind == "object", behind: t.behind, extra: max(t.cost-t.total, 0)}
 		t.mu.Unlock()
 	}
 	for id, t := range a.tasks.m {
@@ -542,9 +559,11 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 		}
 	}
 	a.tasks.mu.Unlock()
-	var f func(id uint64, depth int) float64
-	f = func(id uint64, depth int) float64 {
+	// f is how far id's work has got, and what is under it costs past its size.
+	var f func(id uint64, depth int) (float64, float64)
+	f = func(id uint64, depth int) (float64, float64) {
 		n := nodes[id]
+		extra := float64(n.extra)
 		own := -1.0
 		if n.total > 0 && n.done > 0 {
 			own = min(float64(n.done)/float64(n.total), 1)
@@ -558,30 +577,32 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 					w = c.done // streamed out as it works, its size known only at the end
 				}
 				if c.bytes && w > 0 {
-					known += float64(w)
-					got += float64(w) * f(k, depth+1)
+					done, more := f(k, depth+1)
+					known += float64(w) + more
+					got += (float64(w) + more) * done
+					extra += more
 				}
 			}
 		}
 		switch {
 		case n.behind && own > 0 && known == 0:
-			return own
+			return own, extra
 		case n.behind && own > 0: // its own work, then its children's, weighed as much at most
-			w := min(known, float64(n.total))
-			return (own*float64(n.total) + got/known*w) / (float64(n.total) + w)
+			w, mine := min(known, float64(n.total)), float64(n.total+n.extra)
+			return (own*mine + got/known*w) / (mine + w), extra
 		case known == 0 && n.object && depth > 0: // read through, its analysis yet to start
-			return 0
+			return 0, extra
 		case known == 0:
-			return max(own, 0)
+			return max(own, 0), extra
 		case own > 0 && !n.object:
-			return own * got / known
+			return own * got / known, extra
 		}
-		return got / max(known, float64(n.total))
+		return got / max(known, float64(n.total)), extra
 	}
 	out := make(map[*Task]float64, len(tops))
 	for _, t := range tops {
 		if t != nil && nodes[t.id] != nil {
-			out[t] = f(t.id, 0)
+			out[t], _ = f(t.id, 0)
 		}
 	}
 	return out

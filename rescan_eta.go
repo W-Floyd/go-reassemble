@@ -15,7 +15,8 @@ import (
 // heads in milliseconds, but an encrypted member may be read whole for each password. Blobs
 // run -j at a time, the next as soon as one ends: the time left is all the blobs' shared out
 // among -j, or the slowest blob's if that is longer, those in flight counting what they have
-// yet to do.
+// yet to do: by what such a blob took, or by the pace of what is under way if that is longer.
+// The few slow ones left at the end of thousands of quick ones are told by that alone.
 type mixEstimator struct {
 	mu      sync.Mutex
 	items   []Hash
@@ -26,6 +27,51 @@ type mixEstimator struct {
 	done    map[Hash]bool
 	opened  map[Hash]bool // reported decomposed
 	mixes   map[string]*mix
+	got     map[Hash]*headway // of those started, once reported
+	pace    pace              // of the bytes done of them past paceAfter
+	bytes   float64           // those
+}
+
+// headway is how much of a blob is done, 0 to 1.
+type headway struct {
+	share float64
+	pace  pace // past paceAfter
+}
+
+const (
+	// paceAfter is how long a blob is under way before how far it gets counts: most are read, and
+	// their quick parts done, by then.
+	paceAfter = 5 * time.Second
+	// paceOver is how far back a pace looks, if that has samples.
+	paceOver = 30 * time.Second
+)
+
+// pace is how fast something grows, by samples of the last paceOver, from when it began to: before,
+// it waited its turn.
+type pace []paceSample
+
+type paceSample struct {
+	at time.Time
+	n  float64
+}
+
+func (p *pace) add(now time.Time, n float64) {
+	for len(*p) >= 2 && ((*p)[0].n == (*p)[1].n || len(*p) > 2 && now.Sub((*p)[1].at) > paceOver) {
+		*p = (*p)[1:]
+	}
+	*p = append(*p, paceSample{now, n})
+}
+
+// perSecond is 0 if it is not known, or nothing moves.
+func (p pace) perSecond() float64 {
+	if len(p) < 2 {
+		return 0
+	}
+	first, last := p[0], p[len(p)-1]
+	if d := last.at.Sub(first.at); d >= time.Second {
+		return (last.n - first.n) / d.Seconds()
+	}
+	return 0
 }
 
 // mix is what blobs of one class have cost.
@@ -71,7 +117,7 @@ const (
 
 // newMixEstimator estimates items, of the hint kinds kindOf gives.
 func newMixEstimator(items []Hash, jobs int, sizes map[Hash]int64, kindOf func(Hash) string) *mixEstimator {
-	e := &mixEstimator{items: items, jobs: max(jobs, 1), sizes: sizes, class: map[Hash]string{}, started: map[Hash]time.Time{}, done: map[Hash]bool{}, opened: map[Hash]bool{}, mixes: map[string]*mix{}}
+	e := &mixEstimator{items: items, jobs: max(jobs, 1), sizes: sizes, class: map[Hash]string{}, started: map[Hash]time.Time{}, done: map[Hash]bool{}, opened: map[Hash]bool{}, mixes: map[string]*mix{}, got: map[Hash]*headway{}}
 	for _, h := range items {
 		c := kindClass(kindOf(h))
 		e.class[h] = c
@@ -99,6 +145,51 @@ func (e *mixEstimator) begin(h Hash) {
 	e.mu.Unlock()
 }
 
+// reached reports how much of each of shares, 0 to 1, is done at now.
+func (e *mixEstimator) reached(now time.Time, shares map[Hash]float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for h, share := range shares {
+		t, ok := e.started[h]
+		if !ok {
+			continue
+		}
+		g := e.got[h]
+		if g == nil {
+			g = &headway{}
+			e.got[h] = g
+		}
+		if now.Sub(t) >= paceAfter {
+			if len(g.pace) > 0 {
+				e.bytes += (share - g.share) * float64(e.sizes[h])
+			}
+			g.pace.add(now, share)
+		}
+		g.share = share
+	}
+	e.pace.add(now, e.bytes)
+}
+
+// left is the time those under way past paceAfter have yet to take, 0 if that is not known. One
+// that stands still may only wait for the others, so it counts with all of them, at their pace
+// together; one that moves takes no less than by its own.
+func (e *mixEstimator) left() time.Duration {
+	var bytes, slowest float64
+	for h, g := range e.got {
+		if len(g.pace) == 0 {
+			continue
+		}
+		bytes += (1 - g.share) * float64(e.sizes[h])
+		if v := g.pace.perSecond(); v > 0 {
+			slowest = max(slowest, (1-g.share)/v)
+		}
+	}
+	if v := e.pace.perSecond(); v > 0 {
+		slowest = max(slowest, bytes/v)
+	}
+	return time.Duration(slowest * float64(time.Second))
+}
+
 // outcome reports whether h was decomposed, before end.
 func (e *mixEstimator) outcome(h Hash, decomposed bool) {
 	e.mu.Lock()
@@ -111,6 +202,10 @@ func (e *mixEstimator) end(h Hash) {
 	defer e.mu.Unlock()
 	d := time.Since(e.started[h])
 	delete(e.started, h)
+	if g := e.got[h]; g != nil && len(g.pace) > 0 {
+		e.bytes += (1 - g.share) * float64(e.sizes[h])
+	}
+	delete(e.got, h)
 	e.done[h] = true
 	m := e.mixes[e.class[h]]
 	size := float64(e.sizes[h])
@@ -134,10 +229,11 @@ func (m *mix) expect(size float64) time.Duration {
 	return time.Duration((share*size*perByte + (1-share)*m.rejects.at(size)) * float64(time.Second))
 }
 
-func (e *mixEstimator) estimate() (time.Duration, []slog.Attr) {
+func (e *mixEstimator) estimate() (time.Duration, []slog.Attr) { return e.estimateAt(time.Now()) }
+
+func (e *mixEstimator) estimateAt(now time.Time) (time.Duration, []slog.Attr) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now := time.Now()
 	// One past its time is known to take that long already: the first of a slow kind tell
 	// before any ends.
 	mixes := make(map[string]*mix, len(e.mixes))
@@ -170,7 +266,7 @@ func (e *mixEstimator) estimate() (time.Duration, []slog.Attr) {
 		all += c
 		slowest = max(slowest, c)
 	}
-	eta := max(all/time.Duration(e.jobs), slowest)
+	eta := max(all/time.Duration(e.jobs), slowest, e.left())
 	share := (decomp + priorShare*mixWeightBytes) / (seen + mixWeightBytes)
 	return eta, []slog.Attr{slog.Float64("decomposed_share", float64(int(share*100))/100)}
 }

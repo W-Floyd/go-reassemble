@@ -292,7 +292,7 @@ func (p *progress) creditInFlight() {
 	for _, t := range p.tasks {
 		tops = append(tops, t)
 	}
-	f := p.a.workDone(tops)
+	f, shares := p.a.workDone(tops), make(map[Hash]float64, len(p.tasks))
 	for h, t := range p.tasks {
 		size := p.sizes[h]
 		// With nothing in its tree (an analyzer that emits nothing), how far it is read; once
@@ -303,7 +303,13 @@ func (p *progress) creditInFlight() {
 		}
 		c := max(p.credit[h], min(w, heldAt(size)))
 		p.credit[h] = c
+		if size > 0 {
+			shares[h] = float64(c) / float64(size)
+		}
 		t.raise(c)
+	}
+	if p.mix != nil {
+		p.mix.reached(time.Now(), shares)
 	}
 }
 

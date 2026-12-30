@@ -665,6 +665,8 @@ one does not also need. Recipes whose op is not registered are never pruned: the
 consumer that wrote them may register it again. `gc -prune-superseded` drops an older analyzer
 version's recipe where a newer version's is proven and builds the object without it: the
 members it alone had, perhaps misread, then go too. Until then listings use the newer's.
+It drops pack's delta of an object that an analyzer has decomposed since, on the same terms:
+the delta stood in for a blob, and `rescan` leaves it beside the new recipe.
 
 ## Ingest and rescan
 

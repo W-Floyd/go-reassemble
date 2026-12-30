@@ -21,7 +21,8 @@ type GCReport struct {
 type GCOptions struct {
 	PruneRecipes bool // also drop dominated recipes, before sweeping
 	// PruneSuperseded also drops, before sweeping, recipes an older version of an analyzer
-	// gave where a newer version's is proven, and what only they used.
+	// gave where a newer version's is proven, pack's deltas of what an analyzer has since
+	// decomposed, and what only they used.
 	PruneSuperseded bool
 	DryRun          bool // report, change nothing
 }
@@ -143,9 +144,9 @@ func (a *Archive) pruneRecipes(ctx context.Context, opts GCOptions, dropped map[
 	return nil
 }
 
-// superseded is the IDs of those of rs, h's recipes, that a later version of their analyzer
-// supersedes with a recipe that is proven, names files if they do, and builds h, whose bytes
-// some of its inputs may be ranges of, without them. The latest version's is what must: one
+// superseded is the IDs of those of rs, h's recipes, that a later version of their analyzer, or
+// for pack's delta any analyzer, replaces with a recipe that is proven, names files if they do,
+// and builds h, whose bytes some of its inputs may be ranges of, without them. The latest version's is what must: one
 // between is itself superseded. A provisional recipe, or one whose op is not registered, stays.
 func (a *Archive) superseded(ctx context.Context, h Hash, rs []*Recipe) ([]Hash, error) {
 	var out []Hash
@@ -156,7 +157,7 @@ func (a *Archive) superseded(ctx context.Context, h Hash, rs []*Recipe) ([]Hash,
 		}
 		names, _ := namesFiles(o)
 		for _, r := range rs {
-			if !supersedes(r, o) || slices.ContainsFunc(rs, func(x *Recipe) bool { return supersedes(x, r) }) || a.isProvisional(r, true) {
+			if !supersedes(r, o) && !outdatesDelta(r, o) || slices.ContainsFunc(rs, func(x *Recipe) bool { return supersedes(x, r) }) || a.isProvisional(r, true) {
 				continue
 			}
 			if now, _ := namesFiles(r); names && !now {
@@ -185,6 +186,16 @@ func (a *Archive) superseded(ctx context.Context, h Hash, rs []*Recipe) ([]Hash,
 		}
 	}
 	return out, nil
+}
+
+// outdatesDelta reports whether o is pack's delta of what r, an analyzer's, decomposes: made while
+// that was a blob, it takes its space beside r's inputs, which stay.
+func outdatesDelta(r, o *Recipe) bool {
+	if r.Meta == nil || o.Meta == nil || o.Meta.Analyzer != metaDelta && o.Meta.Analyzer != metaChunks {
+		return false
+	}
+	_, err := ParseOpID(r.Meta.Analyzer)
+	return err == nil
 }
 
 // recipeGraph is what a sweep reads of the recipes: each one's target, and its ID for a sweep

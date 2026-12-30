@@ -138,7 +138,7 @@ reassemble --store DIR ref --delete releases/v1 # gc keeps what it named for 30 
                                                # ref --history: every ref moved or deleted, and from what
 reassemble --store DIR gc --dry-run            # what no ref reaches, and would go to trash
 reassemble --store DIR gc --prune-recipes      # move it there, after dropping redundant recipes
-reassemble --store DIR gc --prune-superseded   # or those a newer analyzer version replaced
+reassemble --store DIR gc --prune-superseded   # or those a newer analyzer version replaced, and deltas of what rescan has decomposed since
 reassemble --store DIR trash                   # what was deleted, when and why; --retention 720h sets how long it is kept
 reassemble --store DIR restore releases/v1     # bring a deleted object back, with what it is built from; its ref is yours to set
 reassemble --store DIR restore --since 2h      # or all that was deleted since

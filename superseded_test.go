@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -57,31 +58,40 @@ func TestSuperseded(t *testing.T) {
 			return st
 		},
 	}
+	type setup func(t *testing.T, st reassemble.Store, now *reassemble.Recipe, right reassemble.Digests)
+	var provisional setup = func(t *testing.T, st reassemble.Store, now *reassemble.Recipe, _ reassemble.Digests) {
+		id, _ := now.ID()
+		if err := st.AddNote("provisional", []string{now.Target.ID.String() + " " + id.String()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var circular setup = func(t *testing.T, st reassemble.Store, now *reassemble.Recipe, right reassemble.Digests) {
+		r := &reassemble.Recipe{Schema: 1, Target: reassemble.TargetOf(right), Op: "end@1", Params: json.RawMessage(`{}`), Inputs: []reassemble.InputSpec{reassemble.RefTo(now.Target.ID, now.Target.Size)}}
+		if _, err := st.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.TrashBlob(right.ID, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	tests := []struct {
 		name     string
-		old, now string // analyzers
-		setup    func(t *testing.T, st reassemble.Store, now *reassemble.Recipe, right reassemble.Digests)
+		old, now string // analyzers, or what pack calls its deltas, which name no files
+		setup    setup
 		either   bool // neither is by a later version: the first ID's is listed
 		dropped  int
 	}{
 		{name: "proven", old: "a@1", now: "a@4", dropped: 1},
 		{name: "by number, not text", old: "a@9", now: "a@10", dropped: 1},
 		{name: "other analyzers", old: "a@1", now: "b@4", either: true},
-		{name: "provisional", old: "a@1", now: "a@4", setup: func(t *testing.T, st reassemble.Store, now *reassemble.Recipe, _ reassemble.Digests) {
-			id, _ := now.ID()
-			if err := st.AddNote("provisional", []string{now.Target.ID.String() + " " + id.String()}); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "its member built from the target", old: "a@1", now: "a@4", setup: func(t *testing.T, st reassemble.Store, now *reassemble.Recipe, right reassemble.Digests) {
-			r := &reassemble.Recipe{Schema: 1, Target: reassemble.TargetOf(right), Op: "end@1", Params: json.RawMessage(`{}`), Inputs: []reassemble.InputSpec{reassemble.RefTo(now.Target.ID, now.Target.Size)}}
-			if _, err := st.PutRecipe(r); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.TrashBlob(right.ID, "test"); err != nil {
-				t.Fatal(err)
-			}
-		}},
+		{name: "provisional", old: "a@1", now: "a@4", setup: provisional},
+		{name: "its member built from the target", old: "a@1", now: "a@4", setup: circular},
+		{name: "a delta", old: "delta", now: "a@4", dropped: 1},
+		{name: "a delta in chunks", old: "delta-chunks", now: "a@4", dropped: 1},
+		{name: "a delta, provisional", old: "delta", now: "a@4", setup: provisional},
+		{name: "a delta, its member built from the target", old: "delta-chunks", now: "a@4", setup: circular},
+		{name: "a chunk's delta", old: "delta-chunk", now: "a@4"},
+		{name: "a delta, and what is no analyzer's", old: "delta", now: "b"},
 	}
 	for name, open := range stores {
 		for _, tt := range tests {
@@ -92,7 +102,10 @@ func TestSuperseded(t *testing.T) {
 					wrong, right := putBlob(t, st, []byte("abb")), putBlob(t, st, []byte("bb"))
 					recipe := func(an, head string, m reassemble.Digests) *reassemble.Recipe {
 						r := catRecipe(t, st, body, reassemble.InputSpec{Data: []byte(head)}, reassemble.RefTo(m.ID, m.Size))
-						r.Meta = &reassemble.Meta{Analyzer: an, Entries: []reassemble.Entry{{Input: 1, Path: "d/f"}}}
+						r.Meta = &reassemble.Meta{Analyzer: an}
+						if !strings.HasPrefix(an, "delta") {
+							r.Meta.Entries = []reassemble.Entry{{Input: 1, Path: "d/f"}}
+						}
 						return r
 					}
 					old, now := recipe(tt.old, "a", wrong), recipe(tt.now, "aa", right)

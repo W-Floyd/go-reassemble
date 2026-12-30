@@ -20,6 +20,11 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
   checked on cores no ingest wants. Copies unchecked take disk, so past 200 GB of them, or with less
   than 100 GB free (or a twentieth of the disk, if less), nothing more is ingested until half that is
   checked, or all of it if the disk is what is short.
+- The parts of a zip (1 MB or more) that were rebuilt and matched for another file since the daemon
+  started are not rebuilt again, while the store would build them the same way; a check waits for one
+  another is rebuilding. If those are most of the file, only its other parts are rebuilt: the file's own
+  hash then rests on its recipe, which its ingest checked against the copy. Nothing read again
+  means a disk error since is not found: `verify` rebuilds it all.
 - The copy wins over the ref, so there is no other state: a daemon that died finds what is left to
   do by listing the directory. A ref keeps the previous version until the new one is stored.
 - Opened for writing meanwhile, the ingest is cancelled and starts over later. Writing to a

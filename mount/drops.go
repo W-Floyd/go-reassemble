@@ -862,7 +862,8 @@ func (d *drops) store(ctx context.Context, w *drop, gen int, name string, ingest
 	return dg.ID, dg.Size, nil
 }
 
-// verify rebuilds what name's copy was stored as, on cores no ingest wants.
+// verify rebuilds what name's copy was stored as, but for the parts already rebuilt for another, on
+// cores no ingest wants.
 func (d *drops) verify(ctx context.Context, dg reassemble.Digests, name string) (err error) {
 	select {
 	case d.checks <- struct{}{}:
@@ -872,7 +873,7 @@ func (d *drops) verify(ctx context.Context, dg reassemble.Digests, name string) 
 	defer func() { <-d.checks }()
 	job := d.a.StartStages(ctx, "verifying", path.Base(name), dg.Size)
 	defer func() { job.End(err) }()
-	if _, err := d.a.VerifyIdle(job.In(0), dg.ID); err != nil {
+	if _, err := d.a.VerifyIngested(job.In(0), dg.ID); err != nil {
 		return fmt.Errorf("does not rebuild: %w", err)
 	}
 	return nil

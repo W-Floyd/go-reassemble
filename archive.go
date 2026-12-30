@@ -69,6 +69,7 @@ type archive struct {
 	cache    lru    // kept between range reads (WithRangeCache)
 	overlays lru    // overlayOf's and askParts'
 	builds   builds // built for random reads (WithBuildCache)
+	checked  checkedParts
 	copies   copies // WithCopies
 	settled  rescanSettled
 	// planSlots bounds the plans looking up in the store at once (planLookups).
@@ -1288,12 +1289,6 @@ func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, er
 	return a.verify(ctx, h, aliases, nil, nil)
 }
 
-// VerifyIdle is Verify without aliases, on cores the ingests under way leave idle: on all, with none.
-func (a *Archive) VerifyIdle(ctx context.Context, h Hash) (Digests, error) {
-	defer a.gateRelease()
-	return a.verify(ctx, h, false, nil, a.gateUse())
-}
-
 // verify is Verify, counting the bytes built on count, if set, and as gate admits, if set.
 func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task, gate *idleGate) (Digests, error) {
 	release, err := a.pinRead(h)
@@ -1311,6 +1306,12 @@ func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task,
 			return Digests{}, err
 		}
 	}
+	return a.verifyPlanned(ctx, n, rows, count, gate)
+}
+
+// verifyPlanned is verify of n, and of its aliases rows.
+func (a *Archive) verifyPlanned(ctx context.Context, n *node, rows []Alias, count *Task, gate *idleGate) (Digests, error) {
+	h := n.hash
 	kinds := make([]DigestKind, len(rows))
 	for i, r := range rows {
 		kinds[i] = r.Kind

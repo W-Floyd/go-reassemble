@@ -1,6 +1,7 @@
 package fsstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -127,6 +128,52 @@ func (s *Store) trashedAt(f form, file string) (string, error) {
 		return "", err
 	}
 	return p, nil
+}
+
+// InTrash is reassemble.TrashReader's.
+func (s *Store) InTrash(h reassemble.Hash, size int64) (in bool, err error) {
+	err = s.db.row(`SELECT EXISTS (SELECT 1 FROM trash WHERE `+goodTrash+` AND size = ?)`, []any{h[:], size}, &in)
+	return in, err
+}
+
+// goodTrash picks the entries of an object whose bytes are its own.
+const goodTrash = `object = ? AND kind = 'blob' AND why NOT IN ('` + string(reassemble.ReasonDamaged) + `', '` + string(reassemble.ReasonReplaced) + `')`
+
+// OpenTrashed is reassemble.TrashReader's: the blob in one of its entries whose file is there, one
+// not compressed before one that is.
+func (s *Store) OpenTrashed(h reassemble.Hash) (reassemble.Blob, error) {
+	type entry struct {
+		z    bool
+		file sql.NullString
+		data []byte
+	}
+	var es []entry
+	if err := s.db.rows(`SELECT zstd, file, data FROM trash WHERE `+goodTrash+` ORDER BY zstd, seq DESC`, []any{h[:]}, func(rows *sql.Rows) error {
+		var e entry
+		err := rows.Scan(&e.z, &e.file, &e.data)
+		es = append(es, e)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	for _, e := range es {
+		if !e.file.Valid {
+			if e.z {
+				var err error
+				if e.data, err = zdec.DecodeAll(e.data, nil); err != nil {
+					return nil, fmt.Errorf("fsstore: blob %s in trash: %w", h, err)
+				}
+			}
+			return smallBlob{bytes.NewReader(e.data)}, nil
+		}
+		// One yet to move from blobs/ is passed over: it is about to.
+		b, err := openForm(s.trashPath(e.file.String), e.z)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		return b, err
+	}
+	return nil, fmt.Errorf("%w: blob %s in trash", reassemble.ErrNotFound, h)
 }
 
 func (s *Store) blobRow(on querier, h reassemble.Hash) (*blobRow, error) {

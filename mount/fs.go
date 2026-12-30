@@ -29,7 +29,7 @@ type Options struct {
 	Prefix  string        // mount only the refs under Prefix + "/"
 	Settle  time.Duration // how long a file must go unwritten before it is ingested
 	Ingests int           // how many files are worked on at once, at most: another is begun only while cores are idle
-	// SkipVerify deletes a file's copy, the only one, without first rebuilding it from the store.
+	// SkipVerify deletes a file's copy, the only one, without first checking that it rebuilds from the store.
 	SkipVerify bool
 	Pack       time.Duration // how long nothing must happen before what was stored is packed; 0: never
 	// Rescan has the store rescanned at the start, as the admin page can ask, if it is owed one

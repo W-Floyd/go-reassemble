@@ -686,9 +686,14 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 	}
 	r.tier = tierEncoded
 	chunked := len(bases) == 1 && a.chunkable(set, d, bases[0])
-	r.weight = min(a.searchMemory(d.Size, bases), a.deltaBudget)
+	// Read from trash, or built if that is purged meanwhile: whichever holds more.
+	either := slices.Clone(bases)
+	for _, n := range bases {
+		either = append(either, a.bytesOf(ctx, n))
+	}
+	r.weight = min(a.searchMemory(d.Size, either), a.deltaBudget)
 	if chunked {
-		r.weight = min(a.chunkedMemory(d.Size, bases[0].size, a.buildMemory(bases[0])), a.deltaBudget)
+		r.weight = min(a.chunkedMemory(d.Size, bases[0].size, max(a.buildMemory(either[0]), a.buildMemory(either[1]))), a.deltaBudget)
 	}
 	release, err := a.budget(ctx, r.weight)
 	if err != nil {
@@ -728,7 +733,7 @@ func (a *Archive) searchDelta(ctx context.Context, obj Object, peers, found []Ha
 		bctx, bt := a.withTask(ctx, "read", n.hash.String(), n.size)
 		defer bt.End()
 		w := &sliceWriter{b: base}
-		_, err := a.runPlanned(bctx, n, &taskWriter{w, bt})
+		_, err := a.runPlanned(bctx, a.bytesOf(ctx, n), &taskWriter{w, bt})
 		if err == nil && w.n != len(base) {
 			err = fmt.Errorf("built %d bytes, want %d", w.n, len(base))
 		}

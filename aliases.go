@@ -487,7 +487,7 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 		ckpt.restart() // known is not h, or the checkpoint was not of it
 	}
 	p := a.planner()
-	p.noHeld = gate != nil
+	p.noHeld, p.spare = gate != nil, true
 	var n *node
 	if prov != nil {
 		n, err = p.planRecipe(prov)

@@ -410,8 +410,8 @@ by its hash like a blob (`copies.go`, `CopyStore`). To a read it is one more opt
 hash, costing a disk read. It is a convenience, never what an object rests on: `store.db` does
 not know of copies, and only reads for a caller (`Build`, `Open`, `OpenRange`, `Preload`) see
 them. Were a copy taken for a blob, gc or pack could let go of what the object is built from,
-and evicting the copy would lose it. So `verify`, proofs, `pack`, `gc` and `purge` plan without
-them. A copy is hashed as it is written. One that reads wrong is dropped: a range is read again
+and evicting the copy would lose it. So `verify`, `pack`, `gc` and `purge` plan without
+them; a proof or a pack may still take bytes from one (Trash, below). A copy is hashed as it is written. One that reads wrong is dropped: a range is read again
 without it, a whole read fails and the next is right.
 
 **What is kept.** What is slow by its own op, not all that is built: a `splice` of blobs saves
@@ -809,8 +809,13 @@ blob needs the recipe replacing it built and verified first.
 or the recipe's body, and once that is durable a large blob's file is renamed to
 `trash/9f/<hash>.<when>.<random>.<why>[.zst]`. A crash between leaves the file where it was,
 and the next deletion or open moves it. Each deletion is an entry of its own, so an object
-deleted twice, in either form, is there twice. Nothing reads trash but what undoes or purges
-it: a wrong deletion must show while it can be undone. Two kinds of bytes never go there, but are
+deleted twice, in either form, is there twice. Reads for a caller and
+`verify` never use trash: a wrong deletion must show while it can be undone. A proof, an alias pass and a
+pack's diff do (`spare.go`), to save building an object the store has a proven recipe for: its bytes are the
+same wherever they are. They take it only beside a way to build it from the store, so what only trash has still
+does not build, never one trashed as `damaged` or `replaced`, and build it after all if it is purged meanwhile.
+How pack stores a delta goes by the store alone: chunks are for a base cheap to read at random, which one in
+trash is only until it is purged. Two kinds of bytes never go there, but are
 destroyed once proven: those an ingest kept for a proof, which the store did not have before, once
 the proof has rebuilt them; and the parts a caller of `Archive.Join` names
 (`JoinOptions.Destroy`), which it brought and can get again. The commit that deletes their row notes the file in `destroying`, and it goes once that is durable, tried

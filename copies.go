@@ -17,9 +17,10 @@ import (
 
 // A copy is an object's bytes kept beside the recipe that builds them, where the recipe is too
 // slow to read through (an LZMA stream: about 1 MB/s a core). It is a convenience, never what
-// an object rests on: only reads for a caller (Build, Open, OpenRange) see copies, by their
-// context (reading). A check that an object builds, a verify, a proof, a pack or a purge does
-// not, or it would let go of what the object is built from, and an eviction then lose it.
+// an object rests on: only reads for a caller (Build, Open, OpenRange) plan with copies, by their
+// context (reading). A check that an object builds, a verify, a pack or a purge does
+// not, or it would let go of what the object is built from, and an eviction then lose it. A proof or
+// a pack may take bytes from one, of an object the store builds without it (spare.go).
 
 // CopyStore is a Store that can keep copies, apart from its blobs: no other method of a Store
 // tells of them.

@@ -452,6 +452,9 @@ func (a *Archive) checkFound(ctx context.Context, p *planner, f *deltaFound) err
 			}
 		}
 	}()
+	if base, err := p.plan(f.base); err == nil {
+		set(f.base, a.bytesOf(ctx, base))
+	}
 	for _, pt := range f.patches {
 		set(pt.id, &node{hash: pt.id, size: int64(len(pt.b)), held: io.NewSectionReader(bytes.NewReader(pt.b), 0, int64(len(pt.b)))})
 	}

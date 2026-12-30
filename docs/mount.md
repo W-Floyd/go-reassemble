@@ -14,17 +14,15 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
 ## How
 
 - A file written is a plain file under `STORE/mount/files`, by its ref's name. Once nobody has had
-  it open for writing for `--settle`, it is ingested, rebuilt from the store and checked
+  it open for writing for `--settle`, it is ingested, checked to rebuild from the store
   (`--verify=false` skips that), named by its ref, and the copy deleted.
 - Files are finished one after another, not all at the end: another is begun beside those being worked on
   only once they have left a quarter of the cores idle for 10 s, and no more than `--ingests` at once,
   those being checked among them. Cores idle while an ingest checks that what is stored already can be rebuilt,
   which can take a minute after a restart, do not count: only one can at a time, and the others wait for it. Checking one takes cores as storing another does.
-- The parts of a zip (1 MB or more) that were rebuilt and matched for another file since the daemon
-  started are not rebuilt again, while the store would build them the same way; a check waits for one
-  another is rebuilding. If those are most of the file, only its other parts are rebuilt: the file's own
-  hash then rests on its recipe, which its ingest checked against the copy. Nothing read again
-  means a disk error since is not found: `verify` rebuilds it all.
+- That check builds nothing already proven, and every recipe was as it was stored: it looks in the index
+  that all the file is made of is there, files' sizes included, and builds only what is still provisional.
+  Bytes that changed on disk since are not found: `verify` rebuilds it all.
 - The copy wins over the ref, so there is no other state: a daemon that died finds what is left to
   do by listing the directory. A ref keeps the previous version until the new one is stored.
 - Opened for writing meanwhile, the ingest is cancelled and starts over later. Writing to a

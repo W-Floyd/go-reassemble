@@ -1,6 +1,7 @@
 package memstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -110,6 +111,27 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 		}
 	}
 	return nil
+}
+
+// InTrash is reassemble.TrashReader's.
+func (s *Store) InTrash(h reassemble.Hash, size int64) (bool, error) {
+	b, err := s.OpenTrashed(h)
+	if errors.Is(err, reassemble.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && b.Size() == size, err
+}
+
+// OpenTrashed is reassemble.TrashReader's.
+func (s *Store) OpenTrashed(h reassemble.Hash) (reassemble.Blob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.trash {
+		if t.Object == h && t.Kind == reassemble.TrashedBlob && t.Why != reassemble.ReasonDamaged && t.Why != reassemble.ReasonReplaced {
+			return blob{bytes.NewReader(t.blob)}, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: blob %s in trash", reassemble.ErrNotFound, h)
 }
 
 // DestroyTrash is fsstore's.

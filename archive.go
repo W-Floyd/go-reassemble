@@ -69,7 +69,6 @@ type archive struct {
 	cache    lru    // kept between range reads (WithRangeCache)
 	overlays lru    // overlayOf's and askParts'
 	builds   builds // built for random reads (WithBuildCache)
-	checked  checkedParts
 	copies   copies // WithCopies
 	settled  rescanSettled
 	// planSlots bounds the plans looking up in the store at once (planLookups).
@@ -208,6 +207,7 @@ type node struct {
 	size    int64
 	blob    bool
 	copy    bool              // a copy's, beside a recipe (copies.go)
+	trash   bool              // in trash, beside what builds it (spare.go)
 	held    *io.SectionReader // bytes in memory
 	holding *holding          // bytes an ingest in progress already has
 	recipe  *Recipe
@@ -256,6 +256,7 @@ type planner struct {
 	epoch   uint64     // looks', when the plan began
 	heldGen uint64     // the archive's held bytes' and copies', then
 	copies  bool       // copies may be read
+	spare   bool       // so may copies and trash, of what the store builds (spareNode)
 	cached  bool       // whether looks serves this plan
 	begun   bool
 }
@@ -417,11 +418,13 @@ type lookEntry struct {
 	bytes int64
 }
 
-// planKey is an object, and whether its plan may read copies.
+// planKey is an object, and what its plan may read (planner).
 type planKey struct {
-	h      Hash
-	copies bool
+	h             Hash
+	copies, spare bool
 }
+
+func (p *planner) key(h Hash) planKey { return planKey{h, p.copies, p.spare} }
 
 type cachedPlan struct {
 	n     *node
@@ -515,20 +518,20 @@ func (c *lookCache) dropPlans() {
 	c.plans, c.plansBytes = nil, 0
 }
 
-// plan is h's cached plan, made with held bytes, and if copies those, at held.
-func (c *lookCache) plan(held uint64, copies bool, h Hash) (*node, bool) {
+// plan is k's cached plan, made with held bytes, and copies if it reads those, at held.
+func (c *lookCache) plan(held uint64, k planKey) (*node, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.valid || c.plansHeld != held {
 		return nil, false
 	}
-	if p, ok := c.plans[planKey{h, copies}]; ok {
+	if p, ok := c.plans[k]; ok {
 		return p.n, true
 	}
 	return nil, false
 }
 
-func (c *lookCache) putPlan(epoch, held uint64, copies bool, n *node) {
+func (c *lookCache) putPlan(epoch, held uint64, key planKey, n *node) {
 	of := map[Hash]struct{}{}
 	k := int64(0)
 	countNodes(n, map[*node]bool{}, of, &k)
@@ -549,14 +552,14 @@ func (c *lookCache) putPlan(epoch, held uint64, copies bool, n *node) {
 	if c.plans == nil {
 		c.plans = map[planKey]*cachedPlan{}
 	}
-	if _, dup := c.plans[planKey{n.hash, copies}]; dup {
+	if _, dup := c.plans[key]; dup {
 		return
 	}
 	if c.bytes+k > c.max {
 		c.dropPlans() // lookups, which plans are made from, are worth more
 		return
 	}
-	c.plans[planKey{n.hash, copies}] = &cachedPlan{n, of, k}
+	c.plans[key] = &cachedPlan{n, of, k}
 	c.plansBytes += k
 	c.bytes += k
 }
@@ -704,7 +707,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 	// may lead back to them.
 	top := len(p.path) == 0 && p.plansCached()
 	if top {
-		if n, ok := p.looks.plan(p.heldGen, p.copies, h); ok {
+		if n, ok := p.looks.plan(p.heldGen, p.key(h)); ok {
 			p.memo[h] = n
 			return n, nil
 		}
@@ -768,9 +771,14 @@ func (p *planner) plan(h Hash) (*node, error) {
 		}
 		return nil, &UnbuildableError{h, reasons}
 	}
+	if p.spare {
+		if n := p.spareNode(best); n != nil {
+			best = n
+		}
+	}
 	p.memo[h] = best
 	if top {
-		p.looks.putPlan(p.epoch, p.heldGen, p.copies, best)
+		p.looks.putPlan(p.epoch, p.heldGen, p.key(h), best)
 	}
 	return best, nil
 }
@@ -833,7 +841,7 @@ func (p *planner) planRecipe(r *Recipe) (*node, error) {
 }
 
 // isHeld is whether n's bytes are at hand, not in a blob.
-func (n *node) isHeld() bool { return n.held != nil || n.holding != nil || n.copy }
+func (n *node) isHeld() bool { return n.held != nil || n.holding != nil || n.copy || n.trash }
 
 // PlanStep is one object of a build plan (Plan).
 type PlanStep struct {
@@ -1679,6 +1687,8 @@ func (a *Archive) openStored(ctx context.Context, n *node) (Blob, error) {
 		return b, nil
 	case n.copy:
 		return a.openCopy(n.hash, n.size)
+	case n.trash:
+		return a.openTrashed(n.hash, n.size)
 	}
 	return a.openBlob(n.hash)
 }

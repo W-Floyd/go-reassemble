@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -368,6 +369,22 @@ func TestTrashBlobs(t *testing.T) {
 			}
 			if b, x := files(t, filepath.Join(s.dir, "blobs")), files(t, filepath.Join(s.dir, trashDir)); len(b) != tt.blobs || len(x) != tt.trashed {
 				t.Errorf("files %v and %v, want %d and %d", b, x, tt.blobs, tt.trashed)
+			}
+			whole, never := slices.Contains(tt.trash, "test"), !slices.ContainsFunc(tt.trash, func(w string) bool { return strings.HasPrefix(w, "test") })
+			if in, err := s.InTrash(s.d.ID, s.d.Size); err != nil || whole && !in || never && in {
+				t.Errorf("in trash to read: %v, %v; whole %v, never %v", in, err, whole, never)
+			}
+			if in, err := s.InTrash(s.d.ID, s.d.Size+1); err != nil || in {
+				t.Errorf("in trash to read, of another size: %v, %v", in, err)
+			}
+			if b, err := s.OpenTrashed(s.d.ID); whole {
+				s.check(err)
+				checkRead(t, b, tt.data)
+				b.Close()
+			} else if never && !errors.Is(err, reassemble.ErrNotFound) {
+				t.Errorf("read from trash: %v", err)
+			} else if err == nil {
+				b.Close()
 			}
 			tot, err := s.TrashTotals()
 			if err != nil || tot.Blobs != int64(len(tt.trash)) || tot.Bytes != int64(len(tt.trash))*s.d.Size || tot.Oldest.IsZero() != (len(tt.trash) == 0) {

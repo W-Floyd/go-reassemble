@@ -63,7 +63,7 @@ func isLazy(err error) bool {
 func (a *Archive) planRange(ctx context.Context, h Hash) (*node, error) {
 	p := a.plannerFor(ctx)
 	if p.begin(); p.plansCached() {
-		if n, ok := p.looks.plan(p.heldGen, p.copies, h); ok {
+		if n, ok := p.looks.plan(p.heldGen, p.key(h)); ok {
 			return n, nil
 		}
 	}

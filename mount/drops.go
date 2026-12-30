@@ -884,7 +884,7 @@ func (d *drops) store(ctx context.Context, w *drop, gen int, name string) (id re
 	return dg.ID, dg.Size, nil
 }
 
-// verify rebuilds what name's copy was stored as, but for the parts already rebuilt for another.
+// verify checks that what name's copy was stored as rebuilds, building only what no ingest has proven.
 func (d *drops) verify(ctx context.Context, dg reassemble.Digests, name string) (err error) {
 	job := d.a.StartStages(ctx, "verifying", path.Base(name), dg.Size)
 	defer func() { job.End(err) }()

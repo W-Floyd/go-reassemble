@@ -21,7 +21,7 @@ func (c *command) mount() []*cobra.Command {
 		Long: `Mount the store's refs at DIR, an empty directory, as files that can be read, written,
 renamed and deleted, until interrupted or unmounted. A file written is kept as it is under
 STORE/mount, and read from there, until no one has had it open for writing for --settle; it is
-then ingested, rebuilt from the store to check it, named by a ref, and its copy deleted. What a
+then ingested, checked to rebuild from the store, named by a ref, and its copy deleted. What a
 stopped mount had not got to, the next one does. Split files are joined once their parts are
 stored, as rescan does. Once files have been stored and nothing has
 happened for --pack, the whole store is packed, as pack does, until the next file is ingested;
@@ -43,7 +43,7 @@ It needs FUSE: /dev/fuse, and fusermount3 unless root, on Linux; macFUSE on macO
 	f.StringVar(&o.Prefix, "prefix", "", "mount only the refs under REFS/")
 	f.DurationVar(&o.Settle, "settle", 5*time.Second, "how long a file must go unwritten before it is ingested")
 	f.IntVar(&o.Ingests, "ingests", 4, "files to work on at once, at most: another is begun only while cores are idle")
-	verify := f.Bool("verify", true, "rebuild each file from the store before deleting its copy")
+	verify := f.Bool("verify", true, "check that each file rebuilds from the store before deleting its copy")
 	f.DurationVar(&o.Pack, "pack", time.Minute, "how long nothing must happen before what was stored is packed; 0: never")
 	f.BoolVar(&o.Rescan, "rescan", true, "rescan the store at the start, if the analyzers or secrets changed since the last rescan")
 	f.StringVar(&o.HTTP, "http", "", "serve the admin page at HOST:PORT")

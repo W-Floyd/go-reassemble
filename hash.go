@@ -116,8 +116,8 @@ func NewDigester(a HashAlgo) *Digester {
 // core a stream at every size from 64 MiB (benchmark wide-hash, with lukechampine.com/blake3:
 // 2.1 against 12 GB/s for one stream on a 16-core M4, 2.0 against 8 GB/s on the 40-core trial
 // server; chunktree's groups across cores, 26 GB/s on the M4), and ties only
-// once every core has a stream; it lost with cores busy elsewhere (see HashAlgo.New). Size
-// stands in for how many are hashed at once: few objects this large are.
+// once every core has a stream. With two others wanting each core it makes 3 to 4 GB/s on the M4,
+// one goroutine about 1. Size stands in for how many are hashed at once: few objects this large are.
 const DefaultWideHash = 1 << 30
 
 // newDigester is NewDigester for an object of size bytes (-1 if unknown): hashed across
@@ -126,7 +126,9 @@ func (a *Archive) newDigester(size int64) *Digester {
 	from := a.wideHash.Load()
 	wide := a.id == HashBLAKE3 && from > 0 && size >= from
 	h := chunktree.New(a.id == HashBLAKE3, wide)
-	return &Digester{h, newMultiHash([]io.Writer{h}), a.keepTable}
+	m := newMultiHash([]io.Writer{h})
+	m.direct = wide
+	return &Digester{h, m, a.keepTable}
 }
 
 // keepTable records the range-check table of the object d names, if it has one. The store
@@ -172,6 +174,9 @@ type multiHash struct {
 	cur  *[]byte         // the chunk being gathered
 	prev []chan struct{} // closed once that hash has taken the last chunk dispatched
 	sem  chan struct{}   // chunks in flight; nil until the first is dispatched
+	// direct is that h hands its work to goroutines itself: another before it is one more turn to
+	// wait for when every core is busy.
+	direct bool
 }
 
 const (
@@ -187,7 +192,7 @@ func newMultiHash(hs []io.Writer) *multiHash {
 
 func (d *multiHash) Write(p []byte) (int, error) {
 	n := len(p)
-	if d.sem == nil && d.n+int64(n) <= digestChunk {
+	if d.direct || d.sem == nil && d.n+int64(n) <= digestChunk {
 		// Small objects, the most numerous, never pay for goroutines or copies.
 		for _, h := range d.h {
 			h.Write(p)

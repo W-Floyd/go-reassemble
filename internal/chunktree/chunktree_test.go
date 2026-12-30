@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"math/rand/v2"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zeebo/blake3"
@@ -24,10 +27,22 @@ func TestHasher(t *testing.T) {
 			blake3, wide bool
 		}{{true, false}, {true, true}, {false, false}} {
 			h := New(c.blake3, c.wide)
+			h.Write(b)
+			h.Reset()
+			saved := r.IntN(size + 1) // written before its state goes to another hasher
 			for p := b; len(p) > 0; {
 				k := min(len(p), 1+r.IntN(3*G/2))
 				h.Write(p[:k])
-				p = p[k:]
+				if p = p[k:]; size-len(p) >= saved && saved >= 0 {
+					state, err := h.MarshalBinary()
+					if err != nil {
+						t.Fatal(err)
+					}
+					h, saved = New(c.blake3, c.wide), -1
+					if err := h.UnmarshalBinary(state); err != nil {
+						t.Fatalf("size %d %+v: %v", size, c, err)
+					}
+				}
 			}
 			want := sha256.Sum256(b)
 			if c.blake3 {
@@ -90,4 +105,29 @@ func BenchmarkHasher(b *testing.B) {
 func BenchmarkHasherWide(b *testing.B) {
 	h := New(true, true)
 	benchmark(b, h, h.Reset)
+}
+
+// BenchmarkHasherWideBusy is with two others wanting each core.
+func BenchmarkHasherWideBusy(b *testing.B) {
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 2 * runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for p := make([]byte, 1<<20); !stop.Load(); {
+				sha256.Sum256(p)
+			}
+		})
+	}
+	h := New(true, true)
+	p := make([]byte, 256<<10)
+	b.SetBytes(2 << 30) // as large as those hashed wide: less is mostly waiting for the last
+	for b.Loop() {
+		h.Reset()
+		for range 8 << 10 {
+			h.Write(p)
+		}
+		sink = h.Sum(nil)
+	}
+	stop.Store(true)
+	wg.Wait()
 }

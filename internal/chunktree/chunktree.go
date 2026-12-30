@@ -83,12 +83,25 @@ type Hasher struct {
 	blocks []*[blockLeaves][32]byte
 	nleaf  int
 
-	wide bool // leaves taken on goroutines, across cores
+	wide bool    // leaves taken on goroutines, across cores
+	full []group // to be handed to one
 	wg   sync.WaitGroup
 	sem  chan struct{}
 }
 
 const blockLeaves = 1024
+
+// handGroups is how many groups a goroutine takes at once. With every core busy each waits its
+// turn, so the more it then does the better: 2.6 GB/s with one, 3.2 with 4, and 4.1 with 16, which
+// hold four times the memory (BenchmarkHasherWideBusy, on a 16-core M4).
+const handGroups = 4
+
+// group is one whose leaf is to be taken into slot.
+type group struct {
+	slot *[32]byte
+	buf  []byte
+	i    uint64
+}
 
 var groupBufs = sync.Pool{New: func() any { b := make([]byte, 0, GroupSize); return &b }}
 
@@ -138,16 +151,34 @@ func (h *Hasher) flush() {
 		h.buf = h.buf[:0]
 		return
 	}
-	buf := h.buf
+	h.full = append(h.full, group{slot, h.buf, uint64(i)})
 	h.buf = nil
+	if len(h.full) == handGroups {
+		h.hand()
+	}
+}
+
+func (h *Hasher) hand() {
+	gs := h.full
+	h.full = nil
 	h.sem <- struct{}{}
 	h.wg.Add(1)
 	go func() {
-		*slot = Leaf(true, buf, uint64(i))
-		groupBufs.Put(&buf)
+		for _, g := range gs {
+			*g.slot = Leaf(true, g.buf, g.i)
+			groupBufs.Put(&g.buf)
+		}
 		<-h.sem
 		h.wg.Done()
 	}()
+}
+
+// settle returns once every full group's leaf is taken.
+func (h *Hasher) settle() {
+	if len(h.full) > 0 {
+		h.hand()
+	}
+	h.wg.Wait()
 }
 
 // leaves are every group's, the last included; nil for an object of one group.
@@ -155,7 +186,7 @@ func (h *Hasher) leaves() [][32]byte {
 	if h.nleaf == 0 {
 		return nil
 	}
-	h.wg.Wait()
+	h.settle()
 	ls := make([][32]byte, 0, h.nleaf+1)
 	for i := range h.nleaf {
 		ls = append(ls, h.blocks[i/blockLeaves][i%blockLeaves])
@@ -196,7 +227,7 @@ func (h *Hasher) Table() []byte {
 // MarshalBinary is the state of h, for UnmarshalBinary of a hasher of the same hash to go on
 // from: BLAKE3 or not, the bytes taken, SHA-256's own state, the leaves, the last group.
 func (h *Hasher) MarshalBinary() ([]byte, error) {
-	h.wg.Wait()
+	h.settle()
 	b := []byte{0}
 	if h.blake3 {
 		b[0] = 1
@@ -252,7 +283,7 @@ func (h *Hasher) UnmarshalBinary(b []byte) error {
 }
 
 func (h *Hasher) Reset() {
-	h.wg.Wait()
+	h.settle()
 	*h = *New(h.blake3, h.wide)
 }
 

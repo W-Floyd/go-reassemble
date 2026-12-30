@@ -392,6 +392,26 @@ func makeSingle(files []file) []byte {
 // singleEnd is a SINGLE_N_LONELY image's last record.
 var singleEnd = append([]byte("LONELY_N_SINGLE"), make([]byte, 241)...)
 
+// makeVdex is a VDEX file of DEX files of these sizes, each of a version, with n checksums.
+func makeVdex(n int, version string, sizes ...int) []byte {
+	le := binary.LittleEndian
+	var dex []byte
+	for i, size := range sizes {
+		b := bytes.Repeat([]byte{byte(i + 1)}, size)
+		copy(b, "dex\n"+version+"\x00")
+		le.PutUint32(b[0x20:], uint32(size))
+		dex = append(append(dex, make([]byte, -len(dex)&3)...), b...)
+	}
+	out, at := append([]byte("vdex027\x00"), 4, 0, 0, 0), 60
+	for kind, size := range []int{4 * n, len(dex), 50, 30} {
+		for _, v := range []int{kind, at, size} {
+			out = le.AppendUint32(out, uint32(v))
+		}
+		at += size
+	}
+	return slices.Concat(out, make([]byte, 4*n), dex, bytes.Repeat([]byte{7}, 80))
+}
+
 // makeSigned is payload behind a boot image header that says it is size bytes, and a signature's.
 func makeSigned(payload []byte, size int) []byte {
 	h := make([]byte, 1024)
@@ -781,6 +801,12 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "single image of nothing", data: slices.Concat(makeSingle(nil), singleEnd)},
 		{name: "single image, a file cut short", data: single[:3000]},
 		{name: "single image, a size past any", data: slices.Concat(single[:256+248], bytes.Repeat([]byte{0xff}, 8), single[512:])},
+		{name: "vdex", data: makeVdex(3, "039", 5001, 3000, 400_002), wantOp: "splice@1", streamed: true, passes: 1},
+		{name: "vdex.gz", data: makeGzip(makeVdex(2, "035", 5001, 3000)), wantOp: "splice@1", passes: 1},
+		{name: "vdex of compact files", data: bytes.Replace(makeVdex(1, "001", 5000), []byte("dex\n"), []byte("cdex"), 1)},
+		{name: "vdex of files that share data", data: makeVdex(1, "041", 5000)},
+		{name: "vdex of nothing", data: makeVdex(0, "039")},
+		{name: "vdex, a file cut short", data: makeVdex(2, "039", 5000, 3000)[:6000]},
 		{name: "signed image of lz4", data: append(makeSigned(lz, len(lz)), make([]byte, 11)...), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "signed image, its payload cut short", data: makeSigned(lz, len(lz)+1)},
 		{name: "signed image of nothing", data: makeSigned(nil, 0)},

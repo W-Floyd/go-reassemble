@@ -18,7 +18,8 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
   (`--verify=false` skips that), named by its ref, and the copy deleted.
 - Files are finished one after another, not all at the end: another is begun beside those being worked on
   only once they have left a quarter of the cores idle for 10 s, and no more than `--ingests` at once,
-  those being checked among them. Checking one takes cores as storing another does.
+  those being checked among them. Cores idle while an ingest checks that what is stored already can be rebuilt,
+  which can take a minute after a restart, do not count: only one can at a time, and the others wait for it. Checking one takes cores as storing another does.
 - The parts of a zip (1 MB or more) that were rebuilt and matched for another file since the daemon
   started are not rebuilt again, while the store would build them the same way; a check waits for one
   another is rebuilding. If those are most of the file, only its other parts are rebuilt: the file's own

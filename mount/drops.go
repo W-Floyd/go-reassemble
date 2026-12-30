@@ -798,7 +798,8 @@ func (d *drops) next(ctx context.Context) (run func(), wait time.Duration) {
 }
 
 // Another file is begun beside those being worked on once fewer than spareShare of the cores have been
-// in use for spareFor: so that the first is done as soon as it can be, and no core is idle for it.
+// in use for spareFor, with no long check that something can be rebuilt (CheckedAt): so that the first
+// is done as soon as it can be, and no core is idle for it.
 const spareFor, spareShare = 10 * time.Second, .75
 
 // spare is whether the files being worked on leave cores idle, or how long until that is known.
@@ -808,12 +809,21 @@ func (d *drops) spare() (bool, time.Duration) {
 	if !ok {
 		return true, 0
 	}
-	over := time.Since(d.usedAt)
+	return d.spareAt(time.Now(), used, cores, d.a.CheckedAt())
+}
+
+// spareAt is spare, used and checked (CheckedAt) being as they are now.
+func (d *drops) spareAt(now time.Time, used time.Duration, cores int, checked time.Time) (bool, time.Duration) {
+	if checked.After(d.usedAt) { // another would only wait to make its own check
+		d.used, d.usedAt = used, now
+		return false, spareFor
+	}
+	over := now.Sub(d.usedAt)
 	if over < spareFor {
 		return false, spareFor - over
 	}
 	busy := (used - d.used).Seconds() / over.Seconds()
-	d.used, d.usedAt = used, time.Now()
+	d.used, d.usedAt = used, now
 	return busy < spareShare*float64(cores), spareFor
 }
 

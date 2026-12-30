@@ -111,6 +111,8 @@ type archive struct {
 	gateUsers, ingesting int
 	finishing            int           // FinishFirst
 	takes                chan struct{} // idleTakes
+	late                 atomic.Int32  // CheckedAt's checks under way
+	lateEnd              atomic.Int64  // when one last ended
 	aliasPinned          atomic.Int64  // bytes of scratch copies pinned for alias workers, and by holdSpan
 	// deltaHeld is what searches hold of deltaMem now; deltaPeak the most since Pack began.
 	deltaHeld, deltaPeak atomic.Int64

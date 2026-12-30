@@ -2,10 +2,13 @@ package reassemble_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -107,6 +110,9 @@ func TestKeptBuilds(t *testing.T) {
 			counted = append(counted, fmt.Sprint(e.Status.Done, " ", e.Status.Unit))
 		}
 	}))
+	if at := b.CheckedAt(); !at.IsZero() {
+		t.Errorf("checked at %v before any check", at)
+	}
 	for _, tt := range []struct {
 		name    string
 		b       byte
@@ -121,6 +127,7 @@ func TestKeptBuilds(t *testing.T) {
 		{"on what is not stored", 8, reassemble.Digests{ID: reassemble.Hash{9}, Size: 300 << 10}, false, 4, "1 recipes"},
 	} {
 		looks.n, counted = 0, nil
+		start := time.Now()
 		got, err := b.SessionBuilds(t.Context(), func(in reassemble.Store) reassemble.Hash {
 			return putRecipe(t, in, flipAtOp{}.ID(), of(tt.b), json.RawMessage(`{}`), reassemble.RefTo(tt.on.ID, tt.on.Size))
 		})
@@ -130,5 +137,46 @@ func TestKeptBuilds(t *testing.T) {
 		if s := strings.Join(counted, ", "); looks.n != tt.looks || s != tt.counted {
 			t.Errorf("%s: %d looked up, counted %q, want %d, %q", tt.name, looks.n, s, tt.looks, tt.counted)
 		}
+		if at := b.CheckedAt(); at.Before(start) || at.After(time.Now()) {
+			t.Errorf("%s: checked at %v, want since %v", tt.name, at, start)
+		}
+	}
+}
+
+// TestCheckWaits: an ingest whose check waits for another's is said to, and no longer once it has made it.
+func TestCheckWaits(t *testing.T) {
+	st, err := fsstore.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	reg := reassemble.NewRegistry()
+	if err := reg.RegisterOp(flipAtOp{}); err != nil {
+		t.Fatal(err)
+	}
+	a := newArchive(t, st, reg)
+	base := putBlob(t, st, fill(1, 300<<10))
+	letGo := sync.OnceFunc(a.HoldKept())
+	defer letGo()
+	job := a.StartStages(t.Context(), "storing", "x", 300<<10)
+	defer job.End(nil)
+	done := make(chan error, 1)
+	go func() {
+		ok, err := a.SessionBuilds(job.In(0), func(in reassemble.Store) reassemble.Hash {
+			return putRecipe(t, in, flipAtOp{}.ID(), fill(2, 300<<10), json.RawMessage(`{}`), reassemble.RefTo(base.ID, base.Size))
+		})
+		if err == nil && !ok {
+			err = errors.New("does not build")
+		}
+		done <- err
+	}()
+	waits := func() bool { ops := a.Ops(); return len(ops) == 1 && ops[0].Elsewhere }
+	until(t, waits)
+	letGo()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if waits() {
+		t.Error("said to wait once it has checked")
 	}
 }

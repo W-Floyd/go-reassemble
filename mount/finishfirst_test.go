@@ -119,3 +119,35 @@ func TestFinishFirst(t *testing.T) {
 		})
 	}
 }
+
+// TestSpare: another file is begun once a quarter of the cores were idle for 10 s, none of it while
+// something stored was checked.
+func TestSpare(t *testing.T) {
+	const s = time.Second
+	start := time.Now()
+	for _, tt := range []struct {
+		name          string
+		at, used      time.Duration
+		checked       time.Duration // 0: never
+		ok            bool
+		wait          time.Duration
+		since, before time.Duration // when it counts from next, and what was used by then
+	}{
+		{"too soon", 4 * s, 0, 0, false, 6 * s, 0, 0},
+		{"idle", 10 * s, 59 * s, 0, true, 10 * s, 10 * s, 59 * s},
+		{"busy", 10 * s, 60 * s, 0, false, 10 * s, 10 * s, 60 * s},
+		{"idle, checked before", 10 * s, 1 * s, -s, true, 10 * s, 10 * s, 1 * s},
+		{"idle, checking", 10 * s, 1 * s, 10 * s, false, 10 * s, 10 * s, 1 * s},
+		{"idle, checked meanwhile", 10 * s, 1 * s, 2 * s, false, 10 * s, 10 * s, 1 * s},
+	} {
+		d := &drops{usedAt: start}
+		var checked time.Time
+		if tt.checked != 0 {
+			checked = start.Add(tt.checked)
+		}
+		ok, wait := d.spareAt(start.Add(tt.at), tt.used, 8, checked)
+		if ok != tt.ok || wait != tt.wait || d.usedAt.Sub(start) != tt.since || d.used != tt.before {
+			t.Errorf("%s: %v, %v, from %v at %v; want %v, %v, %v, %v", tt.name, ok, wait, d.usedAt.Sub(start), d.used, tt.ok, tt.wait, tt.since, tt.before)
+		}
+	}
+}

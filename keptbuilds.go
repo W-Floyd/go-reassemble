@@ -36,7 +36,12 @@ func (k *keptBuilds) among(ctx context.Context, a *Archive, hs []Hash, whole map
 		return nil, nil
 	}
 	a = &Archive{archive: a.archive, store: a.root}
-	k.mu.Lock()
+	if !k.mu.TryLock() {
+		t := TaskOf(ctx)
+		t.waitElsewhere(true)
+		k.mu.Lock()
+		t.waitElsewhere(false)
+	}
 	defer k.mu.Unlock()
 	gen, err := pc.Generation() // before anything is read: what changes meanwhile is dropped next time
 	if err != nil {

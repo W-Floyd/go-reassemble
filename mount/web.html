@@ -151,7 +151,7 @@ function restOf(s) {
 // stageOf is what tells how far t is: a file's stage, of its own.
 const stageOf = t => t.object && t.parts && t.parts.length ? t.parts.at(-1) : t;
 const early = t => t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
-const leftOf = t => t.waiting ? 'waiting for idle cores' : t.elsewhere ? 'waiting for the same parts being verified' : t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
+const leftOf = t => t.waiting ? 'waiting for idle cores' : t.elsewhere ? (stageOf(t).op === 'verify' ? 'waiting for the same parts being verified' : 'waiting for another file\'s check that it can be rebuilt') : t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
 // savedBy is what a pack has come to.
 function savedBy(p) {
   if (!p) return [];
@@ -604,6 +604,7 @@ function drawStack() {
   for (const j of jobs) {
     const past = [], alpha = j.ended ? .35 : 1, end = px(j.x + j.wide) - (j === jobs.at(-1) ? 0 : 3 * dpr); // the last pixel drawn of each level
     if (end <= 0 || px(j.x) >= W) continue;
+    const tint = j.t.elsewhere && !j.ended ? color.with(1, color[0]) : color; // what is under way of it waits
     for (const k of j.blocks) {
       const lo = px(j.x + j.wide * k.lo), hi = Math.min(end, px(j.x + j.wide * k.hi)), x0 = Math.max(0, lo), x1 = Math.min(W, hi);
       if (x1 <= 0 || x0 >= W || x1 <= x0) continue;
@@ -613,10 +614,10 @@ function drawStack() {
       g.globalAlpha = alpha;
       if (k.level && !k.joined) { // what ties it to the chunk it is of
         const gap = Math.round((levelHigh - stripHigh) * dpr);
-        g.globalAlpha = .35 * alpha; g.fillStyle = color[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = alpha;
+        g.globalAlpha = .35 * alpha; g.fillStyle = tint[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = alpha;
       }
       const total = k.of.total || 1, each = total / (px(j.x + j.wide * k.hi) - lo), first = Math.max(0, (X0 - lo) * each);
-      drawCells(g, cellsOf(k.of), k.of.total ? k.of.front : 0, color, dpr, X0, X1, y, first, each);
+      drawCells(g, cellsOf(k.of), k.of.total ? k.of.front : 0, tint, dpr, X0, X1, y, first, each);
       if (basesOf(k)) drawBase(g, k, hit && hit.b === k ? hit.i : -1, X0, X1, first, Math.min(total, first + (X1 - X0) * each), dpr, color);
       g.globalAlpha = alpha;
       if (X1 - X0 > 48 * dpr) {

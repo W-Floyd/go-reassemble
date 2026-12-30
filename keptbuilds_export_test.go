@@ -34,3 +34,9 @@ func CountAtOnce() (undo func()) {
 	countLateAfter = 0
 	return func() { countLateAfter = was }
 }
+
+// HoldKept has every check of what is stored wait, as for another ingest's, until letGo.
+func (a *Archive) HoldKept() (letGo func()) {
+	a.kept.mu.Lock()
+	return a.kept.mu.Unlock
+}

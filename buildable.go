@@ -459,12 +459,32 @@ func (a *Archive) countLate(ctx context.Context, h Hash) (count func(n int), end
 	start, read := time.Now(), int64(0)
 	var t *Task
 	return func(n int) {
-		read += int64(n)
-		if t == nil && time.Since(start) >= countLateAfter {
-			_, t = a.countTask(ctx, "rebuildable", h.String(), "recipes", 0)
+			read += int64(n)
+			if t == nil && time.Since(start) >= countLateAfter {
+				_, t = a.countTask(ctx, "rebuildable", h.String(), "recipes", 0)
+				a.late.Add(1)
+			}
+			t.Set(read, 0)
+		}, func() {
+			if t != nil {
+				t.End()
+				a.lateEnd.Store(time.Now().UnixNano())
+				a.late.Add(-1)
+			}
 		}
-		t.Set(read, 0)
-	}, func() { t.End() }
+}
+
+// CheckedAt is when an ingest last ended a check, of over a second, that something stored can be
+// rebuilt: now, if one is under way, and zero if none was. One is made at a time, on one core, and
+// other ingests wait to make theirs: cores idle meanwhile are not idle for want of files.
+func (a *Archive) CheckedAt() time.Time {
+	if a.late.Load() > 0 {
+		return time.Now()
+	}
+	if at := a.lateEnd.Load(); at != 0 {
+		return time.Unix(0, at)
+	}
+	return time.Time{}
 }
 
 // UnbuildableReport is what Unbuildable found.

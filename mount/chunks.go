@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"time"
 
@@ -44,17 +45,57 @@ type webChunks struct {
 	// Packed are a pack's cells of which more is known: which, and its PackedCell's bytes, Delta, Kept,
 	// Alone, Whole and Tried.
 	Packed [][6]int64 `json:"packed,omitempty"`
+	// Below is, of a build to come, the webToCome it is.
+	Below uint64 `json:"below,omitempty"`
+}
+
+// webToCome is a reassemble.ToCome, sent once for all the places its row needs it: listed at each, one
+// file's would be millions.
+type webToCome struct {
+	ID    uint64     `json:"id"`
+	Row   uint64     `json:"row"` // which it is forgotten with
+	Op    string     `json:"op"`
+	Total int64      `json:"total"`
+	Lens  []int64    `json:"lens"`
+	Kids  [][3]int64 `json:"kids"` // where in it, how long, and which
+}
+
+// foresee adds to ev c and all it needs, but for those sent.
+func (ev *chunksEvent) foresee(c *reassemble.ToCome, row uint64, sent map[uint64]uint64) {
+	if _, ok := sent[c.ID]; ok {
+		return
+	}
+	sent[c.ID] = row
+	w := webToCome{ID: c.ID, Row: row, Op: c.Name, Total: c.Total, Lens: []int64{}, Kids: [][3]int64{}}
+	var at int64
+	for _, end := range c.Ends {
+		w.Lens = append(w.Lens, end-at)
+		at = end
+	}
+	for _, k := range c.Kids {
+		w.Kids = append(w.Kids, [3]int64{k.At, k.Len, int64(k.Build.ID)})
+		ev.foresee(k.Build, row, sent)
+	}
+	ev.ToCome = append(ev.ToCome, w)
 }
 
 type chunksEvent struct {
-	Gone  []uint64    `json:"gone"` // tasks ended
-	Tasks []webChunks `json:"tasks"`
+	Gone   []uint64    `json:"gone"` // tasks ended
+	Tasks  []webChunks `json:"tasks"`
+	ToCome []webToCome `json:"toCome,omitempty"`
 	// Fronts are each TaskChunks.Front that moved: the task and how far.
 	Fronts [][2]int64 `json:"fronts,omitempty"`
 }
 
+func below(c reassemble.TaskChunks) uint64 {
+	if c.Below == nil {
+		return 0
+	}
+	return c.Below.ID
+}
+
 func changedChunks(old, now reassemble.TaskChunks) webChunks {
-	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, State: int(now.State), Per: now.Per, Lens: []int64{}, Runs: [][3]int{}}
+	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, State: int(now.State), Per: now.Per, Below: below(now), Lens: []int64{}, Runs: [][3]int{}}
 	if old.Per != now.Per || len(old.Windows) != len(now.Windows) || len(now.Ends) < len(old.Ends) {
 		w.Reset, old = true, reassemble.TaskChunks{}
 		w.BaseSize = now.BaseSize
@@ -123,6 +164,7 @@ func (d *drops) serveChunks(ctx context.Context, w http.ResponseWriter, r *http.
 	defer tick.Stop()
 	sent := time.Now()
 	last, have, fronts := map[uint64]reassemble.TaskChunks{}, map[uint64]uint64{}, map[uint64]int64{}
+	foreseen := map[uint64]uint64{} // the ToComes sent, and their rows
 	for {
 		var ev chunksEvent
 		live := map[uint64]bool{}
@@ -135,6 +177,9 @@ func (d *drops) serveChunks(ctx context.Context, w http.ResponseWriter, r *http.
 			if v, ok := have[c.ID]; ok && v == c.Version {
 				continue
 			}
+			if c.Below != nil {
+				ev.foresee(c.Below, c.Op, foreseen)
+			}
 			ev.Tasks = append(ev.Tasks, changedChunks(last[c.ID], c))
 			last[c.ID], have[c.ID] = c, c.Version
 		}
@@ -145,6 +190,9 @@ func (d *drops) serveChunks(ctx context.Context, w http.ResponseWriter, r *http.
 				delete(have, id)
 				delete(fronts, id)
 			}
+		}
+		if ev.Gone != nil {
+			maps.DeleteFunc(foreseen, func(_, row uint64) bool { return !live[row] })
 		}
 		switch {
 		case ev.Gone != nil || ev.Tasks != nil || ev.Fronts != nil:

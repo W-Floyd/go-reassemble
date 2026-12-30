@@ -282,6 +282,7 @@ function render(s) {
 // strips are the tasks in hand with chunks, or a known place in another, by task, kept up to date
 // by the events of watchChunks.
 const strips = new Map();
+const toCome = new Map(); // what builds to come are, each once for all the places it is needed
 const stateNames = ['waiting', 'under way', 'done', 'stored already'];
 const usualHigh = 18, leastHigh = 16, stripGap = 6, leastDeep = 3;
 let stripHigh = usualHigh, levelHigh = usualHigh + stripGap; // strips fill the view, but are never too low for a name
@@ -296,6 +297,17 @@ function firstAfter(ends, at) {
   while (lo < hi) { const m = (lo + hi) >> 1; ends[m] > at ? hi = m : lo = m + 1; }
   return lo;
 }
+// kidsOf is what is under s: of a build to come, made as it is asked for, as it may be needed in
+// thousands of places, each with as many under it.
+let nextToCome = -1;
+function kidsOf(s, under) {
+  const c = s.below && s.state === 0 && toCome.get(s.below);
+  if (!c) return under.get(s.id) || [];
+  return s.kids ||= c.kids.flatMap(([at, len, id]) => {
+    const k = toCome.get(id);
+    return k ? [{ id: nextToCome--, row: s.row, op: 'build', name: k.op, total: k.total, state: 0, per: 1, under: s.id, at, len, below: id, ends: k.ends, states: k.states, kept: [], packed: [], windows: null, front: 0, shown: 0 }] : [];
+  });
+}
 // shownFor is the task whose chunks to show for s: its own, or those of one over the whole of it: a
 // delta's, or else the nearest, the largest of them, kept while it lasts. With no chunks known, the
 // one with something at a place in it; one all of one chunk says less than that. One under way goes before any ended, whose chunks say nothing
@@ -304,7 +316,7 @@ function firstAfter(ends, at) {
 function shownFor(s, under, all) {
   let best = null, rank = null;
   const walk = (w, depth) => {
-    const kids = under.get(w.id) || [];
+    const kids = kidsOf(w, under);
     const live = w.state === 1 ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
@@ -320,7 +332,7 @@ function shownFor(s, under, all) {
 const joinedIn = (kids, k) => !k.len && (k.op === 'join' || k.op === 'object' && kids.some(j => j.op === 'join' && !j.len && j.name === k.name));
 // joinedOf is the files joined from what is in s, each the task that says most of it now.
 function joinedOf(s, under) {
-  const kids = under.get(s.id) || [], out = [];
+  const kids = kidsOf(s, under), out = [];
   for (const k of kids) {
     if (k.len) continue;
     if (!joinedIn(kids, k)) out.push(...joinedOf(k, under));
@@ -332,18 +344,25 @@ function joinedOf(s, under) {
 // its level, and where across the job it is. A build shows its own, and each build of an input that goes
 // to no one place in it has a row under it, as wide: of a whole image, say, to make a part of it. One
 // of less than half its size is not all of it, and not shown. A file joined from its members goes below
-// all of them, as wide as what holds them.
-function blocksOf(s, under) {
-  const out = [];
+// all of them, as wide as what holds them. Of builds to come it is only those in view, and one to a pixel:
+// column is that of a place across the job, none if out of view.
+function blocksOf(s, under, column) {
+  const out = [], last = [];
+  const seen = (level, lo, hi) => {
+    const [x0, x1] = column(lo, hi);
+    if (x0 > x1 || x0 === x1 && last[level] === x0) return false;
+    last[level] = x1;
+    return true;
+  };
   const lay = (s, level, lo, hi, up, joined, whole) => { // the first level below it
     const of = s.op === 'build' ? s : shownFor(s, under), b = { s, of, level, lo, hi, up, joined, whole };
     out.push(b);
     let next = level + (basesOf(b) ? 3 : 1);
     if (of.total && !basesOf(b)) {
       const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
-      for (const k of under.get(of.id) || []) if (k.len) next = Math.max(next, lay(k, level + 1, at(k.at), at(k.at + k.len), b));
+      for (const k of kidsOf(of, under)) if (k.len && (k.id > 0 || seen(level + 1, at(k.at), at(k.at + k.len)))) next = Math.max(next, lay(k, level + 1, at(k.at), at(k.at + k.len), b));
     }
-    if (of.op === 'build') for (const k of (under.get(of.id) || []).filter(k => !k.len && k.op === 'build' && k.total >= of.total / 2).sort((a, b) => a.id - b.id)) next = lay(k, next, lo, hi, b, false, true);
+    if (of.op === 'build') for (const k of kidsOf(of, under).filter(k => !k.len && k.op === 'build' && k.total >= of.total / 2).sort((a, b) => a.id - b.id)) next = lay(k, next, lo, hi, b, false, true);
     for (const k of joinedOf(s, under)) if (!inside(k, of)) next = lay(k, next, lo, hi, b, true);
     return next;
   };
@@ -569,12 +588,15 @@ function drawStack() {
   if (!jobs.length) return;
   const under = new Map();
   for (const s of strips.values()) if (s.under) { const k = under.get(s.under); k ? k.push(s) : under.set(s.under, [s]); }
+  const [from, to] = viewed(), wide = stack.clientWidth * (devicePixelRatio || 1);
   for (const j of jobs) {
     if (!j.ended) { // else as it was
+      const px = f => (j.x + j.wide * f - from) / (to - from) * wide;
+      const column = (lo, hi) => [Math.max(0, Math.floor(px(lo))), Math.min(wide - 1, Math.max(Math.floor(px(lo)), Math.ceil(px(hi)) - 1))];
       const s = strips.get(j.id);
       // Its last strips stay a moment: its next may be about to come, or the job to end.
       if (s) j.gone = 0;
-      if (s || !j.blocks.length || j.blocks[0].s.bare || Date.now() - (j.gone ||= Date.now()) > 3000) j.blocks = blocksOf(s || stripOf(j.t), under);
+      if (s || !j.blocks.length || j.blocks[0].s.bare || Date.now() - (j.gone ||= Date.now()) > 3000) j.blocks = blocksOf(s || stripOf(j.t), under, column);
     }
     for (const b of j.blocks) deepest = Math.max(deepest, b.level + (basesOf(b) ? 3 : 1));
   }
@@ -677,6 +699,11 @@ let chunks = null, drawing = 0;
 const drawSoon = () => drawing ||= requestAnimationFrame(() => { drawing = 0; drawStack(); });
 function onChunks(ev) {
   for (const id of ev.gone || []) strips.delete(id);
+  if (ev.gone) for (const [id, c] of toCome) if (!strips.has(c.row)) toCome.delete(id);
+  for (const c of ev.toCome || []) {
+    let at = 0;
+    toCome.set(c.id, { ...c, ends: c.lens.map(n => at += n), states: c.lens.map(() => 0) });
+  }
   for (const t of ev.tasks || []) {
     let s = strips.get(t.id);
     if (!s) strips.set(t.id, s = { front: 0, shown: 0 });
@@ -700,10 +727,10 @@ function watchChunks() {
   const seen = !readOnly && !document.hidden && !$('main').hidden && !$('status').hidden;
   if (seen && !chunks) {
     chunks = new EventSource('/api/mount/chunks');
-    chunks.onopen = () => strips.clear(); // each connection is sent them all
+    chunks.onopen = () => { strips.clear(); toCome.clear(); }; // each connection is sent them all
     chunks.onmessage = e => onChunks(JSON.parse(e.data));
   } else if (!seen && chunks) {
-    chunks.close(); chunks = null; strips.clear();
+    chunks.close(); chunks = null; strips.clear(); toCome.clear();
   }
 }
 document.addEventListener('visibilitychange', watchChunks);

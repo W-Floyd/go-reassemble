@@ -1,9 +1,11 @@
 package reassemble
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"slices"
+	"sync"
 )
 
 // ghost is a task not under way, kept for Chunks to show: one to come, as a build's recipes say,
@@ -16,15 +18,56 @@ type ghost struct {
 	state      ChunkState // waiting, done, or reused: read, but not built
 	m          *chunkMap
 	kids       []*ghost
+	below      *ToCome // of one to come, what it is
+}
+
+// ToCome is a build not begun, as the recipes say, and what it builds: the same one wherever it is needed,
+// as a whole image is by each part of it that is made of it. Not changed once made.
+type ToCome struct {
+	ID    uint64 // among tasks'
+	Name  string // the op's
+	Total int64
+	Ends  []int64 // as TaskChunks', if known
+	Kids  []ToComeAt
+}
+
+// ToComeAt is a build and, as TaskChunks' At and Len, where in what needs it it goes.
+type ToComeAt struct {
+	At, Len int64
+	Build   *ToCome
+}
+
+// toCome is what the builds of a row will do, by recipe: each is laid out once.
+type toCome struct {
+	mu sync.Mutex
+	m  map[toComeKey]*ToCome
+}
+
+type toComeKey struct {
+	r    *Recipe
+	part bool // only part of it is read: what it needs for that is not known
+}
+
+func (c *ToCome) at(s span) *ghost {
+	g := &ghost{kind: "build", name: c.Name, at: s, total: c.Total, below: c}
+	if c.Ends != nil {
+		g.m = newChunkMap()
+		g.m.segments = true
+		var from int64
+		for _, end := range c.Ends {
+			g.m.addLocked(end - from)
+			from = end
+		}
+	}
+	return g
 }
 
 const (
-	// ghostDepth is how many places deep in its row's object a ghost may be.
-	ghostDepth = 16
 	// ghostCells bounds the cells of the ghosts at one depth of a row, but for leastGhostCells each.
 	ghostCells      = 16384
 	leastGhostCells = 16
-	maxWholeGhosts  = 4       // over all of one parent, ended
+	maxWholeGhosts  = 4 // over all of one parent, ended
+	maxToComeCells  = 4096
 	maxLaidParams   = 4 << 20 // bytes of a recipe's params read only to show what is to come
 )
 
@@ -53,16 +96,27 @@ func (ts *tasks) isRow(t *Task) bool {
 // passPart is whether t, under p, is one of the objects of a pass.
 func (ts *tasks) passPart(t, p *Task) bool { return p.parent == 0 && p.name == "" }
 
-// within is how much of its row's object t is over, and how many places deep. ts.mu is held.
-func (ts *tasks) within(t *Task) (share float64, depth int) {
-	share = 1
+// within is how much of its row's object t is over. ts.mu is held.
+func (ts *tasks) within(t *Task) float64 {
+	share := 1.
 	for ; !ts.isRow(t); t = ts.m[t.parent] {
 		if t.at.n > 0 {
-			depth++
 			share *= float64(t.at.n) / float64(max(findTotal(ts.m[t.parent]), t.at.n))
 		}
 	}
-	return share, depth
+	return share
+}
+
+// tooSmall is whether t, less than leastShown of its row's object, is left to the chunk of its container
+// it is, a container having any number of small members. All builds are shown, and all that has chunks or
+// something under it.
+func (t *Task) tooSmall(share float64) bool {
+	if share >= leastShown || t.kind != "object" || t.chunks.Load() != nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.ghosts) == 0
 }
 
 // takeGhost has t, starting under p, take the place of what was shown there, and what is to come
@@ -87,9 +141,16 @@ func (t *Task) takeGhost(p *Task) {
 	if was == nil || was.kind != t.kind || was.name != t.name || was.total != t.total {
 		return
 	}
-	t.mu.Lock()
-	t.ghosts, t.laid = was.kids, true
-	t.mu.Unlock()
+	if was.below != nil {
+		var gs []*ghost
+		for _, k := range was.below.Kids {
+			gs = append(gs, k.Build.at(span{k.At, k.At + k.Len}))
+		}
+		t.a.tasks.number(gs)
+		t.mu.Lock()
+		t.ghosts, t.laid = gs, true
+		t.mu.Unlock()
+	}
 	t.chunks.CompareAndSwap(nil, was.m)
 }
 
@@ -234,55 +295,78 @@ func (t *Task) layGhosts(at map[*nodeInput]span) {
 	if laid {
 		return
 	}
-	a := t.a
-	a.tasks.mu.Lock()
-	share, depth := a.tasks.within(t)
-	a.tasks.mu.Unlock()
-	total := float64(max(findTotal(t), 1))
+	ts := &t.a.tasks
+	ts.mu.Lock()
+	row := t
+	for !ts.isRow(row) {
+		row = ts.m[row.parent]
+	}
+	ts.mu.Unlock()
 	var gs []*ghost
+	row.toCome.mu.Lock()
 	for in, s := range at {
 		in.mu.Lock()
 		n := in.n // nil: chosen once it is read
 		in.mu.Unlock()
-		if g := a.toCome(n, s, share*float64(s.len())/total, depth+1); g != nil {
-			gs = append(gs, g)
+		if c := t.a.buildToCome(&row.toCome, n, n != nil && s.len() > 0 && s.len() < n.size); c != nil {
+			gs = append(gs, c.at(s))
 		}
 	}
+	row.toCome.mu.Unlock()
+	ts.number(gs)
 	t.mu.Lock()
 	t.ghosts = append(gs, t.ghosts...)
 	t.mu.Unlock()
 }
 
-// toCome is the build of n, for at of what reads it, share of its row's object and depth places deep
-// in it. nil if it is no build, or too small to show.
-func (a *Archive) toCome(n *node, at span, share float64, depth int) *ghost {
-	if n == nil || n.recipe == nil || n.op == nil || n.size < a.shownMin() || share < leastShown || depth > ghostDepth {
+func (ts *tasks) number(gs []*ghost) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for _, g := range gs {
+		ts.next++
+		g.id = ts.next
+	}
+}
+
+// buildToCome is the build of n, or part of it. nil if it is no build, or too small to be a task.
+// known.mu is held.
+func (a *Archive) buildToCome(known *toCome, n *node, part bool) *ToCome {
+	if n == nil || n.recipe == nil || n.op == nil || n.size < a.shownMin() {
 		return nil
 	}
+	key := toComeKey{n.recipe, part}
+	if c := known.m[key]; c != nil {
+		return c
+	}
+	c := &ToCome{Name: n.recipe.Op, Total: n.size}
 	a.tasks.mu.Lock()
 	a.tasks.next++
-	g := &ghost{id: a.tasks.next, kind: "build", name: n.recipe.Op, at: at, total: n.size}
+	c.ID = a.tasks.next
 	a.tasks.mu.Unlock()
-	if at.len() > 0 && at.len() < n.size {
-		return g // only part of it is read
+	if known.m == nil {
+		known.m = map[toComeKey]*ToCome{}
+	}
+	known.m[key] = c
+	if part {
+		return c
 	}
 	lo, ok := n.op.(Layout)
 	if !ok { // what most of it is made from, if from one
 		var from *node
-		for _, c := range n.inputs {
-			if c != nil && (from == nil || c.size > from.size) {
-				from = c
+		for _, k := range n.inputs {
+			if k != nil && (from == nil || k.size > from.size) {
+				from = k
 			}
 		}
 		if from != nil && from.size >= n.size/2 {
-			if k := a.toCome(from, span{}, share, depth); k != nil {
-				g.kids = []*ghost{k}
+			if k := a.buildToCome(known, from, false); k != nil {
+				c.Kids = []ToComeAt{{Build: k}}
 			}
 		}
-		return g
+		return c
 	}
 	if len(n.recipe.Params) > maxLaidParams {
-		return g
+		return c
 	}
 	inputs := make([]Input, len(n.inputs))
 	for i, in := range n.recipe.Inputs {
@@ -294,20 +378,12 @@ func (a *Archive) toCome(n *node, at span, share float64, depth int) *ghost {
 	}
 	segs, err := lo.Layout(n.recipe.Params, inputs, n.size)
 	if err != nil { // laid out by an input
-		return g
+		return c
 	}
-	m := newChunkMap()
-	m.segments = true
-	for _, s := range segs {
-		m.addLocked(s.Len)
-	}
-	g.m = m.coarse(cellsFor(share))
-	if depth == ghostDepth {
-		return g
-	}
+	by := max((len(segs)+maxToComeCells-1)/maxToComeCells, 1)
 	places := make([]span, len(n.inputs))
 	var off int64
-	for _, s := range segs {
+	for i, s := range segs {
 		if s.Input >= 0 {
 			if p := &places[s.Input]; p.end == 0 {
 				*p = span{off, off + s.Len}
@@ -316,15 +392,19 @@ func (a *Archive) toCome(n *node, at span, share float64, depth int) *ghost {
 			}
 		}
 		off += s.Len
+		if (i+1)%by == 0 || i == len(segs)-1 {
+			c.Ends = append(c.Ends, off)
+		}
 	}
 	for i, p := range places {
-		if p.len() > 0 {
-			if k := a.toCome(n.inputs[i], p, share*float64(p.len())/float64(n.size), depth+1); k != nil {
-				g.kids = append(g.kids, k)
+		if p.len() > 0 && n.inputs[i] != nil {
+			if k := a.buildToCome(known, n.inputs[i], p.len() < n.inputs[i].size); k != nil {
+				c.Kids = append(c.Kids, ToComeAt{p.start, p.len(), k})
 			}
 		}
 	}
-	return g
+	slices.SortFunc(c.Kids, func(x, y ToComeAt) int { return cmp.Compare(x.At, y.At) })
+	return c
 }
 
 // unreadInput is an input of so many bytes that is not to be built only to show what will be.

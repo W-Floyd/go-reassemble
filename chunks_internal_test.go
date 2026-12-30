@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -165,8 +166,8 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"row  0+0", "plain row 0+0"}},
 		{"behind its reads", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "behind", "an", 100, 0, 0, false}},
 			[]string{"row  0+0", "an row 0+0 [100] 1 to 50"}},
-		{"behind its reads, too little to show", []task{{"", "object", "row", 1 << 20, 0, 0, true}, {"row", "object", "m", 255, 0, 255, false}, {"m", "behind", "an", 255, 0, 0, false}},
-			[]string{"row  0+0"}},
+		{"behind its reads, however little", []task{{"", "object", "row", 1 << 20, 0, 0, true}, {"row", "object", "m", 255, 0, 255, false}, {"m", "behind", "an", 255, 0, 0, false}},
+			[]string{"row  0+0", "m row 0+255", "an m 0+0 [255] 1 to 127"}},
 		{"behind its reads no more", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "caught up", "an", 100, 0, 0, false}}, nil},
 		{"somewhere in it", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"x", "build", "y", 9, 1, 8, true}, {"row", "object", "z", 9, 4, 9, false}},
 			[]string{"row  0+0", "z row 4+9"}},
@@ -176,9 +177,15 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"row  0+0", "e row 20+50"}},
 		{"ended, nothing known of it", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, false}, {kind: "end", name: "c"}},
 			[]string{"row  0+0", "b row 20+50"}},
-		{"ended, too little", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, true}, {kind: "end", name: "a"},
+		{"ended, little", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, true}, {kind: "end", name: "a"},
 			{"row", "build", "b", 1 << 20, 0, 1 << 20, false}, {"b", "build", "c", 1 << 20, 0, 1 << 20, false}, {"c", "build", "d", 1 << 20, 0, 1 << 20, true}, {kind: "end", name: "d"}},
-			[]string{"row  0+0", "b row 0+1048576", "c b 0+1048576", "d c 0+1048576 done"}},
+			[]string{"row  0+0", "a row 0+255 done", "b row 0+1048576", "c b 0+1048576", "d c 0+1048576 done"}},
+		{"ended, little, with no chunks", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, false}, {kind: "end", name: "a"}},
+			[]string{"row  0+0", "a row 0+255 done"}},
+		{"ended, too little, of a container", []task{{"", "object", "row", 1 << 20, 0, 0, true}, {"row", "object", "a", 255, 0, 255, false}, {kind: "end", name: "a"}},
+			[]string{"row  0+0"}},
+		{"ended, little, and what was under it", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, false}, {"a", "build", "b", 99, 0, 99, true}, {kind: "end", name: "b"}, {kind: "end", name: "a"}},
+			[]string{"row  0+0", "a row 0+255 done", "b a 0+99 done"}},
 		{"of a pass, however little", []task{{"", "packing", "", 1 << 20, 0, 0, true}, {"", "pack", "x", 2, 10, 2, false}, {"x", "build", "b", 2, 0, 1, false}, {"", "pack", "y", 2, 12, 2, false}},
 			[]string{"  0+0", "x pass 10+2", "b x 0+1", "y pass 12+2"}},
 		{"of a pass, ended", []task{{"", "packing", "", 100, 0, 0, true}, {"", "pack", "x", 50, 10, 50, false}, {"x", "build", "b", 50, 0, 25, true}, {kind: "end", name: "b"}, {kind: "end", name: "x"}},
@@ -365,6 +372,66 @@ func TestChunkWindows(t *testing.T) {
 	if c.BaseSize != 20 || !slices.Equal(c.Windows, []ChunkWindow{{5, 4, 7}, {0, 12, 0}}) || !slices.Equal(c.Kept, []int64{-1, 2}) ||
 		!slices.Equal(c.States, []ChunkState{ChunkWaiting, ChunkDone}) {
 		t.Errorf("%+v", c)
+	}
+}
+
+// halves is an op of one input, twice over.
+type halves struct{ Op }
+
+func (halves) Layout(_ json.RawMessage, in []Input, _ int64) ([]Segment, error) {
+	n := in[0].Size()
+	return []Segment{{Input: 0, Len: n}, {Input: 1, Len: n}}, nil
+}
+
+// TestToCome: what is to come is told however little and deep it is, and laid out once, though it is
+// needed in more places than could be listed.
+func TestToCome(t *testing.T) {
+	a := &Archive{archive: &archive{progressMin: 1}}
+	n := &node{size: 1}
+	for i := range 41 {
+		ref := InputSpec{Ref: &Ref{Size: n.size}}
+		n = &node{size: 2 * n.size, op: halves{}, inputs: []*node{n, n}, recipe: &Recipe{Op: fmt.Sprint("halves@", i), Inputs: []InputSpec{ref, ref}}}
+	}
+	ctx, row := a.withTask(context.Background(), "verify", "row", n.size)
+	defer row.End()
+	_, k := a.withTask(ctx, "build", "halves@40", n.size)
+	defer k.End()
+	in := &nodeInput{n: n.inputs[0]}
+	k.layGhosts(map[*nodeInput]span{in: {0, n.size / 2}})
+	got := a.Chunks(nil)
+	c := got[len(got)-1]
+	if len(got) != 3 || c.State != ChunkWaiting || c.Under != k.id || c.Len != 1<<40 || c.Below == nil {
+		t.Fatalf("%+v", got)
+	}
+	seen, deep := map[uint64]bool{}, 0
+	for b := c.Below; ; b = b.Kids[0].Build {
+		seen[b.ID] = true
+		if deep++; !slices.Equal(b.Ends, []int64{b.Total / 2, b.Total}) {
+			t.Errorf("%s ends at %v", b.Name, b.Ends)
+		}
+		if len(b.Kids) == 0 {
+			break
+		}
+		if len(b.Kids) != 2 || b.Kids[0].Build != b.Kids[1].Build || b.Kids[1].At != b.Total/2 || b.Kids[1].Len != b.Total/2 {
+			t.Fatalf("%s: %+v", b.Name, b.Kids)
+		}
+	}
+	if len(seen) != 40 || deep != 40 {
+		t.Errorf("%d builds, %d deep, want 40", len(seen), deep)
+	}
+
+	// Begun, what is under it is there, waiting on its own.
+	_, begun := a.withTask(placeIn(context.WithValue(ctx, taskKey{}, k), 0, 1<<40), "build", "halves@39", 1<<40)
+	defer begun.End()
+	begun.chunks.Load().set(0, ChunkDone)
+	var under []string
+	for _, c := range a.Chunks(nil) {
+		if c.Under == begun.id {
+			under = append(under, fmt.Sprint(c.Name, " ", c.At, " ", c.State, " ", c.States))
+		}
+	}
+	if want := []string{"halves@38 0 3 []", "halves@38 549755813888 0 [0 0]"}; !slices.Equal(under, want) {
+		t.Errorf("under it %q, want %q", under, want)
 	}
 }
 

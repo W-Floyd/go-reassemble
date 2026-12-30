@@ -31,9 +31,11 @@ type TaskChunks struct {
 	Under   uint64
 	At, Len int64
 	// State is waiting for a build to come, as the recipes say, reused for one that was not needed, what
-	// it makes being at hand, and done for a task that has ended under one still going: all only if large
-	// enough in Op's object to show, and not too deep.
+	// it makes being at hand, and done for a task that has ended under one still going: all but
+	// small members of a container.
 	State ChunkState
+	// Below is, of a build to come, what it is, and so what is to come under it.
+	Below *ToCome
 	// Total is the object's bytes (or how many a task that counts is to do, each a byte), if known: more than the last of Ends while its chunks
 	// are still being found, unless its container says where they are (Foreteller).
 	Total int64
@@ -404,7 +406,8 @@ const maxShownMin = 8 << 20
 
 func (a *Archive) shownMin() int64 { return min(a.progressMin, maxShownMin) }
 
-// leastShown is the least part of its row's object a task with no chunks is shown for.
+// leastShown is the least part of its row's object a container's member is shown for, if nothing more is
+// known of it (tooSmall).
 const leastShown = 1. / 4096
 
 // Chunks are the tasks in flight whose chunks are known, or that lie at a known place in
@@ -485,7 +488,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 			if g.state == ChunkWaiting && g.readBy(under.m, under.c.Front, under.c.Total) {
 				g = g.reused()
 			}
-			x := &shown{c: TaskChunks{ID: g.id, Op: under.c.Op, Kind: g.kind, Name: g.name, Under: under.c.ID, At: g.at.start, Len: g.at.len(), Total: g.total, State: g.state, Per: 1}, m: g.m, want: true}
+			x := &shown{c: TaskChunks{ID: g.id, Op: under.c.Op, Kind: g.kind, Name: g.name, Under: under.c.ID, At: g.at.start, Len: g.at.len(), Total: g.total, State: g.state, Below: g.below, Per: 1}, m: g.m, want: true}
 			if g.state >= ChunkDone {
 				x.c.Front = g.total
 			}
@@ -500,7 +503,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		gs := t.ghosts
 		t.mu.Unlock()
-		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 && !x.work || x.of < leastShown) {
+		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 && !x.work || t.tooSmall(x.of)) {
 			continue
 		}
 		for ; x != nil && !x.want; x = all[x.c.Under] {

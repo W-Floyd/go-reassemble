@@ -47,8 +47,9 @@ type Task struct {
 	// is set once those to come are among them.
 	ghosts []*ghost
 	laid   bool
-	stages bool // of Stages
-	small  bool // too small to report, there to be shown by Chunks alone
+	stages bool   // of Stages
+	toCome toCome // of a row
+	small  bool   // too small to report, there to be shown by Chunks alone
 
 	// gateWaits is how much of what is under it waits for idle cores (idleGate), gateHolds how much
 	// has some, and gateAt when that last changed but by one more waiting.
@@ -458,9 +459,8 @@ func (t *Task) End() {
 		}
 	} else if t.at.n > 0 && unit != "bytes" { // a check, which leaves nothing done there
 	} else if t.at.n > 0 || !t.a.tasks.isRow(p) && (t.kind != "object" || p.only()) {
-		var depth int
-		share, depth = t.a.tasks.within(t)
-		shown = share >= leastShown && depth <= ghostDepth
+		share = t.a.tasks.within(t)
+		shown = !t.tooSmall(share)
 	}
 	t.a.tasks.mu.Unlock()
 	if m := t.chunks.Load(); shown && (m == nil || m.windows == nil) {

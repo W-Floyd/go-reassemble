@@ -3,7 +3,9 @@ package browse
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"path"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -24,12 +26,13 @@ const maxCandidates = 20000
 
 // walker climbs from an object to the refs that hold it, through the store's member index:
 // each container's members, and the objects that decode to a container, whose members its
-// members are (membersOf).
+// members are (membersOf), and what it is a view of.
 type walker struct {
 	reg     *reassemble.Registry
 	st      reassemble.Store
 	mi      reassemble.MemberIndex
 	holders map[reassemble.Hash][]reassemble.Hash
+	joins   map[reassemble.Hash]map[string]bool // togetherOf
 }
 
 func newWalker(reg *reassemble.Registry, st reassemble.Store) (*walker, error) {
@@ -37,7 +40,7 @@ func newWalker(reg *reassemble.Registry, st reassemble.Store) (*walker, error) {
 	if !ok {
 		return nil, huma.Error501NotImplemented("this store keeps no member index")
 	}
-	return &walker{reg: reg, st: st, mi: mi, holders: map[reassemble.Hash][]reassemble.Hash{}}, nil
+	return &walker{reg: reg, st: st, mi: mi, holders: map[reassemble.Hash][]reassemble.Hash{}, joins: map[reassemble.Hash]map[string]bool{}}, nil
 }
 
 // holdersOf is c and the objects that decode to it, at any remove: each lists c's members.
@@ -87,8 +90,78 @@ func (w *walker) up(x reassemble.Hash, below []Step, depth int, open map[reassem
 			}
 		}
 	}
+	vs, _ := w.st.ViewsOf(x)
+	for _, v := range vs {
+		step, fn := append([]Step{{x.String(), v.Name}}, below...), fn
+		if v.By == "join@1" {
+			// A view of its first part, which releases without the others may hold too.
+			at, all := w.togetherOf(x), fn
+			fn = func(t []Step) bool {
+				if at[inFolder(t[0].Name)] || slices.ContainsFunc(t[:len(t)-len(step)], func(s Step) bool { return at[s.ID] }) {
+					return all(t)
+				}
+				return true
+			}
+		}
+		for _, y := range w.holdersOf(v.Of) {
+			if !w.up(y, step, depth+1, open, fn) {
+				return false
+			}
+		}
+	}
 	return true
 }
+
+// togetherOf is where all the parts j was joined from are: the IDs of containers, and the folders
+// of refs (inFolder).
+func (w *walker) togetherOf(j reassemble.Hash) map[string]bool {
+	if at, ok := w.joins[j]; ok {
+		return at
+	}
+	parts, _ := (&mapper{st: w.st}).partsOf(j)
+	var at map[string]bool
+	for i, p := range parts {
+		has := map[string]bool{}
+		w.placesOf(p, has, map[reassemble.Hash]bool{})
+		if i == 0 {
+			at = has
+		}
+		maps.DeleteFunc(at, func(k string, _ bool) bool { return !has[k] })
+		if len(at) == 0 {
+			break
+		}
+	}
+	w.joins[j] = at
+	return at
+}
+
+// placesOf adds to at where x is, as togetherOf says it. What holds x alone, as a sparse image
+// does its span, is in its place.
+func (w *walker) placesOf(x reassemble.Hash, at map[string]bool, seen map[reassemble.Hash]bool) {
+	if seen[x] {
+		return
+	}
+	seen[x] = true
+	refs, _ := w.st.RefsOf(x)
+	for _, r := range refs {
+		at[inFolder(r)] = true
+	}
+	ms, _ := w.mi.MembershipsOf(x)
+	for _, m := range ms {
+		rs, _ := w.st.Recipes(m.Container)
+		alone := len(reassemble.FirstMembers(rs)) == 1
+		for _, y := range w.holdersOf(m.Container) {
+			if alone {
+				w.placesOf(y, at, seen)
+			} else {
+				at[y.String()] = true
+			}
+		}
+	}
+}
+
+// inFolder is the folder of the ref name, told from an ID by its slash.
+func inFolder(name string) string { return path.Dir(name) + "/" }
 
 // Step is one object on the way to a search result, as the page's trail names it. An empty
 // file has no ID.

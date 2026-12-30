@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -482,5 +483,110 @@ func TestEmptyFiles(t *testing.T) {
 		if ms, err := st.(reassemble.MemberIndex).MembershipsOf(st.Identity().Sum(nil)); err != nil || len(ms) != 2 {
 			t.Errorf("%s: the empty object is at %v, %v", kind, ms, err)
 		}
+	}
+}
+
+// sparsePart is raw's blocks from from to to as a part of it split to be flashed.
+func sparsePart(raw []byte, from, to int) []byte {
+	const bs = 4096
+	le := binary.LittleEndian
+	var body []byte
+	chunks := uint32(0)
+	add := func(kind uint16, blocks int, data []byte) {
+		if blocks == 0 {
+			return
+		}
+		chunks++
+		body = le.AppendUint32(le.AppendUint16(body, kind), uint32(blocks)<<16)
+		body = le.AppendUint16(body, uint16(blocks>>16))
+		body = append(le.AppendUint32(body, uint32(12+len(data))), data...)
+	}
+	add(0xcac3, from/bs, nil)
+	add(0xcac1, (to-from)/bs, raw[from:to])
+	add(0xcac3, (len(raw)-to)/bs, nil)
+	h := []byte{0x3a, 0xff, 0x26, 0xed, 1, 0, 0, 0, 28, 0, 12, 0}
+	for _, v := range []uint32{bs, uint32(len(raw) / bs), chunks, 0} {
+		h = le.AppendUint32(h, v)
+	}
+	return append(h, body...)
+}
+
+// TestSearchJoined: what a joined file holds is found under each ref that holds all its parts,
+// and under none that holds only its first.
+func TestSearchJoined(t *testing.T) {
+	const part = 1 << 20 // a smaller gap before a part is not taken for where it goes
+	rnd := func(seed byte, n int) []byte {
+		b := make([]byte, n)
+		rand.NewChaCha8([32]byte{seed}).Read(b)
+		return b
+	}
+	image := func(second string, seed byte) []byte {
+		b := tarred(t, named{"first.bin", rnd(1, 1_500_000)}, named{second, rnd(seed, 1_000_000)})
+		return append(b, make([]byte, 3*part-len(b))...)
+	}
+	split := func(raw []byte) []byte {
+		var fs []named
+		for i := range 3 {
+			fs = append(fs, named{fmt.Sprintf("s.img_sparsechunk.%d", i), sparsePart(raw, i*part, (i+1)*part)})
+		}
+		return zipped(t, fs...)
+	}
+	one, two := image("one.bin", 2), image("two.bin", 3)
+	whole := zipped(t, named{"p.bin", rnd(4, 30_000)}, named{"q.bin", rnd(5, 30_000)})
+	refs := []named{
+		{"r/one.zip", split(one)},
+		{"r/two.zip", split(two)},
+		{"r/again.tar", tarred(t, named{"in/one.zip", split(one)}, named{"other", rnd(6, 5000)})},
+		{"r/first.zip", zipped(t, named{"s.img_sparsechunk.0", sparsePart(one, 0, part)}, named{"other", rnd(7, 5000)})},
+		{"loose/w.001", whole[:40_000]},
+		{"loose/w.002", whole[40_000:]},
+		{"apart/w.001", whole[:40_000]},
+	}
+	const inOne, inTwo, inAgain = "r/one.zip/s.img_sparsechunk.0/unsparsed/s.img/", "r/two.zip/s.img_sparsechunk.0/unsparsed/s.img/", "r/again.tar/in/one.zip/s.img_sparsechunk.0/unsparsed/s.img/"
+	for _, kind := range []string{"mem", "fs"} {
+		t.Run(kind, func(t *testing.T) {
+			st := newStore(t, kind)
+			a := reassemble.New(st, builtin.Registry())
+			defer a.Close()
+			for _, r := range refs {
+				d, err := a.Ingest(t.Context(), bytes.NewReader(r.data), reassemble.Hint{Path: r.name})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetRef(r.name, d.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.JoinParts(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			h := browse.Handler(a)
+			for _, tt := range []struct {
+				q    string
+				want []string
+			}{
+				{"one.bin", []string{inAgain + "one.bin", inOne + "one.bin"}},
+				{"two.bin", []string{inTwo + "two.bin"}},
+				{"first.bin", []string{inAgain + "first.bin", inOne + "first.bin", inTwo + "first.bin"}},
+				{"in:r/one one.bin", []string{inOne + "one.bin"}},
+				{reassemble.DefaultHash.Sum(rnd(3, 1_000_000)).String(), []string{inTwo + "two.bin"}},
+				{"p.bin", []string{"loose/w.001/w/p.bin"}},
+			} {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?distinct=false&q="+url.QueryEscape(tt.q), nil))
+				var res browse.Results
+				if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, h := range res.Hits {
+					got = append(got, h.Path)
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, tt.want) {
+					t.Errorf("search %q:\n got %q\nwant %q", tt.q, got, tt.want)
+				}
+			}
+		})
 	}
 }

@@ -36,7 +36,10 @@ const headSize = 64 << 10
 // stored may not build.
 //
 // Ingest reads r once for its identity hash: aliases are computed by Aliases or AliasesFrom,
-// or WithIngestAliases on cores ingest leaves idle as it stores each object.
+// or WithIngestAliases on cores ingest leaves idle as it stores each object. At EffortStore,
+// and but for those aliases, that comes first and is in order from start to end; one read in place
+// is then read once more, likewise, to be stored. At any other effort any of r may be read at any
+// time, its end first.
 func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, error) {
 	d, wait, err := a.IngestDeferred(ctx, r, hint)
 	if werr := wait(); err == nil {
@@ -204,6 +207,27 @@ func (a *Archive) retry(ctx context.Context, s *session) error {
 	return nil
 }
 
+// openSpans analyzes the spans s left for joinSpans that it did not join, so that a rescan leaves
+// none for the next. What else s left untried, a rescan plans for.
+func (a *Archive) openSpans(ctx context.Context, s *session) error {
+	for range 8 {
+		s.mu.Lock()
+		todo := s.untried
+		s.untried = nil
+		s.mu.Unlock()
+		todo = slices.DeleteFunc(todo, func(o opaqueObject) bool { return o.span == 0 })
+		if len(todo) == 0 {
+			return nil
+		}
+		for _, o := range todo {
+			if err := a.retryObject(ctx, s, s.analyzers, o); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // retryObject does not claim o, as a rescan would: waiting for one at work on it, this batch
 // open, could be for good. Both do the work then, for the same recipe.
 func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o opaqueObject) error {
@@ -225,6 +249,7 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 	}
 	sub := a.newSession(ans)
 	sub.idle, sub.barred = s.idle, setOf(o.h)
+	sub.retries, sub.joined = s.retries, s.joined
 	ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
 	if errors.Is(err, ErrNotFound) {
 		if open, oerr := a.isOpaque(o.h); oerr == nil && !open { // its blob deleted by a rescan
@@ -327,7 +352,8 @@ type session struct {
 
 	idle *idlePool // nil without WithIngestAliases
 
-	retries bool // untried is, once the ingest has read all
+	retries bool       // untried is, or its spans (openSpans), once all is read
+	joined  func(Hash) // told of each file joinSpans makes; may be nil
 
 	changed func() error // an error once the file read in place has changed; may be nil
 

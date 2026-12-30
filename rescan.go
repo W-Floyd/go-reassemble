@@ -89,8 +89,9 @@ func (a *Archive) readAgain(ctx context.Context, h Hash, read func() error) erro
 // blob whose new recipe verifies is deleted, unless WithKeepBlobs. It then builds and
 // re-analyzes decomposed objects whose recipe came from an older version of an analyzer that
 // still accepts them, and blobs pack replaced with deltas, adding the new recipe beside the
-// old. Last, it joins the members of files decomposed before that was done (Concatenator), and
-// files stored cut into numbered parts, where a Joinable analyzer is sure of them. Each object gets the hint its container recorded for it. Nothing is opened again
+// old. A container it decomposes has its Overlayer's spans joined as Ingest joins them. Last, it
+// joins the members of files decomposed before that was done (Concatenator), and files stored cut
+// into numbered parts, where a Joinable analyzer is sure of them. Each object gets the hint its container recorded for it. Nothing is opened again
 // until an analyzer that has not tried it is registered, its version rises, or a
 // Fingerprinter's fingerprint (a KindFingerprinter's, for its kind) changes. One that did
 // anything ends by planning again, for Untried to know whether it left something to do.
@@ -406,6 +407,7 @@ func (a *Archive) rescanMembers(ctx context.Context, ans analyzers, ts []Target,
 	for _, t := range ts {
 		sizes[t.ID] = t.Size
 	}
+	told := rep.joining(&mu)
 	return concurrently(ctx, a, "joining", ts, func(t Target) Hash { return t.ID }, sizes, hints.kind, func(a *Archive, tg Target, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, tg.ID)
 		defer claimed.release()
@@ -425,7 +427,7 @@ func (a *Archive) rescanMembers(ctx context.Context, ans analyzers, ts []Target,
 			return nil
 		}
 		s := a.newSession(ans)
-		s.idle = pool
+		s.idle, s.retries, s.joined = pool, true, told
 		joined, freed, err := a.joinMembers(octx, c, rec, Hint{Path: hints.name(tg.ID)}, 1, s, &ancestors{h: tg.ID, size: tg.Size})
 		mu.Lock()
 		rep.Trashed += freed
@@ -433,6 +435,9 @@ func (a *Archive) rescanMembers(ctx context.Context, ans analyzers, ts []Target,
 			rep.Joined++
 		}
 		mu.Unlock()
+		if err == nil {
+			err = a.openSpans(octx, s)
+		}
 		if a.passOver(rep, &mu, tg.ID, err) {
 			return nil
 		}
@@ -526,6 +531,19 @@ type rescanItem struct {
 	hints []Hint // to try it under, until one decomposes it
 }
 
+// joining counts the files joined as their container is decomposed, each once however many hold it.
+func (rep *RescanReport) joining(mu *sync.Mutex) func(Hash) {
+	seen := map[Hash]bool{}
+	return func(h Hash) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !seen[h] {
+			seen[h] = true
+			rep.Joined++
+		}
+	}
+}
+
 // rescanBlobs decomposes todo's blobs, deleting each a recipe now builds (unless
 // WithKeepBlobs). With objTasks, each is a top task of its own, else one under the pass's.
 func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanItem, hints *hintSet, rep *RescanReport, objTasks bool) error {
@@ -534,6 +552,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 	for _, b := range todo {
 		sizes[b.h] = b.size
 	}
+	joined := rep.joining(&mu)
 	return concurrently(ctx, a, "rescanning", todo, func(b rescanItem) Hash { return b.h }, sizes, hints.kind, func(a *Archive, b rescanItem, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, b.h)
 		defer claimed.release()
@@ -554,7 +573,11 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 			err := a.readAgain(ctx, b.h, func() (err error) {
 				s := a.newSession(ans)
 				s.idle, s.barred = pool, setOf(b.h)
-				if ok, err = a.rescanBlob(octx, b.h, hint, s, prog); errors.Is(err, ErrNotFound) {
+				s.retries, s.joined = true, joined
+				if ok, err = a.rescanBlob(octx, b.h, hint, s, prog); err == nil {
+					err = a.openSpans(octx, s)
+				}
+				if errors.Is(err, ErrNotFound) {
 					if _, berr := a.store.BlobSize(b.h); errors.Is(berr, ErrNotFound) {
 						gone = true
 						return nil
@@ -680,6 +703,7 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 	for _, j := range todo {
 		sizes[j.h] = tgt[j.h].Size
 	}
+	joined := rep.joining(&mu)
 	return concurrently(ctx, a, "revising", todo, func(j rescanJob) Hash { return j.h }, sizes, hints.kind, func(a *Archive, j rescanJob, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, j.h)
 		defer claimed.release()
@@ -696,7 +720,11 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 				continue
 			}
 			tried = true
-			did, err := a.reanalyze(octx, j.h, tgt[j.h], try.hint, sub, prog, pool)
+			told := joined
+			if !packed { // sub may lack what opens the joined file
+				told = nil
+			}
+			did, err := a.reanalyze(octx, j.h, tgt[j.h], try.hint, sub, prog, pool, told)
 			if a.passOver(rep, &mu, j.h, err) {
 				return nil
 			} else if err != nil {
@@ -932,8 +960,9 @@ func (e *poolsEnding) wait(ctx context.Context, most int) bool {
 const endingPoll = 10 * time.Millisecond
 
 // reanalyze builds object h from what is stored and offers it to sub's analyzers, adding any
-// recipe they propose beside the ones it already has.
-func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *idlePool) (bool, error) {
+// recipe they propose beside the ones it already has. With joined, sub being every analyzer, the
+// spans of a container are joined as ingest does, and it is told of each file made.
+func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hint, sub analyzers, prog *progress, pool *idlePool, joined func(Hash)) (bool, error) {
 	var ok bool
 	var failures int64
 	err := a.readAgain(ctx, h, func() (err error) {
@@ -941,8 +970,12 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 		defer obj.discard()
 		s := a.newSession(sub)
 		s.idle, s.barred = pool, setOf(h)
+		s.retries, s.joined = joined != nil, joined
 		ok, err = a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 		failures = obj.readFailures()
+		if err == nil {
+			err = a.openSpans(ctx, s)
+		}
 		return err
 	})
 	if err == nil && !ok && failures > 0 { // its head may build where the rest does not
@@ -1296,7 +1329,7 @@ func (a *Archive) RedoWith(ctx context.Context, analyzer string, o RedoOptions) 
 		}
 		ok := false
 		for _, hint := range hints.all(h) {
-			if ok, err = a.reanalyze(octx, h, tgt[h], hint, sub, prog, pool); a.passOver(&rep, &mu, h, err) {
+			if ok, err = a.reanalyze(octx, h, tgt[h], hint, sub, prog, pool, nil); a.passOver(&rep, &mu, h, err) {
 				return nil
 			} else if err != nil {
 				return err

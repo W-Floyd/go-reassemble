@@ -161,6 +161,18 @@ func TestOverlay(t *testing.T) {
 				if err != nil || rep.Joined != byRescan || st != later && rep.Tried+rep.Revised != 0 {
 					t.Fatalf("rescan: %+v, %v; want %d joined, and nothing else to do but of what was not analyzed", rep, err, byRescan)
 				}
+				if owed, err := a.Untried(); err != nil || owed {
+					t.Errorf("a rescan is owed after one: %v, %v", owed, err)
+				}
+				// Joined before anything looked into it, by a rescan as by an ingest.
+				if err := st.ViewRows(func(v reassemble.View) error {
+					if tried, err := st.Tried(v.Of, ""); v.By == "join@1" && (err != nil || !slices.Equal(tried, []string{reassemble.TriedRaw})) {
+						t.Errorf("the first span was analyzed: tried %q, %v", tried, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 				if rep, err := newArchive(t, st, reg).Rescan(ctx); err != nil || rep.Joined+rep.Tried+rep.Revised != 0 {
 					t.Errorf("rescan again: %+v, %v; want nothing done", rep, err)
 				}

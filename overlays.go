@@ -182,7 +182,7 @@ func (a *Archive) overlayOf(ctx context.Context, ans analyzers, i int, d Digests
 	if o, ok := a.overlays.Get(key); ok {
 		return o.(Overlay), nil
 	}
-	o, err := ans.list[i].(Overlayer).Overlay(&joinedReader{ctx, a, []Digests{d}}, d.Size, name)
+	o, err := ans.list[i].(Overlayer).Overlay(&joinedReader{ctx: ctx, a: a, parts: []Digests{d}}, d.Size, name)
 	if err == nil {
 		a.keepOverlay(key, o)
 	}
@@ -215,7 +215,7 @@ func overlaysPart(an Analyzer, p string) bool {
 
 // storeSpan stores src, the span d a numbered part carries, as it is. Its container, once all of it
 // is stored, joins it to the others (joinSpans), and it is no file of its own: only if that does not
-// is it analyzed, at the end of the ingest.
+// is it analyzed, at the end of the ingest, or of the rescan's work on the container.
 func (a *Archive) storeSpan(src *source, d Digests, hint Hint, s *session) (Digests, *source, error) {
 	if err := a.storeBytes(src, d); err != nil {
 		return d, nil, err
@@ -290,6 +290,9 @@ func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member 
 		return err
 	default:
 		s.idle.add(d, nil, nil)
+		if s.joined != nil {
+			s.joined(d.ID)
+		}
 		for _, p := range j.parts { // no file of its own: a rescan would build it to look into it
 			if isGap(p) {
 				continue

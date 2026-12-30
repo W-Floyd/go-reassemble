@@ -67,7 +67,7 @@ type archive struct {
 
 	pins     pins   // what GC must keep for this archive's work in progress (pins.go)
 	cache    lru    // kept between range reads (WithRangeCache)
-	overlays lru    // overlayOf's
+	overlays lru    // overlayOf's and askParts'
 	builds   builds // built for random reads (WithBuildCache)
 	copies   copies // WithCopies
 	settled  rescanSettled

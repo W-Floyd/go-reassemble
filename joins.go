@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -191,6 +193,7 @@ type joinSet struct {
 	i     int                   // by's index
 	key   string                // its triedJoin key
 	proof func(io.Reader) error // Splittable's, nil if by is only Joinable
+	split bool                  // by said so as a Splittable
 
 	// overlaid says the parts are an Overlayer's spans, and gaps (gapPart): any analyzer may
 	// decompose the file, by not being its own. failed is then the key if none does.
@@ -292,6 +295,18 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 	if ferr != nil {
 		return nil, ferr
 	}
+	for i, j := range out { // passed by an answer kept, which is no proof
+		if !j.split || j.proof != nil {
+			continue
+		}
+		if out[i].proof, err = j.by.(Splittable).CheckParts(&joinedReader{ctx: ctx, a: a, parts: j.parts}, partSizes(j.parts)); err != nil {
+			a.logf("%s %s: not joined: %v", j.parts[0].ID, j.path, err)
+		}
+	}
+	out = slices.DeleteFunc(out, func(j joinSet) bool { return j.split && j.proof == nil })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if overlays {
 		os, err := a.overlaySets(next, ans, firsts)
 		if err != nil {
@@ -312,25 +327,47 @@ func (a *Archive) setsFrom(ctx context.Context, ans analyzers, by []int, s *part
 	} else if err != nil {
 		return nil, err
 	}
-	head := make([]byte, min(size, headSize))
-	if n, err := (&joinedReader{ctx, a, []Digests{{first, size}}}).ReadAt(head, 0); n < len(head) {
-		if ctx.Err() != nil {
-			return nil, err
-		}
+	one := []Digests{{first, size}}
+	var head []byte
+	by = slices.DeleteFunc(slices.Clone(by), func(i int) bool {
+		return askParts(ctx, a, ans.keys[i]+" sniffs "+p, one, func(r io.ReaderAt) int {
+			if head == nil && err == nil {
+				b := make([]byte, min(size, headSize))
+				var n int
+				if n, err = r.ReadAt(b, 0); n == len(b) {
+					head, err = b, nil
+				}
+			}
+			if head != nil && ans.list[i].Sniff(head, size, Hint{Path: p}) {
+				return 1
+			}
+			return 0
+		}) == 0
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
 		a.logf("%s %s: not joined: %v", first, p, err)
 		return nil, nil
 	}
-	by = slices.DeleteFunc(slices.Clone(by), func(i int) bool { return !ans.list[i].Sniff(head, size, Hint{Path: p}) })
 	if len(by) == 0 {
 		return nil, nil
 	}
-	one := &joinedReader{ctx, a, []Digests{{first, size}}}
-	if slices.ContainsFunc(by, func(i int) bool { return ans.list[i].(Joinable).Whole(one, size) }) {
+	whole := func(i int, set []Digests) bool {
+		return askParts(ctx, a, ans.keys[i]+" whole", set, func(r io.ReaderAt) int {
+			if ans.list[i].(Joinable).Whole(r, sizeOf(set)) {
+				return 1
+			}
+			return 0
+		}) > 0
+	}
+	if slices.ContainsFunc(by, func(i int) bool { return whole(i, one) }) {
 		return nil, ctx.Err() // it needs no more: what is numbered beside it is something else
 	}
 	// Every set of parts numbered on from it, a set ending where a part is smaller.
-	whole := [][]Digests{}
-	open := [][]Digests{{{first, size}}}
+	var ended [][]Digests
+	open := [][]Digests{one}
 	tries := 0
 	for n := next; len(open) > 0 && s.numbered[n] != nil && n < maxParts; n++ {
 		var more [][]Digests
@@ -347,7 +384,7 @@ func (a *Archive) setsFrom(ctx context.Context, ans analyzers, by []int, s *part
 					return nil, nil
 				}
 				set := append(slices.Clone(o), Digests{h, hs})
-				whole = append(whole, set)
+				ended = append(ended, set)
 				if hs == size {
 					more = append(more, set)
 				}
@@ -356,10 +393,9 @@ func (a *Archive) setsFrom(ctx context.Context, ans analyzers, by []int, s *part
 		open = more
 	}
 	var out []joinSet
-	for _, set := range whole {
-		r := &joinedReader{ctx, a, set}
+	for _, set := range ended {
 		for _, i := range by {
-			if !ans.list[i].(Joinable).Whole(r, sizeOf(set)) {
+			if !whole(i, set) {
 				continue
 			}
 			out = append(out, newJoinSet(ans, i, p, set))
@@ -405,7 +441,7 @@ func (a *Archive) splitSetsOf(ctx context.Context, ans analyzers, by []int, s *s
 			end := Digests{h, size}
 			for _, i := range by {
 				an := ans.list[i].(Splittable)
-				n := an.LastOf(&joinedReader{ctx, a, []Digests{end}}, size)
+				n := askParts(ctx, a, ans.keys[i]+" last of", []Digests{end}, func(r io.ReaderAt) int { return an.LastOf(r, size) })
 				if n < 2 || n > maxParts {
 					continue
 				}
@@ -434,7 +470,13 @@ func (a *Archive) splitSetsOf(ctx context.Context, ans analyzers, by []int, s *s
 				for _, set := range sets {
 					set = append(set, end)
 					j := newJoinSet(ans, i, p, set)
-					if j.proof, err = an.CheckParts(&joinedReader{ctx, a, set}, partSizes(set)); err == nil {
+					j.split = true
+					if askParts(ctx, a, ans.keys[i]+" parts", set, func(r io.ReaderAt) int {
+						if j.proof, err = an.CheckParts(r, partSizes(set)); err != nil {
+							return 0
+						}
+						return 1
+					}) > 0 {
 						found = append(found, j)
 					}
 				}
@@ -470,11 +512,32 @@ func sizeOf(ds []Digests) (n int64) {
 	return n
 }
 
+// askParts is what ask says of parts end to end, kept under what and them, as overlayOf keeps its
+// answers: every search asks of every set again, those tried too. An answer after a failed read
+// is not kept.
+func askParts(ctx context.Context, a *Archive, what string, parts []Digests, ask func(io.ReaderAt) int) int {
+	set := sha256.New()
+	for _, d := range parts {
+		set.Write(d.ID[:])
+	}
+	key := "ask " + what + " " + hex.EncodeToString(set.Sum(nil))
+	if v, ok := a.overlays.Get(key); ok {
+		return v.(int)
+	}
+	r := &joinedReader{ctx: ctx, a: a, parts: parts}
+	v := ask(r)
+	if !r.failed.Load() {
+		a.overlays.Put(key, v, int64(len(key))+128)
+	}
+	return v
+}
+
 // joinedReader reads objects end to end, a range build a read: for a few small reads.
 type joinedReader struct {
-	ctx   context.Context
-	a     *Archive
-	parts []Digests
+	ctx    context.Context
+	a      *Archive
+	parts  []Digests
+	failed atomic.Bool // a read short of the end did
 }
 
 func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
@@ -490,6 +553,7 @@ func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
 		want := min(int64(len(p)-n), d.Size-off)
 		m, err := r.readPart(p[n:n+int(want)], d.ID, off)
 		if n += m; err != nil {
+			r.failed.Store(true)
 			return n, err
 		}
 		off = 0
@@ -676,7 +740,7 @@ func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint, opts JoinOp
 	if !slices.ContainsFunc(ans.list, func(an Analyzer) bool { _, ok := an.(Splittable); return ok }) {
 		return Joined{}, fmt.Errorf("reassemble: join: %w at effort %s", ErrNoSplittable, a.effort)
 	}
-	r := &joinedReader{ctx, a, ds}
+	r := &joinedReader{ctx: ctx, a: a, parts: ds}
 	size := sizeOf(ds)
 	head := make([]byte, min(size, headSize))
 	if _, err := r.ReadAt(head, 0); err != nil {
@@ -769,7 +833,7 @@ func joinedParts(r *Recipe) []Digests {
 // decompose it, if not decomposeParts.
 func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport, pp *partsProof, open func(d Digests) error) (Digests, error) {
 	if open == nil {
-		open = func(d Digests) error { return a.decomposeParts(ctx, ans, j, d) }
+		open = func(d Digests) error { return a.decomposeParts(ctx, ans, j, d, rep) }
 	}
 	size := sizeOf(j.parts)
 	tctx, t := a.withTask(ctx, "join", j.path, size)
@@ -936,7 +1000,8 @@ func (a *Archive) objectOf(ctx context.Context, ans analyzers, j joinSet, d Dige
 }
 
 // decomposeParts has the analyzers decompose d, j's parts end to end, read where they are.
-func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, d Digests) error {
+func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, d Digests, rep *RescanReport) error {
+	var mu sync.Mutex
 	return concurrently(ctx, a, "joining", []Hash{d.ID}, func(h Hash) Hash { return h }, map[Hash]int64{d.ID: d.Size}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, h)
 		defer claimed.release()
@@ -947,7 +1012,11 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 		defer obj.close()
 		s := a.newSession(ans)
 		s.idle, s.barred = pool, setOf(h)
+		s.retries, s.joined = true, rep.joining(&mu)
 		ok, err := a.decompose(octx, obj, 0, s, &ancestors{h: h, size: d.Size, parts: true})
+		if err == nil {
+			err = a.openSpans(octx, s)
+		}
 		if err == nil && !ok && obj.readFailures() > 0 {
 			return fmt.Errorf("%s: its parts could not be read", j.path)
 		}

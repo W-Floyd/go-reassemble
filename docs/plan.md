@@ -733,8 +733,10 @@ J, or the set is tried again once any analyzer changes.
 As a container is whole once read, ingest joins these itself (`joinSpans`): a span is stored as it
 is, not analyzed, and once the container's recipe is, the spans are laid out and J decomposed, so
 nothing packs or decomposes a span only for it to go. Spans that make up no file are analyzed at the
-end of the ingest, as if they were not parts. Rescans still look: for what older versions stored, and
-where the container itself was only decomposed by one.
+end of the ingest, as if they were not parts. A rescan that decomposes a container does the same, the
+spans left analyzed before it goes on to the next. Rescans still look: for what older versions stored.
+What a part or a set of them says of itself is kept in memory (`overlayOf`, `askParts`), so only the
+first search after a start reads them.
 
 A split zip (`X.z01`, `X.z02`, …, `X.zip`; APPNOTE 8.5) says how it was cut (`Splittable`): its last
 part says how many there are, and its directory which part, and where in it, each member starts.
@@ -1293,8 +1295,8 @@ hold their own ops to the same rules.
      flex_bg images until 3eb0cf4; Android's are built without.
    FAT, ISO 9660, GPT/MBR, qcow2, JFFS2.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
-   of a split image gives its span alone, so the files in it are not found until a rescan
-   joins them all (Joins). Android super images are built (`super@1`): a splice of the
+   of a split image gives its span alone, so the files in it are not found until
+   all are joined (Joins). Android super images are built (`super@1`): a splice of the
    logical partitions, and the rest. EROFS, which newer ones hold,
    is read too (`lz4blocks@1`): the LZ4 functions that fill a given size, as mkfs.erofs calls
    them, give each of the 5,153 blocks of two real partitions, and all that mkfs.erofs 1.5 and

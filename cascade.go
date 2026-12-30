@@ -13,7 +13,7 @@ type ghost struct {
 	kind, name string
 	at         span // in its parent's object; none: all of it
 	total      int64
-	state      ChunkState // waiting or done
+	state      ChunkState // waiting, done, or reused: read, but not built
 	m          *chunkMap
 	kids       []*ghost
 }
@@ -100,13 +100,22 @@ func (t *Task) remember(p *Task, share float64) {
 	if g.total == 0 {
 		g.total = t.done
 	}
+	m := t.chunks.Load()
 	for _, k := range t.ghosts {
-		if k.state != ChunkWaiting {
-			g.kids = append(g.kids, k)
+		if k.state == ChunkWaiting {
+			var front int64
+			if t.done >= g.total { // else it may not have been in order
+				front = g.total
+			}
+			if !k.readBy(m, front, g.total) {
+				continue
+			}
+			k = k.reused()
 		}
+		g.kids = append(g.kids, k)
 	}
 	t.mu.Unlock()
-	if m := t.chunks.Load(); m != nil {
+	if m != nil {
 		g.m = m.coarse(cellsFor(share))
 		g.total = max(g.total, g.m.end)
 	}
@@ -199,6 +208,21 @@ func (m *chunkMap) passed(s span) bool {
 		}
 	}
 	return false
+}
+
+// readBy is whether what reads g, a build to come, has all it needs of it: it was not built, but read
+// from a cache, say. front is how far that is done in order, of total.
+func (g *ghost) readBy(m *chunkMap, front, total int64) bool {
+	at := g.at
+	if at.len() == 0 {
+		at = span{0, total}
+	}
+	return at.end > 0 && (front >= at.end || m != nil && m.passed(at))
+}
+
+// reused is g, to come, once read without being built, nor what is under it.
+func (g *ghost) reused() *ghost {
+	return &ghost{id: g.id, kind: g.kind, name: g.name, at: g.at, total: g.total, state: ChunkReused}
 }
 
 // layGhosts shows under t what its builds of inputs, each at its place in t's object, will do.

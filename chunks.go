@@ -29,8 +29,9 @@ type TaskChunks struct {
 	// object it is over: all of them if Len is 0.
 	Under   uint64
 	At, Len int64
-	// State is waiting for a build to come, as the recipes say, and done for a task that has ended
-	// under one still going: both only if large enough in Op's object to show, and not too deep.
+	// State is waiting for a build to come, as the recipes say, reused for one that was not needed, what
+	// it makes being at hand, and done for a task that has ended under one still going: all only if large
+	// enough in Op's object to show, and not too deep.
 	State ChunkState
 	// Total is the object's bytes (or how many a task that counts is to do, each a byte), if known: more than the last of Ends while its chunks
 	// are still being found, unless its container says where they are (Foreteller).
@@ -418,11 +419,11 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	var show func(gs []*ghost, under *shown) bool
 	show = func(gs []*ghost, under *shown) (any bool) {
 		for _, g := range gs {
-			if g.state == ChunkWaiting && g.at.len() > 0 && under.m != nil && under.m.passed(g.at) {
-				continue // it was not built: read from a cache, say
+			if g.state == ChunkWaiting && g.readBy(under.m, under.c.Front, under.c.Total) {
+				g = g.reused()
 			}
 			x := &shown{c: TaskChunks{ID: g.id, Op: under.c.Op, Kind: g.kind, Name: g.name, Under: under.c.ID, At: g.at.start, Len: g.at.len(), Total: g.total, State: g.state, Per: 1}, m: g.m, want: true}
-			if g.state == ChunkDone {
+			if g.state >= ChunkDone {
 				x.c.Front = g.total
 			}
 			shows = append(shows, x)

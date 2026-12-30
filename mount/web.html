@@ -215,7 +215,7 @@ function endJob(j, t) {
   put(j.time, [left(t.seconds)]);
   j.t = { ...t, parts: [] };
   if (!whole) return;
-  for (const { s, of } of j.blocks) { s.state = 2; of.states = of.states.map(s => s === 3 ? 3 : 2); of.state = 2; of.front = of.total; }
+  for (const { s, of } of j.blocks) { of.states = of.states.map(s => s === 3 ? 3 : 2); for (const x of [s, of]) if (x.state !== 3) x.state = 2; of.front = of.total; }
 }
 let filled = 0; // when last
 function fillJobs(tasks, ended) {

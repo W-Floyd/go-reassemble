@@ -189,6 +189,12 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"row  0+0", "m row 20+50 done", "an m 0+0 done", "plain an 0+0 done", "in plain 0+0 done", "p in 10+30 done", "check an 0+0 done"}},
 		{"ended, decoded, then not all there is", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "analyze", "an", 100, 0, 0, true}, {"an", "object", "x", 90, 0, 0, true}, {kind: "end", name: "x"}, {"an", "object", "y", 9, 0, 0, true}, {kind: "end", name: "y"}},
 			[]string{"row  0+0", "an row 0+0"}},
+		{"to come, and read without being built", []task{{"", "build", "row", 100, 0, 0, false}, {"row", "to come", "x", 40, 0, 40, false}, {"row", "to come", "y", 40, 40, 40, false}, {"row", "to come", "z", 100, 0, 0, false}, {kind: "written", name: "row", total: 40}},
+			[]string{"row  0+0", "x row 0+40 reused", "y row 40+40 waiting", "z row 0+0 waiting"}},
+		{"ended, some of it not built", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 10, 50, false}, {"b", "to come", "x", 20, 0, 20, false}, {"b", "to come", "y", 50, 0, 0, false}, {kind: "written", name: "b", total: 50}, {kind: "end", name: "b"}},
+			[]string{"row  0+0", "b row 10+50 done", "x b 0+20 reused", "y b 0+0 reused"}},
+		{"given up, some of it not reached", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 10, 50, false}, {"b", "to come", "x", 20, 30, 20, false}, {kind: "written", name: "b", total: 25}, {kind: "end", name: "b"}},
+			[]string{"row  0+0", "b row 10+50 done"}},
 	} {
 		a := &Archive{archive: &archive{progressMin: 1 << 40}}
 		ctxs, ids := map[string]context.Context{"": context.Background()}, map[uint64]string{}
@@ -198,7 +204,17 @@ func TestChunksPlaced(t *testing.T) {
 				TaskOf(ctxs[x.name]).End()
 				continue
 			}
+			if x.kind == "written" {
+				TaskOf(ctxs[x.name]).Set(x.total, 0)
+				continue
+			}
 			ctx := ctxs[x.under]
+			if x.kind == "to come" {
+				a.tasks.next++
+				p := TaskOf(ctx)
+				p.ghosts = append(p.ghosts, &ghost{id: a.tasks.next, kind: "build", name: x.name, at: span{x.at, x.at + x.n}, total: x.total})
+				continue
+			}
 			if x.n > 0 {
 				ctx = placeIn(ctx, x.at, x.n)
 			}
@@ -221,7 +237,7 @@ func TestChunksPlaced(t *testing.T) {
 		for _, c := range a.Chunks(nil) {
 			s := fmt.Sprintf("%s %s %d+%d", c.Name, ids[c.Under], c.At, c.Len)
 			if c.State != ChunkActive {
-				s += map[ChunkState]string{ChunkDone: " done"}[c.State]
+				s += map[ChunkState]string{ChunkWaiting: " waiting", ChunkDone: " done", ChunkReused: " reused"}[c.State]
 			}
 			if c.Kind == "behind" {
 				s += fmt.Sprintf(" %d %d to %d", c.Ends, c.States[0], c.Front)

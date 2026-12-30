@@ -973,3 +973,117 @@ func TestProvisionalPair(t *testing.T) {
 		}
 	}
 }
+
+// frontStore counts the objects looked up in a batch, and calls before as each opens.
+type frontStore struct {
+	*fsstore.Store
+	looked int
+	before func()
+}
+
+func (s *frontStore) BatchScope(fn func(reassemble.Store) error) error {
+	if f := s.before; f != nil {
+		s.before = nil
+		f()
+	}
+	return s.Store.BatchScope(func(v reassemble.Store) error {
+		in := &lookStore{Store: v.(*fsstore.Store)}
+		defer func() { s.looked += in.n }()
+		return fn(in)
+	})
+}
+
+// TestProvisionalFreedAhead: what a proven object is built from is read before the write lock
+// is taken, and with it only what changed since, or all if that is not known: whatever did,
+// its bytes go only if it builds without them.
+func TestProvisionalFreedAhead(t *testing.T) {
+	body := planNoise(1, 200<<10)
+	const cut = 100 << 10
+	put := func(t *testing.T, st reassemble.Store, r *reassemble.Recipe) {
+		t.Helper()
+		if _, err := st.PutRecipe(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trash := func(t *testing.T, st reassemble.Store, b []byte) {
+		t.Helper()
+		if err := st.TrashBlob(st.Identity().Digests(b).ID, reassemble.ReasonGC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	part := func(t *testing.T, st reassemble.Store, b []byte) reassemble.InputSpec {
+		d := putBlob(t, st, b)
+		return reassemble.RefTo(d.ID, d.Size)
+	}
+	fromBody := func(t *testing.T, st reassemble.Store) {
+		cutFrom(t, st, body, 0, cut)
+		trash(t, st, body[:cut])
+	}
+	for _, tt := range []struct {
+		name  string
+		other bool // by another process, whose changes are not known
+		do    func(t *testing.T, st reassemble.Store)
+		freed bool
+		all   bool // read again with the lock
+	}{
+		{"nothing", false, func(*testing.T, reassemble.Store) {}, true, false},
+		{"another object stored", false, func(t *testing.T, st reassemble.Store) { putBlob(t, st, planNoise(2, 100)) }, true, false},
+		{"an input by a recipe", false, func(t *testing.T, st reassemble.Store) {
+			put(t, st, spliced(t, st, splice.ID, body[:cut], part(t, st, body[:9]), part(t, st, body[9:cut])))
+			trash(t, st, body[:cut])
+		}, true, true},
+		{"an input built from it", false, fromBody, false, true},
+		{"an input gone", false, func(t *testing.T, st reassemble.Store) { trash(t, st, body[:cut]) }, false, true},
+		{"an input's input gone", false, func(t *testing.T, st reassemble.Store) { trash(t, st, body[cut:cut+9]) }, false, true},
+		{"another process's object", true, func(t *testing.T, st reassemble.Store) { putBlob(t, st, planNoise(2, 100)) }, true, true},
+		{"an input built from it, by another process", true, fromBody, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := fsstore.Init(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			d := putBlob(t, st, body)
+			tail := spliced(t, st, splice.ID, body[cut:], part(t, st, body[cut:cut+9]), part(t, st, body[cut+9:]))
+			put(t, st, tail)
+			r := spliced(t, st, splice.ID, body, part(t, st, body[:cut]), reassemble.RefTo(tail.Target.ID, tail.Target.Size))
+			put(t, st, r)
+			id, err := r.ID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.AddNote("provisional", []string{d.ID.String() + " " + id.String()}); err != nil {
+				t.Fatal(err)
+			}
+			by := st
+			if tt.other {
+				if by, err = fsstore.Open(dir); err != nil {
+					t.Fatal(err)
+				}
+				defer by.Close()
+			}
+			fs := &frontStore{Store: st}
+			a := reassemble.New(fs, planRegistry(t)) // not newArchive: objects are deleted under it
+			t.Cleanup(func() { a.Close() })
+			fs.before = func() { tt.do(t, by) }
+			if err := a.SettleProven(r); err != nil {
+				t.Fatal(err)
+			}
+			if fs.before != nil {
+				t.Fatal("settled in no batch")
+			}
+			if _, err := st.BlobSize(d.ID); (err != nil) != tt.freed {
+				t.Errorf("its blob: %v, want freed: %v", err, tt.freed)
+			}
+			if (fs.looked > 0) != tt.all {
+				t.Errorf("%d objects looked up with the write lock, want any: %v", fs.looked, tt.all)
+			}
+			var got bytes.Buffer
+			if err := a.Build(context.Background(), d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), body) {
+				t.Errorf("built %d bytes: %v", got.Len(), err)
+			}
+		})
+	}
+}

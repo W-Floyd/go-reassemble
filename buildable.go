@@ -289,6 +289,57 @@ type deletion struct {
 	forProof bool
 	// also is another object whose blob is about to go, and stored one about to be stored.
 	also, stored *Hash
+	ahead        *aheadCheck // that h builds without what goes, if made already
+}
+
+// check is a buildCheck of what builds once d of h is deleted.
+func (d deletion) check(ctx context.Context, h Hash) *buildCheck {
+	c := &buildCheck{ctx: ctx, gone: map[Hash]bool{}, dropped: setOf(d.recipes...), proven: d.proven}
+	if d.blob {
+		c.gone[h] = true
+	}
+	if d.also != nil {
+		c.gone[*d.also] = true
+	}
+	if d.stored != nil {
+		c.given = setOf(*d.stored)
+	}
+	return c
+}
+
+// aheadCheck is a buildCheck made before the write lock is taken, as it may read hundreds of
+// thousands of recipes: with the lock, holds looks only at what was committed since.
+type aheadCheck struct {
+	c      *buildCheck
+	at     Generation
+	logged bool // whether the store will say what changed since at
+}
+
+// checkAhead has c find whether h builds. a is in no batch: what one has yet to commit is in
+// no generation.
+func (a *Archive) checkAhead(c *buildCheck, h Hash) (*aheadCheck, bool, error) {
+	x := &aheadCheck{c: c}
+	x.at, x.logged = a.committed()
+	ok, err := c.builds(a, h)
+	return x, ok, err
+}
+
+// holds is whether what x found does still, a holding the write lock; false may only mean
+// that it is not known.
+func (x *aheadCheck) holds(a *Archive) (bool, error) {
+	pc, ok := a.root.(PlanChanger)
+	if !ok || !x.logged {
+		return false, nil
+	}
+	now, ok := a.committed()
+	if !ok {
+		return false, nil
+	}
+	changed, ok := pc.PlanChanges(x.at, now)
+	if !ok {
+		return false, nil
+	}
+	return x.c.stands(a, changed)
 }
 
 // free deletes what d says of h, if h builds without it, and otherwise keeps it all. Any
@@ -300,18 +351,17 @@ func (a *Archive) free(ctx context.Context, h Hash, d deletion) (bool, error) {
 	if err := a.store.DropPins(a.now()); err != nil {
 		return false, err
 	}
-	c := &buildCheck{ctx: ctx, gone: map[Hash]bool{}, dropped: setOf(d.recipes...), proven: d.proven}
-	if d.blob {
-		c.gone[h] = true
+	ok := false
+	if d.ahead != nil {
+		var err error
+		if ok, err = d.ahead.holds(a); err != nil {
+			return false, err
+		}
 	}
-	if d.also != nil {
-		c.gone[*d.also] = true
-	}
-	if d.stored != nil {
-		c.given = setOf(*d.stored)
-	}
-	if ok, err := c.builds(a, h); err != nil || !ok {
-		return false, err
+	if !ok {
+		if ok, err := d.check(ctx, h).builds(a, h); err != nil || !ok {
+			return false, err
+		}
 	}
 	for _, id := range d.recipes {
 		if err := a.trashRecipe(h, id, d.why); err != nil {

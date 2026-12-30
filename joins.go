@@ -1108,32 +1108,13 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 	if len(todo) == 0 {
 		return 0, nil
 	}
-	var c *buildCheck
-	var at Generation
-	logged := false // whether the store will say what changed since at
+	var x *aheadCheck
 	// Reads every recipe under d: without the write lock, unless a is in a batch already.
-	builds := func(a *Archive) (bool, error) {
-		at, logged = a.committed()
+	builds := func(a *Archive) (ok bool, err error) {
 		_, t := a.countTask(ctx, "freeing", path, "recipes", 0)
 		defer t.End()
-		c = &buildCheck{ctx: ctx, gone: gone, dropped: dropped, count: func(n int) { t.Add(int64(n)) }}
-		return c.builds(a, d.ID)
-	}
-	// With the write lock: whether what builds found holds, by what was committed since.
-	holds := func(a *Archive) (bool, error) {
-		pc, ok := a.root.(PlanChanger)
-		if !ok || !logged {
-			return false, nil
-		}
-		now, ok := a.committed()
-		if !ok {
-			return false, nil
-		}
-		changed, ok := pc.PlanChanges(at, now)
-		if !ok {
-			return false, nil
-		}
-		return c.stands(a, changed)
+		x, ok, err = a.checkAhead(&buildCheck{ctx: ctx, gone: gone, dropped: dropped, count: func(n int) { t.Add(int64(n)) }}, d.ID)
+		return ok, err
 	}
 	inBatch := a.work != nil || a.uncommitted() // others' writes in it are in no commit yet
 	if ok, err := builds(a); err != nil || !ok {
@@ -1205,7 +1186,7 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 			}
 			var err error
 			if !inBatch {
-				if ok, err = holds(a); err != nil {
+				if ok, err = x.holds(a); err != nil {
 					return err
 				}
 			}

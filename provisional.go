@@ -329,6 +329,16 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 	var twin *Hash
 	if proven {
 		p := Proven{ID: h, Recipe: rec.Op}
+		del := deletion{blob: true, why: ReasonDecomposed, proven: true, forProof: len(forProof) > 0}
+		if a.work == nil && !a.uncommitted() && !a.keepBlobs && size > 0 {
+			x, ok, err := a.checkAhead(del.check(context.Background(), h), h)
+			if err != nil {
+				return err
+			}
+			if ok {
+				del.ahead = x
+			}
+		}
 		// Before its bytes go: a plan made between would have neither them nor the recipe.
 		a.provMu.Lock()
 		was, noted := a.prov[h]
@@ -351,7 +361,7 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 				return nil
 			}
 			// Since the proof was planned, what it read may have become a delta of h.
-			freed, err := a.free(context.Background(), h, deletion{blob: true, why: ReasonDecomposed, proven: true, forProof: len(forProof) > 0})
+			freed, err := a.free(context.Background(), h, del)
 			if err != nil {
 				return err
 			}

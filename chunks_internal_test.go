@@ -19,7 +19,7 @@ func TestChunkMap(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		merges int
-		sets   []set // of 8 chunks, of 1 to 8 bytes, merged after before of them are set
+		sets   []set // waiting is requeue's; of 8 chunks, of 1 to 8 bytes, merged after before of them are set
 		before int
 		ends   []int64
 		states []ChunkState
@@ -28,20 +28,29 @@ func TestChunkMap(t *testing.T) {
 		{"merged, then set", 1, []set{{0, a}, {2, d}, {3, r}, {4, r}, {5, r}, {6, d}}, 0, []int64{3, 10, 21, 36}, []ChunkState{a, d, r, a}},
 		{"set, then merged", 1, []set{{0, a}, {2, d}, {3, r}, {4, r}, {5, r}, {6, d}}, 6, []int64{3, 10, 21, 36}, []ChunkState{a, d, r, a}},
 		{"merged between", 1, []set{{0, d}, {2, r}, {1, d}, {3, r}, {4, a}}, 2, []int64{3, 10, 21, 36}, []ChunkState{d, r, a, w}},
+		{"queued again", 0, []set{{0, a}, {1, a}, {0, w}, {2, d}, {2, w}, {3, r}, {3, w}}, 0, []int64{1, 3, 6, 10, 15, 21, 28, 36}, []ChunkState{w, a, d, r, w, w, w, w}},
+		{"one of two queued again", 1, []set{{0, a}, {1, a}, {0, w}, {2, d}, {2, w}}, 0, []int64{3, 10, 21, 36}, []ChunkState{a, a, w, w}},
 		{"merged twice", 2, []set{{0, d}, {1, d}, {2, d}, {3, r}, {7, d}}, 3, []int64{10, 36}, []ChunkState{d, a}},
 	} {
 		m := newChunkMap()
 		for i := range 8 {
 			m.add(int64(i + 1))
 		}
+		set := func(s set) {
+			if s.s == w {
+				m.requeue(s.i)
+			} else {
+				m.set(s.i, s.s)
+			}
+		}
 		for _, s := range tt.sets[:tt.before] {
-			m.set(s.i, s.s)
+			set(s)
 		}
 		for range tt.merges {
 			m.merge()
 		}
 		for _, s := range tt.sets[tt.before:] {
-			m.set(s.i, s.s)
+			set(s)
 		}
 		if !slices.Equal(m.ends, tt.ends) || !slices.Equal(m.states, tt.states) {
 			t.Errorf("%s: %v %v, want %v %v", tt.name, m.ends, m.states, tt.ends, tt.states)
@@ -115,7 +124,7 @@ func TestChunks(t *testing.T) {
 		kind     string
 		anyOrder bool
 		front    int64
-	}{{"build", false, 7}, {"read", false, 7}, {"verify", false, 7}, {"verify", true, 0}, {"join", false, 0}} {
+	}{{"build", false, 7}, {"read", false, 7}, {"verify", false, 7}, {"verify", true, 0}, {"join", false, 7}, {"object", false, 0}} {
 		ctx, k := a.withTask(context.Background(), tt.kind, "x", 10)
 		m := layChunks(ctx, len(segs), func(i int) int64 { return segs[i].Len })
 		m.anyOrder.Store(tt.anyOrder)
@@ -480,5 +489,26 @@ func TestPackTally(t *testing.T) {
 				t.Error("a pack that ended has a blob")
 			}
 		}
+	}
+}
+
+// TestJoinFront: a gap is one chunk, however large, so how far into it a join has got is told.
+func TestJoinFront(t *testing.T) {
+	a := New(earlyStore{}, NewRegistry(), WithProgressMin(0))
+	n := int64(len(zeroes))
+	ctx, k := a.withTask(context.Background(), "join", "x", 4*n)
+	defer k.End()
+	var got []TaskChunks
+	proof := func(r io.Reader) error {
+		// A byte of the third write: the two before it are counted.
+		_, err := io.CopyN(io.Discard, r, 2*n+1)
+		got = a.Chunks(nil)
+		return err
+	}
+	if _, _, err := a.readParts(ctx, joinSet{parts: []Digests{{Size: n}, {Size: 3 * n}}, proof: proof}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Front != 2*n || !slices.Equal(got[0].States, []ChunkState{ChunkDone, ChunkActive}) {
+		t.Errorf("%+v, want the first done and written to %d", got, 2*n)
 	}
 }

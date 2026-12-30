@@ -975,6 +975,7 @@ func (a *Archive) readParts(ctx context.Context, j joinSet) (Digests, []byte, er
 		}()
 	}
 	cm := newChunkMap()
+	cm.segments = true
 	for _, p := range j.parts {
 		cm.add(p.Size)
 	}

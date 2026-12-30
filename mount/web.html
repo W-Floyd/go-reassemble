@@ -414,7 +414,7 @@ function overCell() {
 }
 const nameOf = t => (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
-const labelOf = b => b.joined ? b.s.name + ', joined' : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+const labelOf = b => b.joined ? b.s.name + (b.s.op === 'join' && b.s.state === 1 ? ', joining' : ', joined') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
 // asked for once the pointer rests there.
 const packed = new Map();

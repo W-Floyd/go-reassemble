@@ -4176,3 +4176,61 @@ func TestPackWindowInBase(t *testing.T) {
 		})
 	}
 }
+
+// memberProbe calls sniff for each object the analyzers are offered, and wants none.
+type memberProbe struct{ sniff func(hint reassemble.Hint) }
+
+func (memberProbe) ID() reassemble.OpID { return reassemble.OpID{Name: "memberprobe", Version: 1} }
+func (p memberProbe) Sniff(_ []byte, _ int64, hint reassemble.Hint) bool {
+	p.sniff(hint)
+	return false
+}
+func (memberProbe) Analyze(context.Context, reassemble.Object, reassemble.Emitter) (*reassemble.Proposal, error) {
+	return nil, nil
+}
+
+// lateTar is tar's analyzer, but no member is to be ingested before the whole is read.
+type lateTar struct{ tarana.Analyzer }
+
+func (l lateTar) Stream(ctx context.Context, r io.Reader, size int64, span func(reassemble.Span) error) error {
+	return l.Analyzer.Stream(ctx, r, size, func(s reassemble.Span) error {
+		s.Final = false
+		return span(s)
+	})
+}
+
+// TestStreamQueued: a member read but not being ingested yet is shown waiting, not under way.
+func TestStreamQueued(t *testing.T) {
+	files := []file{{"a", bytes.Repeat([]byte("a1"), 700)}, {"b", bytes.Repeat([]byte("b2"), 700)}}
+	reg := Registry()
+	if err := reg.ReplaceAnalyzer(lateTar{}); err != nil {
+		t.Fatal(err)
+	}
+	var a *reassemble.Archive
+	got := map[string][]reassemble.ChunkState{}
+	probe := memberProbe{func(hint reassemble.Hint) {
+		if hint.Path != "a" && hint.Path != "b" || got[hint.Path] != nil {
+			return
+		}
+		for _, c := range a.Chunks(nil) {
+			if c.Kind == "analyze" && len(c.States) >= 4 {
+				got[hint.Path] = []reassemble.ChunkState{c.States[1], c.States[3]} // a header before each
+			}
+		}
+	}}
+	if err := reg.RegisterAnalyzer(probe, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	a = newArchive(t, memstore.New(), reg, reassemble.WithConcurrency(1), reassemble.WithProgressMin(0))
+	if _, err := a.Ingest(context.Background(), bytes.NewReader(makeTar(files)), reassemble.Hint{Path: "x.tar"}); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string][]reassemble.ChunkState{
+		"a": {reassemble.ChunkActive, reassemble.ChunkWaiting},
+		"b": {reassemble.ChunkDone, reassemble.ChunkActive},
+	} {
+		if !slices.Equal(got[path], want) {
+			t.Errorf("as %s is ingested: %v, want %v", path, got[path], want)
+		}
+	}
+}

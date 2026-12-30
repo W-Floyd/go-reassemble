@@ -41,7 +41,7 @@ type TaskChunks struct {
 	Per    int
 	Ends   []int64 // the offset each ends at
 	States []ChunkState
-	// Front is how far a build or verify has written, in order, what is before it of a chunk under way
+	// Front is how far a build, verify or join has written, in order, what is before it of a chunk under way
 	// being done; or with no Ends how much is done. It changes without Version.
 	Front int64
 	// Of a delta's windows alone: the size of its base, Name; where in it each chunk's window
@@ -66,7 +66,7 @@ const MaxChunks = 1 << 16
 
 // chunkMap is a task's chunks. The methods of a nil one do nothing.
 type chunkMap struct {
-	segments bool        // of layChunks
+	segments bool        // of layChunks, or a joined file's parts
 	anyOrder atomic.Bool // the segments are not done one after another: there is no Front
 
 	mu      sync.Mutex
@@ -263,6 +263,20 @@ func (m *chunkMap) set(i int, s ChunkState) {
 	}
 }
 
+// requeue says chunk i, under way, is waiting again. One of several shown as one stays: others may
+// be under way.
+func (m *chunkMap) requeue(i int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.per == 1 && m.states[i] == ChunkActive {
+		m.states[i] = ChunkWaiting
+		m.version++
+	}
+}
+
 // setChunks gives t chunks to show.
 func (t *Task) setChunks(m *chunkMap) {
 	if t != nil {
@@ -371,7 +385,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		if t.unit == "bytes" {
 			x.c.Total = t.total
-			if x.m == nil || t.stages || x.m.segments && !x.m.anyOrder.Load() && (t.kind == "build" || t.kind == "read" || t.kind == "verify") {
+			if x.m == nil || t.stages || x.m.segments && !x.m.anyOrder.Load() && (t.kind == "build" || t.kind == "read" || t.kind == "verify" || t.kind == "join") {
 				x.c.Front = t.done
 			}
 		}

@@ -540,6 +540,8 @@ func (p *pass) finish() error {
 		p.chunks.set(m.chunk, ChunkReused)
 		_, end := partialChild(p.em.ctx, m.entry.Path, m.len)
 		end(Digests{m.h, m.len}, nil)
+	} else {
+		p.chunks.requeue(m.chunk) // until ingest gets to it
 	}
 	if !ok && m.final && m.tmp != nil {
 		p.scratch--
@@ -556,6 +558,7 @@ func (p *pass) ingest(m *passMember) {
 	m.tmp = nil
 	md := Digests{m.h, m.len}
 	m.wait = em.async(func() (InputSpec, error) {
+		p.chunks.set(m.chunk, ChunkActive)
 		ctx, t := p.a.withTask(placeIn(em.ctx, m.off, m.len), "object", hint.Path, m.len) // as ingestOnce's
 		defer t.End()
 		msrc.ReaderAt = ReportReads(ctx, msrc.ReaderAt, m.len)

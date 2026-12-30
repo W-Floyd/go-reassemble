@@ -23,7 +23,10 @@ const maxStreams = 64
 // kept aside in env's scratch space as they pass. Each input is let go after its last segment,
 // so its stream, scratch and open blob do not outlive their use.
 func CopySegments(ctx context.Context, env Env, inputs []Input, segs []Segment, w io.Writer) (err error) {
-	st, firsts := planSegments(inputs, segs)
+	st, firsts, err := planSegments(ctx, inputs, segs)
+	if err != nil {
+		return err
+	}
 	defer func() {
 		for _, s := range st {
 			if s != nil {
@@ -338,6 +341,7 @@ type span struct{ start, end int64 }
 // segInput is how CopySegments reads one input.
 type segInput struct {
 	in     Input
+	stored bool // in's, asked once: of one that cannot be had it is a failed lookup
 	last   int  // index of the last segment reading it
 	stream bool // read through Open; otherwise ReaderAt
 	// runs is all that is read of it, sorted and apart; once open, what the stream has yet to
@@ -362,7 +366,7 @@ type first struct{ input, seg int }
 
 // planSegments decides how each input is read, simulating the streams to find what each
 // must keep aside, and lists the inputs streamed in the order they are first read.
-func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
+func planSegments(ctx context.Context, inputs []Input, segs []Segment) ([]*segInput, []first, error) {
 	st := make([]*segInput, len(inputs))
 	for k, sg := range segs {
 		if sg.Input < 0 {
@@ -370,10 +374,13 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 		}
 		s := st[sg.Input]
 		if s == nil {
-			s = &segInput{in: inputs[sg.Input]}
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			s = &segInput{in: inputs[sg.Input], stored: inputs[sg.Input].Stored()}
 			st[sg.Input] = s
 		}
-		if sg.Len > 0 && !s.in.Stored() {
+		if sg.Len > 0 && !s.stored {
 			s.runs = append(s.runs, span{sg.Off, sg.Off + sg.Len})
 		}
 		s.last = k
@@ -382,7 +389,7 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 	seen := make([]bool, len(inputs))
 	var firsts []first
 	for k, sg := range segs {
-		if sg.Input < 0 || st[sg.Input].in.Stored() {
+		if sg.Input < 0 || st[sg.Input].stored {
 			continue
 		}
 		s := st[sg.Input]
@@ -422,7 +429,7 @@ func planSegments(inputs []Input, segs []Segment) ([]*segInput, []first) {
 			at += x.end - x.start
 		}
 	}
-	return st, firsts
+	return st, firsts, ctx.Err()
 }
 
 // union sorts spans and merges those no more than gap apart, in place.

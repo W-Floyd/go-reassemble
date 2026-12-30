@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -200,4 +201,41 @@ func (flatOp) Estimate() reassemble.Speed                  { return otherPattern
 func (flatOp) Check(json.RawMessage, []int64, int64) error { return nil }
 func (flatOp) Build(ctx context.Context, env reassemble.Env, p json.RawMessage, in []reassemble.Input, size int64, w io.Writer) error {
 	return otherPatternOp{}.Build(ctx, env, p, in, size, w)
+}
+
+// askedInput counts how often it is asked whether it is stored, and calls asked then.
+type askedInput struct {
+	sliceInput
+	n     *int
+	asked func()
+}
+
+func (i askedInput) Stored() bool { *i.n++; i.asked(); return false }
+
+// TestCopySegmentsAsksOnce: an input is asked whether it is stored once, not for each segment, and
+// none is once the build is cancelled.
+func TestCopySegmentsAsksOnce(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		cancel bool
+		asked  int
+		out    string
+		err    error
+	}{
+		{"built", false, 2, "abcdefgh", nil},
+		{"cancelled as the first is asked", true, 1, "", context.Canceled},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		n, asked := 0, func() {}
+		if tt.cancel {
+			asked = cancel
+		}
+		var out bytes.Buffer
+		err := reassemble.CopySegments(ctx, reassemble.New(memstore.New(), reassemble.NewRegistry()), []reassemble.Input{askedInput{sliceInput("abef"), &n, asked}, askedInput{sliceInput("cdgh"), &n, asked}},
+			[]reassemble.Segment{{Input: 0, Len: 2}, {Input: 1, Len: 2}, {Input: 0, Off: 2, Len: 2}, {Input: 1, Off: 2, Len: 2}}, &out)
+		cancel()
+		if n != tt.asked || out.String() != tt.out || !errors.Is(err, tt.err) {
+			t.Errorf("%s: asked %d times, wrote %q: %v; want %d, %q: %v", tt.name, n, out.String(), err, tt.asked, tt.out, tt.err)
+		}
+	}
 }

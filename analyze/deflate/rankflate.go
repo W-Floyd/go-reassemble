@@ -25,7 +25,16 @@ var rankflateFrom atomic.Int64
 
 func init() { rankflateFrom.Store(64 << 20) }
 
-// SetRankflateFrom sets the smallest stream rankflate analyzes first (64 MiB; 0: none), for
+// rankflateRefused is the smallest stream rankflate analyzes after preflate refuses it, unless
+// it takes none (rankflateFrom): it knows encoders preflate does not, but its Detect costs more
+// than leaving a small stream whole does.
+var rankflateRefused int64 = 1 << 20
+
+// takesRefused reports whether, taking first streams of from bytes and up, rankflate is left any
+// that preflate refuses.
+func takesRefused(from int64) bool { return from > rankflateRefused }
+
+// SetRankflateFrom sets the smallest stream rankflate analyzes first (64 MiB; 0: none, nor any preflate refuses), for
 // ingests and rescans begun after it, and returns what it was. A stream left opaque under
 // another setting is tried again by a rescan.
 func SetRankflateFrom(n int64) (old int64) { return rankflateFrom.Swap(n) }

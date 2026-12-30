@@ -9,6 +9,7 @@ package deflate
 
 import (
 	"context"
+	"fmt"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
@@ -72,8 +73,18 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		}
 		reassemble.LogOf(ctx).Warn("deflate: rankflate failed, analyzing with preflate", "object", obj.Hint().Path, "size", obj.Size(), "err", err)
 		rankflateFallbacks.Add(1)
+		return byPreflate(ctx, obj, emit)
 	}
-	return byPreflate(ctx, obj, emit)
+	p, err := byPreflate(ctx, obj, emit)
+	if !tooCorrected(err) || !takesRefused(a.rankflateFrom()) || obj.Size() < rankflateRefused {
+		return p, err
+	}
+	reassemble.LogOf(ctx).Info("deflate: preflate refused, analyzing with rankflate", "object", obj.Hint().Path, "size", obj.Size(), "err", err)
+	p, rerr := byRankflate(ctx, obj, emit)
+	if rerr != nil {
+		return nil, fmt.Errorf("%w; rankflate: %w", err, rerr)
+	}
+	return p, nil
 }
 
 // reportEnd tells obj's container, if it asked (Hint.End), that its stream ends at n.

@@ -27,11 +27,18 @@ const parallelDoc = "a stream of SetParallelGroup's size or more: groups analyze
 // fingerprint is preflate's backend and what rankflate is offered: a stream left opaque is
 // tried again when either changes.
 func fingerprint(from int64) string {
+	f := preflate.Backend
 	if o := rankflateOffer(from); o != "" {
-		return preflate.Backend + "+" + o
+		f += "+" + o
 	}
-	return preflate.Backend
+	if takesRefused(from) {
+		f += fmt.Sprintf("+refused-%d", rankflateRefused)
+	}
+	return f
 }
+
+// tooCorrected reports whether byPreflate failed as it does not know the stream's encoder.
+func tooCorrected(err error) bool { return errors.Is(err, preflate.ErrCorrections) }
 
 // preflates reports whether byPreflate may take obj: not in a redo moving preflate's recipes.
 func preflates(ctx context.Context, obj reassemble.Object) bool {

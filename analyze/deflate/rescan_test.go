@@ -88,8 +88,9 @@ func TestRescanOfNoCgo(t *testing.T) {
 	}
 }
 
-// Lowering rankflate-from offers rankflate, once, the streams preflate refused, and leaves alone
-// those with a recipe.
+// A stream preflate refuses goes to rankflate if large enough, unless rankflate is off. One left
+// opaque is offered to rankflate, once, by a rescan that has it take more: those with a recipe
+// are left alone.
 func TestRescanRankflateFrom(t *testing.T) {
 	defer deflate.SetRankflate(64<<20, 64<<10)()
 	var words bytes.Buffer
@@ -97,16 +98,30 @@ func TestRescanRankflateFrom(t *testing.T) {
 	for range 200000 {
 		fmt.Fprintf(&words, "w%d ", int(r.ExpFloat64()*200))
 	}
+	const large = 64 << 20
+	type taken struct{ from, refused int64 } // rankflate-from, and rankflateRefused
 	for _, tt := range []struct {
 		name          string
 		level         int
+		was, now      taken
 		before, after []string // the stream's ops
+		tried         int      // by the rescan
 	}{
-		{"preflate refuses", 1, nil, []string{"rankflate@1"}},
-		{"preflate takes", 6, []string{"preflate@1"}, []string{"preflate@1"}},
+		{"preflate refuses, from lowered", 1, taken{large, large}, taken{1, large}, nil, []string{"rankflate@1"}, 1},
+		{"preflate takes, from lowered", 6, taken{large, large}, taken{1, large}, []string{"preflate@1"}, []string{"preflate@1"}, 0},
+		{"preflate refuses, then rankflate takes those", 1, taken{large, large}, taken{large, 1}, nil, []string{"rankflate@1"}, 1},
+		{"preflate takes, then rankflate those it refuses", 6, taken{large, large}, taken{large, 1}, []string{"preflate@1"}, []string{"preflate@1"}, 0},
+		{"rankflate takes what preflate refuses", 1, taken{large, 1}, taken{large, 1}, []string{"rankflate@1"}, []string{"rankflate@1"}, 0},
+		{"too small for rankflate", 1, taken{large, 32 << 20}, taken{large, 32 << 20}, nil, nil, 0},
+		{"rankflate off", 1, taken{0, 1}, taken{0, 1}, nil, nil, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			deflate.SetRankflateFrom(64 << 20)
+			set := func(s taken) {
+				deflate.SetRankflateFrom(s.from)
+				deflate.SetRankflateRefused(s.refused)
+			}
+			defer deflate.SetRankflateRefused(0)()
+			set(tt.was)
 			var gz bytes.Buffer
 			w, _ := gzip.NewWriterLevel(&gz, tt.level)
 			w.Write(words.Bytes())
@@ -135,8 +150,8 @@ func TestRescanRankflateFrom(t *testing.T) {
 				}
 			}
 			check("as it was", tt.before, 0)
-			deflate.SetRankflateFrom(1)
-			check("lowered", tt.after, len(tt.after)-len(tt.before))
+			set(tt.now)
+			check("changed", tt.after, tt.tried)
 			check("again", tt.after, 0)
 			var got bytes.Buffer
 			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), gz.Bytes()) {

@@ -226,7 +226,7 @@ var tunables = []tunable{
 			n, err := sizeOrZero(v)
 			return reassemble.WithProofHold(n), err
 		}},
-	{"rankflate-from", "deflate streams this size and larger go to rankflate first, preflate if it fails; 0: none, 1: every stream (zlib-upto's still tried as zlib first)", "64M",
+	{"rankflate-from", "deflate streams this size and larger go to rankflate first, preflate if it fails, and smaller ones of 1 MiB and up if preflate refuses them; 0: none, 1: every stream (zlib-upto's still tried as zlib first)", "64M",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			if err == nil {

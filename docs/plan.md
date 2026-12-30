@@ -1459,7 +1459,10 @@ are; zlib -1's and Go's unflushed level 6 are not, and their ranges rebuild from
 still only through the last frame needed.
 
 `rankflate@1` (go-rankflate, pure Go) takes a deflate stream of `rankflate-from` (64 MiB)
-or more first, preflate the rest and any it fails: inputs plain text, side information and
+or more first, preflate the rest and any it fails. One of 1 MiB or more that preflate refuses,
+its corrections past a quarter of it, goes to rankflate after all: the last part of a split
+image, under 64 MiB, kept its 31 others from being joined, and took 2 KB of side information.
+Inputs are plain text, side information and
 a chunk index. Every chunk (about 1 MiB of plain text, cut at a block boundary) rebuilds
 from the 32 KiB before it, whatever the compressor, so every range resumes mid-stream.
 

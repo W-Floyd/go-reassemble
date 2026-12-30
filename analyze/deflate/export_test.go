@@ -25,6 +25,13 @@ func SetRankflate(from int64, chunk int) func() {
 	return func() { SetRankflateFrom(of); RankflateChunk = oc }
 }
 
+// SetRankflateRefused sets rankflateRefused for a test, returning a func that restores it.
+func SetRankflateRefused(n int64) func() {
+	old := rankflateRefused
+	rankflateRefused = n
+	return func() { rankflateRefused = old }
+}
+
 // RankflateFallbacks are the rankflate analyses that fell back to preflate.
 func RankflateFallbacks() int64 { return rankflateFallbacks.Load() }
 

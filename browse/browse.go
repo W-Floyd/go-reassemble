@@ -71,6 +71,8 @@ type Object struct {
 type server struct {
 	a *reassemble.Archive
 	p Pending // nil if none is known
+
+	maps *mapMaker
 }
 
 // Handler serves a's store.
@@ -85,6 +87,7 @@ func Handler(a *reassemble.Archive, opts ...Option) http.Handler {
 	huma.Register(api, huma.Operation{OperationID: "object", Method: http.MethodGet, Path: "/api/objects/{id}", Summary: "Describe an object"}, s.object)
 	huma.Register(api, huma.Operation{OperationID: "search", Method: http.MethodGet, Path: "/api/search", Summary: "Find files by path, in every ref"}, s.search)
 	registerPlan(api, s)
+	registerMap(api, s)
 	huma.Register(api, huma.Operation{OperationID: "content", Method: http.MethodGet, Path: "/api/objects/{id}/content", Summary: "Read an object's bytes (Range requests honoured)"}, s.content)
 	registerParcel(mux, s)
 	if s.p != nil {

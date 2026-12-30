@@ -6,9 +6,29 @@
 <title>reassemble browse</title>
 <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/d3-hierarchy@3"></script>
+<style>
+:root { color-scheme: light dark; --map-1: #257de0; --map-2: #f47230; --map-3: #00b894; --map-4: #c4c8ce; --map-in: #e2e8f0; --map-in2: #eef2f6; --map-ink: #191919; --map-label: #ffffffd8; }
+/* Dark is the same classes with the colours they name turned over. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --map-1: #338ced; --map-2: #e76624; --map-3: #00a888; --map-4: #64748b; --map-in: #334155; --map-in2: #28344a; --map-ink: #f1f5f9; --map-label: #0f172ad0;
+    --color-white: #1e293b; --color-slate-50: #0f172a; --color-slate-100: #334155; --color-slate-200: #3d4b60; --color-slate-300: #475569;
+    --color-slate-400: #94a3b8; --color-slate-500: #94a3b8; --color-slate-600: #cbd5e1; --color-slate-700: #cbd5e1; --color-slate-900: #f1f5f9;
+    --color-blue-700: #7db4ff;
+    --color-red-50: #450a0a; --color-red-200: #7f1d1d; --color-red-800: #fecaca;
+    --color-amber-50: #451a03; --color-amber-100: #451a03; --color-amber-200: #78350f; --color-amber-700: #fbbf24; --color-amber-800: #fde68a; --color-amber-900: #fde68a;
+    --color-emerald-100: #064e3b; --color-emerald-800: #a7f3d0; --color-indigo-100: #312e81; --color-indigo-800: #c7d2fe;
+  }
+  .bg-slate-50 { background: #0f172a; }
+  .hover\:bg-slate-50:hover { background: #263449; }
+  .text-white { color: #fff; }
+  .hover\:bg-blue-700:hover { background: #1d4ed8; }
+}
+</style>
 </head>
 <body class="bg-slate-50 text-slate-900 text-sm">
-<div x-data="browse()" x-init="init()" class="max-w-6xl mx-auto p-6 space-y-4">
+<div x-data="browse()" x-init="init()" class="mx-auto p-6 space-y-4" :class="map ? '' : 'max-w-6xl'">
   <header class="flex items-baseline justify-between">
     <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
     <form @submit.prevent="location.hash = searchHash(query.trim())" class="flex-1 mx-6">
@@ -17,10 +37,10 @@
     <a href="/docs" target="_blank" class="text-blue-700 hover:underline">API docs</a>
   </header>
 
-  <nav class="flex flex-wrap gap-1 text-slate-600" x-show="trail.length">
+  <nav class="flex flex-wrap gap-1 text-slate-600" x-show="trail.length && !map">
     <a href="#" class="text-blue-700 hover:underline">refs</a>
-    <template x-for="(t, i) in trail" :key="i">
-      <span>/ <a :href="hashOf(trail.slice(0, i + 1))" class="text-blue-700 hover:underline break-all" x-text="t.name || short(t.id)"></a></span>
+    <template x-for="(c, i) in crumbs()" :key="i">
+      <span>/ <a :href="c.hash" class="text-blue-700 hover:underline break-all" x-text="c.name"></a></span>
     </template>
   </nav>
 
@@ -52,13 +72,14 @@
   </template>
 
   <!-- Refs: one level of their names at a time -->
-  <section x-show="!trail.length && !found && !part && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
+  <section x-show="!trail.length && !found && !part && !map && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
     <div class="p-3 border-b border-slate-200 text-slate-600 break-all">
       <a href="#" class="text-blue-700 hover:underline">refs</a>
       <template x-for="(p, i) in prefixParts()" :key="i">
         <span>/ <a :href="'#refs=' + encodeURIComponent(prefixParts().slice(0, i + 1).join('/') + '/')" class="text-blue-700 hover:underline" x-text="p"></a></span>
       </template>
       <span class="text-slate-500" x-text="'· ' + refs.dirs.length.toLocaleString() + ' folders, ' + refs.refs.length.toLocaleString() + ' refs' + (refs.pending ? ', ' + refs.pending.length.toLocaleString() + ' not stored yet' : '')"></span>
+      <a :href="mapHash({ prefix })" x-show="refs.dirs.length || refs.refs.length" class="float-right text-blue-700 hover:underline" title="All that is in these, drawn by size">Map</a>
     </div>
     <table class="w-full">
       <tbody>
@@ -112,6 +133,42 @@
     </section>
   </template>
 
+  <!-- All that is in refs or an object, drawn by size -->
+  <template x-if="map">
+    <section class="bg-white rounded-lg shadow-sm border border-slate-200 p-3 space-y-2">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
+        <span class="min-w-0 break-all">
+          <template x-for="(c, i) in mapCrumbs()" :key="i"><span><span x-show="i"> / </span><a :href="c.hash" class="text-blue-700 hover:underline" x-text="c.name"></a></span></template>
+          <span class="text-slate-500" x-show="map.root" x-text="map.root ? '· ' + bytes(map.root.size) + ' unpacked, ' + (map.root.files || 1).toLocaleString() + ' files' : ''"></span>
+        </span>
+        <a :href="listHash(map.at)" class="text-blue-700 hover:underline">List</a>
+        <label class="ml-auto">Colour by
+          <select x-model="mapBy" @change="drawMap()" class="border border-slate-300 rounded px-1 py-0.5 bg-white">
+            <option value="stored">how it is stored</option><option value="type">type</option><option value="places">where else it is</option>
+          </select></label>
+        <span class="flex gap-3"><template x-for="k in mapKeys[mapBy]" :key="k[0]"><span class="whitespace-nowrap"><i class="inline-block w-2.5 h-2.5 rounded-sm mr-1" :style="'background:var(' + k[1] + ')'"></i><span x-text="k[0]"></span></span></template></span>
+      </div>
+      <div class="flex gap-3" style="height: calc(100vh - 11rem); min-height: 20rem">
+        <div class="relative flex-1 min-w-0" x-ref="map">
+          <canvas class="absolute inset-0 w-full h-full cursor-pointer" @mousemove="hoverMap($event)" @mouseleave="mapHot = null; drawMap()" @click="clickMap($event)"></canvas>
+          <p x-show="map.busy" class="absolute inset-x-0 top-1/3 mx-auto w-fit rounded bg-white border border-slate-300 shadow px-4 py-2 text-slate-700" x-text="'Adding up: ' + (map.read || 0).toLocaleString() + ' containers read' + (map.left ? ', at least ' + map.left.toLocaleString() + ' to go' : '') + '…'"></p>
+          <p x-show="map.root && !map.root.size && !map.busy" class="absolute inset-x-0 top-1/3 text-center text-slate-500">No files in it.</p>
+          <div x-show="mapHot" x-ref="tip" class="fixed z-10 pointer-events-none max-w-md rounded border border-slate-300 bg-white shadow p-2 break-all">
+            <template x-for="(l, i) in mapTip()" :key="i"><div :class="i ? 'text-slate-600' : 'font-medium'" x-text="l"></div></template>
+          </div>
+        </div>
+        <div class="w-80 shrink-0 overflow-auto border border-slate-200 rounded hidden md:block">
+          <template x-for="k in (map.root && map.root.kids || []).slice(0, 500)" :key="k.name + k.id + k.size">
+            <a :href="mapGo(k)" class="flex justify-between gap-2 px-2 py-1 border-b border-slate-100" :class="mapGo(k) && 'hover:bg-slate-50'" :title="k.name">
+              <span class="truncate" :class="mapGo(k) && 'text-blue-700'" x-text="(k.kids ? '▸ ' : '') + (k.name || '(content)')"></span>
+              <span class="whitespace-nowrap tabular-nums text-slate-600" x-text="bytes(k.size) + ' · ' + (100 * k.size / map.root.size).toFixed(1) + '%'"></span>
+            </a>
+          </template>
+        </div>
+      </div>
+    </section>
+  </template>
+
   <!-- Object -->
   <template x-if="trail.length && obj && !loading">
     <div class="space-y-4">
@@ -119,6 +176,7 @@
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <h2 class="text-lg font-medium break-all" x-text="current().name || short(obj.id)"></h2>
           <div class="flex gap-2">
+            <a x-show="obj.members.length" :href="mapHash({ trail, dir: folders ? dir : '' })" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200" title="All that is in it, drawn by size">Map</a>
             <a :href="contentURL(false)" target="_blank" class="px-3 py-1 rounded bg-slate-100 hover:bg-slate-200">Open</a>
             <a :href="contentURL(true)" class="px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700">Download</a>
             <button type="button" x-show="unpacker" @click="rebuildHere()" :disabled="!!rebuild.phase" class="px-3 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60" title="Fetch what it is stored as, and rebuild it in this browser, not on the server" x-text="rebuild.phase || 'Rebuild here'"></button>
@@ -192,38 +250,57 @@
 
       <section x-show="obj.members.length" class="bg-white rounded-lg shadow-sm border border-slate-200">
         <div class="flex items-center justify-between p-3 border-b border-slate-200">
-          <h3 class="font-medium" x-text="obj.members.length.toLocaleString() + (obj.members.length === 1 ? ' member' : ' members')"></h3>
-          <input x-model="filter" placeholder="Filter" class="border border-slate-300 rounded px-2 py-1 w-64">
+          <h3 class="font-medium break-all" x-text="(rows().files === obj.members.length ? '' : rows().files.toLocaleString() + ' of ') + obj.members.length.toLocaleString() + (obj.members.length === 1 ? ' member' : ' members') + (folders && dir ? ' in ' + dir + '/' : '')"></h3>
+          <span class="flex items-center gap-4">
+            <label x-show="obj.members.some(m => m.path.includes('/'))" class="whitespace-nowrap" title="List one folder at a time, not every path. A filter looks in all folders below"><input type="checkbox" x-model="folders" @change="shown = page; keepFolders()"> folders</label>
+            <input x-model="filter" :placeholder="folders && dir ? 'Filter this folder' : 'Filter'" class="border border-slate-300 rounded px-2 py-1 w-64">
+          </span>
         </div>
         <table class="w-full">
           <tbody>
-            <template x-for="m in members()" :key="m.path + m.id">
+            <template x-for="m in rows().list.slice(0, shown)" :key="m.key">
               <tr class="border-b border-slate-100 hover:bg-slate-50">
-                <td class="p-2 break-all"><a :href="m.id ? hashOf([...trail, {id: m.id, name: m.path}]) : null" :class="[m.id && 'text-blue-700 hover:underline', !m.path && 'italic']" x-text="m.path || '(unnamed) ' + short(m.id)"></a></td>
+                <td class="p-2 break-all"><a :href="m.dir ? dirHash(trail, m.dir) : m.id ? hashOf([...trail, {id: m.id, name: m.path}]) : null" :class="[(m.dir || m.id) && 'text-blue-700 hover:underline', !m.name && 'italic']" x-text="m.name || '(unnamed) ' + short(m.id)"></a> <span x-show="m.dir" class="text-slate-500" x-text="m.dir ? '· ' + m.files.toLocaleString() + (m.files === 1 ? ' file' : ' files') : ''"></span></td>
                 <td class="p-2 text-right tabular-nums whitespace-nowrap" x-text="bytes(m.size)"></td>
               </tr>
             </template>
+            <tr x-show="!rows().list.length"><td class="p-2 text-slate-500" x-text="filter ? 'None match.' : 'No such folder in it.'"></td></tr>
           </tbody>
         </table>
         <!-- Renders the next page as it nears the view; observed again so a sentinel still in view loads another. -->
-        <p x-show="shown < matching().length" class="p-2 text-slate-500" x-text="shown.toLocaleString() + ' of ' + matching().length.toLocaleString() + ' shown'"
-           x-init="const o = new IntersectionObserver(es => { if (es[0].isIntersecting && shown < matching().length) { shown += page; $nextTick(() => { o.unobserve($el); o.observe($el); }); } }, {rootMargin: '800px'}); o.observe($el)"></p>
+        <p x-show="shown < rows().list.length" class="p-2 text-slate-500" x-text="shown.toLocaleString() + ' of ' + rows().list.length.toLocaleString() + ' shown'"
+           x-init="const o = new IntersectionObserver(es => { if (es[0].isIntersecting && shown < rows().list.length) { shown += page; $nextTick(() => { o.unobserve($el); o.observe($el); }); } }, {rootMargin: '800px'}); o.observe($el)"></p>
       </section>
     </div>
   </template>
 </div>
 <script>
+let boxes = null, hotBox = null; // the map as laid out, and the box the pointer is on
+let rowsFor = null; // the last rows() made
+const programs = new Set('dex so jar odex oat vdex art apk apex ko elf bin mbn exe dll class pyc o a'.split(' '));
+const media = new Set('png jpg jpeg webp gif bmp svg mp3 ogg mp4 wav webm m4a flac ttf otf ttc woff woff2'.split(' '));
+// split is p's segments, as /api/map splits it: "." and ".." are names like any other.
+const split = p => p.split('/').filter(Boolean);
 function browse() {
   return {
-    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', every: false, moreLoading: false, copied: false, plan: null, closed: {}, unpacker: false, rebuild: {}, part: null, partAt: [],
+    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', every: false, moreLoading: false, copied: false, plan: null, closed: {}, unpacker: false, rebuild: {}, part: null, partAt: [], dir: '', folders: true,
+    map: null, mapHot: null, mapBy: 'stored',
+    mapKeys: {
+      stored: [['as its bytes', '--map-1'], ['as a difference', '--map-2'], ['built', '--map-3'], ['several small', '--map-4']],
+      type: [['programs', '--map-1'], ['pictures, sound, fonts', '--map-2'], ['other data', '--map-3'], ['several small', '--map-4']],
+      places: [['only here', '--map-1'], ['in other places too', '--map-2'], ['several small', '--map-4']],
+    },
     init() {
+      try { this.folders = localStorage.getItem('folders') !== 'no'; } catch { /* as it is */ }
       setInterval(() => { if (this.part && !this.loading && !document.hidden) this.loadPart(); }, 3000);
       fetch('/unpack/worker.js', { method: 'HEAD' }).then(r => { this.unpacker = r.ok; }, () => {});
       window.addEventListener('hashchange', () => this.route());
+      window.addEventListener('resize', () => this.layMap());
+      matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.drawMap());
       this.$watch('filter', () => { this.shown = this.page; });
       this.route();
     },
-    // The hash is the trail: id:name segments, each URI-encoded, joined by "/".
+    // The hash is the trail: id:name segments, each URI-encoded, joined by "/", then &dir= and a folder in the last.
     hashOf(trail) {
       return '#' + trail.map(t => encodeURIComponent(t.id + ':' + (t.name || ''))).join('/');
     },
@@ -239,6 +316,153 @@ function browse() {
       if (part && part.id) return location.replace(this.hashOf([{ id: part.id, name: part.path || name }]));
       this.part = part || this.part; this.error = error; this.loading = false;
     },
+    // The hash of a map is map=, then the refs' prefix or an object's trail, then &dir= and a folder in it.
+    mapHash(at) { return '#map=' + (at.trail ? this.hashOf(at.trail).slice(1) : 'refs=' + encodeURIComponent(at.prefix || '')) + (at.dir ? '&dir=' + encodeURIComponent(at.dir) : ''); },
+    listHash(at) { return at.trail ? this.dirHash(at.trail, at.dir) : at.prefix ? '#refs=' + encodeURIComponent(at.prefix) : '#'; },
+    // loadMap asks for the map until it is made. The one before stays until then.
+    async loadMap(h) {
+      const seq = this.seq, [where, dir] = h.split('&dir=');
+      const at = where.startsWith('refs=') ? { prefix: decodeURIComponent(where.slice(5)) } : { trail: this.trailOf(where), dir: dir ? decodeURIComponent(dir) : '' };
+      this.map = { at, root: this.map && this.map.root, busy: false, read: 0, left: 0 };
+      this.mapHot = null;
+      const late = setTimeout(() => { if (seq === this.seq && this.map) this.map.busy = true; }, 300);
+      try {
+        for (;;) {
+          const m = await this.get('/api/map?' + new URLSearchParams(at.trail ? { id: at.trail[at.trail.length - 1].id, dir: at.dir } : { prefix: at.prefix }));
+          if (seq !== this.seq) return;
+          if (m.root) { this.map = { at, root: m.root, busy: false }; break; }
+          Object.assign(this.map, { busy: true, read: m.read, left: m.left });
+        }
+      } catch (e) { if (seq === this.seq) { this.error = e.message; this.map = null; } } finally { clearTimeout(late); }
+      this.$nextTick(() => this.layMap());
+    },
+    mapCrumbs() {
+      const { prefix, trail, dir } = this.map.at, out = [{ name: 'refs', hash: this.mapHash({ prefix: '' }) }];
+      const refs = (trail ? trail[0].name || '' : prefix).split('/').filter(Boolean);
+      if (trail) refs.pop();
+      refs.forEach((name, i) => out.push({ name, hash: this.mapHash({ prefix: refs.slice(0, i + 1).join('/') + '/' }) }));
+      (trail || []).forEach((t, i) => out.push({ name: (i ? t.name : (t.name || '').split('/').pop()) || this.short(t.id), hash: this.mapHash({ trail: trail.slice(0, i + 1) }) }));
+      (dir || '').split('/').filter(Boolean).forEach((name, i, all) => out.push({ name, hash: this.mapHash({ trail, dir: all.slice(0, i + 1).join('/') }) }));
+      return out;
+    },
+    // mapInto is where node k, in the one drawn at at, is.
+    mapInto(at, k) {
+      if (k.id) return { trail: [...(at.trail || []), { id: k.id, name: at.trail ? [at.dir, k.name].filter(Boolean).join('/') : at.prefix + k.name }] };
+      return at.trail ? { trail: at.trail, dir: [at.dir, k.name].filter(Boolean).join('/') } : { prefix: at.prefix + k.name + '/' };
+    },
+    // mapGo is the hash of k, directly in what is drawn: past folders that hold one thing alone.
+    mapGo(k) {
+      if (k.small) return null;
+      let at = this.mapInto(this.map.at, k);
+      while (k.kids && k.kids.length === 1 && k.kids[0].kids) { k = k.kids[0]; at = this.mapInto(at, k); }
+      return k.kids ? this.mapHash(at) : k.id ? this.listHash(at) : null;
+    },
+    // The boxes are not of the page's state: watched, tens of thousands would be slow.
+    layMap() {
+      if (!this.map || !this.map.root || !this.$refs.map || !window.d3) return;
+      const box = this.$refs.map.getBoundingClientRect(), dpr = window.devicePixelRatio || 1, cv = this.$refs.map.querySelector('canvas');
+      cv.width = box.width * dpr; cv.height = box.height * dpr;
+      const data = Alpine.raw(this.map).root, least = 8 * data.size / (box.width * box.height); // of 8 px at least
+      const root = d3.hierarchy(data, n => n.size < least ? null : n.kids);
+      root.each(n => { n.value = n.data.size; });
+      const wide = n => n.x1 - n.x0 > 50 && n.y1 - n.y0 > 34;
+      const side = n => Math.min(n.x1 - n.x0, n.y1 - n.y0), gap = n => side(n) > 30 ? 1 : 0; // gaps in many small boxes would leave nothing of them
+      d3.treemap().size([box.width, box.height]).round(true).paddingInner(gap).paddingLeft(gap).paddingRight(gap).paddingBottom(gap).paddingTop(n => !n.depth ? 0 : wide(n) ? 17 : gap(n))(root);
+      root.eachBefore(n => { if (n.depth && side(n) < 8) delete n.children; });
+      boxes = { root, wide };
+      this.drawMap();
+    },
+    // mapColor is the index of n's colour; a container's is the one most of it has.
+    mapColor(n) {
+      const last = this.mapKeys[this.mapBy].length - 1, by = this.mapBy;
+      const of = (d, else_) => {
+        if (d.small) return last;
+        if (by === 'stored') return ['bytes', 'difference', 'built'].indexOf(d.stored);
+        if (by === 'places') return else_ || d.places > 1 ? 1 : 0;
+        const ext = (d.name.match(/\.([a-z0-9]{1,8})(?:\.\d+)?$/i) || ['', ''])[1].toLowerCase();
+        return programs.has(ext) ? 0 : media.has(ext) ? 1 : 2;
+      };
+      const most = (d, else_, sums) => {
+        else_ = else_ || d.places > 1;
+        if (d.kids) d.kids.forEach(k => most(k, else_, sums));
+        else sums[Math.max(of(d, else_), 0)] += d.size;
+        return sums;
+      };
+      const sums = most(n.data, n.ancestors().some(a => a.parent && a.data.places > 1), [0, 0, 0, 0]);
+      return sums.indexOf(Math.max(...sums));
+    },
+    drawMap() {
+      if (!boxes || !this.map || !this.$refs.map) return;
+      const cv = this.$refs.map.querySelector('canvas'), g = cv.getContext('2d'), dpr = window.devicePixelRatio || 1, css = n => getComputedStyle(document.documentElement).getPropertyValue(n), keys = this.mapKeys[this.mapBy].map(k => css(k[1])), ink = css('--map-ink'), label = css('--map-label'), nest = [css('--map-in2'), css('--map-in')];
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, cv.width, cv.height);
+      g.font = '11px system-ui'; g.textBaseline = 'middle';
+      const fit = (s, w) => { if (g.measureText(s).width <= w) return s; while (s.length > 1 && g.measureText(s + '…').width > w) s = s.slice(0, Math.floor(s.length * .9)); return s + '…'; };
+      boxes.root.each(n => {
+        const w = n.x1 - n.x0, h = n.y1 - n.y0;
+        if (w <= 0 || h <= 0 || !n.depth) return;
+        if (n.children) {
+          g.fillStyle = nest[n.depth % 2]; g.fillRect(n.x0, n.y0, w, h);
+          if (boxes.wide(n)) { g.fillStyle = ink; g.fillText(fit((n.data.name || '(content)') + '  ' + this.bytes(n.data.size), w - 8), n.x0 + 4, n.y0 + 9); }
+          return;
+        }
+        if (n.color === undefined || n.by !== this.mapBy) { n.color = this.mapColor(n); n.by = this.mapBy; }
+        g.fillStyle = keys[n.color]; g.fillRect(n.x0, n.y0, w, h);
+        if (w > 10 && h > 10) {
+          const shade = g.createLinearGradient(n.x0, n.y0, n.x1, n.y1);
+          shade.addColorStop(0, '#ffffff30'); shade.addColorStop(1, '#00000020');
+          g.fillStyle = shade; g.fillRect(n.x0, n.y0, w, h);
+        }
+        if (w > 60 && h > 18) {
+          const s = fit(n.data.name || '(content)', w - 12);
+          g.fillStyle = label; g.fillRect(n.x0 + 2, n.y0 + 2, g.measureText(s).width + 6, 14);
+          g.fillStyle = ink; g.fillText(s, n.x0 + 5, n.y0 + 9);
+        }
+      });
+      const hot = hotBox;
+      if (this.mapHot && hot) { g.strokeStyle = ink; g.lineWidth = 2; g.strokeRect(hot.x0 + 1, hot.y0 + 1, hot.x1 - hot.x0 - 2, hot.y1 - hot.y0 - 2); }
+    },
+    boxAt(e) {
+      const box = this.$refs.map.getBoundingClientRect(), x = e.clientX - box.left, y = e.clientY - box.top;
+      let n = boxes && boxes.root;
+      for (let k = n; k; k = (n.children || []).find(c => x >= c.x0 && x < c.x1 && y >= c.y0 && y < c.y1)) n = k;
+      return n;
+    },
+    hoverMap(e) {
+      const n = this.boxAt(e);
+      if (!n || !n.depth) { this.mapHot = null; return this.drawMap(); }
+      if (n !== hotBox || !this.mapHot) { hotBox = n; this.mapHot = {}; this.drawMap(); }
+      this.$nextTick(() => {
+        const t = this.$refs.tip; if (!t) return;
+        const r = t.getBoundingClientRect();
+        t.style.left = Math.max(4, Math.min(e.clientX + 14, innerWidth - r.width - 6)) + 'px';
+        t.style.top = (e.clientY + 16 + r.height > innerHeight ? e.clientY - r.height - 10 : e.clientY + 16) + 'px';
+      });
+    },
+    mapTip() {
+      if (!this.mapHot || !hotBox) return [];
+      const n = hotBox, d = n.data, up = n.ancestors().reverse().slice(1);
+      const shared = up.slice(0, -1).reverse().find(a => a.data.places > 1);
+      return [d.name || '(content)',
+        this.bytes(d.size) + ' · ' + (100 * d.size / boxes.root.data.size).toFixed(1) + '%' + (d.files > 1 ? ' · ' + d.files.toLocaleString() + ' files' : '') + (d.packed ? ' · ' + this.bytes(d.packed) + ' packed' : ''),
+        up.length > 1 ? 'in ' + up.slice(0, -1).map(a => a.data.name || '(content)').join(' / ') : '',
+        { bytes: 'Stored as its bytes', difference: 'Stored as the difference from a similar file', built: 'Built from other files stored' }[d.stored] || '',
+        d.places > 1 ? 'In ' + d.places.toLocaleString() + ' places, stored once' : shared ? (shared.data.name || 'What it is in') + ' is in ' + shared.data.places.toLocaleString() + ' places, stored once' : '',
+      ].filter(Boolean);
+    },
+    clickMap(e) {
+      let n = this.boxAt(e);
+      if (!n || !n.depth || this.map.busy) return;
+      while (n.depth > 1) n = n.parent;
+      const to = this.mapGo(n.data);
+      if (to) location.hash = to;
+    },
+    trailOf(h) {
+      return h.split('/').map(s => {
+        const v = decodeURIComponent(s), i = v.indexOf(':');
+        return { id: v.slice(0, i), name: v.slice(i + 1) };
+      });
+    },
     current() { return this.trail[this.trail.length - 1]; },
     async route() {
       const h = location.hash.slice(1);
@@ -250,16 +474,21 @@ function browse() {
       }
       if (q !== null) this.query = this.searched = q;
       this.part = null;
+      if (h.startsWith('map=')) {
+        this.trail = []; this.obj = this.found = null; this.error = ''; this.loading = false; this.seq++;
+        return this.loadMap(h.slice(4));
+      }
+      this.map = null;
       if (h.startsWith('partial=')) {
         this.partAt = h.slice(8).split('/').map(decodeURIComponent);
         this.trail = []; this.obj = this.found = null; this.error = ''; this.shown = this.page; this.loading = true; this.seq++;
         return this.loadPart();
       }
       const prefix = h.startsWith('refs=') ? decodeURIComponent(h.slice(5)) : null;
-      this.trail = h && q === null && prefix === null ? h.split('/').map(s => {
-        const v = decodeURIComponent(s), i = v.indexOf(':');
-        return { id: v.slice(0, i), name: v.slice(i + 1) };
-      }) : [];
+      const [where, dir] = h && q === null && prefix === null ? h.split('&dir=') : ['', ''], was = this.trail.length && this.obj ? this.hashOf(this.trail) : '';
+      this.trail = where ? this.trailOf(where) : [];
+      this.dir = dir ? decodeURIComponent(dir) : '';
+      if (was && was === this.hashOf(this.trail)) { this.error = ''; this.filter = ''; this.shown = this.page; return; } // another folder of it
       this.error = ''; this.filter = ''; this.shown = this.page; this.obj = null; this.found = null; this.plan = null; this.closed = {}; this.loading = true;
       // A route left before its answer came lets it go.
       const seq = ++this.seq;
@@ -289,12 +518,41 @@ function browse() {
       if (!r.ok) throw new Error(b.detail || b.title || r.statusText);
       return b;
     },
-    matching() {
-      const f = this.filter.toLowerCase();
-      return this.obj.members.filter(m => !f || m.path.toLowerCase().includes(f));
+    // rows are the members listed: with folders on, the folders in dir and then its files, or, if
+    // filtered, every file below it that matches. Kept until one of those changes: there may be many.
+    rows() {
+      const obj = Alpine.raw(this.obj), f = this.filter.toLowerCase(), folders = this.folders, dir = folders ? this.dir : '';
+      const key = [obj, f, folders, dir];
+      if (rowsFor && key.every((k, i) => k === rowsFor.key[i])) return rowsFor;
+      const at = split(dir).map(d => d + '/').join(''), dirs = new Map(), list = [];
+      let files = 0;
+      obj.members.forEach((m, i) => {
+        const path = folders ? split(m.path).join('/') : m.path;
+        if (!path.startsWith(at)) return;
+        const name = path.slice(at.length);
+        if (f && !name.toLowerCase().includes(f)) return;
+        files++;
+        const sub = folders && !f ? name.slice(0, Math.max(name.indexOf('/'), 0)) : '';
+        if (!sub) { list.push({ key: i, name, path: m.path, id: m.id, size: m.size }); return; }
+        const d = dirs.get(sub);
+        if (d) { d.files++; d.size += m.size; } else dirs.set(sub, { key: 'd' + sub, name: sub + '/', dir: at + sub, files: 1, size: m.size });
+      });
+      const byName = (x, y) => x.name < y.name ? -1 : x.name > y.name ? 1 : 0;
+      rowsFor = { key, files, list: folders && !f ? [...[...dirs.values()].sort(byName), ...list.sort(byName)] : list };
+      return rowsFor;
     },
-    members() {
-      return this.matching().slice(0, this.shown);
+    dirHash(trail, dir) { return this.hashOf(trail) + (dir ? '&dir=' + encodeURIComponent(dir) : ''); },
+    keepFolders() { try { localStorage.setItem('folders', this.folders ? 'yes' : 'no'); } catch { /* not kept */ } },
+    // crumbs are the objects gone through, and with folders on, the folders each was in.
+    crumbs() {
+      const out = [], folders = (trail, els) => els.forEach((name, i) => out.push({ name, hash: this.dirHash(trail, els.slice(0, i + 1).join('/')) }));
+      this.trail.forEach((t, i) => {
+        const els = i && this.folders ? split(t.name) : [t.name];
+        folders(this.trail.slice(0, i), els.slice(0, -1));
+        out.push({ name: els.pop() || this.short(t.id), hash: this.hashOf(this.trail.slice(0, i + 1)) });
+      });
+      if (this.folders) folders(this.trail, split(this.dir));
+      return out;
     },
     // refRows are the folders, then the refs, as far as shown.
     refRows() {

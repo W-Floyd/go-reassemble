@@ -55,6 +55,11 @@ the other not:
   each put back by a click, from trash if gc took it. **Browse**: `serve`'s page, with the files
   not stored yet too, to be downloaded as they are. One being stored lists what is found in it so far,
   and says the list is not complete; what is stored of that opens as anything else does.
+  What a container holds is listed a folder at a time, or with **folders** off as every path.
+  **Map** draws a folder, a ref or a container as nested boxes as large as the files are, through
+  every container in it, coloured by how each is stored, its type, or how many places hold it. Click to
+  go in. A size is the file's own, so what is held in several places counts in each. The first map of a
+  large store reads every container's list, and says how far it is; later ones take what was read.
 - `--http-readonly`: the totals, and **Browse**. It has no route that changes anything, and of the mount
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.
@@ -96,8 +101,8 @@ starts with, for when that was turned off, or for objects since imported or stor
 Both show the whole store whatever `--prefix`, and ask for no password. Pages of other sites cannot use
 them: requests of another origin are refused, and so is any host name but this machine's or the
 address's own, which a site could have pointed here (a proxy in front must send one of those). Stored
-files are served sandboxed, so an HTML file in an archive runs no script. Browse loads Tailwind
-and Alpine from a CDN, as `serve` does, and those run with the page's rights.
+files are served sandboxed, so an HTML file in an archive runs no script. Browse loads Tailwind,
+Alpine and d3-hierarchy from a CDN, as `serve` does, and those run with the page's rights.
 
 The number of objects and how they are made take a walk of every recipe (6 s for a million objects), so
 they are kept for 20 times as long as it took, 10 s at least, however many ask. The files, their size and

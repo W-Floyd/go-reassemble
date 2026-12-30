@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -85,4 +86,37 @@ func TestChunksPlaces(t *testing.T) {
 	}
 	b := fmt.Sprintf("build splice@1 in splice@1 %d+%d", second, len(igz))
 	expect(b+" to come", b, "build splice@1 in preflate@1 0+0 to come")
+}
+
+// hookedAt calls hook before each read at an offset.
+type hookedAt struct {
+	*bytes.Reader
+	hook func(off int64)
+}
+
+func (r hookedAt) ReadAt(p []byte, off int64) (int, error) {
+	r.hook(off)
+	return r.Reader.ReadAt(p, off)
+}
+
+// TestZipForetold: where all of a zip's files are is shown while the first of them is read.
+func TestZipForetold(t *testing.T) {
+	z := makeZip([]file{{"a", rnd(343, 3_000_000)}, {"b", rnd(344, 2_000_000)}, {"c", rnd(345, 1000)}}, zip.Store)
+	a := newArchive(t, memstore.New(), Registry(), reassemble.WithProgressMin(1))
+	var got []int64
+	if _, err := a.Ingest(context.Background(), hookedAt{bytes.NewReader(z), func(off int64) {
+		if off < 1_000_000 || off > 2_900_000 {
+			return
+		}
+		for _, c := range a.Chunks(nil) {
+			if got == nil && c.Kind == "analyze" {
+				got = c.Ends
+			}
+		}
+	}}, reassemble.Hint{Path: "x.zip"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(got); n != 10 || got[n-1] != int64(len(z)) || got[1]-got[0] != 3_000_000 || got[4]-got[3] != 2_000_000 {
+		t.Errorf("chunks end at %v, of %d bytes", got, len(z))
+	}
 }

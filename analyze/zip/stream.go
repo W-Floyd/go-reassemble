@@ -3,11 +3,13 @@ package zip
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -133,6 +135,37 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 		}
 	}
 	return nil
+}
+
+// Foretell is by the central directory: a local header's length is not in it, nor whether a
+// descriptor has a signature, but each member's length is, and where the next starts.
+func (Analyzer) Foretell(r io.ReaderAt, size int64) ([]int64, error) {
+	d, err := openSplit(r, []int64{size})
+	if err != nil {
+		return nil, err
+	}
+	es := slices.SortedFunc(slices.Values(d.entries), func(a, b central) int { return cmp.Compare(a.at, b.at) })
+	var ends []int64
+	for i, e := range es {
+		next := d.dir
+		if i+1 < len(es) {
+			next = es[i+1].at
+		}
+		end := next
+		if e.flags()&flagDescribed != 0 {
+			end -= 16
+			if e.csize > max32 || e.usize > max32 {
+				end -= 8
+			}
+		}
+		if data := end - int64(e.csize); e.csize > 0 && data > e.at {
+			ends = append(ends, data)
+		}
+		if ends = append(ends, end); end < next {
+			ends = append(ends, next)
+		}
+	}
+	return append(ends, size), nil
 }
 
 // check matches the central directory, read from the bytes kept, against the local headers

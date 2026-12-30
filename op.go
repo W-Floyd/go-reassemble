@@ -284,6 +284,13 @@ type Streamer interface {
 	Stream(ctx context.Context, r io.Reader, size int64, span func(Span) error) error
 }
 
+// Foreteller is a Streamer of containers that say near their end where all their files are. For one
+// that can be read at offsets, Foretell gives about where its spans will end, in order, before
+// Stream begins: to show what is to come, and for nothing else.
+type Foreteller interface {
+	Foretell(r io.ReaderAt, size int64) ([]int64, error)
+}
+
 // Relister is an Analyzer of containers whose earlier versions listed fewer of their files
 // (Meta's Entries and Empty) than it does, laying them out the same: Archive.Relist brings
 // their recipes up to date. It runs Analyze over what the recipe alone lays out, members read

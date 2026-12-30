@@ -33,7 +33,7 @@ type TaskChunks struct {
 	// under one still going: both only if large enough in Op's object to show, and not too deep.
 	State ChunkState
 	// Total is the object's bytes, if known: more than the last of Ends while its chunks
-	// are still being found.
+	// are still being found, unless its container says where they are (Foreteller).
 	Total int64
 	// Version changes whenever Ends, States or State do, or Total with no Ends.
 	Version uint64
@@ -75,6 +75,8 @@ type chunkMap struct {
 	// left is how many of each cell's chunks are not finished, with chunkMade set if one was
 	// done, not reused. nil while per is 1.
 	left []uint32
+	// ahead is where chunks not added yet are thought to end. While per is 1.
+	ahead []int64
 
 	baseSize int64
 	windows  []ChunkWindow // not changed once set
@@ -87,6 +89,23 @@ const chunkMade = 1 << 31
 var chunkMaps atomic.Uint64
 
 func newChunkMap() *chunkMap { return &chunkMap{per: 1, version: chunkMaps.Add(1) << 32} }
+
+const maxForetold = 1 << 12 // sent again as each chunk is added
+
+// foretell says where chunks to be added will end, about.
+func (m *chunkMap) foretell(ends []int64) {
+	by := (len(ends) + maxForetold - 1) / maxForetold
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last := m.end
+	for i, end := range ends {
+		if (i+1)%by == 0 && end > last || i == len(ends)-1 && end > last {
+			m.ahead = append(m.ahead, end)
+			last = end
+		}
+	}
+	m.version++
+}
 
 // add adds a chunk of n bytes, waiting, and returns its index.
 func (m *chunkMap) add(n int64) int {
@@ -106,6 +125,9 @@ func (m *chunkMap) addLocked(n int64) int {
 	m.n++
 	m.end += n
 	m.version++
+	for len(m.ahead) > 0 && m.ahead[0] <= m.end {
+		m.ahead = m.ahead[1:]
+	}
 	c := i / m.per
 	if c == len(m.ends) {
 		m.ends = append(m.ends, m.end)
@@ -352,6 +374,10 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 			c.Version, c.Per, c.Total = m.version, m.per, max(c.Total, m.end)
 			if !ok || v != m.version {
 				c.Ends, c.States = slices.Clone(m.ends), slices.Clone(m.states)
+				if m.per == 1 {
+					c.Ends = append(c.Ends, m.ahead...)
+					c.States = append(c.States, make([]ChunkState, len(m.ahead))...)
+				}
 				c.BaseSize, c.Windows, c.Kept = m.baseSize, m.windows, slices.Clone(m.kept)
 			}
 			m.mu.Unlock()

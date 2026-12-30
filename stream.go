@@ -216,6 +216,11 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	if src.size < 0 || src.size >= a.progressMin {
 		p.chunks = newChunkMap()
 		at.setChunks(p.chunks)
+		if f, ok := an.(Foreteller); ok && sized {
+			if ends, err := f.Foretell(src, src.size); err == nil { // else Stream says why, if it matters
+				p.chunks.foretell(ends)
+			}
+		}
 	}
 	defer p.discard()
 	var serr error

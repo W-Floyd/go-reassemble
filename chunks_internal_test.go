@@ -225,6 +225,42 @@ func TestChunkWindows(t *testing.T) {
 	}
 }
 
+func TestForetell(t *testing.T) {
+	a := &Archive{archive: &archive{}}
+	_, k := a.withTask(context.Background(), "analyze", "zip", 100)
+	defer k.End()
+	m := newChunkMap()
+	k.setChunks(m)
+	m.foretell([]int64{4, 40, 40, 60, 100})
+	for _, tt := range []struct {
+		add    int64
+		ends   []int64
+		states []ChunkState
+	}{
+		{0, []int64{4, 40, 60, 100}, []ChunkState{0, 0, 0, 0}},
+		{5, []int64{5, 40, 60, 100}, []ChunkState{ChunkDone, 0, 0, 0}}, // not quite where it was thought to end
+		{30, []int64{5, 35, 40, 60, 100}, []ChunkState{ChunkDone, ChunkDone, 0, 0, 0}},
+		{65, []int64{5, 35, 100}, []ChunkState{ChunkDone, ChunkDone, ChunkDone}},
+	} {
+		if tt.add > 0 {
+			m.set(m.add(tt.add), ChunkDone)
+		}
+		if c := a.Chunks(nil)[0]; !slices.Equal(c.Ends, tt.ends) || !slices.Equal(c.States, tt.states) {
+			t.Errorf("%d more: %v %v, want %v %v", tt.add, c.Ends, c.States, tt.ends, tt.states)
+		}
+	}
+	many := make([]int64, 3*maxForetold+1)
+	for i := range many {
+		many[i] = int64(i + 1)
+	}
+	m = newChunkMap()
+	if m.foretell(many); len(m.ahead) > maxForetold || m.ahead[len(m.ahead)-1] != int64(len(many)) {
+		t.Errorf("%d foretold, to %d", len(m.ahead), m.ahead[len(m.ahead)-1])
+	}
+	m = newChunkMap()
+	m.foretell(nil)
+}
+
 func TestCoarse(t *testing.T) {
 	const w, a, d, r = ChunkWaiting, ChunkActive, ChunkDone, ChunkReused
 	m := newChunkMap()

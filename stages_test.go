@@ -45,3 +45,49 @@ func TestStages(t *testing.T) {
 		t.Errorf("ended: %+v", e)
 	}
 }
+
+// TestStagesIngest counts what an ingest has worked through, not what it has read.
+func TestStagesIngest(t *testing.T) {
+	a := &Archive{archive: &archive{progressMin: 1 << 40}}
+	const w, u, d, r = ChunkWaiting, ChunkActive, ChunkDone, ChunkReused
+	for _, tt := range []struct {
+		name   string
+		read   int64
+		states []ChunkState // of members of 250 bytes; nil: no container
+		member int64        // done of the second's analysis
+		want   int64
+	}{
+		{"a plain file, read halfway", 500, nil, 0, 500},
+		{"a plain file, read through", 1000, nil, 0, 990},
+		{"all read, nothing stored", 1000, []ChunkState{u, u, u, u}, 0, 0},
+		{"all read, a member halfway", 1000, []ChunkState{d, u, u, w}, 125, 375},
+		{"one stored already", 1000, []ChunkState{r, u, d, w}, 0, 500},
+		{"a member stored, its task not ended", 1000, []ChunkState{d, d, u, u}, 250, 500},
+		{"all stored, to be committed", 1000, []ChunkState{d, d, r, d}, 0, 990},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := a.StartStages(t.Context(), "storing", "x", 1000)
+			defer s.End(nil)
+			ctx, in := a.withTask(s.In(0), "ingest", "x", 1000)
+			defer in.End()
+			in.Set(tt.read, 0)
+			if tt.states != nil {
+				actx, an := a.withTask(ctx, "analyze", "zip", 1000)
+				defer an.End()
+				m := newChunkMap()
+				for _, st := range tt.states {
+					m.set(m.add(250), st)
+				}
+				an.setChunks(m)
+				octx, o := a.withTask(placeIn(actx, 250, 250), "object", "member", 250)
+				defer o.End()
+				_, dec := a.withTask(octx, "analyze", "gzip", 250)
+				defer dec.End()
+				dec.Set(tt.member, 0)
+			}
+			if got := s.t.status(time.Now()).Done; got != tt.want {
+				t.Errorf("done %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

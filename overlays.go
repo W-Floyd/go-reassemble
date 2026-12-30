@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -317,6 +318,80 @@ func (a *Archive) storeSpan(src *source, d Digests, hint Hint, s *session) (Dige
 	return d, nil, a.record(s, hint, d.ID)
 }
 
+// heldSpan is the hold on a span's bytes, and what lets go of the scratch copy they are read from.
+type heldSpan struct {
+	c     heldChild
+	unpin func()
+}
+
+// holdSpan holds src, the bytes of the span d, until joinSpans is done with it, if d is stored but
+// not as it is: an earlier file it was joined into may take minutes to build it from. It takes of
+// the scratch space the alias workers may (WithAliasPin); without, d is built.
+func (a *Archive) holdSpan(src *source, d Digests, s *session, anc *ancestors) error {
+	if _, err := a.store.BlobSize(d.ID); !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	from, scratch := a.lasting(src, anc)
+	if from == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.spans[d.ID]; ok {
+		return nil
+	}
+	unpin := func() {}
+	if scratch != nil {
+		if a.aliasPinned.Add(d.Size) > a.aliasPin.Load() || !scratch.pin() {
+			a.aliasPinned.Add(-d.Size)
+			return nil
+		}
+		from = pinnedReader{from, scratch}
+		unpin = func() { scratch.unpin(); a.aliasPinned.Add(-d.Size) }
+	}
+	if s.spans == nil {
+		s.spans = map[Hash]heldSpan{}
+	}
+	s.spans[d.ID] = heldSpan{a.hold(d.ID, &source{ReaderAt: from, size: d.Size}, d.Size), unpin}
+	return nil
+}
+
+// letSpansGo ends holdSpan's hold on those of spans, or all if nil.
+func (a *Archive) letSpansGo(s *session, spans []Digests) {
+	s.mu.Lock()
+	var gone []heldSpan
+	if spans == nil {
+		gone = slices.Collect(maps.Values(s.spans))
+		s.spans = nil
+	}
+	for _, d := range spans {
+		if h, ok := s.spans[d.ID]; ok {
+			gone = append(gone, h)
+			delete(s.spans, d.ID)
+		}
+	}
+	s.mu.Unlock()
+	for _, h := range gone {
+		a.release(h.c) // waits for the reads under way
+		h.unpin()
+	}
+}
+
+// pinnedReader reads r while scratch, the copy it reads from, may be: once that is adopted as a
+// blob, it no longer may.
+type pinnedReader struct {
+	r       io.ReaderAt
+	scratch *source
+}
+
+func (r pinnedReader) ReadAt(p []byte, off int64) (int, error) {
+	if !r.scratch.begin() {
+		return 0, fmt.Errorf("reassemble: scratch copy: %w", os.ErrClosed)
+	}
+	defer r.scratch.end()
+	return r.r.ReadAt(p, off)
+}
+
 // joinSpans joins the sets of spans that the container rec was just stored for holds, as a rescan
 // would (overlaySets), but with the spans still stored as they are. anc is the container, and those
 // above it. What is not joined is left as it is.
@@ -355,6 +430,7 @@ func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member 
 	if err != nil || ps == nil {
 		return err
 	}
+	defer a.letSpansGo(s, ps.spans)
 	if done, err := a.overlayDone(s.analyzers, ps); err != nil || done {
 		return err
 	}

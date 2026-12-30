@@ -741,7 +741,10 @@ only those of containers not looked at before, and one cut short goes on from th
 
 As a container is whole once read, ingest joins these itself (`joinSpans`): a span is stored as it
 is, not analyzed, and once the container's recipe is, the spans are laid out and J decomposed, so
-nothing packs or decomposes a span only for it to go. Spans that make up no file are analyzed at the
+nothing packs or decomposes a span only for it to go. One stored already as a range of an earlier
+file, as most are of a release much like the last, is read from the scratch copy of its part till then
+(`holdSpan`), within `alias-pin`: built, it would be twice, each time compressing again what it holds.
+Spans that make up no file are analyzed at the
 end of the ingest, as if they were not parts. A rescan that decomposes a container does the same, the
 spans left analyzed before it goes on to the next. Rescans still look: for what older versions stored.
 What a part or a set of them says of itself is kept in memory (`overlayOf`, `askParts`), so only the

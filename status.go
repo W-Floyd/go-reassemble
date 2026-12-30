@@ -12,7 +12,8 @@ type Status struct {
 	SlotsUsed, Slots int
 	// DeltaHeld of DeltaBudget bytes are held by delta searches.
 	DeltaHeld, DeltaBudget int64
-	// AliasPinned of AliasPin bytes of scratch copies are kept for the alias workers.
+	// AliasPinned of AliasPin bytes of scratch copies are kept for the alias workers, and to join
+	// the parts of a file from.
 	AliasPinned, AliasPin int64
 	PeakRSS               int64
 	RSS                   int64

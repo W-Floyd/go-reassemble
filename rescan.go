@@ -428,6 +428,7 @@ func (a *Archive) rescanMembers(ctx context.Context, ans analyzers, ts []Target,
 		}
 		s := a.newSession(ans)
 		s.idle, s.retries, s.joined = pool, true, told
+		defer a.letSpansGo(s, nil)
 		joined, freed, err := a.joinMembers(octx, c, rec, Hint{Path: hints.name(tg.ID)}, 1, s, &ancestors{h: tg.ID, size: tg.Size})
 		mu.Lock()
 		rep.Trashed += freed
@@ -574,6 +575,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 				s := a.newSession(ans)
 				s.idle, s.barred = pool, setOf(b.h)
 				s.retries, s.joined = true, joined
+				defer a.letSpansGo(s, nil)
 				if ok, err = a.rescanBlob(octx, b.h, hint, s, prog); err == nil {
 					err = a.openSpans(octx, s)
 				}
@@ -974,6 +976,7 @@ func (a *Archive) reanalyze(ctx context.Context, h Hash, target Target, hint Hin
 		s := a.newSession(sub)
 		s.idle, s.barred = pool, setOf(h)
 		s.retries, s.joined = joined != nil, joined
+		defer a.letSpansGo(s, nil)
 		ok, err = a.decompose(ctx, obj, 0, s, &ancestors{h: h})
 		failures = obj.readFailures()
 		if err == nil {

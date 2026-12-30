@@ -109,7 +109,7 @@ type archive struct {
 	gate                 *idleGate
 	gateUsers, ingesting int
 	takes                chan struct{} // idleTakes
-	aliasPinned          atomic.Int64  // bytes of scratch copies pinned for alias workers
+	aliasPinned          atomic.Int64  // bytes of scratch copies pinned for alias workers, and by holdSpan
 	// deltaHeld is what searches hold of deltaMem now; deltaPeak the most since Pack began.
 	deltaHeld, deltaPeak atomic.Int64
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
@@ -738,6 +738,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 		// planned as if deleted
 	} else if hd := p.a.heldBytes(h); hd != nil && !p.noHeld {
 		best = &node{hash: h, size: hd.size, holding: hd, cost: float64(hd.size) / diskSpeed}
+		recipes = nil // what they build from may be hundreds of thousands of objects to look up
 	} else if size >= 0 {
 		best = &node{hash: h, size: size, blob: true, cost: float64(size) / diskSpeed, replans: p.replans}
 	} else if n := p.copyNode(h); n != nil && len(recipes) > 0 {

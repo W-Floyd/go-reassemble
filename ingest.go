@@ -125,6 +125,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 		}
 		s := a.newSession(a.analyzers())
 		s.idle, s.retries = pool, true
+		defer a.letSpansGo(s, nil)
 		ictx := ctx
 		if sec, ok := inPlace(r); ok {
 			s.changed = watch(r)
@@ -250,6 +251,7 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 	sub := a.newSession(ans)
 	sub.idle, sub.barred = s.idle, setOf(o.h)
 	sub.retries, sub.joined = s.retries, s.joined
+	defer a.letSpansGo(sub, nil)
 	ok, err := a.rescanBlob(ctx, o.h, o.hint, sub, nil)
 	if errors.Is(err, ErrNotFound) {
 		if open, oerr := a.isOpaque(o.h); oerr == nil && !open { // its blob deleted by a rescan
@@ -352,8 +354,9 @@ type session struct {
 
 	idle *idlePool // nil without WithIngestAliases
 
-	retries bool       // untried is, or its spans (openSpans), once all is read
-	joined  func(Hash) // told of each file joinSpans makes; may be nil
+	spans   map[Hash]heldSpan // guarded by mu
+	retries bool              // untried is, or its spans (openSpans), once all is read
+	joined  func(Hash)        // told of each file joinSpans makes; may be nil
 
 	changed func() error // an error once the file read in place has changed; may be nil
 
@@ -655,6 +658,9 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 			if was, err = a.foundReal(d.ID); was && depth > 0 { // Ingest takes the top object's last
 				s.idle.add(d, nil, nil)
 			}
+		}
+		if err == nil && anc != nil && anc.span {
+			err = a.holdSpan(src, d, s, anc)
 		}
 		if err == nil {
 			err = a.recordStored(s, hint, d, depth, anc)

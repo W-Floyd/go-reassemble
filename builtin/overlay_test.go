@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -36,6 +37,76 @@ func overlayPart(raw []byte, from, to int) []byte {
 	le.PutUint32(h[16:], uint32(len(raw)/bs))
 	le.PutUint32(h[20:], chunks)
 	return slices.Concat(h, before, body, after)
+}
+
+// TestOverlayStoredSpans: spans stored already, as ranges of the file they were joined into, are
+// read from the parts that hold them, not built again, to join them into another file.
+func TestOverlayStoredSpans(t *testing.T) {
+	const mib = 1 << 20
+	if mke2fs() == "" {
+		t.Skip("no mke2fs")
+	}
+	large := make([]byte, 6*mib)
+	rand.NewChaCha8([32]byte{1}).Read(large)
+	raw := makeExt4(t, append(corpus(1), file{"large", large}), "8M", "-t", "ext4", "-O", "^has_journal", "-b", "4096")
+	raw2 := bytes.Clone(raw)
+	raw2[7*mib] ^= 1 // in the last part
+	parts := func(raw []byte, sum byte) (fs []file) {
+		ats := []int{0, 2 * mib, 4 * mib, 6 * mib, 8 * mib}
+		for i := range len(ats) - 1 {
+			p := overlayPart(raw, ats[i], ats[i+1])
+			p[24] = sum // the image's checksum, which nothing checks: no part is stored already
+			fs = append(fs, file{fmt.Sprintf("system.img_sparsechunk.%d", i), p})
+		}
+		return fs
+	}
+	for _, tt := range []struct {
+		name string
+		pin  int64 // of scratch space
+		held bool
+	}{
+		{"held", 1 << 30, true},
+		{"no room to hold them", 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := memstore.New()
+			var mu sync.Mutex
+			started := map[string]int{}
+			// Without proofs, which are builds of what is stored.
+			a := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithIngestProofs(false), reassemble.WithAliasPin(tt.pin), reassemble.WithProgressMin(1), reassemble.WithObserver(func(e reassemble.Event) {
+				if e, ok := e.(reassemble.TaskStarted); ok {
+					mu.Lock()
+					started[e.Status.Kind+" "+e.Status.Name]++
+					mu.Unlock()
+				}
+			}))
+			if _, err := a.Ingest(ctx, bytes.NewReader(makeZip(parts(raw, 1), zip.Deflate)), reassemble.Hint{Path: "1.zip"}); err != nil {
+				t.Fatal(err)
+			}
+			clear(started)
+			z := makeZip(parts(raw2, 2), zip.Deflate)
+			d, err := a.Ingest(ctx, bytes.NewReader(z), reassemble.Hint{Path: "2.zip"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := started["build blockmap@1"]; (n == 0) != tt.held {
+				t.Errorf("%d builds of the image, want none: %v", n, tt.held)
+			}
+			for _, want := range [][]byte{raw, raw2, z} {
+				var got bytes.Buffer
+				if err := a.Build(ctx, reassemble.DefaultHash.Sum(want), &got); err != nil || !bytes.Equal(got.Bytes(), want) {
+					t.Errorf("%d bytes do not build: %v", len(want), err)
+				}
+			}
+			if d.Size != int64(len(z)) {
+				t.Errorf("%d bytes, want %d", d.Size, len(z))
+			}
+			if n := a.Status().AliasPinned; n != 0 {
+				t.Errorf("%d bytes of scratch space still pinned", n)
+			}
+		})
+	}
 }
 
 // TestOverlay: the spans of the parts one container holds are laid out as their file, if they are

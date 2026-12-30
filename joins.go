@@ -978,7 +978,9 @@ func (a *Archive) readParts(ctx context.Context, j joinSet) (Digests, []byte, er
 	for _, p := range j.parts {
 		cm.add(p.Size)
 	}
-	TaskOf(ctx).setChunks(cm)
+	t := TaskOf(ctx)
+	t.setChunks(cm)
+	w = &taskWriter{w: w, t: t}
 	var err error
 	for i, p := range j.parts {
 		cm.set(i, ChunkActive)
@@ -1032,6 +1034,7 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 		s := a.newSession(ans)
 		s.idle, s.barred = pool, setOf(h)
 		s.retries, s.joined = true, rep.joining(&mu)
+		defer a.letSpansGo(s, nil)
 		ok, err := a.decompose(octx, obj, 0, s, &ancestors{h: h, size: d.Size, parts: true})
 		if err == nil {
 			err = a.openSpans(octx, s)

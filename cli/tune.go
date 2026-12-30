@@ -74,7 +74,7 @@ var tunables = []tunable{
 			n, err := parseSize(v)
 			return reassemble.WithWideHash(n), err
 		}},
-	{"alias-pin", "scratch space ingest keeps of decomposed objects for their aliases, past which they are rebuilt to take them", "64G",
+	{"alias-pin", "scratch space ingest keeps of decomposed objects for their aliases, and of split images' parts to join them, past which they are rebuilt", "64G",
 		func(v string) (reassemble.Option, error) {
 			n, err := sizeOrZero(v)
 			return reassemble.WithAliasPin(n), err

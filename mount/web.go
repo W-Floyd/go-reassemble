@@ -342,8 +342,9 @@ type webStatus struct {
 	Tasks    []webTask     `json:"tasks"`
 	More     webRest       `json:"more"` // tasks not in Tasks
 	Idle     webRest       `json:"idle"`
-	Ended    []webTask     `json:"ended"` // the last of Tasks, and their Parts, to end
-	Trash    int64         `json:"trash"` // on disk
+	Ended    []webTask     `json:"ended"`              // the last of Tasks, and their Parts, to end
+	Counting *webTask      `json:"counting,omitempty"` // the walk for the totals, in none of the others
+	Trash    int64         `json:"trash"`              // on disk
 	Free     int64         `json:"free"`
 	Total    int64         `json:"total"`
 	Log      []event       `json:"log"` // newest first
@@ -421,6 +422,21 @@ func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 	return ts, more, idle
 }
 
+// statsOp is the task of Archive.Stats: the page's own doing, and no work on the files.
+const statsOp = "stats"
+
+// splitCounting is ops without that walk, and it, nil if none is under way.
+func splitCounting(ops []reassemble.OpStatus) (rest []reassemble.OpStatus, counting *webTask) {
+	for _, o := range ops {
+		if o.Op == statsOp {
+			counting = &webTask{Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds()}
+		} else {
+			rest = append(rest, o)
+		}
+	}
+	return rest, counting
+}
+
 func (d *drops) status(dir string) (webStatus, error) {
 	s := webStatus{Store: d.st.Dir(), Dir: dir, Prefix: d.o.Prefix, Files: []waitingFile{}}
 	trash, err := d.st.TrashTotals()
@@ -431,9 +447,14 @@ func (d *drops) status(dir string) (webStatus, error) {
 	if s.Free, s.Total, err = d.st.DiskSpace(); err != nil {
 		return s, err
 	}
-	s.Tasks, s.More, s.Idle = webTasks(d.a.Ops())
+	ops, counting := splitCounting(d.a.Ops())
+	s.Counting = counting
+	s.Tasks, s.More, s.Idle = webTasks(ops)
 	s.Ended = []webTask{}
 	for _, t := range d.a.Ended() {
+		if t.Kind == statsOp {
+			continue
+		}
 		s.Ended = append(s.Ended, webTask{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Seconds: t.Elapsed.Seconds()})
 	}
 	d.logMu.Lock()

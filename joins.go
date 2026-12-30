@@ -229,15 +229,19 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 	if err != nil {
 		return nil, err
 	}
-	if n := len(sets) + len(splits); n+len(firsts) > 0 { // telling reads the parts, which may be builds
-		var t *Task
-		ctx, t = a.countTask(ctx, "finding", "split files", "names", int64(n))
-		defer t.End()
+	n := len(sets) + len(splits)
+	if overlays {
+		n += len(firsts)
 	}
-	found := TaskOf(ctx)
+	next := func() context.Context { return ctx }
+	if n > 0 { // telling reads the parts, which may be builds
+		tctx, t := a.countTask(ctx, "finding", "split files", "names", int64(n))
+		defer t.End()
+		next = countSteps(tctx, n)
+	}
 	var out []joinSet
 	for _, stem := range slices.Sorted(maps.Keys(sets)) {
-		s := sets[stem]
+		ctx, s := next(), sets[stem]
 		type start struct {
 			path string
 			h    Hash
@@ -268,15 +272,13 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 			}
 			out = append(out, js...)
 		}
-		found.Add(1)
 	}
 	for _, stem := range slices.Sorted(maps.Keys(splits)) {
-		js, err := a.splitSetsOf(ctx, ans, splitBy, splits[stem])
+		js, err := a.splitSetsOf(next(), ans, splitBy, splits[stem])
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, js...)
-		found.Add(1)
 	}
 	// One tried is dropped only now: it still makes another with its first part ambiguous.
 	var ferr error
@@ -285,11 +287,18 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 		ferr = cmp.Or(ferr, err)
 		return slices.Contains(tried, j.key)
 	})
-	if ferr != nil || !overlays {
-		return out, ferr
+	if ferr != nil {
+		return nil, ferr
 	}
-	os, err := a.overlaySets(ctx, ans, firsts)
-	return append(out, os...), err
+	if overlays {
+		os, err := a.overlaySets(next, ans, firsts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, os...)
+	}
+	next()
+	return out, nil
 }
 
 // setsFrom is every set that starts with first, of path p, and goes on with the parts numbered

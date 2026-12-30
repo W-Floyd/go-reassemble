@@ -57,10 +57,11 @@ func overlayPart(p string) (stem string, n int, ok bool) {
 // their parts the same, and a container is known to be whole, where of loose files the last
 // may be missing with nothing to show it. The parts are numbered without a gap, declare one
 // size, and their spans follow each other.
-func (a *Archive) overlaySets(ctx context.Context, ans analyzers, firsts map[string][]Hash) ([]joinSet, error) {
+func (a *Archive) overlaySets(next func() context.Context, ans analyzers, firsts map[string][]Hash) ([]joinSet, error) {
 	var out []joinSet
 	seen := map[string]bool{}
 	for _, p := range slices.Sorted(maps.Keys(firsts)) {
+		ctx := next()
 		for _, h := range firsts[p] {
 			if err := ctx.Err(); err != nil {
 				return nil, err

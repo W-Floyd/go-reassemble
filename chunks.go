@@ -32,7 +32,7 @@ type TaskChunks struct {
 	// State is waiting for a build to come, as the recipes say, and done for a task that has ended
 	// under one still going: both only if large enough in Op's object to show, and not too deep.
 	State ChunkState
-	// Total is the object's bytes, if known: more than the last of Ends while its chunks
+	// Total is the object's bytes (or how many a task that counts is to do, each a byte), if known: more than the last of Ends while its chunks
 	// are still being found, unless its container says where they are (Foreteller).
 	Total int64
 	// Version changes whenever Ends, States or State do, or Total with no Ends.
@@ -273,6 +273,28 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 	}
 	t.setChunks(m)
 	return m
+}
+
+// countSteps shows each of the n things the task ctx carries counts as a chunk. next is the context
+// for work on the next of them, what was before it being done: a build it reads is shown there, not
+// as the whole of the task. Call it once more when all are done.
+func countSteps(ctx context.Context, n int) (next func() context.Context) {
+	t, m, i := TaskOf(ctx), newChunkMap(), -1
+	for range n {
+		m.addLocked(1)
+	}
+	t.setChunks(m)
+	return func() context.Context {
+		if i >= 0 {
+			m.set(i, ChunkDone)
+			t.Add(1)
+		}
+		if i++; i >= n {
+			return ctx
+		}
+		m.set(i, ChunkActive)
+		return placeIn(ctx, int64(i), 1)
+	}
 }
 
 // maxShownMin is the most a build must be of to be shown by Chunks, however few are reported.

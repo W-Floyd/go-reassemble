@@ -214,6 +214,50 @@ func TestPassChunks(t *testing.T) {
 	p.stop()
 }
 
+// TestCountSteps: what a task that counts reads is shown at the one it is at, and once ended stays
+// there, and never stands for the whole of the task.
+func TestCountSteps(t *testing.T) {
+	a := &Archive{archive: &archive{progressMin: 1 << 40}}
+	ctx, top := a.countTask(context.Background(), "finding", "split files", "names", 3)
+	next := countSteps(ctx, 3)
+	read := func(ctx context.Context) *Task {
+		_, b := a.withTask(ctx, "build", "splice@1", 50)
+		b.setChunks(newChunkMap())
+		return b
+	}
+	const w, x, d = ChunkWaiting, ChunkActive, ChunkDone
+	var b *Task
+	for _, tt := range []struct {
+		name   string
+		do     func()
+		states []ChunkState
+		builds []string // each at+len, and state
+	}{
+		{"not begun", func() {}, []ChunkState{w, w, w}, nil},
+		{"the first, its build under way", func() { b = read(next()) }, []ChunkState{x, w, w}, []string{"0+1 1"}},
+		{"its build ended", func() { b.End() }, []ChunkState{x, w, w}, []string{"0+1 2"}},
+		{"the second, reading nothing", func() { next() }, []ChunkState{d, x, w}, []string{"0+1 2"}},
+		{"the last", func() { b = read(next()) }, []ChunkState{d, d, x}, []string{"0+1 2", "2+1 1"}},
+		{"all done", func() { b.End(); next() }, []ChunkState{d, d, d}, []string{"0+1 2", "2+1 2"}},
+	} {
+		tt.do()
+		var builds []string
+		for _, c := range a.Chunks(nil) {
+			if c.ID != top.id {
+				builds = append(builds, fmt.Sprintf("%d+%d %d", c.At, c.Len, c.State))
+			} else if c.Total != 3 || !slices.Equal(c.States, tt.states) {
+				t.Errorf("%s: %v of %d, want %v", tt.name, c.States, c.Total, tt.states)
+			}
+		}
+		if !slices.Equal(builds, tt.builds) {
+			t.Errorf("%s: builds %q, want %q", tt.name, builds, tt.builds)
+		}
+	}
+	if top.End(); top.doneNow() != 3 {
+		t.Errorf("%d done, want 3", top.doneNow())
+	}
+}
+
 func TestChunkWindows(t *testing.T) {
 	a := &Archive{archive: &archive{}}
 	_, ct := a.withTask(context.Background(), "chunks", "base", 0)

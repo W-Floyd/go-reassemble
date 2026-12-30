@@ -29,8 +29,11 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
 #hover { height: 42px; margin-top: 6px; overflow: hidden; overflow-wrap: anywhere; }
 /* A job's line is of one height whatever it is at, so nothing below it moves. */
 .job { display: flex; gap: 12px; height: 32px; line-height: 21px; border-top: 1px solid var(--line); padding: 5px 14px; cursor: pointer; } .job.ended { opacity: .45; }
-.job > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .job > :first-child { flex: 0 1 auto; min-width: 6rem; } .job > :nth-child(2) { flex: 1 1 0; min-width: 6rem; }
-.job > :last-child { flex: none; min-width: 10rem; text-align: right; font-variant-numeric: tabular-nums; }
+.job > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A long name gives way to how far it is, and is cut before its end, which tells files apart as its start does. */
+.job > :first-child { flex: 0 1 auto; min-width: 6rem; display: flex; white-space: pre; } .job > :nth-child(2) { flex: 1 0 auto; min-width: 6rem; max-width: calc(100% - 20rem); font-variant-numeric: tabular-nums; }
+.job .most { overflow: hidden; text-overflow: ellipsis; } .job .end { flex: none; }
+.job > :last-child { flex: 1 0 auto; min-width: 10rem; text-align: right; font-variant-numeric: tabular-nums; }
 .key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 12px; vertical-align: -1px; }
 #error { padding: 10px 14px; border: 1px solid var(--bad); border-radius: 8px; color: var(--bad); }
 </style>
@@ -45,7 +48,7 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
   <div id="error" role="alert" hidden></div>
   <div id="status" style="display:grid;gap:16px">
     <section>
-      <div class="head"><h2>The store</h2></div>
+      <div class="head"><h2>The store</h2><span class="dim" id="counting"></span></div>
       <div class="stats" id="totals"><span>Counting…</span></div>
     </section>
     <section class="admin">
@@ -155,7 +158,8 @@ function about(t) {
   else if (at.total && at.unit === 'bytes') out.push(stage + bytes(at.total));
   if (st && !(at.finishing && at.finishing.Total)) {
     const of = amount(st);
-    out.push(st.op + (st.object ? (against[st.op] || ' ') + (/^[0-9a-f]{64}$/.test(st.object) ? st.object.slice(0, 12) : st.object) : '') + (of ? ', ' + of : ''));
+    if (st.op === 'rebuildable') out.push('checking it can be rebuilt' + (of ? ', ' + of : ''));
+    else out.push(st.op + (st.object ? (against[st.op] || ' ') + (/^[0-9a-f]{64}$/.test(st.object) ? st.object.slice(0, 12) : st.object) : '') + (of ? ', ' + of : ''));
   }
   if (at.expected && at.seconds > at.expected) out.push('estimated at ' + left(at.expected));
   if (at === t && t.parts && t.parts.length) out.push((t.parts.length + t.more.n + t.idle.n).toLocaleString() + ' in hand');
@@ -171,6 +175,12 @@ function newJob() {
   j.row = el('div', { className: 'job', onclick: e => { if (!e.target.closest('a')) zoomTo(j, 0, 1); } }, j.what, j.text, j.time);
   return j;
 }
+// nameParts is t's name, its end apart: what comes before that is cut if there is no room.
+function nameParts(t) {
+  const verb = (verbs[t.op] || t.op) + ' ', name = named(t.object), chars = [...t.object], tail = chars.length > 32 ? 12 : 0;
+  if (name !== t.object || !tail) return [el('span', { className: 'most' }, verb, name)];
+  return [el('span', { className: 'most' }, verb + chars.slice(0, -tail).join('')), el('span', { className: 'end' }, chars.slice(-tail).join(''))];
+}
 function fillJob(j, t) {
   if (j.id !== t.id) {
     if (view && view.some(([k]) => k === j)) view = null;
@@ -178,7 +188,7 @@ function fillJob(j, t) {
   }
   j.id = t.id; j.t = t; j.ended = 0;
   j.row.classList.remove('ended');
-  put(j.what, [(verbs[t.op] || t.op) + ' ', named(t.object)]);
+  put(j.what, nameParts(t)); j.what.title = t.object;
   const text = about(t), rest = leftOf(t);
   put(j.text, [text]); j.text.title = text;
   put(j.time, [(rest ? rest + ' · ' : '') + left(t.seconds)]);
@@ -233,6 +243,7 @@ function render(s) {
     stat(bytes(s.trash), 'in trash, until purge is run'),
     stat(bytes(s.free), 'free of ' + bytes(s.total)),
     stat(s.packing ? 'now' : s.packOwed ? 'due' : s.unpacked ? 'off' : 'done', 'packing what was stored'));
+  $('counting').textContent = s.counting ? 'counting objects' + (s.counting.total ? ', ' + Math.floor(100 * Math.min(1, s.counting.done / s.counting.total)) + '%' : '') : '';
   fillJobs(s.tasks, new Map((s.ended || []).map(t => [t.id, t])));
   $('rest').textContent = restOf(s) || (s.tasks.length ? 'Nothing else in hand' : 'Nothing in hand');
   drawStack();
@@ -371,6 +382,7 @@ function say(hit) {
   if (t !== b.s) path.push(nameOf(t));
   let text = path.join(' › ');
   if (t.bare) text += ': ' + about(j.t);
+  else if (t.id === j.t.id && j.t.unit !== 'bytes') text += ': ' + about(j.t) + (i < 0 ? '' : '; number ' + (i + 1).toLocaleString() + ': ' + stateNames[t.states[i]]);
   else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === 1 ? bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total) : bytes(t.total) + ', ' + stateNames[t.state]);
   else {
     let done = 0;
@@ -425,6 +437,17 @@ function settle() {
   for (const j of jobs) { j.wide /= sum; j.x = x; x += j.wide; }
   return moving;
 }
+// fitted is name cut in its middle to room pixels, and its width.
+function fitted(g, name, room) {
+  let wide = g.measureText(name).width;
+  if (wide <= room) return [name, wide];
+  const chars = [...name];
+  for (let n = Math.min(chars.length - 1, Math.floor(chars.length * room / wide)); ; n--) {
+    const tail = n < 12 ? 0 : Math.min(12, n >> 1), cut = chars.slice(0, Math.max(1, n - tail)).join('') + '…' + (tail ? chars.slice(-tail).join('') : '');
+    wide = g.measureText(cut).width;
+    if (wide <= room || n <= 1) return [cut, wide];
+  }
+}
 function drawStack() {
   if (!jobs.length) return;
   const under = new Map();
@@ -472,8 +495,7 @@ function drawStack() {
       if (basesOf(k)) drawBase(g, k, hit && hit.b === k ? hit.i : -1, X0, X1, first, Math.min(total, first + (X1 - X0) * each), dpr, color);
       g.globalAlpha = alpha;
       if (X1 - X0 > 48 * dpr) {
-        let name = labelOf(k), room = X1 - X0 - 12 * dpr, wide = g.measureText(name).width;
-        if (wide > room) { name = name.slice(0, Math.max(1, Math.floor(name.length * room / wide) - 1)) + '…'; wide = g.measureText(name).width; }
+        const [name, wide] = fitted(g, labelOf(k), X1 - X0 - 12 * dpr);
         const mid = y + stripHigh * dpr / 2;
         g.globalAlpha = .8 * alpha; g.fillStyle = card; g.fillRect(X0 + 2 * dpr, mid - 7 * dpr, wide + 6 * dpr, 14 * dpr);
         g.globalAlpha = alpha; g.fillStyle = text; g.fillText(name, X0 + 5 * dpr, mid + dpr / 2);

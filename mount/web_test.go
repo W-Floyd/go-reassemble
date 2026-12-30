@@ -268,8 +268,13 @@ func TestWebTasks(t *testing.T) {
 		{"two of a pass's", joining(9, op("a", 1, 9), op("empty", 1, 0)), "joining ", webRest{}, webRest{}},
 		{"aliases waiting on their ingest", []reassemble.OpStatus{{Op: "aliases", Object: "x", Unit: "bytes"}}, "", webRest{}, webRest{}},
 	} {
+		// Beside the walk for the totals, which is not one of them.
+		beside, counting := splitCounting(append([]reassemble.OpStatus{{Op: "stats", Object: "store", Unit: "recipes", Done: 3, Total: 4}}, tt.ops...))
+		if counting == nil || counting.Done != 3 || counting.Total != 4 {
+			t.Errorf("%s: the walk for the totals: %+v", tt.name, counting)
+		}
 		// As the parts of a pass, too.
-		ts, more, idle := webTasks(tt.ops)
+		ts, more, idle := webTasks(beside)
 		pass, _, _ := webTasks([]reassemble.OpStatus{{Op: "packing", Unit: "bytes", Done: 1, Total: 2, Parts: tt.ops}})
 		for _, got := range []webTask{{Parts: ts, More: more, Idle: idle}, pass[0]} {
 			var names []string

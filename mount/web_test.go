@@ -193,6 +193,15 @@ func TestWeb(t *testing.T) {
 	write("two")
 	post("store", request{Name: name})
 	settled(t, store)
+	// Not once the walk of the recipes is due again.
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		_, body, _ := ask("GET", "/api/stats", "")
+		if want := `{"files":1,"fileBytes":3,`; strings.HasPrefix(body, want) {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("stats %s, want %s…", body, want)
+		}
+	}
 	if err := os.Remove(p); err != nil {
 		t.Fatal(err)
 	}

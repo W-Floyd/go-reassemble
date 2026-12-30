@@ -91,8 +91,9 @@ address's own, which a site could have pointed here (a proxy in front must send 
 files are served sandboxed, so an HTML file in an archive runs no script. Browse loads Tailwind
 and Alpine from a CDN, as `serve` does, and those run with the page's rights.
 
-The totals take a walk of every recipe (6 s for a million objects), so they are kept for 20 times as
-long as they took, 10 s at least, however many ask.
+The number of objects and how they are made take a walk of every recipe (6 s for a million objects), so
+they are kept for 20 times as long as it took, 10 s at least, however many ask. The files, their size and
+the disk they take are read in moments, and so are as they are now.
 
 `purge` is on neither: admin shows what trash holds.
 

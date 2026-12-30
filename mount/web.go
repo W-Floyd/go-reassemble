@@ -129,57 +129,121 @@ type webOp struct {
 	Bytes   int64  `json:"bytes"`
 }
 
-// totals are the store's, kept for a while: they take a walk of every recipe.
+// totals are the store's. What takes a walk of every recipe is kept for long; the files and the
+// disk they take are read in moments.
 type totals struct {
-	walk sync.Mutex // held by the one walking
+	walked kept[webStats]
+	files  kept[webStats]
+	sizes  map[reassemble.Hash]int64 // of the files, which files' reader alone uses
+}
+
+// kept is an answer given again for 20 times as long as it took to get.
+type kept[T any] struct {
+	get sync.Mutex // held by the one getting it
 
 	mu   sync.Mutex
-	s    *webStats
+	v    *T
 	at   time.Time
 	took time.Duration
 }
 
+func (k *kept[T]) now(least time.Duration) (v *T, fresh bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.v, time.Since(k.at) < max(least, 20*k.took)
+}
+
+// or is the answer kept, for least or more, or f's; while another asks f, what was.
+func (k *kept[T]) or(least time.Duration, f func() (T, error)) (T, error) {
+	v, fresh := k.now(least)
+	if fresh {
+		return *v, nil
+	}
+	if v == nil {
+		k.get.Lock()
+	} else if !k.get.TryLock() {
+		return *v, nil
+	}
+	defer k.get.Unlock()
+	if v, fresh = k.now(least); fresh {
+		return *v, nil
+	}
+	start := time.Now()
+	got, err := f()
+	if err != nil {
+		return got, err
+	}
+	k.mu.Lock()
+	k.v, k.at, k.took = &got, time.Now(), time.Since(start)
+	k.mu.Unlock()
+	return got, nil
+}
+
 func (d *drops) stats(ctx context.Context) (webStats, error) {
-	t := &d.totals
-	kept := func() (s *webStats, fresh bool) {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		return t.s, time.Since(t.at) < max(10*time.Second, 20*t.took)
+	s, err := d.totals.walked.or(10*time.Second, func() (webStats, error) { return d.walkStats(ctx) })
+	if err != nil {
+		return s, err
 	}
-	s, fresh := kept()
-	if !fresh {
-		if s == nil {
-			t.walk.Lock()
-		} else if !t.walk.TryLock() { // what was, while another walks
-			fresh = true
-		}
+	f, err := d.totals.files.or(0, func() (webStats, error) { return d.fileStats(ctx) })
+	if err != nil {
+		return s, err
 	}
-	if !fresh {
-		defer t.walk.Unlock()
-		if s, fresh = kept(); !fresh {
-			start := time.Now()
-			all, err := d.a.Stats(ctx)
-			if err != nil {
-				return webStats{}, err
-			}
-			s = &webStats{Files: all.Refs, FileBytes: all.RefBytes, Stored: all.Stored, Objects: all.Objects, Ops: []webOp{}}
-			if all.RefBytes > 0 {
-				s.Saved = all.Saved()
-			}
-			for op, o := range all.Recipes {
-				s.Ops = append(s.Ops, webOp{op, d.a.Registry().Describe(op), o.Recipes, o.Bytes})
-			}
-			slices.SortFunc(s.Ops, func(a, b webOp) int { return cmp.Or(cmp.Compare(b.Bytes, a.Bytes), cmp.Compare(a.Op, b.Op)) })
-			t.mu.Lock()
-			t.s, t.at, t.took = s, time.Now(), time.Since(start)
-			t.mu.Unlock()
-		}
+	s.Files, s.FileBytes = f.Files, f.FileBytes
+	if f.Stored >= 0 {
+		s.Stored = f.Stored
 	}
-	out := *s
+	s.Saved = reassemble.Stats{RefBytes: s.FileBytes, Stored: s.Stored}.Saved()
 	d.mu.RLock()
-	out.Waiting = len(d.waiting)
+	s.Waiting = len(d.waiting)
 	d.mu.RUnlock()
-	return out, nil
+	return s, nil
+}
+
+// fileStats is how many files there are, what the different ones come to, and what the store takes
+// on disk, -1 if its running total is not whole.
+func (d *drops) fileStats(ctx context.Context) (webStats, error) {
+	var s webStats
+	refs, err := d.st.Refs()
+	if err != nil {
+		return s, err
+	}
+	s.Files = len(refs)
+	sizes := make(map[reassemble.Hash]int64, len(refs))
+	for _, h := range refs {
+		if _, ok := sizes[h]; ok {
+			continue
+		}
+		n, ok := d.totals.sizes[h]
+		if !ok {
+			if err := ctx.Err(); err != nil {
+				return s, err
+			}
+			if n, err = d.a.Size(h); err != nil {
+				return s, err
+			}
+		}
+		sizes[h] = n
+		s.FileBytes += n
+	}
+	d.totals.sizes = sizes
+	t, err := d.a.Totals()
+	if s.Stored = t.Stored; t.Incomplete() {
+		s.Stored = -1
+	}
+	return s, err
+}
+
+func (d *drops) walkStats(ctx context.Context) (webStats, error) {
+	all, err := d.a.Stats(ctx)
+	if err != nil {
+		return webStats{}, err
+	}
+	s := webStats{Stored: all.Stored, Objects: all.Objects, Ops: []webOp{}}
+	for op, o := range all.Recipes {
+		s.Ops = append(s.Ops, webOp{op, d.a.Registry().Describe(op), o.Recipes, o.Bytes})
+	}
+	slices.SortFunc(s.Ops, func(a, b webOp) int { return cmp.Or(cmp.Compare(b.Bytes, a.Bytes), cmp.Compare(a.Op, b.Op)) })
+	return s, nil
 }
 
 // admin is the page that can change things.

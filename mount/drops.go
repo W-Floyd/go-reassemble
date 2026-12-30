@@ -58,7 +58,6 @@ type drops struct {
 	rescanning context.CancelFunc
 
 	gc, sweep, purge chore
-	purgeOlder       *time.Duration // PurgeOptions.Older of the purge asked for
 
 	unjoined bool // files were stored since parts were last looked for (Archive.JoinParts)
 	joining  context.CancelFunc
@@ -72,9 +71,10 @@ type drops struct {
 // chore is work done only when asked for from the web page.
 type chore struct {
 	name  string
-	do    func(context.Context) error // and log what it did
-	asked bool                        // and not done
-	cut   bool                        // an ingest stopped it: it starts again once all is quiet
+	do    func(ctx context.Context, older *time.Duration) error // and log what it did
+	older *time.Duration                                        // GCOptions.Older or PurgeOptions.Older, as asked for
+	asked bool                                                  // and not done
+	cut   bool                                                  // an ingest stopped it: it starts again once all is quiet
 	stop  context.CancelFunc
 }
 
@@ -1060,8 +1060,9 @@ func (d *drops) rescanRun(ctx context.Context) func() {
 func (d *drops) choreRun(ctx context.Context, c *chore) func() {
 	ctx, c.stop = context.WithCancel(ctx)
 	c.cut = false
+	older := c.older
 	return func() {
-		err := c.do(ctx)
+		err := c.do(ctx, older)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		stopped := ctx.Err() != nil
@@ -1078,9 +1079,9 @@ func (d *drops) choreRun(ctx context.Context, c *chore) func() {
 	}
 }
 
-func (d *drops) collect(ctx context.Context) error {
+func (d *drops) collect(ctx context.Context, older *time.Duration) error {
 	start := time.Now()
-	rep, err := d.a.GC(ctx, reassemble.GCOptions{})
+	rep, err := d.a.GC(ctx, reassemble.GCOptions{Older: older})
 	if err == nil || rep.Swept > 0 {
 		held := ""
 		if rep.Held > 0 {
@@ -1092,7 +1093,7 @@ func (d *drops) collect(ctx context.Context) error {
 	return err
 }
 
-func (d *drops) sweepLeft(ctx context.Context) error {
+func (d *drops) sweepLeft(ctx context.Context, _ *time.Duration) error {
 	start := time.Now()
 	rep, err := d.a.Sweep(ctx, reassemble.SweepOptions{})
 	if err == nil || rep.Files > 0 {
@@ -1106,16 +1107,13 @@ func (d *drops) sweepLeft(ctx context.Context) error {
 	return err
 }
 
-func (d *drops) purgeTrash(ctx context.Context) error {
+func (d *drops) purgeTrash(ctx context.Context, older *time.Duration) error {
 	start := time.Now()
-	d.mu.RLock()
-	older := d.purgeOlder
-	d.mu.RUnlock()
 	rep, err := d.a.Purge(ctx, reassemble.PurgeOptions{Older: older})
 	if err == nil || rep.Blobs+rep.Recipes > 0 {
 		var more string
 		if rep.Proven > 0 {
-			more = fmt.Sprintf("; %s objects, %s, rebuilt without it first", thousands(int64(rep.Proven)), sizeText(rep.ProvenBytes))
+			more = fmt.Sprintf("; %s objects, %s, built without it", thousands(int64(rep.Proven)), sizeText(rep.ProvenBytes))
 		}
 		if rep.Waiting > 0 {
 			more += fmt.Sprintf("; %s more past the retention may still be needed", thousands(int64(rep.Waiting)))

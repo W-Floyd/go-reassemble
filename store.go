@@ -249,8 +249,9 @@ type RefChange struct {
 	Name string
 	Old  Hash
 	New  *Hash
-	At   time.Time // by the clock then
-	Kept bool      // within the retention
+	At   time.Time     // by the clock then
+	Age  time.Duration // since, as the store counts it (Retention)
+	Kept bool          // within the retention
 }
 
 // Membership is one entry of a container's member listing: the entries and empty files of the

@@ -165,7 +165,7 @@ func (a *Archive) stepMark(step string, gc *GCOptions) (mark string, ok bool, er
 		}
 		kept := 0
 		for _, c := range log {
-			if c.Kept {
+			if c.keeps(gc.Older) {
 				kept++
 			}
 		}
@@ -173,7 +173,12 @@ func (a *Archive) stepMark(step string, gc *GCOptions) (mark string, ok bool, er
 		if err != nil {
 			return "", false, err
 		}
-		keys = append(keys, fmt.Sprintf("%+v kept=%d provisional=%d", *gc, kept, len(prov)))
+		o := *gc
+		if o.Older != nil { // its value, not where it is
+			keys = append(keys, "older="+o.Older.String())
+			o.Older = nil
+		}
+		keys = append(keys, fmt.Sprintf("%+v kept=%d provisional=%d", o, kept, len(prov)))
 	}
 	return fmt.Sprintf("%s %s %d", step, consultedHash(keys), n.Tidy), true, nil
 }

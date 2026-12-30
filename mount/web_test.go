@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -161,6 +162,7 @@ func TestWeb(t *testing.T) {
 		{"a version the file never had", "POST", "/api/mount/restore", fmt.Sprintf(`{"name":%q,"id":%q}`, name, reassemble.Hash{1}), nil, 404},
 		{"a file that is what it would be restored to", "POST", "/api/mount/restore", restore, nil, 404},
 		{"a purge of what is yet to be deleted", "POST", "/api/mount/purge", `{"older":-1}`, nil, 409},
+		{"a gc of what is yet to be deleted", "POST", "/api/mount/gc", `{"older":-1}`, nil, 409},
 		{"a purge of no age", "POST", "/api/mount/purge", `{"older":"0"}`, nil, 400},
 		{"a purge past any age", "POST", "/api/mount/purge", `{"older":1e300}`, nil, 409},
 		{"another name for a version", "POST", "/api/mount/restore", strings.Replace(restore, "in/", "out/", 1), nil, 404},
@@ -441,13 +443,18 @@ func TestChoresAsked(t *testing.T) {
 		says            string // the log's, but for the time it took
 		stored, trashed bool   // what no ref reaches, after
 		body            string
+		deleted         bool // a file just deleted
 	}{
-		{"gc", "gc", time.Hour, "gc: 1 objects no ref reaches, 5 bytes, moved to trash, in ", false, true, "{}"},
-		{"sweep", "sweep", time.Hour, "swept: 1 files, 51.7 KB (51,712 bytes), destroyed; kept 1, 9 bytes, which their objects do not build without, in ", true, false, "{}"},
-		{"purge", "purge", 0, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, "{}"},
-		{"purge of all, within the retention", "purge", time.Hour, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, `{"older":0}`},
-		{"purge of older than the retention", "purge", 0, "purged: 0 blobs and 0 recipes, 0 bytes on disk, destroyed, in ", false, true, `{"older":3600}`},
-		{"purge within the retention", "purge", time.Hour, "purged: 0 blobs and 0 recipes, 0 bytes on disk, destroyed, in ", false, true, "{}"},
+		{"gc", "gc", time.Hour, "gc: 1 objects no ref reaches, 5 bytes, moved to trash, in ", false, true, "{}", false},
+		{"gc after a file was deleted", "gc", time.Hour, "gc: 0 objects no ref reaches, 0 bytes, moved to trash, in ", true, false, "{}", true},
+		{"gc of a file just deleted", "gc", time.Hour, "gc: 1 objects no ref reaches, 5 bytes, moved to trash, in ", false, true, `{"older":0}`, true},
+		{"gc of a file deleted longer ago", "gc", 0, "gc: 0 objects no ref reaches, 0 bytes, moved to trash, in ", true, false, `{"older":3600}`, true},
+		{"purge of a file just deleted", "purge", time.Hour, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, `{"older":0}`, true},
+		{"sweep", "sweep", time.Hour, "swept: 1 files, 51.7 KB (51,712 bytes), destroyed; kept 1, 9 bytes, which their objects do not build without, in ", true, false, "{}", false},
+		{"purge", "purge", 0, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, "{}", false},
+		{"purge of all, within the retention", "purge", time.Hour, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, `{"older":0}`, false},
+		{"purge of older than the retention", "purge", 0, "purged: 0 blobs and 0 recipes, 0 bytes on disk, destroyed, in ", false, true, `{"older":3600}`, false},
+		{"purge within the retention", "purge", time.Hour, "purged: 0 blobs and 0 recipes, 0 bytes on disk, destroyed, in ", false, true, "{}", false},
 	} {
 		t.Run(tt.what, func(t *testing.T) {
 			store := newStore(t)
@@ -472,6 +479,11 @@ func TestChoresAsked(t *testing.T) {
 			}
 			if err := st.SetRef("x.tar", named); err != nil {
 				t.Fatal(err)
+			}
+			if tt.deleted {
+				if err := errors.Join(st.SetRef("stray", stray), st.DeleteRef("stray")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tt.name == "purge" {
 				if err := st.TrashBlob(stray, reassemble.ReasonGC); err != nil {

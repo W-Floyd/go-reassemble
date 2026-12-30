@@ -1186,16 +1186,21 @@ func (c *command) proven(rep reassemble.ProveReport) {
 
 func (c *command) gc() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "gc [--prune-recipes] [--prune-superseded] [--dry-run] [-v]",
+		Use:   "gc [--prune-recipes] [--prune-superseded] [--older-than DURATION] [--dry-run] [-v]",
 		Short: "move objects no ref reaches to trash",
-		Long:  "Move objects no ref reaches to trash, and what only they use; --prune-recipes first drops recipes a cheaper one makes\nredundant; --prune-superseded those of an older analyzer version, where a newer one's is\nproven, and with them files only the older found, and pack's deltas of what an analyzer has\nsince decomposed: what rescan left beside the new recipe.",
+		Long:  "Move objects no ref reaches to trash, and what only they use; --prune-recipes first drops recipes a cheaper one makes\nredundant; --prune-superseded those of an older analyzer version, where a newer one's is\nproven, and with them files only the older found, and pack's deltas of what an analyzer has\nsince decomposed: what rescan left beside the new recipe.\nWhat a ref named until it was moved or deleted stays for the store's retention, or with --older-than for so long,\nthis once: 0s is not at all. In trash, restore brings it back until it is purged.",
 	}
 	prune := cmd.Flags().Bool("prune-recipes", false, "first drop recipes a cheaper one makes redundant")
 	old := cmd.Flags().Bool("prune-superseded", false, "first drop recipes a newer version of their analyzer has replaced, and deltas of what is now decomposed")
+	cmd.Flags().String("older-than", "", "keep what refs named only if they were moved or deleted less than so long ago, such as 24h, not the retention")
 	dry := cmd.Flags().Bool("dry-run", false, "move nothing, report what would be")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	cmd.RunE = c.run(func(args []string) error {
-		return c.collect(args, reassemble.GCOptions{PruneRecipes: *prune, PruneSuperseded: *old, DryRun: *dry}, *verbose)
+		older, err := olderThan(cmd)
+		if err != nil {
+			return err
+		}
+		return c.collect(args, reassemble.GCOptions{PruneRecipes: *prune, PruneSuperseded: *old, Older: older, DryRun: *dry}, *verbose)
 	})
 	return cmd
 }

@@ -750,7 +750,8 @@ func (s *Store) RefLog() ([]reassemble.RefChange, error) {
 	defer s.mu.Unlock()
 	out := slices.Clone(s.refLog)
 	for i := range out {
-		out[i].Kept = time.Since(out[i].At) < s.keep
+		out[i].Age = time.Since(out[i].At)
+		out[i].Kept = out[i].Age < s.keep
 	}
 	return out, nil
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"time"
 )
 
 // GCReport says what garbage collection changed, or with DryRun would change.
@@ -25,13 +26,24 @@ type GCOptions struct {
 	// decomposed, and what only they used.
 	PruneSuperseded bool
 	DryRun          bool // report, change nothing
+	// Older has this GC keep what refs named until they were moved or deleted only if that is
+	// less than so long ago, whatever the store's Retention, which it goes by if nil.
+	Older *time.Duration
+}
+
+// keeps is whether GC by older, GCOptions.Older, takes what c moved from for reached.
+func (c RefChange) keeps(older *time.Duration) bool {
+	if older != nil {
+		return c.Age < *older
+	}
+	return c.Kept
 }
 
 // GC moves every object no ref reaches to trash, its blob and its recipes, and deletes what the
 // store indexes about it: its space comes back when it is purged. What work in progress has pinned (Store.Pin) counts as reached: an ingest's
 // objects until it ends and its ref is set, an object open for reading, in this process or
 // another. So does what a ref named until it was moved or deleted, for the store's Retention
-// (Store.RefLog). An object is reached from a ref through every input of every recipe it has, and
+// (Store.RefLog), or opts.Older. An object is reached from a ref through every input of every recipe it has, and
 // through its views, so
 // whatever can build a reached object stays, whichever recipe a read would choose. Removing
 // only what nothing reached cannot leave a reached object unbuildable, so nothing is rebuilt
@@ -50,7 +62,7 @@ func (a *Archive) GC(ctx context.Context, opts GCOptions) (GCReport, error) {
 			return rep, err
 		}
 	}
-	if err := a.sweep(ctx, opts.DryRun, dropped, &rep); err != nil || opts.DryRun {
+	if err := a.sweep(ctx, opts, dropped, &rep); err != nil || opts.DryRun {
 		return rep, err
 	}
 	return rep, a.sweepCopies()
@@ -248,8 +260,9 @@ func (a *Archive) listsEmpty(live map[Hash]bool) (bool, error) {
 	return slices.ContainsFunc(ms, func(m Membership) bool { return live[m.Container] }), err
 }
 
-// reached is every object that refs, refs logged and Kept, or roots reach through inputs.
-func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []Hash) (map[Hash]bool, error) {
+// reached is every object that refs, what refs logged for which keeps is true named, or roots reach
+// through inputs.
+func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []Hash, keeps func(RefChange) (bool, error)) (map[Hash]bool, error) {
 	refs, err := a.store.Refs()
 	if err != nil {
 		return nil, err
@@ -263,7 +276,9 @@ func (a *Archive) reached(ctx context.Context, inputs map[Hash][]Hash, roots []H
 		stack = append(stack, h)
 	}
 	for _, c := range moved {
-		if c.Kept {
+		if ok, err := keeps(c); err != nil {
+			return nil, err
+		} else if ok {
 			stack = append(stack, c.Old)
 		}
 	}
@@ -322,12 +337,12 @@ func (g *recipeGraph) current(a *Archive) bool {
 
 // sweep removes what no ref or pin reaches, recipes in dropped not counting as reaching
 // anything.
-func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, rep *GCReport) error {
-	g, err := a.readGraph(ctx, !dry, dropped)
+func (a *Archive) sweep(ctx context.Context, opts GCOptions, dropped map[Hash]bool, rep *GCReport) error {
+	g, err := a.readGraph(ctx, !opts.DryRun, dropped)
 	if err != nil {
 		return err
 	}
-	return a.sweepGraph(ctx, dry, g, dropped, rep)
+	return a.sweepGraph(ctx, opts.DryRun, opts.Older, g, dropped, rep)
 }
 
 // sweepGraph is sweep from the recipe graph, read first, and again if the store has changed
@@ -335,7 +350,7 @@ func (a *Archive) sweep(ctx context.Context, dry bool, dropped map[Hash]bool, re
 // its ref, and its pins be gone. In that batch it reads the refs, views and pins and what is
 // stored: work that pins an object and then checks it exists (pin) either pinned it before
 // the batch, which keeps it, or finds it gone after.
-func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, dropped map[Hash]bool, rep *GCReport) error {
+func (a *Archive) sweepGraph(ctx context.Context, dry bool, older *time.Duration, g *recipeGraph, dropped map[Hash]bool, rep *GCReport) error {
 	gone := map[Hash]bool{}
 	collect := func(a *Archive) error {
 		now := a.now()
@@ -365,7 +380,7 @@ func (a *Archive) sweepGraph(ctx context.Context, dry bool, g *recipeGraph, drop
 		if err != nil {
 			return err
 		}
-		live, err := a.reached(ctx, inputs, nil)
+		live, err := a.reached(ctx, inputs, nil, func(c RefChange) (bool, error) { return c.keeps(older), nil })
 		if err != nil {
 			return err
 		}

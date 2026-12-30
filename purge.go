@@ -25,8 +25,9 @@ type destroyer interface {
 	// freed by FlushTrash, after the batch it is called in commits.
 	DestroyTrash(p purge.Permit, seqs []int64, older *time.Duration) (gone []int64, err error)
 	FlushTrash(p purge.Permit) error
-	// DestroyRefLog deletes RefLog's rows, not Kept, of refs that named olds.
-	DestroyRefLog(p purge.Permit, olds []Hash) (int, error)
+	// DestroyRefLog deletes RefLog's rows of refs that named olds, not any younger than older,
+	// or if that is nil than the retention.
+	DestroyRefLog(p purge.Permit, olds []Hash, older *time.Duration) (int, error)
 	// TrashedInputs calls fn with the inputs of each recipe in trash, and the views there of
 	// each object. fn does not write to the store.
 	TrashedInputs(ctx context.Context, fn func(seq int64, of Hash, inputs []Hash) error) error
@@ -60,7 +61,7 @@ func (pr *proof) destroyPart(a *Archive, h Hash) error {
 
 // PurgeReport says what a purge destroyed, or with DryRun would.
 type PurgeReport struct {
-	Proven         int   // objects rebuilt first, or to be
+	Proven         int   // objects found to build without what went, or with Rebuild rebuilt first, or to be
 	ProvenBytes    int64 // of them
 	Blobs, Recipes int   // destroyed
 	Freed          int64 // what all destroyed took on disk
@@ -82,9 +83,15 @@ type PurgeFailure struct {
 // PurgeOptions chooses what Purge does.
 type PurgeOptions struct {
 	DryRun bool // report, rebuild nothing, destroy nothing
+	// Rebuild has each reached object with something to purge rebuilt whole first, from what is on
+	// disk and not in trash, by no cache, and checked to be itself. Without it, it is enough that
+	// the index says it builds by proven recipes, its files there and of their sizes: only bytes
+	// changed at rest, or an op that no longer does what it did, can make that wrong.
+	Rebuild bool
 	// Older has this purge destroy what has been in trash for at least so long, whatever the
 	// store's Retention, which it goes by if nil. What refs named until they were moved or
-	// deleted within the Retention is reached all the same, and must build without what goes.
+	// deleted within the Retention must build without what goes all the same, if it is stored; if a
+	// GC has put it in trash, it goes as the rest does.
 	Older *time.Duration
 }
 
@@ -93,11 +100,10 @@ type PurgeOptions struct {
 // never was in trash, an ingest's bytes kept for a proof and a joined file's parts that its
 // caller brought, the archive may destroy itself, once proven: see JoinOptions.)
 //
-// First everything a ref reaches, or reached within the retention, must build by the store's
-// index, its files there; if anything does not, nothing is destroyed. Then each reached
-// object with something to purge is rebuilt whole, from what is on disk and not in trash, by
-// no cache and no unproven recipe, and must be itself; what of it is in trash is then
-// destroyed, if all the rebuild read is still there. Last goes what nothing reaches: no ref,
+// First everything a ref reaches, or reached within the retention if it is still stored, must build by the store's
+// index, its files there, by no unproven recipe; if anything does not, nothing is destroyed. Then
+// what of each reached object is in trash is destroyed, if that is still so, or with opts.Rebuild
+// once it is rebuilt and all the rebuild read is still there. Last goes what nothing reaches: no ref,
 // no work in progress, and nothing in trash that can still be restored.
 //
 // The first object that does not build stops it, with what it had destroyed before gone and
@@ -116,14 +122,14 @@ func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, er
 			return rep, err
 		}
 	}
-	p := &purger{a: a, d: d, rep: &rep, dry: opts.DryRun, older: opts.Older, done: map[int64]bool{}}
+	p := &purger{a: a, d: d, rep: &rep, dry: opts.DryRun, rebuild: opts.Rebuild, older: opts.Older, done: map[int64]bool{}}
 	if err := p.read(ctx, a); err != nil {
 		return rep, err
 	}
 	if len(p.expired) == 0 && !p.oldRefs {
 		return rep, nil
 	}
-	reached, err := a.reached(ctx, p.live, nil)
+	reached, err := a.reached(ctx, p.live, nil, a.keptStored)
 	if err != nil {
 		return rep, err
 	}
@@ -147,12 +153,13 @@ func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, er
 }
 
 type purger struct {
-	a     *Archive
-	d     destroyer
-	rep   *PurgeReport
-	dry   bool
-	older *time.Duration // PurgeOptions.Older
-	done  map[int64]bool // destroyed, or in a dry run to be
+	a       *Archive
+	d       destroyer
+	rep     *PurgeReport
+	dry     bool
+	older   *time.Duration // PurgeOptions.Older
+	rebuild bool
+	done    map[int64]bool // destroyed, or in a dry run to be
 
 	graph   *recipeGraph
 	live    map[Hash][]Hash // each object's inputs and views
@@ -199,7 +206,7 @@ func (p *purger) read(ctx context.Context, a *Archive) error {
 		return err
 	}
 	log, err := a.store.RefLog()
-	p.oldRefs = slices.ContainsFunc(log, func(c RefChange) bool { return !c.Kept })
+	p.oldRefs = slices.ContainsFunc(log, func(c RefChange) bool { return !c.Kept || !c.keeps(p.older) })
 	return err
 }
 
@@ -328,6 +335,9 @@ func (p *purger) purgeReached(ctx context.Context, reached map[Hash]bool) error 
 		}
 		return nil
 	}
+	if !p.rebuild {
+		return p.purgeBuilt(ctx, hs, of, total)
+	}
 	_, t := p.a.countTask(ctx, "purge", "proving", "bytes", total)
 	defer t.End()
 	waiting := 0
@@ -349,6 +359,86 @@ func (p *purger) purgeReached(ctx context.Context, reached map[Hash]bool) error 
 			}
 		}
 	}
+	return nil
+}
+
+// purgeBuilt purges what is of each of hs, of total bytes, if by the index it builds.
+func (p *purger) purgeBuilt(ctx context.Context, hs []Hash, of map[Hash][]Trashed, total int64) error {
+	// builds is those of hs that do not.
+	builds := func(a *Archive, c *buildCheck, hs []Hash) (bad []Hash, err error) {
+		c.start()
+		for _, h := range hs {
+			c.want(h)
+		}
+		for _, h := range hs {
+			if ok, err := c.builds(a, h); err != nil {
+				return nil, err
+			} else if !ok {
+				bad = append(bad, h)
+			}
+		}
+		return bad, nil
+	}
+	x := &aheadCheck{c: &buildCheck{ctx: ctx}}
+	x.at, x.logged = p.a.committed()
+	stale, err := builds(p.a, x.c, hs)
+	if err != nil {
+		return err
+	}
+	_, t := p.a.countTask(ctx, "purge", "destroying what is not needed", "objects", int64(len(hs)))
+	defer t.End()
+	for len(hs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, entries := 0, []int64{}
+		for n < len(hs) && len(entries) < unreachedAt {
+			for _, e := range of[hs[n]] {
+				entries = append(entries, e.Seq)
+			}
+			n++
+		}
+		var gone []int64
+		var bad []Hash
+		if err := p.a.batch(func(a *Archive) error {
+			gone, bad = []int64{}, nil
+			// First, for the write lock: what is found to build then does until the commit.
+			if err := a.store.DropPins(a.now()); err != nil {
+				return err
+			}
+			ok := len(stale) == 0
+			if ok {
+				var err error
+				if ok, err = x.holds(a); err != nil {
+					return err
+				}
+			}
+			if !ok {
+				var err error
+				if bad, err = builds(a, &buildCheck{ctx: ctx}, hs[:n]); err != nil || len(bad) > 0 {
+					return err
+				}
+			}
+			got, err := a.store.(destroyer).DestroyTrash(purge.Grant(), entries, p.older)
+			gone = append(gone, got...)
+			return err
+		}); err != nil {
+			return err
+		}
+		if len(bad) > 0 {
+			return p.fail(bad, errors.New("nothing stored builds it"))
+		}
+		for _, h := range hs[:n] {
+			p.rep.Proven++
+			p.count(of[h], gone)
+		}
+		t.Add(int64(n))
+		hs = hs[n:]
+		if err := p.d.FlushTrash(purge.Grant()); err != nil {
+			return err
+		}
+	}
+	p.rep.ProvenBytes = total
 	return nil
 }
 
@@ -531,11 +621,26 @@ func (p *purger) wanted(ctx context.Context, a *Archive) (map[Hash]bool, error) 
 	if err != nil {
 		return nil, err
 	}
-	return a.reached(ctx, all, append(pinned, p.kept...))
+	return a.reached(ctx, all, append(pinned, p.kept...), func(c RefChange) (bool, error) {
+		if c.Kept && !c.keeps(p.older) {
+			return a.Exists(c.Old)
+		}
+		return c.Kept, nil
+	})
+}
+
+// keptStored is whether what c moved from is within the retention and stored: not in trash since a
+// GC that went by less than the retention, or purged after that.
+func (a *Archive) keptStored(c RefChange) (bool, error) {
+	if !c.Kept {
+		return false, nil
+	}
+	return a.Exists(c.Old)
 }
 
 // forgetRefs deletes the ref log's rows past the retention, but those of an object in left,
-// or stored and yet to be collected: restore finds an object by a name it had.
+// or stored and yet to be collected: restore finds an object by a name it had. Within it, those
+// past p.older of an object that is gone.
 func (p *purger) forgetRefs(ctx context.Context, a *Archive, left map[Hash]bool) (int, error) {
 	if !p.oldRefs {
 		return 0, nil
@@ -544,13 +649,27 @@ func (p *purger) forgetRefs(ctx context.Context, a *Archive, left map[Hash]bool)
 	if err != nil {
 		return 0, err
 	}
-	reached, err := a.reached(ctx, p.live, nil)
+	reached, err := a.reached(ctx, p.live, nil, a.keptStored)
 	if err != nil {
 		return 0, err
 	}
-	var olds []Hash
+	var olds, gone []Hash
 	for _, c := range log {
-		if c.Kept || left[c.Old] || slices.Contains(olds, c.Old) {
+		if left[c.Old] {
+			continue
+		}
+		if c.Kept {
+			if c.keeps(p.older) || c.Old == p.a.id.Sum(nil) || slices.Contains(gone, c.Old) { // the empty file is never stored
+				continue
+			}
+			if ok, err := a.Exists(c.Old); err != nil {
+				return 0, err
+			} else if !ok {
+				gone = append(gone, c.Old)
+			}
+			continue
+		}
+		if slices.Contains(olds, c.Old) {
 			continue
 		}
 		if !reached[c.Old] {
@@ -562,10 +681,20 @@ func (p *purger) forgetRefs(ctx context.Context, a *Archive, left map[Hash]bool)
 		}
 		olds = append(olds, c.Old)
 	}
-	if len(olds) == 0 {
-		return 0, nil
+	n := 0
+	if len(olds) > 0 {
+		if n, err = a.store.(destroyer).DestroyRefLog(purge.Grant(), olds, nil); err != nil {
+			return 0, err
+		}
 	}
-	return a.store.(destroyer).DestroyRefLog(purge.Grant(), olds)
+	if len(gone) > 0 {
+		more, err := a.store.(destroyer).DestroyRefLog(purge.Grant(), gone, p.older)
+		if err != nil {
+			return 0, err
+		}
+		n += more
+	}
+	return n, nil
 }
 
 // proof is what a rebuild read.

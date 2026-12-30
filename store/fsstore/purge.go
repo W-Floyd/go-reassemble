@@ -137,8 +137,8 @@ func (d *db) durable(wait time.Duration) error {
 	}
 }
 
-// DestroyRefLog deletes what the ref log says of refs moved from olds, past the retention.
-func (s *Store) DestroyRefLog(p purge.Permit, olds []reassemble.Hash) (int, error) {
+// DestroyRefLog deletes what the ref log says of refs moved from olds, past older, or if nil the retention.
+func (s *Store) DestroyRefLog(p purge.Permit, olds []reassemble.Hash, older *time.Duration) (int, error) {
 	p.Check()
 	n := 0
 	err := s.db.writeAll(nil, func(on querier, _ *batch) (int64, error) {
@@ -146,6 +146,9 @@ func (s *Store) DestroyRefLog(p purge.Permit, olds []reassemble.Hash) (int, erro
 		now, keep, err := storeTime(on)
 		if err != nil {
 			return 0, err
+		}
+		if older != nil {
+			keep = *older
 		}
 		for _, h := range olds {
 			res, err := on.ExecContext(ctx, `DELETE FROM ref_log WHERE old = ? AND ? - aged >= ?`, h[:], now, int64(keep))

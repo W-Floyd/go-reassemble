@@ -195,33 +195,46 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("--since %q: want a date, an RFC 3339 time or a duration", s)
 }
 
+// olderThan is cmd's --older-than, nil if not given.
+func olderThan(cmd *cobra.Command) (*time.Duration, error) {
+	f := cmd.Flags().Lookup("older-than")
+	if !f.Changed {
+		return nil, nil
+	}
+	d, err := time.ParseDuration(f.Value.String())
+	if err != nil || d < 0 {
+		return nil, usageError{fmt.Sprintf("--older-than %q: want a duration such as 24h", f.Value)}
+	}
+	return &d, nil
+}
+
 func (c *command) purge() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "purge [--older-than DURATION] [--dry-run] [-v]",
-		Short: "destroy what has been in trash past the retention, once proven unneeded",
+		Use:   "purge [--older-than DURATION] [--rebuild] [--dry-run] [-v]",
+		Short: "destroy what has been in trash past the retention, once found unneeded",
 		Long: `Destroy what has been in trash for longer than the store's retention (see trash). This is final,
 and the only command that destroys what a store has record of. First all that a ref reaches is checked to
-build, by the index; then each such object with something in trash is rebuilt from the disk
-without it, and its hash checked, before that goes. The first that does not build stops the purge,
-with what is left in trash kept, and is named with the refs that reach it. Interrupted, it can be
+build without it, by the index: by recipes proven before, from files that are there. With --rebuild,
+each such object with something in trash is also rebuilt from the disk first, and its hash checked,
+which finds bytes the disk has changed, and takes as long as reading them all. The first that does not
+build stops the purge, with what is left in trash kept, and is named with the refs that reach it. Interrupted, it can be
 run again. --older-than takes what has been in trash for so long instead, for this once: 0s is all of it.
-What refs named until they were moved or deleted within the retention must build all the same.
---dry-run does the first check, and says what would be rebuilt and destroyed.`,
+What refs named until they were moved or deleted within the retention must build all the same, unless
+gc --older-than has put it in trash.
+--dry-run does the first check, and says what would be destroyed.`,
 	}
-	older := cmd.Flags().String("older-than", "", "destroy what has been in trash for so long, such as 24h, not the retention")
+	cmd.Flags().String("older-than", "", "destroy what has been in trash for so long, such as 24h, not the retention")
+	rebuild := cmd.Flags().Bool("rebuild", false, "rebuild each object from the disk before what is in trash of it goes")
 	dry := cmd.Flags().Bool("dry-run", false, "rebuild and destroy nothing, report what would be")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	cmd.RunE = c.run(func(args []string) error {
 		if len(args) != 0 {
 			return usageError{"purge takes no arguments"}
 		}
-		o := reassemble.PurgeOptions{DryRun: *dry}
-		if cmd.Flags().Changed("older-than") {
-			d, err := time.ParseDuration(*older)
-			if err != nil || d < 0 {
-				return usageError{fmt.Sprintf("--older-than %q: want a duration such as 24h", *older)}
-			}
-			o.Older = &d
+		o := reassemble.PurgeOptions{DryRun: *dry, Rebuild: *rebuild}
+		var err error
+		if o.Older, err = olderThan(cmd); err != nil {
+			return err
 		}
 		var opts []reassemble.Option
 		if err := c.addLogger(&opts, *verbose); err != nil {
@@ -240,9 +253,15 @@ What refs named until they were moved or deleted within the retention must build
 			}
 			fmt.Fprintf(c.stdout, "  to bring back what was deleted of it: %s --store %s restore %s\n", c.name, c.storeDir, f.Object)
 		}
-		built, gone := "rebuilt", "destroyed"
+		built, gone := "build without it", "destroyed"
+		if *rebuild {
+			built = "rebuilt"
+		}
 		if *dry {
-			built, gone = "to be rebuilt", "would be destroyed"
+			gone = "would be destroyed"
+			if *rebuild {
+				built = "to be rebuilt"
+			}
 		}
 		fmt.Fprintf(c.stdout, "%d objects (%d bytes) %s; %d blobs, %d recipes, %d bytes on disk, %s; %d deletions still needed, %s\n",
 			rep.Proven, rep.ProvenBytes, built, rep.Blobs, rep.Recipes, rep.Freed, gone, rep.Waiting, time.Since(start).Round(time.Millisecond))

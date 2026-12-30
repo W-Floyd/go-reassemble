@@ -281,7 +281,7 @@ func TestKilledChild(t *testing.T) {
 			check("time", err)
 		}},
 		{"purge", 4, func() {
-			rep, err := a.Purge(ctx, reassemble.PurgeOptions{})
+			rep, err := a.Purge(ctx, reassemble.PurgeOptions{Rebuild: rnd.IntN(2) == 0})
 			if err != nil {
 				t.Fatalf("purge: %+v: %v", rep, err)
 			}

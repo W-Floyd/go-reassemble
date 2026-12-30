@@ -129,7 +129,10 @@ the disk they take are read in moments, and so are as they are now.
 first. An ingest stops any, and it starts again once nothing has happened for `--settle`; a pack or rescan
 gives way to them, and goes on after. What gc moves to trash can be restored until purged; what sweep and purge destroy
 cannot. Purge takes only what has been in trash for longer than the store's retention (`trash --retention`, 30
-days unless set), or for as long as is asked for this once (`purge --older-than`), 0 being all of it. Stopped, it keeps what it has done.
+days unless set), or for as long as is asked for this once (`purge --older-than`), 0 being all of it. Stopped, it keeps what it has done. It rebuilds nothing first:
+that is `purge --rebuild`.
+A file deleted or replaced is collected only after the retention too, unless less is asked for (`gc --older-than`): a gc and then a
+purge, both of 0 days, free its space at once, but for what was stored or read in the last minutes.
 
 ## Tested
 

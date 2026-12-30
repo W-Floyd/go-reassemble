@@ -145,7 +145,7 @@ reassemble --store DIR trash                   # what was deleted, when and why;
 reassemble --store DIR restore releases/v1     # bring a deleted object back, with what it is built from; its ref is yours to set
 reassemble --store DIR restore --since 2h      # or all that was deleted since
 reassemble --store DIR purge --dry-run         # what has been in trash for longer than that, and would be destroyed
-reassemble --store DIR purge                   # destroy it, each object rebuilt without it first
+reassemble --store DIR purge                   # destroy it, once all is found to build without it
 reassemble --store DIR purge --older-than 0s   # all that is in trash, however lately deleted
 reassemble --store DIR cache                   # copies kept of what is slow to rebuild (LZMA streams), and why
 reassemble --store DIR cache pin releases/v1   # make those v1 wants, and never evict them; warm: make, unpin: let go
@@ -182,10 +182,12 @@ What it brings back that no ref reaches it lists: name it with `ref`, or the nex
 it again. Aliases of a collected object are not kept: take them again with `aliases`.
 
 `purge` destroys what has been in trash for longer than the retention (30 days). Every object a
-ref reaches, or did within the retention, that has something to purge is first rebuilt from the
-disk without it, and its hash checked. If one does not build, purge stops, keeps the rest, and
-says which refs reach that object and how to restore it. It reads as much as those objects are
-long, can be interrupted, and goes on from there when run again. A ref's object is thus safe for
+ref reaches, or did within the retention, must first build without it by the store's index: by
+recipes proven before, from files that are there and of the size they were. If one does not, purge
+stops, keeps the rest, and says which refs reach that object and how to restore it. It trusts the disk
+to keep bytes as written, as RAID with scrubbing does; `--rebuild` does not, and rebuilds each object with
+something to purge from the disk first, and checks its hash, reading as much as those are long. It can
+be interrupted, and goes on from there when run again. A ref's object is thus safe for
 two retentions after the ref is deleted: one before gc takes it, one in trash. When the disk
 fills, move the store or add space; do not lower the retention to make room.
 

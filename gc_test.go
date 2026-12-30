@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
@@ -216,6 +217,7 @@ func putBlob(t *testing.T, st reassemble.Store, b []byte) reassemble.Digests {
 // ref reaches goes, with its recipes, aliases, paths, heads and analyses, and the referenced
 // object still builds.
 func TestGC(t *testing.T) {
+	hour := time.Hour
 	type store struct {
 		st    reassemble.Store
 		kept  reassemble.Hash // the referenced object, cat("H", A)
@@ -286,6 +288,18 @@ func TestGC(t *testing.T) {
 			}, 0},
 		{"a ref deleted", reassemble.GCOptions{}, 1, func(s store) []reassemble.Hash { return []reassemble.Hash{s.b} },
 			func(s store) error { return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone")) }, 0},
+		{"a ref just deleted, all asked for", reassemble.GCOptions{Older: new(time.Duration)}, 3, func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c} },
+			func(s store) error { return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone")) }, 1},
+		{"a ref just deleted, all asked for, dry run", reassemble.GCOptions{Older: new(time.Duration), DryRun: true}, 3, func(store) []reassemble.Hash { return nil },
+			func(s store) error { return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone")) }, 1},
+		{"a ref just deleted, older asked for", reassemble.GCOptions{Older: &hour}, 1, func(s store) []reassemble.Hash { return []reassemble.Hash{s.b} },
+			func(s store) error {
+				return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone"), s.st.SetRetention(0))
+			}, 0},
+		{"a ref moved back, all asked for", reassemble.GCOptions{Older: new(time.Duration)}, 1, func(s store) []reassemble.Hash { return []reassemble.Hash{s.b} },
+			func(s store) error {
+				return errors.Join(s.st.SetRef("moved", s.loose), s.st.SetRef("moved", s.a), s.st.SetRef("moved", s.loose))
+			}, 0},
 		{"a ref deleted, past the retention", reassemble.GCOptions{}, 3, func(s store) []reassemble.Hash { return []reassemble.Hash{s.loose, s.b, s.c} },
 			func(s store) error {
 				return errors.Join(s.st.SetRef("gone", s.loose), s.st.DeleteRef("gone"), s.st.SetRetention(0))

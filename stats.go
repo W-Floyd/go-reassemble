@@ -249,7 +249,7 @@ func (a *Archive) Stats(ctx context.Context) (Stats, error) {
 	if st.Trash, err = a.store.TrashTotals(); err != nil {
 		return st, err
 	}
-	if err := a.sweepGraph(ctx, true, g, nil, &st.GC); err != nil {
+	if err := a.sweepGraph(ctx, true, nil, g, nil, &st.GC); err != nil {
 		return st, err
 	}
 	return st, nil

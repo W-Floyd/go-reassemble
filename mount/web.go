@@ -280,11 +280,11 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 	do("pack/stop", func(request) error { d.packAsked(false); return nil })
 	do("rescan", func(request) error { d.rescanAsked(true); return nil })
 	do("rescan/stop", func(request) error { d.rescanAsked(false); return nil })
-	do("gc", func(request) error { d.choreAsked(&d.gc, true); return nil })
+	do("gc", func(in request) error { return d.agedAsked(&d.gc, in.Older) })
 	do("gc/stop", func(request) error { d.choreAsked(&d.gc, false); return nil })
 	do("sweep", func(request) error { d.choreAsked(&d.sweep, true); return nil })
 	do("sweep/stop", func(request) error { d.choreAsked(&d.sweep, false); return nil })
-	do("purge", func(in request) error { return d.purgeAsked(in.Older) })
+	do("purge", func(in request) error { return d.agedAsked(&d.purge, in.Older) })
 	do("purge/stop", func(request) error { d.choreAsked(&d.purge, false); return nil })
 	do("store", func(in request) error { return d.storeNow(in.Name) })
 	do("restore", func(in request) error { return d.restore(ctx, in.Name, in.ID) })
@@ -293,7 +293,7 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 
 type request struct {
 	Name, ID string
-	Older    *float64 // seconds: purge's, in place of the retention
+	Older    *float64 // seconds: gc's and purge's, in place of the retention
 }
 
 // guard keeps other sites' pages, and files of the store shown by the browser, from using the
@@ -654,9 +654,8 @@ func (d *drops) choreAsked(c *chore, on bool) {
 	kick(d.packKick)
 }
 
-// purgeAsked starts a purge of what has been in trash for older seconds, or if nil for the
-// retention.
-func (d *drops) purgeAsked(older *float64) error {
+// agedAsked starts c, a gc or purge, of what was deleted older seconds ago, or if nil the retention.
+func (d *drops) agedAsked(c *chore, older *float64) error {
 	var o *time.Duration
 	if older != nil {
 		if *older < 0 || *older > math.MaxInt64/1e9 {
@@ -666,13 +665,13 @@ func (d *drops) purgeAsked(older *float64) error {
 		o = &v
 	}
 	d.mu.Lock()
-	if d.purge.asked {
+	if c.asked {
 		d.mu.Unlock()
-		return fmt.Errorf("%w: a purge is under way or due", errRefused)
+		return fmt.Errorf("%w: a %s is under way or due", errRefused, c.name)
 	}
-	d.purgeOlder = o
+	c.older = o
 	d.mu.Unlock()
-	d.choreAsked(&d.purge, true)
+	d.choreAsked(c, true)
 	return nil
 }
 

@@ -134,13 +134,17 @@ func (s *Store) DestroyTrash(p purge.Permit, seqs []int64, older *time.Duration)
 func (s *Store) FlushTrash(p purge.Permit) error { p.Check(); return nil }
 
 // DestroyRefLog is fsstore's.
-func (s *Store) DestroyRefLog(p purge.Permit, olds []reassemble.Hash) (int, error) {
+func (s *Store) DestroyRefLog(p purge.Permit, olds []reassemble.Hash, older *time.Duration) (int, error) {
 	p.Check()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	keep := s.keep
+	if older != nil {
+		keep = *older
+	}
 	n := len(s.refLog)
 	s.refLog = slices.DeleteFunc(s.refLog, func(c reassemble.RefChange) bool {
-		return slices.Contains(olds, c.Old) && time.Since(c.At) >= s.keep
+		return slices.Contains(olds, c.Old) && time.Since(c.At) >= keep
 	})
 	return n - len(s.refLog), nil
 }

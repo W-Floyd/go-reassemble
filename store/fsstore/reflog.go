@@ -207,7 +207,7 @@ func (s *Store) RefLog() ([]reassemble.RefChange, error) {
 				h, err = hashOf(to)
 				c.New = &h
 			}
-			c.At, c.Kept = time.Unix(0, wall), now-aged < int64(keep)
+			c.At, c.Age, c.Kept = time.Unix(0, wall), time.Duration(now-aged), now-aged < int64(keep)
 			out = append(out, c)
 			return err
 		})

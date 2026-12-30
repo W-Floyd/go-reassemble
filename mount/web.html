@@ -47,12 +47,12 @@ dialog { max-width: 32rem; border: 1px solid var(--line); border-radius: 8px; ba
   <nav><a href="#status" id="first"></a> <a href="#deleted" class="admin">Deleted</a> <a href="#browse">Browse</a></nav>
   <span id="where"></span>
 </header>
-<dialog id="purging"><form method="dialog">
-  <h2>Purge trash</h2>
-  <p>Destroy what has been in trash for at least <input id="older" type="number" min="0" max="36500" step="any" required> days; 0 is all of it.</p>
+<dialog id="aged"><form method="dialog">
+  <h2 id="agedTitle"></h2>
+  <p><span id="agedWhat"></span> <input id="older" type="number" min="0" max="36500" step="any" required> <span id="agedUnit"></span></p>
   <p class="bad" id="early"></p>
-  <p>This cannot be undone. What files need is rebuilt without it first, which can take long, and it stops at the first that fails. Files deleted or replaced are not in trash until garbage is collected, and that leaves them for as long as the store keeps them.</p>
-  <p class="act"><button value="cancel" formnovalidate>Cancel</button> <button value="purge">Purge</button></p>
+  <p id="agedMore"></p>
+  <p class="act"><button value="cancel" formnovalidate>Cancel</button> <button value="go" id="agedGo"></button></p>
 </form></dialog>
 <main id="main">
   <div id="error" role="alert" hidden></div>
@@ -250,20 +250,29 @@ function fillJobs(tasks, ended) {
   $('stack').hidden = !jobs.length;
 }
 const age = s => { const [n, unit] = s >= 172800 ? [s / 86400, 'day'] : s >= 7200 ? [s / 3600, 'hour'] : s >= 120 ? [s / 60, 'minute'] : [s, 'second']; return Math.floor(n) + ' ' + unit + (Math.floor(n) === 1 ? '' : 's'); };
-// askPurge asks how old what is destroyed must be, the retention unless changed.
-function askPurge(keep) {
-  const days = $('older'), whole = keep / 86400, say = () => $('early').hidden = !days.checkValidity() || days.value * 86400 >= keep;
+const aged = {
+  gc: { title: 'Collect garbage', go: 'Collect', what: 'Move to trash everything in the store that no ref reaches, or reached in the last', unit: 'days; 0 takes files deleted or replaced just now, too.',
+    early: k => 'That is less than the ' + k + ' this store keeps what is deleted: files deleted or replaced since can then be restored only until trash is purged.',
+    more: 'That includes what was ingested without a ref. What was stored or read in the last minutes stays. No space is freed until trash is purged.' },
+  purge: { title: 'Purge trash', go: 'Purge', what: 'Destroy what has been in trash for at least', unit: 'days; 0 is all of it.',
+    early: k => 'That is less than the ' + k + ' this store keeps what is deleted: what goes now could still have been restored.',
+    more: 'This cannot be undone. Nothing goes unless all files are found to build without it. Files deleted or replaced are not in trash until garbage is collected.' },
+};
+// ask asks how long ago what id, a gc or purge, takes must have been deleted: the retention unless changed.
+function ask(id, keep) {
+  const a = aged[id], days = $('older'), whole = keep / 86400, say = () => $('early').hidden = !days.checkValidity() || days.value * 86400 >= keep;
+  $('agedTitle').textContent = a.title; $('agedWhat').textContent = a.what; $('agedUnit').textContent = a.unit; $('agedMore').textContent = a.more; $('agedGo').textContent = a.go;
+  $('early').textContent = a.early(age(keep));
   days.value = whole;
   days.oninput = say; say();
-  $('purging').returnValue = '';
-  $('purging').onclose = () => { if ($('purging').returnValue === 'purge') act($('purge'), '/purge', days.valueAsNumber === whole ? {} : { older: days.valueAsNumber * 86400 }); };
-  $('early').textContent = 'That is less than the ' + age(keep) + ' this store keeps what is deleted: what goes now could still have been restored.';
-  $('purging').showModal();
+  $('aged').returnValue = '';
+  $('aged').onclose = () => { if ($('aged').returnValue === 'go') act($(id), '/' + id, days.valueAsNumber === whole ? {} : { older: days.valueAsNumber * 86400 }); };
+  $('aged').showModal();
 }
-// chore sets the button for work that is only done when asked for, and confirmed.
+// chore sets the button for work that is only done when asked for, by sure, and confirmed.
 function chore(id, start, stop, s, sure) {
   $(id).textContent = s[id] ? stop : start;
-  $(id).onclick = e => { if (s[id] || confirm(sure)) act(e.target, '/' + id + (s[id] ? '/stop' : '')); };
+  $(id).onclick = e => s[id] ? act(e.target, '/' + id + '/stop') : sure(e);
   $(id).disabled = s.paused && !s[id];
 }
 function render(s) {
@@ -279,11 +288,9 @@ function render(s) {
   $('rescan').textContent = s.rescan ? 'Stop rescan' : 'Rescan';
   $('rescan').onclick = e => act(e.target, s.rescan ? '/rescan/stop' : '/rescan');
   $('rescan').disabled = s.paused && !s.rescan;
-  chore('gc', 'Collect garbage', 'Stop collecting', s, 'Move to trash everything in the store that no ref reaches, or reached within the retention? That includes what was ingested without a ref. It stays in trash until purge is run.');
-  chore('sweep', 'Sweep', 'Stop sweep', s, 'Destroy the files in the store\'s directory that its index has no record of? This cannot be undone. Those an object does not build without are kept.');
-  $('purge').textContent = s.purge ? 'Stop purge' : 'Purge…';
-  $('purge').onclick = e => s.purge ? act(e.target, '/purge/stop') : askPurge(s.keep);
-  $('purge').disabled = s.paused && !s.purge;
+  chore('gc', 'Collect garbage…', 'Stop collecting', s, () => ask('gc', s.keep));
+  chore('sweep', 'Sweep…', 'Stop sweep', s, e => confirm('Destroy the files in the store\'s directory that its index has no record of? This cannot be undone. Those an object does not build without are kept.') && act(e.target, '/sweep'));
+  chore('purge', 'Purge…', 'Stop purge', s, () => ask('purge', s.keep));
   $('stats').replaceChildren(
     stat(bytes(s.trash), 'in trash, to purge after ' + age(s.keep) + (s.trashAge ? '; the oldest is ' + age(s.trashAge) + ' old' : '')),
     stat(bytes(s.free), 'free of ' + bytes(s.total)),

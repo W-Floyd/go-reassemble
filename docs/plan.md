@@ -837,7 +837,10 @@ proof's bytes, a joined file's parts, and what sweep finds. It works on what is 
 
 1. All that refs, and logged refs still kept, reach must build by the index, files' sizes
    included. If not, nothing is destroyed.
-2. Each reached object with something expired is rebuilt whole by an archive of its own, with
+2. What each reached object has expired goes, under the write lock, if it still builds by the index:
+   every recipe names its inputs by hash and was proven, or made of hashed pieces, when it was stored, so
+   what is built from proven recipes is right while blobs keep their bytes, which is the disk's to do.
+   With `Rebuild` it is not trusted to: each such object is first rebuilt whole by an archive of its own, with
    no cache, blobs read afresh from disk and provisional recipes left out, and its hash checked.
    Then, under the write lock, every blob it read (file, size, modification time) and recipe it
    chose from is looked up again; changed, it is rebuilt again; as it was, the expired entries go.
@@ -1219,7 +1222,7 @@ reassemble gc [--dry-run]
 reassemble trash [--retention D]          what was deleted and can be restored; how long it is kept
 reassemble restore OBJECT... | --since T | --missing
                                           undo deletions; put back files an older store.db lacks
-reassemble purge [--older-than D] [--dry-run]
+reassemble purge [--older-than D] [--rebuild] [--dry-run]
                                           destroy what is past the retention, or older than D, once proven unneeded
 reassemble cache [ls | warm OBJECT... | pin [--whole] OBJECT... | unpin OBJECT...]
                                           what copies are kept and why; pins and warming

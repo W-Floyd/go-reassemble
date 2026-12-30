@@ -212,6 +212,15 @@ func TestPurge(t *testing.T) {
 			late(w)
 			w.during = func() { flip(w, sum(rest)) }
 		}, false, "0 0 0 0 0 [whole]", 1, 1, sum(whole)},
+		{"what builds it deleted once the index was checked", func(w *purgeWorld) {
+			decomposed(w)
+			w.expire()
+			w.observe = func(name string) {
+				if name == "checking the index" {
+					w.check(w.st.TrashBlob(sum(rest), "test"))
+				}
+			}
+		}, false, "0 0 0 0 0 [whole]", 2, 2, sum(whole)},
 		{"nothing", func(w *purgeWorld) {}, false, "0 0 0 0 0 []", 0, 0, reassemble.Hash{}},
 		{"within the retention", decomposed, false, "0 0 0 0 0 []", 1, 1, reassemble.Hash{}},
 		{"within the retention, all asked for", func(w *purgeWorld) { decomposed(w); w.older = new(time.Duration) }, false, "1 1 0 0 0 []", 0, 0, reassemble.Hash{}},
@@ -229,11 +238,40 @@ func TestPurge(t *testing.T) {
 			w.check(w.st.DeleteRef("whole"))
 			w.older = new(time.Duration)
 		}, false, "1 1 0 0 0 []", 0, 0, reassemble.Hash{}},
-		{"all asked for, its ref just deleted, and only trash has it", func(w *purgeWorld) {
+		{"all asked for, its ref just deleted, collected", func(w *purgeWorld) {
 			w.large("whole", whole)
 			w.check(w.st.DeleteRef("whole"), w.st.TrashBlob(sum(whole), "test"))
 			w.older = new(time.Duration)
-		}, false, "0 0 0 0 0 [whole]", 1, 1, sum(whole)},
+		}, false, "0 1 0 1 0 []", 0, 0, reassemble.Hash{}},
+		{"all asked for, its ref just deleted, collected, dry run", func(w *purgeWorld) {
+			w.large("whole", whole)
+			w.check(w.st.DeleteRef("whole"), w.st.TrashBlob(sum(whole), "test"))
+			w.older = new(time.Duration)
+		}, true, "0 1 0 0 0 []", 1, 1, sum(whole)},
+		{"its ref just deleted, collected", func(w *purgeWorld) {
+			w.large("whole", whole)
+			w.check(w.st.DeleteRef("whole"), w.st.TrashBlob(sum(whole), "test"))
+		}, false, "0 0 0 0 0 []", 1, 1, sum(whole)},
+		{"older asked for, its ref just deleted, collected", func(w *purgeWorld) {
+			w.large("whole", whole)
+			w.check(w.st.DeleteRef("whole"), w.st.TrashBlob(sum(whole), "test"))
+			w.older = &hour
+		}, false, "0 0 0 0 0 []", 1, 1, sum(whole)},
+		// Trash past the retention, and the ref deleted since: it goes only when that is past it too.
+		{"collected, its ref deleted since", func(w *purgeWorld) {
+			w.large("whole", whole)
+			w.check(w.st.TrashBlob(sum(whole), "test"))
+			w.age()
+			w.check(w.st.DeleteRef("whole"))
+		}, false, "0 0 0 0 1 []", 1, 1, sum(whole)},
+		{"all asked for, its ref just deleted, and its file lost", func(w *purgeWorld) {
+			w.large("whole", whole)
+			p, _, err := w.fs.BlobFile(sum(whole))
+			w.check(err, w.st.DeleteRef("whole"), os.Remove(p))
+			putBlob(w.t, w.st, rest)
+			w.check(w.st.TrashBlob(sum(rest), "test"))
+			w.older = new(time.Duration)
+		}, false, "0 0 0 0 0 [whole]", 1, 1, reassemble.Hash{}},
 		{"decomposed", func(w *purgeWorld) { decomposed(w); w.expire() }, false, "1 1 0 0 0 []", 0, 0, reassemble.Hash{}},
 		{"decomposed, dry run", func(w *purgeWorld) { decomposed(w); w.expire() }, true, "1 1 0 0 0 []", 1, 1, reassemble.Hash{}},
 		{"stored again", func(w *purgeWorld) {
@@ -322,7 +360,7 @@ func TestPurge(t *testing.T) {
 			w.check(w.st.Pin("other", []reassemble.Hash{w.root}, time.Now().Add(time.Hour)))
 		}, false, "0 0 0 0 6 []", 6, 0, root},
 	}
-	run := func(t *testing.T, i int, mem bool) {
+	run := func(t *testing.T, i int, mem, rebuild bool) {
 		tt := tests[i]
 		w := newPurgeWorld(t, mem)
 		// A reader of the store's own can hold back the checkpoint a deleted file waits for.
@@ -330,7 +368,7 @@ func TestPurge(t *testing.T) {
 			w = newPurgeWorld(t, mem)
 		}
 		a := w.archive()
-		rep, err := a.Purge(ctx, reassemble.PurgeOptions{DryRun: tt.dry, Older: w.older})
+		rep, err := a.Purge(ctx, reassemble.PurgeOptions{DryRun: tt.dry, Older: w.older, Rebuild: rebuild})
 		failed := []string{}
 		for _, f := range rep.Failed {
 			for _, name := range f.Refs {
@@ -365,6 +403,11 @@ func TestPurge(t *testing.T) {
 			}
 		}
 		if !tt.dry && err == nil {
+			for _, older := range []*time.Duration{w.older, nil} { // nothing it did stops the next
+				if _, err := a.Purge(ctx, reassemble.PurgeOptions{Older: older, Rebuild: rebuild}); err != nil {
+					t.Errorf("purged again: %v", err)
+				}
+			}
 			refs, err := w.st.Refs()
 			w.check(err)
 			for _, h := range refs {
@@ -375,10 +418,15 @@ func TestPurge(t *testing.T) {
 		}
 	}
 	for i, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) { run(t, i, false) })
+		t.Run(tt.name, func(t *testing.T) { run(t, i, false, true) })
+		// Damage only a rebuild sees, or made while one goes on.
+		if !strings.Contains(tt.name, "flipped") && !strings.HasPrefix(tt.name, "what it was built from ") {
+			t.Run(tt.name+", by the index", func(t *testing.T) { run(t, i, false, false) })
+		}
 		switch tt.name {
 		case "nothing", "within the retention, all asked for", "past the retention, older asked for", "decomposed", "decomposed, dry run", "within the retention", "its recipe unproven", "unreached", "unreached, dry run", "pinned", "two deleted, each of the other":
-			t.Run(tt.name+", in memory", func(t *testing.T) { run(t, i, true) })
+			t.Run(tt.name+", in memory", func(t *testing.T) { run(t, i, true, true) })
+			t.Run(tt.name+", in memory, by the index", func(t *testing.T) { run(t, i, true, false) })
 		}
 	}
 }
@@ -413,6 +461,7 @@ func TestOnlyPurgeDestroys(t *testing.T) {
 		"left.go Sweep: Grant",
 		"purge.go destroyPart: Grant",
 		"purge.go destroyProven: Grant",
+		"purge.go purgeBuilt: Grant",
 		"purge.go purgeObject: Grant",
 		"purge.go purgeReached: Grant",
 		"purge.go purgeUnreached: Grant",

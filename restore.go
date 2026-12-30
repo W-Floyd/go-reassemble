@@ -289,7 +289,7 @@ func (r *restorer) finish(hs []Hash) (RestoreReport, error) {
 	if err != nil {
 		return r.rep, err
 	}
-	live, err := r.a.reached(r.ctx, inputs, nil)
+	live, err := r.a.reached(r.ctx, inputs, nil, func(c RefChange) (bool, error) { return c.Kept, nil })
 	if err != nil {
 		return r.rep, err
 	}

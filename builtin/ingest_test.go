@@ -35,6 +35,8 @@ import (
 
 	golz4 "github.com/W-Floyd/go-lz4/lz4"
 	"github.com/W-Floyd/go-lz4/lz4frame"
+	golzma "github.com/W-Floyd/go-lzma/lzma"
+	goxz "github.com/W-Floyd/go-lzma/xz"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
@@ -346,6 +348,30 @@ func makeLZ4(b []byte, r golz4.Release, f lz4frame.Program) []byte {
 	return f.Compress(nil, b)
 }
 
+// makeXZ is b as the program xz of release r writes it at level 6, by options f.
+func makeXZ(t *testing.T, b []byte, r golzma.XZRelease, f func(*goxz.Program)) []byte {
+	p := goxz.New(r, 6, false)
+	if f != nil {
+		f(&p)
+	}
+	out, err := p.Compress(nil, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// makeImage is an arm64 kernel of code with parts in it.
+func makeImage(parts ...[]byte) []byte {
+	code := bytes.Repeat([]byte{0x1f, 0x20, 0x03, 0xd5}, 2048)
+	b := slices.Clone(code)
+	copy(b[56:], "ARMd")
+	for _, p := range parts {
+		b = append(append(b, p...), code...)
+	}
+	return b
+}
+
 // makeSingle is a SINGLE_N_LONELY image of files, without its last record.
 func makeSingle(files []file) []byte {
 	b := append([]byte("SINGLE_N_LONELY"), make([]byte, 241)...)
@@ -641,6 +667,9 @@ func TestIngestRebuild(t *testing.T) {
 	single := slices.Concat(makeSingle(files), singleEnd)
 	legacy := makeLZ4(makeTar(files), golz4.V1_8_2, lz4frame.Program{Level: 12, Legacy: true})
 	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
+	xzs := makeXZ(t, makeTar(files), golzma.XZ5_8_5, nil)
+	xzc := makeXZ(t, makeCpio(files), golzma.XZ5_8_5, nil)
+	config := slices.Concat([]byte("IKCFG_ST"), makeGzip(bytes.Repeat([]byte("CONFIG_A=y\n"), 400)), []byte("IKCFG_ED"))
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		{name: "cpio", data: makeCpio(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
@@ -715,6 +744,29 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "lz4, cut short", data: lz[:len(lz)-9]},
 		{name: "lz4, bytes after it", data: append(slices.Clone(lz), 0)},
 		{name: "lz4, its header checksum wrong", data: flip(file{data: lz}, "", 6).data},
+		{name: "xz of a tar", data: xzs, wantOp: "xz@1", members: 3, passes: 1},
+		{name: "xz, 5.2.5, threads", data: makeXZ(t, makeTar(files), golzma.XZ5_2_5, func(p *goxz.Program) { p.Threaded, p.BlockSize = true, 30_000 }), wantOp: "xz@1", members: 3, passes: 1},
+		{name: "xz, a filter, SHA-256", data: makeXZ(t, makeTar(files), golzma.XZ5_4_7, func(p *goxz.Program) {
+			p.Filters, p.Check = []goxz.Filter{{ID: goxz.ARM64}}, goxz.SHA256
+		}), wantOp: "xz@1", members: 3, passes: 1},
+		{name: "xz, no check", data: makeXZ(t, makeTar(files), golzma.XZ5_0_0, func(p *goxz.Program) { p.Check = goxz.None }), wantOp: "xz@1", members: 3, passes: 1},
+		{name: "xz, two streams, zeros after each", data: slices.Concat(makeXZ(t, makeTar(files)[:50_000], golzma.XZ5_8_5, nil), make([]byte, 8), makeXZ(t, makeTar(files)[50_000:], golzma.XZ5_2_5, nil), make([]byte, 4)), wantOp: "xz@1", members: 3, passes: 1},
+		{name: "xz of nothing", data: makeXZ(t, nil, golzma.XZ5_8_5, nil)},
+		{name: "xz, cut short", data: xzs[:len(xzs)-9]},
+		{name: "xz, bytes after it", data: append(slices.Clone(xzs), 1, 2, 3, 4)},
+		{name: "xz, a byte in a block wrong", data: flip(file{data: xzs}, "", len(xzs)/2).data},
+		{name: "xz, its last byte wrong", data: flip(file{data: xzs}, "", len(xzs)-1).data},
+		{name: "xz, its header's checksum wrong", data: flip(file{data: xzs}, "", 8).data},
+		{name: "arm64 kernel, files in it", data: makeImage(config, xzc), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "arm64 kernel, its configuration last", data: makeImage(xzc, config), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "arm64 kernel, two archives", data: makeImage(xzc, makeXZ(t, makeCpio(corpus(9)), golzma.XZ5_8_5, nil)), wantOp: "splice@1", members: 3, passes: 2},
+		{name: "arm64 kernel, an archive's end missing, then a whole one", data: makeImage(xzc[:len(xzc)-12], xzc), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "arm64 kernel, a RAM disk beside its configuration", data: makeImage(config, append(makeCpio(files), make([]byte, 512)...)), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "arm64 kernel, its headers, which stay whole", data: makeImage(config, xzs), wantOp: "splice@1"},
+		{name: "arm64 kernel, an archive no encoder makes", data: makeImage(flip(file{data: xzc}, "", len(xzc)/2).data), wantOp: "splice@1"},
+		{name: "arm64 kernel, nothing in it", data: makeImage()},
+		{name: "arm64 kernel, its configuration's end missing", data: makeImage(config[:len(config)-8])},
+		{name: "arm64 kernel, headers of xz alone", data: makeImage(bytes.Repeat(xzs[:12], 100))},
 		{name: "single image", data: single, wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		{name: "single image, more after its end", data: slices.Concat(single, makeTar(files)[:5000]), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
 		{name: "single image without its last record", data: makeSingle(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
@@ -996,6 +1048,12 @@ func TestIngestRebuild(t *testing.T) {
 					}
 					if stored != tt.members {
 						t.Errorf("%d of the files are stored, want %d", stored, tt.members)
+					}
+					// What ingest left whole, a rescan does too: neither depends on the store's kind.
+					if sname == "mem/"+string(reassemble.HashSHA256) {
+						if rep, err := newArchive(t, st, reg).Rescan(ctx); err != nil || rep.Decomposed != 0 || rep.Joined != 0 {
+							t.Errorf("a rescan after ingest decomposed more: %+v, %v", rep, err)
+						}
 					}
 
 					// Ingest recorded the range table of every object of more than one group (Verify,

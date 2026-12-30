@@ -1,0 +1,39 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    }
+  ],
+  "op": "xz@1",
+  "params": {
+    "streams": [
+      {
+        "blocks": [
+          {
+            "dict": 4194304,
+            "header": 12,
+            "size": 1000000
+          }
+        ],
+        "check": 0,
+        "encoder": {
+          "depth": 48,
+          "dict": 4194304,
+          "finder": "hc4",
+          "lc": 3,
+          "lp": 0,
+          "mode": "fast",
+          "nice": 273,
+          "pb": 2,
+          "release": 50205
+        }
+      }
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "23ad4851eb23fc62f1cad8cc9630c24b4afc8311fcdaac3e37863cf1d99e1d0c",
+    "size": 143804
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "inputs": [
+    {
+      "id": "a823b782f914dec8f5e97284b0821616afcf4416d432b86dd410741254aad6a5",
+      "size": 100
+    }
+  ],
+  "op": "xz@1",
+  "params": {
+    "streams": [
+      {
+        "blocks": [
+          {
+            "dict": 8388608,
+            "header": 12,
+            "size": 100
+          }
+        ],
+        "check": 4,
+        "encoder": {
+          "dict": 8388608,
+          "finder": "bt4",
+          "lc": 3,
+          "lp": 0,
+          "mode": "normal",
+          "nice": 64,
+          "pb": 2,
+          "release": 50805
+        }
+      }
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "4abf0fac298ac8acdf74ceeb244cad789f4a8fc204665718c358337ffc6756e4",
+    "size": 156
+  }
+}

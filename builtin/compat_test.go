@@ -31,6 +31,8 @@ import (
 
 	golz4 "github.com/W-Floyd/go-lz4/lz4"
 	"github.com/W-Floyd/go-lz4/lz4frame"
+	golzma "github.com/W-Floyd/go-lzma/lzma"
+	goxz "github.com/W-Floyd/go-lzma/xz"
 	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 
@@ -51,6 +53,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/W-Floyd/go-reassemble/ops/xz"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
 	"github.com/W-Floyd/go-reassemble/ops/zlibblocks"
@@ -110,8 +113,9 @@ var (
 	fixSrc0, fixSrc1 = rnd(3, 3*4096), rnd(4, 4096+100)
 	fixBase          = rnd(5, 20_000)
 	fixText          = text(6, 30_000)
-	fixFrames        = text(7, 1_000_000)         // several zlib blocks, so several preflate frames
-	fixLegacy        = bytes.Repeat(fixFrames, 9) // over the 8 MiB of a legacy LZ4 frame's block
+	fixFrames        = text(7, 1_000_000)          // several zlib blocks, so several preflate frames
+	fixLegacy        = bytes.Repeat(fixFrames, 9)  // over the 8 MiB of a legacy LZ4 frame's block
+	fixLong          = bytes.Repeat(fixFrames, 18) // over the 16 MiB from which xz@1 has an index
 	// Everything dtb@1 reads.
 	fixTree = []byte(`/dts-v1/;
 /memreserve/ 0x80000000 65536; // decimal too
@@ -160,7 +164,7 @@ func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	nzFile, nzPlain, nzResidue := ndscFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixLegacy, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixLegacy, fixLong, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
 	for level := 1; level <= 9; level++ {
 		_, inputs := lzoFixture(level)
 		gens = append(gens, inputs...)
@@ -544,6 +548,61 @@ func fixtures(t *testing.T) []fixture {
 		lzmaCase("empty", []byte{0x5d, 0, 0, 1, 0}, nil, bt4, empty),
 		lzmaIndexed("index", []byte{0x48, 0, 0, 1, 0}, []byte("\x00\x00\x00\x00table"), bt4, fixFrames),
 		lzmaIndexed("index-fast", []byte{0x5d, 0, 0x40, 0, 0}, nil, lzma.Settings{Fast: true, Finder: "hc4", Nice: 128}, fixFrames))
+	// xz: want is by go-lzma's program xz, which the op does not use. A case for each set of
+	// releases that write other bytes.
+	xzCase := func(name string, f goxz.Program, p xz.Params, plain []byte) fixture {
+		f.Threaded = f.BlockSize > 0 // the default from 5.6.0 on
+		want, err := f.Compress(nil, plain)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		return fixture{"xz-" + name, recipe(xz.ID, p, ref(plain)), [][]byte{plain}, want, false}
+	}
+	six := func(release int) *xz.Encoder {
+		return &xz.Encoder{Release: release, LC: 3, PB: 2, Dict: 8 << 20, Mode: "normal", Finder: "bt4", Nice: 64}
+	}
+	one := func(check int, e *xz.Encoder, b xz.Block) xz.Params {
+		return xz.Params{Streams: []xz.Stream{{Check: check, Encoder: e, Blocks: []xz.Block{b}}}}
+	}
+	whole1 := xz.Block{Size: int64(len(fixFrames)), Header: 12, Dict: 8 << 20}
+	for _, r := range []int{49999, 50000, 50008, 50104, 50200, 50201, 50213, 50305, 50407, 50604, 50805} {
+		fs = append(fs, xzCase(fmt.Sprint(r), goxz.New(golzma.XZRelease(r), 6, false), one(4, six(r), whole1), fixFrames))
+	}
+	xzFast := goxz.New(golzma.XZ5_2_5, 0, false)
+	xzFast.Check = goxz.CRC32
+	xzMid := goxz.New(golzma.XZ5_2_5, 3, false)
+	xzMid.Check = goxz.None
+	xzArm := goxz.New(golzma.XZ5_4_7, 6, true)
+	xzArm.Check, xzArm.Filters = goxz.SHA256, []goxz.Filter{{ID: goxz.Delta, Start: 4}, {ID: goxz.ARM64}}
+	xzBlocks := goxz.New(golzma.XZ5_8_5, 6, false)
+	xzBlocks.Threaded, xzBlocks.BlockSize = true, 400_000
+	extreme := six(50407)
+	extreme.Nice, extreme.Depth = 273, 512
+	fs = append(fs,
+		xzCase("fast", xzFast, one(1, &xz.Encoder{Release: 50205, LC: 3, PB: 2, Dict: 256 << 10, Mode: "fast", Finder: "hc3", Nice: 128, Depth: 4},
+			xz.Block{Size: int64(len(fixFrames)), Header: 12, Dict: 256 << 10}), fixFrames),
+		xzCase("fast-hc4", xzMid, one(0, &xz.Encoder{Release: 50205, LC: 3, PB: 2, Dict: 4 << 20, Mode: "fast", Finder: "hc4", Nice: 273, Depth: 48},
+			xz.Block{Size: int64(len(fixFrames)), Header: 12, Dict: 4 << 20}), fixFrames),
+		xzCase("filters", xzArm, one(10, extreme,
+			xz.Block{Size: int64(len(fixFrames)), Header: 16, Dict: 8 << 20, Filters: []xz.Filter{{ID: 3, Start: 4}, {ID: 10}}}), fixFrames),
+		xzCase("incompressible", goxz.New(golzma.XZ5_8_5, 6, false), one(4, six(50805), xz.Block{Size: 100, Header: 12, Dict: 8 << 20}), a))
+	threaded := one(4, six(50805), xz.Block{})
+	threaded.Streams[0].Blocks = nil
+	for _, n := range []int64{400_000, 400_000, 200_000} {
+		threaded.Streams[0].Blocks = append(threaded.Streams[0].Blocks, xz.Block{Size: n, Header: 16, Dict: 8 << 20, Sizes: true})
+	}
+	fs = append(fs, xzCase("blocks", xzBlocks, threaded, fixFrames))
+	long := xzCase("index", goxz.New(golzma.XZ5_8_5, 6, false), one(4, six(50805), xz.Block{Size: int64(len(fixLong)), Header: 12, Dict: 8 << 20}), fixLong)
+	var longParams xz.Params
+	if err := json.Unmarshal(long.recipe.Params, &longParams); err != nil {
+		t.Fatal(err)
+	}
+	_, x, err := xz.Compress(t.Context(), longParams, fixLong)
+	if err != nil || x == nil {
+		t.Fatalf("xz: an index of %d bytes, %v", len(x), err)
+	}
+	long.recipe, long.inputs = recipe(xz.ID, longParams, ref(fixLong), ref(x)), append(long.inputs, x)
+	fs = append(fs, long)
 	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
 	sp := sqliteParams
 	sp.Raw = sqlRaw

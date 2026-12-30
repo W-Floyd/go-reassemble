@@ -1345,7 +1345,14 @@ hold their own ops to the same rules.
    and a range from the point before it: 128 MiB in 13 s, not 65, on a busy server. Making the
    index is a pass on one core, a few MB/s, beside the image's analysis. Not yet: that pass in
    stretches too, each from a decoder's probabilities, the encoder's price tables being what a
-   decoder does not have; sections of other kinds, `.lzma` files and xz.
+   decoder does not have; sections of other kinds, and `.lzma` files.
+   `.xz` files are built (`xz@1`): the encoder is one of liblzma's releases and presets, or the
+   file stays whole. From 16 MiB on it has an index like EFD's, 8 MiB apart: 29 MB of kernel
+   headers in 2.6 s, not 5.4 s. Arm64 kernels are taken apart for those: the tar of one
+   release's is a delta of 46 KB to another's, where the archive is 3.7 MB that no delta
+   shrinks. A second kernel took 5.4 MB, not 9.0. The tar stays whole: its files took 18 MB,
+   and 4.5 MB of rows for each release.
+   Not yet: ranges of an `.xz` file by its index, and 7-Zip's encoders.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Legacy frames
    (`lz4 -l`) are too. Not yet: linked blocks, and a legacy frame with its size after it.

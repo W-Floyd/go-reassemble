@@ -14,6 +14,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/analyze/f3s"
 	"github.com/W-Floyd/go-reassemble/analyze/fdt"
 	"github.com/W-Floyd/go-reassemble/analyze/gzip"
+	"github.com/W-Floyd/go-reassemble/analyze/kimage"
 	lz4ana "github.com/W-Floyd/go-reassemble/analyze/lz4"
 	partcloneana "github.com/W-Floyd/go-reassemble/analyze/partclone"
 	"github.com/W-Floyd/go-reassemble/analyze/qcdt"
@@ -28,6 +29,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/analyze/ubi"
 	"github.com/W-Floyd/go-reassemble/analyze/ubifs"
 	"github.com/W-Floyd/go-reassemble/analyze/uimage"
+	xzana "github.com/W-Floyd/go-reassemble/analyze/xz"
 	"github.com/W-Floyd/go-reassemble/analyze/zimage"
 	"github.com/W-Floyd/go-reassemble/analyze/zip"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
@@ -49,6 +51,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/rankflate"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/ops/sqliteblob"
+	"github.com/W-Floyd/go-reassemble/ops/xz"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
 	zlibop "github.com/W-Floyd/go-reassemble/ops/zlib"
@@ -58,7 +61,7 @@ import (
 
 // Ops are every built-in op version. A released version is never removed from this list.
 func Ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zipvfs.Op2{}, zlibop.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}, lzoblocks.Op2{}, lz4.Op{}, lz4blocks.Op{}, zlibblocks.Op{}, lzma.Op{}, zlibseq.Op{}, dtb.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflate.Op{}, rankflate.Op{}, aescbc.Op{}, aesctr.Op{}, zipcrypto.Op{}, hdiffpatch.Op{}, zipvfs.Op{}, zipvfs.Op2{}, zlibop.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}, lzoblocks.Op2{}, lz4.Op{}, lz4blocks.Op{}, zlibblocks.Op{}, lzma.Op{}, zlibseq.Op{}, dtb.Op{}, xz.Op{}}
 }
 
 // Registry returns a registry with every built-in op and analyzer. Its zipcrypto analyzer
@@ -74,7 +77,7 @@ func Registry() *reassemble.Registry {
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int
-	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {squashfs.Analyzer{}, 149}, {erofs.Analyzer{}, 148}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {super.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {f3s.Analyzer{}, 144}, {efd.Analyzer{}, 143}, {efd.Stream{}, 142}, {bootimg.Analyzer{}, 140}, {singleimg.Analyzer{}, 139}, {qcdt.Analyzer{}, 135}, {fdt.Analyzer{}, 134}, {uimage.Analyzer{}, 132}, {signedimg.Analyzer{}, 131}, {zimage.Analyzer{}, 130}, {tagrec.Analyzer{}, 125}, {elfsym.Analyzer{}, 122}, {lz4ana.Analyzer{}, 120}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {zipvfsana.NDSC{}, 89}, {zlibseqana.HAFZ{}, 85}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}, {cpioscan.Analyzer{}, 0}, {zlibseqana.Scan{}, -1}} {
+	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {squashfs.Analyzer{}, 149}, {erofs.Analyzer{}, 148}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {super.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {f3s.Analyzer{}, 144}, {efd.Analyzer{}, 143}, {efd.Stream{}, 142}, {bootimg.Analyzer{}, 140}, {singleimg.Analyzer{}, 139}, {qcdt.Analyzer{}, 135}, {fdt.Analyzer{}, 134}, {uimage.Analyzer{}, 132}, {signedimg.Analyzer{}, 131}, {zimage.Analyzer{}, 130}, {kimage.Analyzer{}, 129}, {tagrec.Analyzer{}, 125}, {elfsym.Analyzer{}, 122}, {xzana.Analyzer{}, 121}, {lz4ana.Analyzer{}, 120}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {zipvfsana.NDSC{}, 89}, {zlibseqana.HAFZ{}, 85}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}, {cpioscan.Analyzer{}, 0}, {zlibseqana.Scan{}, -1}} {
 		if err := r.RegisterAnalyzer(a.a, a.p); err != nil {
 			panic(err)
 		}

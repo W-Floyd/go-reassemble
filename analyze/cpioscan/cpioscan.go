@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/kimage"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
@@ -52,9 +53,10 @@ func (Analyzer) Parallel() string { return "archives analyzed at once (ChildAsyn
 // evidence of a format.
 func (Analyzer) SniffsHintOnly() {}
 
-// Sniff leaves out what a container knows the format of.
+// Sniff leaves out what a container knows the format of, but for a kernel's code, which may have a
+// RAM disk in it.
 func (Analyzer) Sniff(_ []byte, size int64, hint reassemble.Hint) bool {
-	return size >= int64(minSize) && hint.Kind == ""
+	return size >= int64(minSize) && (hint.Kind == "" || hint.Kind == kimage.KindRest)
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {

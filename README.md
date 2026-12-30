@@ -31,6 +31,8 @@ putting the container back together lets that content be shared. The design is i
 | signed boot images (`BOOT_IMAGE!` and `GSHV` headers) | `splice@1`: the headers, and the payload, decomposed in turn | working |
 | packages of partition images (`SINGLE_N_LONELY`) | `splice@1`: the files, decomposed in turn, and their headers and padding | working |
 | LZ4 frames | `lz4@1`: compressed again as the release of the LZ4 library that wrote them did, found by trying them (go-lz4) | working (independent blocks, and legacy frames; not linked blocks, dictionaries, or a legacy frame with its size after it, as in kernels) |
+| `.xz` files | `xz@1`: compressed again as the release of liblzma that wrote them did, found by trying them (go-lzma) | working (to 512 MiB unpacked; not by other encoders, such as 7-Zip's) |
+| arm64 Linux kernels (`Image`) with files in them | `splice@1`: the configuration (`CONFIG_IKCONFIG`), the archive of headers (`CONFIG_IKHEADERS`), unpacked to a tar that stays whole, other `.xz` streams, decomposed in turn, and the code around them | working (not compressed; to 256 MiB) |
 | EFD update packages of partition images (version 5) | `splice@1`: each image's LZMA stream, an `lzma@1` of the image, decomposed in turn, as liblzma compresses it; the rest as it is | working (sections that write an image whole; not those of other kinds, nor the bytes of no known meaning between them, a third of a package) |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |

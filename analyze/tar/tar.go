@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/kimage"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
@@ -30,9 +31,10 @@ func (Analyzer) Relists() (from, to int) { return 1, 2 }
 
 func (Analyzer) Structure(kind string) bool { return false }
 
-// Sniff accepts a ustar or GNU magic, or a pre-POSIX header whose checksum is right.
-func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	if len(head) < 512 || size < 1024 {
+// Sniff accepts a ustar or GNU magic, or a pre-POSIX header whose checksum is right, but
+// for a kernel's headers, which kimage has stay whole.
+func (Analyzer) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
+	if len(head) < 512 || size < 1024 || hint.Kind == kimage.KindHeaders {
 		return false
 	}
 	if bytes.HasPrefix(head[257:], []byte("ustar")) {

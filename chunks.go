@@ -44,7 +44,7 @@ type TaskChunks struct {
 	Ends   []int64 // the offset each ends at
 	States []ChunkState
 	// Front is how far a build, verify or join has written, in order, what is before it of a chunk under way
-	// being done; or with no Ends how much is done. It changes without Version.
+	// being done; or with no Ends how much is done, in what the task counts, which may be of no known Total. It changes without Version.
 	Front int64
 	// Of a delta's windows alone: the size of its base, Name; where in it each chunk's window
 	// is; and how many bytes each chunk's delta took, -1 until it is done.
@@ -449,6 +449,9 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 			if x.m == nil || t.stages || x.m.segments && !x.m.anyOrder.Load() && (t.kind == "build" || t.kind == "read" || t.kind == "verify" || t.kind == "join") {
 				x.c.Front = t.done
 			}
+		}
+		if t.unit != "bytes" && x.m == nil {
+			x.c.Front = t.done
 		}
 		x.work = x.m == nil && t.behind && t.done < t.total
 		t.mu.Unlock()

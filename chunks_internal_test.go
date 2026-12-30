@@ -482,6 +482,26 @@ func TestShowFiles(t *testing.T) {
 	}
 }
 
+// TestCountShown: a check of a file read is shown where that is, with how many it has counted.
+func TestCountShown(t *testing.T) {
+	defer CountAtOnce()()
+	a := &Archive{archive: &archive{progressMin: 1 << 40}}
+	ctx, _ := a.withTask(context.Background(), "ingest", "x", 100)
+	ctx, an := a.withTask(ctx, "analyze", "zip@2", 100)
+	an.setChunks(newChunkMap())
+	count, end := a.countLate(placeIn(ctx, 10, 30), Hash{1})
+	count(5)
+	count(7)
+	got := a.Chunks(nil)
+	if len(got) != 3 || got[2].Under != an.id || got[2].At != 10 || got[2].Len != 30 || got[2].Front != 12 || got[2].Total != 0 {
+		t.Errorf("%+v", got)
+	}
+	end()
+	if got = a.Chunks(nil); len(got) != 2 {
+		t.Errorf("ended, still shown: %+v", got)
+	}
+}
+
 func BenchmarkChunkMap(b *testing.B) {
 	m := newChunkMap()
 	for b.Loop() {

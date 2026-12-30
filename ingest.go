@@ -1436,7 +1436,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 		return InputSpec{}, err
 	}
 	defer src.Discard()
-	if ok, err := e.stored(d.ID); err != nil || ok {
+	if ok, err := e.stored(e.ctx, d.ID); err != nil || ok {
 		return RefTo(d.ID, d.Size), err
 	}
 	// First, for the store to know the blob for what it is as it takes it (News).
@@ -1456,7 +1456,7 @@ func (e *emitter) Raw(r io.Reader) (InputSpec, error) {
 }
 
 // stored reports whether h is stored, and builds.
-func (e *emitter) stored(h Hash) (bool, error) {
+func (e *emitter) stored(ctx context.Context, h Hash) (bool, error) {
 	if e.s == nil || !e.s.barred[h] { // a blob, most often: one query, as Exists
 		if ok, err := e.a.storedBlob(h); ok || err != nil {
 			return ok, err
@@ -1466,9 +1466,9 @@ func (e *emitter) stored(h Hash) (bool, error) {
 		return false, err
 	}
 	if e.s == nil {
-		return e.a.buildsNow(e.ctx, h)
+		return e.a.buildsNow(ctx, h)
 	}
-	return e.s.builds(e.ctx, e.a, h)
+	return e.s.builds(ctx, e.a, h)
 }
 
 // TriedRaw, among what tried an object (Store.Tried), marks one Raw stored, such as an op's

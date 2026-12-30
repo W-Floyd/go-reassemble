@@ -526,7 +526,7 @@ func (p *pass) finish() error {
 	p.cur, m.chunk = nil, p.at
 	p.members = append(p.members, m)
 	m.h = p.mh.Sum().ID
-	ok, err := p.em.stored(m.h)
+	ok, err := p.em.stored(placeIn(p.em.ctx, m.off, m.len), m.h)
 	if err != nil {
 		return err
 	}

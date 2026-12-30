@@ -132,7 +132,7 @@ function barOf(t) {
   if (st && st.done && st.done < st.total) return [st.done, st.total];
   return t.expected > t.seconds ? [t.seconds, t.expected] : null;
 }
-const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for', freeing: 'checking nothing needs the parts of', finding: 'looking for' };
+const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for', rebuildable: 'checking it can be rebuilt', freeing: 'checking nothing needs the parts of', finding: 'looking for' };
 // put sets an element's pieces, leaving alone those that are the same: a link is not replaced
 // under the pointer.
 function put(at, pieces) {
@@ -437,7 +437,7 @@ function overCell() {
   const before = narrow(i - 1) ? y - ends[i - 1] : Infinity, after = narrow(i + 1) ? ends[i] - y : Infinity;
   return { j, b, i: Math.min(before, after) > 3 * px * scale ? i : before <= after ? i - 1 : i + 1, at: y };
 }
-const nameOf = t => (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
+const nameOf = t => t.op === 'rebuildable' ? verbs[t.op] + (t.front ? ', ' + t.front.toLocaleString() + ' recipes' : '') : (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
 const labelOf = b => b.joined ? b.s.name + (b.s.op === 'join' && b.s.state === 1 ? ', joining' : ', joined') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
@@ -605,7 +605,7 @@ function drawStack() {
         g.globalAlpha = .35 * alpha; g.fillStyle = color[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = alpha;
       }
       const total = k.of.total || 1, each = total / (px(j.x + j.wide * k.hi) - lo), first = Math.max(0, (X0 - lo) * each);
-      drawCells(g, cellsOf(k.of), k.of.front, color, dpr, X0, X1, y, first, each);
+      drawCells(g, cellsOf(k.of), k.of.total ? k.of.front : 0, color, dpr, X0, X1, y, first, each);
       if (basesOf(k)) drawBase(g, k, hit && hit.b === k ? hit.i : -1, X0, X1, first, Math.min(total, first + (X1 - X0) * each), dpr, color);
       g.globalAlpha = alpha;
       if (X1 - X0 > 48 * dpr) {

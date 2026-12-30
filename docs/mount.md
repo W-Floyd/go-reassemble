@@ -89,7 +89,7 @@ left, as one name may take as long as all the others; looking for split images s
 the containers not looked at before, and is not done where there are none; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
 it is opened; under a file found stored already, the check that it can still be rebuilt, once that takes over a second, with how many recipes it has read. An image of logical partitions shows them all from the start. Other containers read at random, not as a stream, show only the files under way: where the others
 are is known only once they are done. A file joined from a container's members, as a split image is, is at
-no one place in it: it is a strip of its own, "joining" and then "joined", below all of them and as wide as the container.
+no one place in it: it is a strip of its own, "joining", then "unpacking" as what is in it is stored, its chunks begun again, and then "joined", below all of them and as wide as the container.
 
 Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up; scroll
 to zoom, drag to move, Esc or the button under it, there while zoomed in, to see all. Drag the grip under it to make the view higher or lower, kept in

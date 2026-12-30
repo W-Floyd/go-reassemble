@@ -116,8 +116,8 @@ func TestOverlaysAskedOnce(t *testing.T) {
 			}
 		}
 		for _, an := range []reassemble.Analyzer{tar.Analyzer{}, askedSparse{ask: func(name string) {
-			asked = append(asked, name)
-			if ask != nil {
+			if ask != nil { // not an ingest's, which asks of several at once
+				asked = append(asked, name)
 				ask()
 			}
 		}}} {

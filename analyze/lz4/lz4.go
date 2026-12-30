@@ -1,10 +1,11 @@
-// Package lz4 decomposes LZ4 frames of independent blocks into what they hold, as an lz4@1 of
+// Package lz4 decomposes LZ4 frames of independent blocks, and legacy frames, into what they hold, as an lz4@1 of
 // it, if a release of the LZ4 library compresses it to the same bytes: which one, and its
 // level, is found by trying them.
 package lz4
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,17 +20,31 @@ import (
 	op "github.com/W-Floyd/go-reassemble/ops/lz4"
 )
 
-var ID = reassemble.OpID{Name: "lz4", Version: 1}
+// ID is at version 2 since legacy frames are decomposed.
+var ID = reassemble.OpID{Name: "lz4", Version: 2}
 
 type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
+// SniffVersion is raised with version 2, for what that sniffs as well.
+func (Analyzer) SniffVersion() int { return 2 }
+
 func (Analyzer) Parallel() string { return "encoders tried, and blocks checked, on every core" }
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	h, err := op.ParseHeader(head)
-	return err == nil && int64(h.Len)+4 <= size
+	if err != nil || int64(h.Len)+4 > size {
+		return false
+	}
+	if h.Legacy { // four bytes alone are weak evidence, of a key say: the first block must fit
+		if len(head) < 8 {
+			return false
+		}
+		n := int64(binary.LittleEndian.Uint32(head[4:]))
+		return n > 0 && n <= int64(golz4.Bound(h.BlockSize)) && 8+n <= size
+	}
+	return true
 }
 
 // machines are go-lz4's as a recipe names them.
@@ -43,7 +58,7 @@ func find(ctx context.Context, obj reassemble.Object) (op.Params, error) {
 	if err != nil {
 		return op.Params{}, err
 	}
-	if r.Header.Linked || r.Header.Legacy || r.BlockBytes != 0 || r.Encoder.Acceleration > 1 {
+	if r.Header.Linked || r.AppendedSize || r.BlockBytes != 0 || r.Encoder.Acceleration > 1 {
 		return op.Params{}, errors.New("lz4: a frame that lz4@1 cannot make")
 	}
 	m, ok := machines[r.Encoder.Version.Machine]

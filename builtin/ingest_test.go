@@ -622,6 +622,7 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	nzOther, _, _ := makeZipvfs(zvLiterals, slices.Repeat(sqlPages[:1], len(same)), same, nil)
 	zi := makeZImage(makeGzip(makeTar(files)))
+	legacy := makeLZ4(makeTar(files), golz4.V1_8_2, lz4frame.Program{Level: 12, Legacy: true})
 	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
 	tests := []ingestCase{
 		{name: "tar", data: makeTar(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
@@ -684,7 +685,14 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "lz4, of a big-endian machine", data: makeLZ4(makeTar(files), golz4.V1_9_4, lz4frame.Program{Version: golz4.Version{Machine: golz4.BigEndian64}, Level: 9}), wantOp: "lz4@1", members: 3, passes: 1},
 		{name: "lz4, accelerated", data: makeLZ4(makeTar(files), golz4.V1_9_4, lz4frame.Program{Level: -7})},
 		{name: "lz4, blocks of a size in bytes", data: makeLZ4(makeTar(files), golz4.V1_9_4, lz4frame.Program{Level: 9, BlockBytes: 40000})},
-		{name: "lz4, legacy", data: makeLZ4(makeTar(files), golz4.V1_9_4, lz4frame.Program{Level: 9, Legacy: true})},
+		{name: "lz4, legacy", data: legacy, wantOp: "lz4@1", members: 3, passes: 1},
+		{name: "lz4, legacy, fast", data: makeLZ4(makeTar(files), golz4.V1_9_4, lz4frame.Program{Level: 1, Legacy: true}), wantOp: "lz4@1", members: 3, passes: 1},
+		{name: "lz4, legacy, of nothing", data: legacy[:4]},
+		{name: "lz4, legacy, its first block of no size", data: append(slices.Clone(legacy[:4]), make([]byte, 5000)...)},
+		{name: "lz4, legacy, cut short", data: legacy[:len(legacy)-9]},
+		{name: "lz4, legacy, bytes after it", data: append(slices.Clone(legacy), 0)},
+		{name: "lz4, legacy, its size after it", data: binary.LittleEndian.AppendUint32(slices.Clone(legacy), uint32(len(makeTar(files))))},
+		{name: "lz4, legacy, twice", data: slices.Concat(legacy, legacy)},
 		{name: "lz4, its last byte wrong", data: flip(file{data: lz}, "", len(lz)-1).data},
 		{name: "lz4, a byte in a block wrong", data: flip(file{data: lz}, "", len(lz)/2).data},
 		{name: "lz4, cut short", data: lz[:len(lz)-9]},
@@ -3554,9 +3562,12 @@ func TestFingerprintMigration(t *testing.T) {
 			if id.Name == self || slices.Contains(less, id.Name) {
 				continue
 			}
-			sniffKeys = append(sniffKeys, reassemble.SniffKey(an))
-			if id.Name == "ext4" {
+			sniffKeys = append(sniffKeys, id.Name+"~sniff1")
+			switch id.Name {
+			case "ext4":
 				id.Version = ext4
+			case "bootimg", "lz4": // whose Sniff accepted less then
+				id.Version = 1
 			}
 			names = append(names, id.String())
 		}

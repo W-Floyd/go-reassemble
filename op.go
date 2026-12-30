@@ -403,12 +403,16 @@ func SniffKey(an Analyzer) string {
 }
 
 // formerIDLists is ans's IDs, sorted, at every combination of their versions to date: what
-// a fingerprint that folded in IDs, before SniffKey, may have folded in for ans, all sniffing
-// as they do now. Past maxFormerLists combinations, only the current IDs.
+// a fingerprint that folded in IDs, before SniffKey, may have folded in for ans. No SniffVersion
+// had been raised then, so one raised since leaves out the version it came with, the current one
+// at the latest. Past maxFormerLists combinations, only the current IDs.
 func formerIDLists(ans []Analyzer) [][]string {
 	lists := [][]string{nil}
 	for _, an := range ans {
 		id := an.ID()
+		if s, ok := an.(SniffVersioner); ok && s.SniffVersion() > 1 {
+			id.Version = max(id.Version-1, 1)
+		}
 		if len(lists)*id.Version > maxFormerLists {
 			id.Version = 1
 			lists = [][]string{nil}

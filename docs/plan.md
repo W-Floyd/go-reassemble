@@ -1340,8 +1340,8 @@ hold their own ops to the same rules.
    stretches too, each from a decoder's probabilities, the encoder's price tables being what a
    decoder does not have; sections of other kinds, `.lzma` files and xz.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
-   frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Not yet: linked blocks,
-   and legacy frames (`lz4 -l`).
+   frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Legacy frames
+   (`lz4 -l`) are too. Not yet: linked blocks, and a legacy frame with its size after it.
    ZIPVFS databases of `ndsc` pages are built (`zipvfs@2`: `zipvfs@1` with the page
    compressor in its params). Its analyzer is `zipvfs-ndsc`, not `zipvfs` at a later version,
    which would have a rescan redo every zlib one. The 64 KiB at 1 GiB, where

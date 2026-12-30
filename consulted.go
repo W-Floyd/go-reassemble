@@ -109,12 +109,16 @@ const maxRegisteredSince = 3
 
 // formerConsulted maps each fingerprint earlier code may have recorded for c to the SniffKeys
 // it consulted: all now consulted, by ID as before SniffKey, or by SniffKey less up to
-// maxRegisteredSince.
+// maxRegisteredSince. They are the SniffKeys of then, when every SniffVersion was 1.
 func formerConsulted(c Consulter) map[string][]string {
-	now := SniffKeys(c.Consulted())
+	var then []string
+	for _, an := range c.Consulted() {
+		then = append(then, an.ID().Name+"~sniff1")
+	}
+	slices.Sort(then)
 	out := map[string][]string{}
 	for _, ids := range formerIDLists(c.Consulted()) {
-		out[c.FormerFingerprint(ids)] = now
+		out[c.FormerFingerprint(ids)] = then
 	}
 	var less func(keys []string, from, n int)
 	less = func(keys []string, from, n int) {
@@ -126,7 +130,7 @@ func formerConsulted(c Consulter) map[string][]string {
 			less(slices.Delete(slices.Clone(keys), i, i+1), i, n-1)
 		}
 	}
-	less(now, 0, maxRegisteredSince)
+	less(then, 0, maxRegisteredSince)
 	return out
 }
 

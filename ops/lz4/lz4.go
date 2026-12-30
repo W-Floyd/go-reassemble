@@ -1,8 +1,8 @@
-// Package lz4 is the lz4@1 op: an LZ4 frame of independent blocks, each compressed as a
-// release of the LZ4 library does. inputs: [plain]; params: {"header", "release", "machine",
-// "level"}: the frame's header as it is, in hex; the release's version number (116 for r116,
-// 10904 for v1.9.4); the machine it ran on, where that matters; and LZ4 HC's level, or 0 for
-// the fast compressor.
+// Package lz4 is the lz4@1 op: an LZ4 frame of independent blocks, or a legacy frame, each block
+// compressed as a release of the LZ4 library does. inputs: [plain]; params: {"header", "release",
+// "machine", "level"}: the frame's header as it is, in hex (a legacy frame's is its magic
+// number); the release's version number (116 for r116, 10904 for v1.9.4); the machine it ran on,
+// where that matters; and LZ4 HC's level, or 0 for the fast compressor.
 package lz4
 
 import (
@@ -26,7 +26,8 @@ import (
 var ID = reassemble.OpID{Name: "lz4", Version: 1}
 
 const (
-	Magic = 0x184d2204
+	Magic       = 0x184d2204
+	LegacyMagic = 0x184c2102
 	// MaxHeader is the longest header: a content size, and no dictionary.
 	MaxHeader = 15
 	// Stored is set in the length of a block kept as it is.
@@ -37,8 +38,9 @@ const (
 
 // Header is what a frame's header says.
 type Header struct {
-	Len             int // of the header itself
-	BlockSize       int // the most a block holds
+	Legacy          bool // no block is stored, and nothing marks the end
+	Len             int  // of the header itself
+	BlockSize       int  // the most a block holds
 	BlockChecksum   bool
 	ContentChecksum bool
 	ContentSize     int64 // -1 if not said
@@ -47,6 +49,9 @@ type Header struct {
 // ParseHeader reads the header at the start of b. It refuses frames whose blocks refer to
 // what came before them, or to a dictionary.
 func ParseHeader(b []byte) (Header, error) {
+	if len(b) >= 4 && binary.LittleEndian.Uint32(b) == LegacyMagic {
+		return Header{Legacy: true, Len: 4, BlockSize: 8 << 20, ContentSize: -1}, nil
+	}
 	h := Header{Len: 7, ContentSize: -1}
 	if len(b) < h.Len || binary.LittleEndian.Uint32(b) != Magic {
 		return h, errors.New("not an LZ4 frame")
@@ -143,12 +148,12 @@ func (e Encoder) Fill(dst, plain []byte, size int) ([]byte, int) {
 }
 
 // AppendBlock appends plain to dst as a block of h's frame: its length, its bytes, compressed
-// if that is shorter, and their checksum.
+// if that is shorter or the frame is a legacy one, and their checksum.
 func (e Encoder) AppendBlock(dst, plain []byte, h Header) []byte {
 	le, at := binary.LittleEndian, len(dst)
 	dst = e.Compress(le.AppendUint32(dst, 0), plain)
 	n := uint32(len(dst) - at - 4)
-	if int(n) >= len(plain) {
+	if int(n) >= len(plain) && !h.Legacy {
 		dst = append(dst[:at+4], plain...)
 		n = uint32(len(plain)) | Stored
 	}
@@ -252,7 +257,10 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 			}
 		}
 	}
-	end := make([]byte, 4, 8)
+	var end []byte
+	if !h.Legacy {
+		end = make([]byte, 4, 8)
+	}
 	if h.ContentChecksum {
 		end = binary.LittleEndian.AppendUint32(end, sum.Sum32())
 	}

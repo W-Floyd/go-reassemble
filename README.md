@@ -26,10 +26,10 @@ putting the container back together lets that content be shared. The design is i
 | QCDT device-tree tables (a `dt` partition, or a boot image's) | `splice@1`: each device tree once, however many boards share it, and the table | working |
 | flattened device trees (`.dtb`, version 17) | `dtb@1`: the source, compiled again as `dtc` lays it out, its references to nodes by label where the tree says what they are | working (not FIT images, nor several trees one after another) |
 | split zips (`.z01`, `.z02`, …, `.zip`) | joined by `rescan`, or by `Archive.Join` in the order given; each part is then a range of the joined file | working (stored, deflated; to 4,096 parts; not encrypted) |
-| boot images (`ANDROID!`, v0–v4), ARM zImage | `splice@1`: the sections, and the zImage's stub around its gzip stream | working |
+| boot images (`ANDROID!`, v0–v4; `VNDRBOOT`, v3–v4, each ramdisk of its table), ARM zImage | `splice@1`: the sections, and the zImage's stub around its gzip stream | working |
 | U-Boot legacy images (uImage) | `splice@1`: the header, and the payload, decomposed in turn (a multi-file image's is one payload) | working |
 | signed boot images (`BOOT_IMAGE!` and `GSHV` headers) | `splice@1`: the headers, and the payload, decomposed in turn | working |
-| LZ4 frames | `lz4@1`: compressed again as the release of the LZ4 library that wrote them did, found by trying them (go-lz4) | working (independent blocks; not linked ones, dictionaries or legacy frames) |
+| LZ4 frames | `lz4@1`: compressed again as the release of the LZ4 library that wrote them did, found by trying them (go-lz4) | working (independent blocks, and legacy frames; not linked blocks, dictionaries, or a legacy frame with its size after it, as in kernels) |
 | EFD update packages of partition images (version 5) | `splice@1`: each image's LZMA stream, an `lzma@1` of the image, decomposed in turn, as liblzma compresses it; the rest as it is | working (sections that write an image whole; not those of other kinds, nor the bytes of no known meaning between them, a third of a package) |
 | ext4 image | `blockmap@1`: the files' blocks, and every other non-zero block from one metadata object | working (ext4 with extents; not ext2/3) |
 | partclone images (format 0001) | `partclone@1`: the filesystem image, unstored blocks zero, decomposed in turn; the head and bitmap kept, checksums recomputed | working |

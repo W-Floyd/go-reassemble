@@ -110,7 +110,8 @@ var (
 	fixSrc0, fixSrc1 = rnd(3, 3*4096), rnd(4, 4096+100)
 	fixBase          = rnd(5, 20_000)
 	fixText          = text(6, 30_000)
-	fixFrames        = text(7, 1_000_000) // several zlib blocks, so several preflate frames
+	fixFrames        = text(7, 1_000_000)         // several zlib blocks, so several preflate frames
+	fixLegacy        = bytes.Repeat(fixFrames, 9) // over the 8 MiB of a legacy LZ4 frame's block
 	// Everything dtb@1 reads.
 	fixTree = []byte(`/dts-v1/;
 /memreserve/ 0x80000000 65536; // decimal too
@@ -159,7 +160,7 @@ func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	nzFile, nzPlain, nzResidue := ndscFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixLegacy, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
 	for level := 1; level <= 9; level++ {
 		_, inputs := lzoFixture(level)
 		gens = append(gens, inputs...)
@@ -492,7 +493,10 @@ func fixtures(t *testing.T) []fixture {
 		fs = append(fs, lz4Case(fmt.Sprintf("10904-hc-%d", l), lz4.Params{Release: 10904, Level: l}, lz4frame.Program{NoContentChecksum: true}, fixFrames))
 	}
 	fs = append(fs, lz4Case("empty", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{}, empty),
-		lz4Case("stored", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{BlockChecksum: true}, a))
+		lz4Case("stored", lz4.Params{Release: 10904, Level: 9}, lz4frame.Program{BlockChecksum: true}, a),
+		lz4Case("legacy", lz4.Params{Release: 10802, Level: 12}, lz4frame.Program{Legacy: true}, fixFrames),
+		lz4Case("legacy-incompressible", lz4.Params{Release: 10904}, lz4frame.Program{Legacy: true}, a),
+		lz4Case("legacy-blocks", lz4.Params{Release: 10904}, lz4frame.Program{Legacy: true}, fixLegacy))
 	// lzma: by the encoder that ops/lzma's TestEncoder holds to another build's bytes.
 	fs = append(fs,
 		fixture{"dtb-source", recipe(dtb.ID, dtb.Params{}, ref(fixTree)), [][]byte{fixTree}, makeDTB(fixTree, nil, dtb.Params{}, 0), false},

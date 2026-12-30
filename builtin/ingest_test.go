@@ -317,7 +317,8 @@ func mke2fs() string {
 	return ""
 }
 
-// makeExt4 builds a filesystem image of size holding files, made by mke2fs with args.
+// makeExt4 builds a filesystem image of size holding files, made by mke2fs with args: the same each
+// time, or what an analyzer makes of it would vary.
 func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
 	dir, img := t.TempDir(), filepath.Join(t.TempDir(), "fs.img")
 	for _, f := range files {
@@ -329,8 +330,20 @@ func makeExt4(t testing.TB, files []file, size string, args ...string) []byte {
 			t.Fatal(err)
 		}
 	}
-	args = append([]string{"-q", "-F", "-d", dir}, args...)
-	if out, err := exec.Command(mke2fs(), append(args, img, size)...).CombinedOutput(); err != nil {
+	made := time.Unix(1600000000, 0)
+	if err := filepath.WalkDir(dir, func(p string, _ iofs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Chtimes(p, made, made)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const id = "11111111-2222-3333-4444-555555555555"
+	args = append([]string{"-q", "-F", "-d", dir, "-U", id, "-E", "hash_seed=" + id}, args...)
+	cmd := exec.Command(mke2fs(), append(args, img, size)...)
+	cmd.Env = append(os.Environ(), "SOURCE_DATE_EPOCH=1600000000")
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("mke2fs: %v: %s", err, out)
 	}
 	b, err := os.ReadFile(img)

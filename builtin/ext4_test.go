@@ -1,9 +1,11 @@
 package builtin
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand/v2"
 	"testing"
+	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/ext4"
@@ -15,6 +17,10 @@ func TestExt4Sniff(t *testing.T) {
 	}
 	const logBS, magic, rev = 1024 + 0x18, 1024 + 0x38, 1024 + 0x4C
 	img := makeExt4(t, []file{{"a", []byte("a")}}, "4M", "-t", "ext4", "-b", "4096")
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second))) // its times are in seconds
+	if again := makeExt4(t, []file{{"a", []byte("a")}}, "4M", "-t", "ext4", "-b", "4096"); !bytes.Equal(img, again) {
+		t.Error("makeExt4 makes another image each time")
+	}
 	with := func(at int, v uint32) []byte {
 		b := append([]byte{}, img...)
 		binary.LittleEndian.PutUint32(b[at:], v)

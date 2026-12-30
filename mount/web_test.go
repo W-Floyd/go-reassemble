@@ -199,6 +199,8 @@ func TestWeb(t *testing.T) {
 		{"POST", "/api/mount/pause", "{}", 405},
 		{"POST", "/api/mount/pack", "{}", 405},
 		{"POST", "/api/mount/rescan", "{}", 405},
+		{"POST", "/api/mount/gc", "{}", 405},
+		{"POST", "/api/mount/sweep", "{}", 405},
 		{"POST", "/api/mount/restore", restore, 405},
 		{"POST", "/api/refs", "{}", 405},
 		{"DELETE", "/api/objects/" + one.String(), "", 405},
@@ -422,6 +424,164 @@ func TestRescanAsked(t *testing.T) {
 	var got bytes.Buffer
 	if err := a.Build(t.Context(), dg.ID, &got); err != nil || !bytes.Equal(got.Bytes(), want) {
 		t.Errorf("built %d bytes, want %d: %v", got.Len(), len(want), err)
+	}
+}
+
+// TestChoresAsked asks for a gc and a sweep: a pause holds either, an ingest stops it until all is
+// quiet, and then it takes what it should and nothing else.
+func TestChoresAsked(t *testing.T) {
+	file := tarOf(t, map[string][]byte{"a": bytes.Repeat([]byte("some text "), 5000)})
+	for _, tt := range []struct {
+		name string
+		says string // the log's, but for the time it took
+	}{
+		{"gc", "gc: 1 objects no ref reaches, 5 bytes, moved to trash, in "},
+		{"sweep", "swept: 1 files, 51.7 KB (51,712 bytes), destroyed; kept 1, 9 bytes, which their objects do not build without, in "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newStore(t)
+			st, err := fsstore.Open(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			a := reassemble.New(st, builtin.Registry())
+			ingest := func(b []byte) reassemble.Hash {
+				t.Helper()
+				dg, err := a.Ingest(t.Context(), bytes.NewReader(b), reassemble.Hint{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return dg.ID
+			}
+			named, stray := ingest(file), ingest([]byte("stray"))
+			a.Close()
+			if err := st.DropPins(time.Now().Add(time.Hour)); err != nil { // the ingests', as once they expire
+				t.Fatal(err)
+			}
+			if err := st.SetRef("x.tar", named); err != nil {
+				t.Fatal(err)
+			}
+			leave := func(b []byte) string {
+				t.Helper()
+				id := reassemble.DefaultHash.Sum(b).String()
+				p := filepath.Join(store, "blobs", id[:2], id)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, b, 0o444); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			spare, last := leave(file), leave([]byte("last copy"))
+
+			a = reassemble.New(st, builtin.Registry())
+			defer a.Close()
+			d, err := openDrops(st, a, Options{Settle: time.Hour, Logf: t.Logf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.lock.Close()
+			h := d.admin(t.Context(), "")
+			post := func(path string) {
+				t.Helper()
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest("POST", "/api/mount/"+path, strings.NewReader("{}")))
+				if w.Code != 200 {
+					t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+				}
+			}
+			is := func(when, want string) {
+				t.Helper()
+				s, err := d.status("")
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := map[string]string{"gc": s.GC, "sweep": s.Sweep}
+				if got[tt.name] != want || got["gc"]+got["sweep"] != want {
+					t.Errorf("%s: %v, want %s %q alone", when, got, tt.name, want)
+				}
+			}
+			claim := func(when string, want bool) func() {
+				t.Helper()
+				run, _ := d.nextPack(t.Context())
+				if (run != nil) != want {
+					t.Fatalf("%s: something to run: %v, want %v", when, run != nil, want)
+				}
+				return run
+			}
+			untouched := func(when string) {
+				t.Helper()
+				for _, p := range []string{spare, last} {
+					if _, err := os.Stat(p); err != nil {
+						t.Errorf("%s: %v", when, err)
+					}
+				}
+				if ok, err := st.StoredBlob(stray); err != nil || !ok {
+					t.Errorf("%s: what no ref reaches is stored: %v, %v", when, ok, err)
+				}
+			}
+			claim("not asked", false)
+			post("pause")
+			post(tt.name)
+			is("paused", "due")
+			claim("paused", false)
+			post("resume")
+			post(tt.name + "/stop")
+			is("stopped before it ran", "")
+			claim("stopped before it ran", false)
+
+			post(tt.name)
+			run := claim("asked", true)
+			is("claimed", "running")
+			post(tt.name + "/stop")
+			run()
+			is("stopped", "")
+			claim("stopped", false)
+			untouched("stopped")
+
+			post(tt.name)
+			run = claim("asked again", true)
+			if err := os.WriteFile(d.file("new"), []byte("new"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			d.waiting["new"] = &drop{name: "new"}
+			storing, _ := d.next(t.Context())
+			run()
+			is("stopped by an ingest", "due")
+			claim("while it runs", false)
+			storing()
+			claim("just after it", false)
+			untouched("stopped by an ingest")
+			d.changed = time.Now().Add(-2 * time.Hour)
+			d.unjoined = false // the ingest's
+			claim("all quiet", true)()
+			is("done", "")
+			claim("done", false)
+
+			if got := d.log[len(d.log)-1].Text; !strings.HasPrefix(got, tt.says) {
+				t.Errorf("logged %q, want %q…", got, tt.says)
+			}
+			if ok, err := st.StoredBlob(stray); err != nil || ok != (tt.name != "gc") {
+				t.Errorf("what no ref reaches is stored: %v, %v", ok, err)
+			}
+			if _, err := os.Stat(spare); os.IsNotExist(err) != (tt.name == "sweep") {
+				t.Errorf("the file of what builds without it: %v", err)
+			}
+			if _, err := os.Stat(last); err != nil {
+				t.Errorf("the last copy: %v", err)
+			}
+			refs, err := st.Refs()
+			if err != nil || len(refs) != 2 {
+				t.Fatalf("refs %v: %v", refs, err)
+			}
+			for name, id := range refs {
+				if _, err := a.Verify(t.Context(), id, false); err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+			}
+		})
 	}
 }
 

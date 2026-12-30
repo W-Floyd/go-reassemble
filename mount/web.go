@@ -279,6 +279,10 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 	do("pack/stop", func(request) error { d.packAsked(false); return nil })
 	do("rescan", func(request) error { d.rescanAsked(true); return nil })
 	do("rescan/stop", func(request) error { d.rescanAsked(false); return nil })
+	do("gc", func(request) error { d.choreAsked(&d.gc, true); return nil })
+	do("gc/stop", func(request) error { d.choreAsked(&d.gc, false); return nil })
+	do("sweep", func(request) error { d.choreAsked(&d.sweep, true); return nil })
+	do("sweep/stop", func(request) error { d.choreAsked(&d.sweep, false); return nil })
 	do("store", func(in request) error { return d.storeNow(in.Name) })
 	do("restore", func(in request) error { return d.restore(ctx, in.Name, in.ID) })
 	return mux
@@ -340,6 +344,8 @@ type webStatus struct {
 	Packing  bool          `json:"packing"`
 	Joining  bool          `json:"joining"`
 	Rescan   string        `json:"rescan"`   // running, due, or "" if not asked for
+	GC       string        `json:"gc"`       // as Rescan
+	Sweep    string        `json:"sweep"`    // as Rescan
 	PackOwed bool          `json:"packOwed"` // it will be packed, once all is quiet or as asked
 	Unpacked bool          `json:"unpacked"`
 	Waiting  int           `json:"waiting"`
@@ -493,6 +499,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	} else if d.rescan {
 		s.Rescan = "due"
 	}
+	s.GC, s.Sweep = d.gc.state(), d.sweep.state()
 	s.Waiting = len(d.waiting)
 	all := make([]*drop, 0, len(d.waiting))
 	for _, w := range d.waiting {
@@ -612,6 +619,21 @@ func (d *drops) rescanAsked(on bool) {
 	}
 	d.rescan, d.rescanCut = on, false
 	d.yield()
+	kick(d.packKick)
+}
+
+// choreAsked starts c once no ingest runs, or stops it. A pack, rescan or join under way gives
+// way, and goes on after.
+func (d *drops) choreAsked(c *chore, on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if c.asked == on {
+		return
+	}
+	c.asked, c.cut = on, false
+	if on || c.stop != nil {
+		d.yield()
+	}
 	kick(d.packKick)
 }
 

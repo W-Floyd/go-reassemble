@@ -55,7 +55,7 @@ Two, each served only if given an address, and each a server of its own, so one 
 the other not:
 
 - `--http`, admin. **Status**: the store's totals, files waiting, what is being worked on, space, the
-  log; pause, pack now, rescan, store a file now. **Deleted**: the last 200 versions deleted or replaced,
+  log; pause, pack now, rescan, gc, sweep, store a file now. **Deleted**: the last 200 versions deleted or replaced,
   each put back by a click, from trash if gc took it. **Browse**: `serve`'s page, with the files
   not stored yet too, to be downloaded as they are. One being stored lists what is found in it so far,
   and says the list is not complete; what is stored of that opens as anything else does.
@@ -122,6 +122,10 @@ Alpine and d3-hierarchy from a CDN, as `serve` does, and those run with the page
 The number of objects and how they are made take a walk of every recipe (6 s for a million objects), so
 they are kept for 20 times as long as it took, 10 s at least, however many ask. The files, their size and
 the disk they take are read in moments, and so are as they are now.
+
+**Collect garbage** and **Sweep** are the `gc` and `sweep` commands, without their options, and ask first. An
+ingest stops either, and it starts again once nothing has happened for `--settle`; a pack or rescan
+gives way to them, and goes on after. What gc moves to trash can be restored until purged; what sweep destroys cannot.
 
 `purge` is on neither: admin shows what trash holds.
 

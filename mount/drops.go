@@ -57,6 +57,8 @@ type drops struct {
 	rescanCut  bool // an ingest stopped it: it goes on once all is quiet
 	rescanning context.CancelFunc
 
+	gc, sweep chore
+
 	unjoined bool // files were stored since parts were last looked for (Archive.JoinParts)
 	joining  context.CancelFunc
 
@@ -64,6 +66,24 @@ type drops struct {
 
 	logMu sync.Mutex
 	log   []event // the last maxLog, oldest first
+}
+
+// chore is work done only when asked for from the web page.
+type chore struct {
+	asked bool // and not done
+	cut   bool // an ingest stopped it: it starts again once all is quiet
+	stop  context.CancelFunc
+}
+
+// state is "running", "due", or "" if not asked for.
+func (c *chore) state() string {
+	switch {
+	case c.stop != nil:
+		return "running"
+	case c.asked:
+		return "due"
+	}
+	return ""
 }
 
 // event is a line of the log; ID and Name are of the file it says was stored.
@@ -889,7 +909,7 @@ func (d *drops) owePack() error {
 	return nil
 }
 
-// yield stops the pack, join or rescan under way, to go on later. d.mu is held.
+// yield stops the pack, join, rescan or chore under way, to go on later. d.mu is held.
 func (d *drops) yield() {
 	if d.packing != nil {
 		d.packing()
@@ -900,11 +920,16 @@ func (d *drops) yield() {
 	if d.joining != nil {
 		d.joining()
 	}
+	for _, c := range []*chore{&d.gc, &d.sweep} {
+		if c.stop != nil {
+			c.stop()
+		}
+	}
 }
 
 // packs packs the store each time files have been stored and then nothing has happened for
 // o.Pack, or when asked to, joins the split files among them after o.Settle, and rescans the
-// store when asked to, one at a time, until ctx is done. An ingest stops any: what it did is kept, and it goes on from there once all is quiet again.
+// store, collects or sweeps it when asked to, one at a time, until ctx is done. An ingest stops any: what it did is kept, and it goes on from there once all is quiet again.
 func (d *drops) packs(ctx context.Context) {
 	for {
 		run, wait := d.nextPack(ctx)
@@ -925,8 +950,17 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	due := d.o.Pack > 0 && d.unpacked
-	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan && !d.unjoined {
+	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan && !d.unjoined && !d.gc.asked && !d.sweep.asked {
 		return nil, max(d.o.Pack, time.Second)
+	}
+	for _, c := range []*chore{&d.gc, &d.sweep} { // before the rest, which may take hours
+		if !c.asked {
+			continue
+		}
+		if wait := time.Until(d.changed.Add(d.o.Settle)); wait > 0 && c.cut {
+			return nil, wait
+		}
+		return d.choreRun(ctx, c), 0
 	}
 	if d.rescan { // before a pack, which takes what it stores
 		if wait := time.Until(d.changed.Add(d.o.Settle)); wait > 0 && d.rescanCut {
@@ -1004,6 +1038,60 @@ func (d *drops) rescanRun(ctx context.Context) func() {
 			d.unjoined = false
 		}
 	}
+}
+
+// choreRun claims c. d.mu is held.
+func (d *drops) choreRun(ctx context.Context, c *chore) func() {
+	ctx, c.stop = context.WithCancel(ctx)
+	c.cut = false
+	name, do := "gc", d.collect
+	if c == &d.sweep {
+		name, do = "sweep", d.sweepLeft
+	}
+	return func() {
+		err := do(ctx)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		stopped := ctx.Err() != nil
+		c.stop()
+		c.stop = nil
+		if stopped {
+			c.cut = c.asked
+			return
+		}
+		c.asked = false
+		if err != nil {
+			d.logf("%s: %v", name, err)
+		}
+	}
+}
+
+func (d *drops) collect(ctx context.Context) error {
+	start := time.Now()
+	rep, err := d.a.GC(ctx, reassemble.GCOptions{})
+	if err == nil || rep.Swept > 0 {
+		held := ""
+		if rep.Held > 0 {
+			held = fmt.Sprintf("; %s more held, by work on the store under way or lately done", thousands(int64(rep.Held)))
+		}
+		d.logf("gc: %s objects no ref reaches, %s, moved to trash%s, in %s",
+			thousands(int64(rep.Swept)), sizeText(rep.Trashed), held, time.Since(start).Round(time.Millisecond))
+	}
+	return err
+}
+
+func (d *drops) sweepLeft(ctx context.Context) error {
+	start := time.Now()
+	rep, err := d.a.Sweep(ctx, reassemble.SweepOptions{})
+	if err == nil || rep.Files > 0 {
+		kept := ""
+		if len(rep.Kept) > 0 {
+			kept = fmt.Sprintf("; kept %s, %s, which their objects do not build without", thousands(int64(len(rep.Kept))), sizeText(rep.KeptBytes))
+		}
+		d.logf("swept: %s files, %s, destroyed%s, in %s",
+			thousands(int64(rep.Files)), sizeText(rep.Bytes), kept, time.Since(start).Round(time.Millisecond))
+	}
+	return err
 }
 
 // joinRun claims the join of what was stored in parts. d.mu is held.

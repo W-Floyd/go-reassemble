@@ -32,7 +32,7 @@
   <header class="flex items-baseline justify-between">
     <h1 class="text-xl font-semibold"><a href="#" class="hover:underline">reassemble browse</a></h1>
     <form @submit.prevent="location.hash = searchHash(query.trim())" class="flex-1 mx-6">
-      <input x-model="query" type="search" placeholder="Search paths in every ref (size:>10M ext:png in:PREFIX re:REGEX narrow it; -term excludes), or a hash (md5:…, crc32:…@SIZE, an id or its first 8+ digits)" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
+      <input x-model="query" @search="if (!query.trim() && searching()) location.hash = ''" type="search" placeholder="Search paths in every ref (size:>10M ext:png in:PREFIX re:REGEX narrow it; -term excludes), or a hash (md5:…, crc32:…@SIZE, an id or its first 8+ digits)" class="w-full border border-slate-300 rounded px-3 py-1.5 bg-white">
     </form>
     <a href="/docs" target="_blank" class="text-blue-700 hover:underline">API docs</a>
   </header>
@@ -465,12 +465,13 @@ function browse() {
     },
     current() { return this.trail[this.trail.length - 1]; },
     async route() {
-      const h = location.hash.slice(1);
+      let h = location.hash.slice(1);
       // search=QUERY, then &every for a hit a path.
       let q = null;
       if (h.startsWith('search=')) {
         this.every = h.endsWith('&every');
         q = decodeURIComponent(h.slice(7, this.every ? -6 : undefined));
+        if (!q.trim()) { q = null; h = ''; } // the API refuses an empty search
       }
       if (q !== null) this.query = this.searched = q;
       this.part = null;
@@ -501,7 +502,8 @@ function browse() {
       if (seq !== this.seq) return;
       this.obj = obj; this.refs = refs; this.prefix = prefix || ''; this.found = found; this.error = error; this.loading = false;
     },
-    searchHash(q) { return 'search=' + encodeURIComponent(q) + (this.every ? '&every' : ''); },
+    searching() { return location.hash.startsWith('#search='); },
+    searchHash(q) { return q && 'search=' + encodeURIComponent(q) + (this.every ? '&every' : ''); },
     // moreHits appends the search's next page, unless the route moved on meanwhile.
     async moreHits() {
       const seq = this.seq, f = this.found;
@@ -515,7 +517,7 @@ function browse() {
     async get(url) {
       const r = await fetch(url);
       const b = await r.json();
-      if (!r.ok) throw new Error(b.detail || b.title || r.statusText);
+      if (!r.ok) throw new Error([b.detail || b.title || r.statusText, ...(b.errors || []).map(e => [e.location, e.message].filter(Boolean).join(': '))].join('; '));
       return b;
     },
     // rows are the members listed: with folders on, the folders in dir and then its files, or, if

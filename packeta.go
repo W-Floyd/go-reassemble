@@ -2,6 +2,7 @@ package reassemble
 
 import (
 	"bytes"
+	"container/heap"
 	"log/slog"
 	"math"
 	"slices"
@@ -330,6 +331,40 @@ func (e *packEstimator) chains() []time.Duration {
 		left[i] = e.cost(i)
 	}
 	return e.chainsOf(left)
+}
+
+// order is the one the blobs should start in, each taking what it is expected to. waits is how
+// many each waits for.
+func (e *packEstimator) order(waits []int) []int {
+	ready := &readyQueue{chain: e.chains()}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	waits = slices.Clone(waits)
+	for i, w := range waits {
+		if w == 0 {
+			heap.Push(ready, i)
+		}
+	}
+	// What runs, the soonest to end first: as a queue whose chains are the ends, less than 0.
+	running := &readyQueue{chain: make([]time.Duration, len(waits))}
+	out := make([]int, 0, len(waits))
+	var now time.Duration
+	for ready.Len() > 0 || running.Len() > 0 {
+		for ready.Len() > 0 && running.Len() < e.workers {
+			i := heap.Pop(ready).(int)
+			running.chain[i] = -(now + e.cost(i))
+			heap.Push(running, i)
+			out = append(out, i)
+		}
+		i := heap.Pop(running).(int)
+		now = -running.chain[i]
+		for _, j := range e.next[i] {
+			if waits[j]--; waits[j] == 0 {
+				heap.Push(ready, j)
+			}
+		}
+	}
+	return out
 }
 
 // readyQueue holds the blobs ready to run, the longest chain first, then the oldest.

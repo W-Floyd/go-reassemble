@@ -63,6 +63,15 @@ func TestChangedChunks(t *testing.T) {
 		if got := changedChunks(old, now); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s, a delta: %+v, want %+v", tt.name, got, want)
 		}
+		// And of a pack.
+		old, now, want = of(tt.old), of(tt.now), tt.want
+		now.Packed = []reassemble.PackedCell{{Delta: 4, Kept: 1}, {}, {Alone: 1, Whole: 2, Tried: 3}}
+		if want.Packed = [][6]int64{{0, 4, 1, 0, 0, 0}, {2, 0, 0, 1, 2, 3}}; !want.Reset {
+			old.Packed, want.Packed = []reassemble.PackedCell{{Delta: 4, Kept: 1}, {}, {Alone: 1}}, [][6]int64{{2, 0, 0, 1, 2, 3}}
+		}
+		if got := changedChunks(old, now); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, a pack: %+v, want %+v", tt.name, got, want)
+		}
 	}
 }
 

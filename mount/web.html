@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>reassemble</title>
 <style>
-:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); --active: light-dark(#d97706, #fbbf24); --done: light-dark(#2563eb, #60a5fa); --reused: light-dark(#0d9488, #2dd4bf); --new: light-dark(#db2777, #f472b6); }
+:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); --active: light-dark(#d97706, #fbbf24); --done: light-dark(#2563eb, #60a5fa); --reused: light-dark(#0d9488, #2dd4bf); --new: light-dark(#db2777, #f472b6); --alone: light-dark(#94a3b8, #64748b); --whole: light-dark(#475569, #cbd5e1); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); font: 14px/1.5 system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
 header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 10px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
@@ -55,7 +55,7 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
       <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
-    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored already<i style="background:var(--new)"></i>new bytes in a delta <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div class="dim" id="hover"></div></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
+    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess. A pack's blocks are files, in about the order it gets to them: one that became a delta is pink by what of it is still kept"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored or tried already<i style="background:var(--new)"></i>new bytes in a delta<i style="background:var(--alone)"></i>kept whole, nothing like it<i style="background:var(--whole)"></i>kept whole, no gain <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div class="dim" id="hover"></div></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
     <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
     <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
     <section><div class="head"><h2>What is made again when read</h2><span class="dim">not kept as it is, but built from what is</span></div><table><thead><tr><th>How</th><th class="num">Objects</th><th class="num">Size once built</th></tr></thead><tbody id="ops"></tbody></table><div class="foot dim">A file in an archive in an image counts at each layer, so sizes come to more than was stored. They are not space on disk.</div></section>
@@ -150,6 +150,13 @@ function restOf(s) {
 const stageOf = t => t.object && t.parts && t.parts.length ? t.parts.at(-1) : t;
 const early = t => t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
 const leftOf = t => t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
+// savedBy is what a pack has come to.
+function savedBy(p) {
+  if (!p) return [];
+  const n = v => v.toLocaleString();
+  return [...p.deltas ? ['saved ' + bytes(Math.max(0, p.was - p.now)) + ': ' + n(p.deltas) + (p.deltas === 1 ? ' delta' : ' deltas') + ' of ' + bytes(p.now) + ' in place of ' + bytes(p.was)] : [],
+    ...p.whole ? [n(p.whole) + ' kept whole'] : [], ...p.tried ? [n(p.tried) + ' tried before'] : []];
+}
 // about is what job t is at.
 function about(t) {
   const at = stageOf(t), st = at.step, out = [], stage = at === t ? '' : at.op + ' ';
@@ -164,6 +171,7 @@ function about(t) {
   if (at.expected && at.seconds > at.expected) out.push('estimated at ' + left(at.expected));
   if (at === t && t.parts && t.parts.length) out.push((t.parts.length + t.more.n + t.idle.n).toLocaleString() + ' in hand');
   else if (at === t && t.idle.n) out.push('starting');
+  out.push(...savedBy(t.packed));
   return out.join('; ');
 }
 // jobs are the slots of the stack, left to right, each a task and its line below. A job keeps its
@@ -200,7 +208,8 @@ function endJob(j, t) {
   if (!t) return put(j.time, ['ended']);
   const whole = t.total && t.done >= t.total;
   // A file's bytes count at each stage: how many is no size of its.
-  put(j.text, [t.op === 'storing' ? whole ? 'done' : 'ended at ' + Math.floor(100 * t.done / t.total) + '%' : whole ? 'done, ' + amount({ ...t, total: 0 }) : 'ended' + (t.done ? ' at ' + amount(t) : '')]);
+  const far = t.op === 'storing' ? whole ? 'done' : 'ended at ' + Math.floor(100 * t.done / t.total) + '%' : whole ? 'done, ' + amount({ ...t, total: 0 }) : 'ended' + (t.done ? ' at ' + amount(t) : '');
+  put(j.text, [[far, ...savedBy(t.packed)].join('; ')]);
   put(j.time, [left(t.seconds)]);
   j.t = { ...t, parts: [] };
   if (!whole) return;
@@ -372,13 +381,46 @@ function overCell() {
   const start = i => i ? ends[i - 1] : 0, narrow = i => i >= 0 && i < ends.length && ends[i] - start(i) < 4 * px * scale;
   const i = firstAfter(ends, y);
   if (i >= ends.length) return { j, b, i: -1 };
-  if (narrow(i)) return { j, b, i };
+  if (narrow(i)) return { j, b, i, at: y };
   const before = narrow(i - 1) ? y - ends[i - 1] : Infinity, after = narrow(i + 1) ? ends[i] - y : Infinity;
-  return { j, b, i: Math.min(before, after) > 3 * px * scale ? i : before <= after ? i - 1 : i + 1 };
+  return { j, b, i: Math.min(before, after) > 3 * px * scale ? i : before <= after ? i - 1 : i + 1, at: y };
 }
 const nameOf = t => (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
 const labelOf = b => b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+// packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
+// asked for once the pointer rests there.
+const packed = new Map();
+let asking = 0, askingFor = '';
+function packedAt({ b, i, at }) {
+  let of = b.of;
+  if (of.op !== 'packing') {
+    while (b.up && b.up.of.op !== 'packing') b = b.up;
+    if (!b.up) return null;
+    at = b.s.at; of = b.up.of; i = firstAfter(of.ends, at);
+  }
+  if (i < 0 || !of.ends.length) return null;
+  const start = i ? of.ends[i - 1] : 0;
+  at = of.per > 1 && at >= start && at < of.ends[i] ? Math.floor(at) : start;
+  const key = [of.id, at, of.states[i], of.packed[i]].join();
+  if (!packed.has(key) && askingFor !== key) {
+    clearTimeout(asking); askingFor = key;
+    asking = setTimeout(async () => {
+      let p = null;
+      try { p = await call('/packed?task=' + of.id + '&at=' + at); } catch (e) { } // it has ended
+      if (packed.size > 500) packed.clear();
+      packed.set(key, p);
+      if (askingFor === key) askingFor = '';
+      drawSoon();
+    }, 120);
+  }
+  return packed.get(key) || null;
+}
+const foundName = f => f.name ? f.name + (f.file ? ' in ' + f.file : '') : f.file || f.id.slice(0, 12);
+const outcomes = { alone: 'kept whole: nothing like it was found', whole: 'kept whole: no delta of it is worth it', tried: 'kept whole: tried before, against the same files' };
+function packedText(p, state) {
+  return foundName(p) + ', ' + bytes(p.size) + ': ' + (p.base ? 'now a delta of ' + bytes(p.kept) + ' (' + (100 * p.kept / p.size).toFixed(1) + '%), saving ' + bytes(p.size - p.kept) + ', against ' + foundName(p.base) : outcomes[p.outcome] || stateNames[state]);
+}
 // say tells what is under the pointer.
 function say(hit) {
   if (!hit) return $('hover').textContent = view ? 'Esc to see all in hand' : '';
@@ -386,7 +428,9 @@ function say(hit) {
   for (let u = b; u; u = u.up) path.unshift(labelOf(u));
   if (t !== b.s) path.push(nameOf(t));
   let text = path.join(' › ');
-  if (t.bare) text += ': ' + about(j.t);
+  const p = packedAt(hit);
+  if (p && t.op === 'packing') text += ': ' + packedText(p, t.states[i]);
+  else if (t.bare) text += ': ' + about(j.t);
   else if (t.id === j.t.id && j.t.unit !== 'bytes') text += ': ' + about(j.t) + (i < 0 ? '' : '; number ' + (i + 1).toLocaleString() + ': ' + stateNames[t.states[i]]);
   else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === 1 ? bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total) : bytes(t.total) + ', ' + stateNames[t.state]);
   else {
@@ -395,6 +439,7 @@ function say(hit) {
     text += ': ' + done.toLocaleString() + ' of ' + n.toLocaleString() + (t.per > 1 ? ' cells (' + t.per + ' chunks each)' : n === 1 ? ' chunk' : ' chunks') + ' done, of ' + bytes(t.total) + '; ' + (t.per > 1 ? 'cell ' : 'chunk ') + (i + 1).toLocaleString() + ': ' +
       bytes(t.ends[i] - from) + ' at ' + bytes(from) + ', ' + stateNames[t.states[i]] + (t.windows ? diffedAgainst(t, i, t.ends[i] - from) : '');
   }
+  if (p && t.op !== 'packing') text += '; of ' + foundName(p);
   const known = new Map([j.t, ...j.t.parts || []].map(t => [t.id, t]));
   for (let u = b; u && !j.ended; u = u.up) if (known.has(u.s.id)) { const rest = leftOf(known.get(u.s.id)); if (rest) text += '; ' + labelOf(u) + ': ' + rest; break; }
   $('hover').textContent = text;
@@ -476,7 +521,7 @@ function drawStack() {
   if (stack.height !== H) stack.height = H;
   const g = stack.getContext('2d');
   const probe = el('i'); document.body.append(probe); // resolves light-dark(), which a canvas cannot
-  const [card, text, ...color] = ['--card', '--dim', '--line', '--active', '--done', '--reused', '--new'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
+  const [card, text, ...color] = ['--card', '--dim', '--line', '--active', '--done', '--reused', '--new', '--alone', '--whole'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
   probe.remove();
   g.clearRect(0, 0, W, H);
   g.font = 11 * dpr + 'px system-ui, sans-serif'; g.textBaseline = 'middle';
@@ -519,18 +564,24 @@ function drawCells(g, s, front, color, dpr, X0, X1, top, first, each) {
   g.fillStyle = color[0]; g.fillRect(X0, top, X1 - X0, H);
   let i = firstAfter(s.ends, first);
   for (let x = X0; x < X1; x++) {
-    const from = first + (x - X0) * each, to = from + each, share = [0, 0, 0, 0, 0];
+    const from = first + (x - X0) * each, to = from + each, share = [0, 0, 0, 0, 0, 0, 0];
     while (i < s.ends.length && s.ends[i] <= from) i++;
     for (let j = i; j < s.ends.length; j++) {
       const start = j ? s.ends[j - 1] : 0;
       if (start >= to) break;
       const n = Math.min(to, s.ends[j]) - Math.max(from, start), fresh = s.kept[j] > 0 ? n * Math.min(1, s.kept[j] / (s.ends[j] - start)) : 0;
       const past = s.states[j] === 1 ? Math.max(0, Math.min(n, front - Math.max(from, start))) : 0; // of one under way, what is written
-      share[s.states[j]] += n - fresh - past; share[4] += fresh; share[2] += past;
+      let rest = n - fresh - past;
+      const p = s.packed && s.packed[j];
+      if (p) { // what became of a pack's blobs there, whatever became of the others
+        const part = n / (s.ends[j] - start), kept = Math.min(p[0], p[1]);
+        for (const [k, size] of [[2, p[0] - kept], [4, kept], [5, p[2]], [6, p[3]], [3, p[4]]]) { share[k] += size * part; rest -= size * part; }
+      }
+      share[s.states[j]] += Math.max(0, rest); share[4] += fresh; share[2] += past;
       i = j;
     }
     let y = H;
-    for (const k of [4, 2, 3, 1]) if (share[k] > 0) {
+    for (const k of [4, 2, 3, 5, 6, 1]) if (share[k] > 0) {
       let h = Math.max(k === 4 ? 0 : 1, Math.round(H * share[k] / each)); // nearly every delta has a few
       if (share[0] > 0 || k !== 1 && share[1] > 0 || k === 4 && share[2] > 0) h = Math.min(h, y - 1);
       g.fillStyle = color[k]; g.fillRect(x, top + y - h, 1, h); y -= h;
@@ -550,7 +601,7 @@ function onChunks(ev) {
     let s = strips.get(t.id);
     if (!s) strips.set(t.id, s = { front: 0, shown: 0 });
     if (t.reset) {
-      s.ends = []; s.states = []; s.kept = []; s.windows = t.windows || null; s.baseSize = t.baseSize || 0;
+      s.ends = []; s.states = []; s.kept = []; s.packed = []; s.windows = t.windows || null; s.baseSize = t.baseSize || 0;
     }
     Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, state: t.state, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0 });
     s.ends.length = t.from;
@@ -559,6 +610,7 @@ function onChunks(ev) {
     while (s.states.length < s.ends.length) s.states.push(0);
     for (const [i, n, state] of t.runs) s.states.fill(state, i, i + n);
     for (const [i, n] of t.kept || []) s.kept[i] = n;
+    for (const [i, ...sizes] of t.packed || []) s.packed[i] = sizes;
   }
   for (const [id, at] of ev.fronts || []) if (strips.has(id)) strips.get(id).front = at;
   drawSoon();

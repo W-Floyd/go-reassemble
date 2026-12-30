@@ -1161,6 +1161,7 @@ type packer struct {
 	// mu serializes commits, so each checks what the last stored, and guards the rest.
 	mu    sync.Mutex
 	rep   PackReport
+	tally *packTally  // shown as it goes
 	tried []triedBlob // searched in vain, not yet recorded
 
 	// Read before any search, and only read during them.
@@ -1590,7 +1591,13 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 	if err != nil {
 		return err
 	}
-	prog := newProgress(pk.a, "packing", blobs, sizes)
+	order := make([]Hash, 0, len(blobs)) // shown as it should go, so that what is done is together
+	for _, i := range est.order(waits) {
+		order = append(order, blobs[i])
+	}
+	prog := newProgress(pk.a, "packing", order, sizes)
+	pk.tally = newPackTally(order, sizes, prog.chunks)
+	prog.task.packed.Store(pk.tally)
 	defer prog.stop()
 	prog.estimateBy(est.estimate)
 	ctx = context.WithValue(ctx, taskKey{}, prog.task) // blobs' tasks under the pack's
@@ -1691,6 +1698,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		// Recorded all the same, under the empty set's key, so a store can tell a blob pack
 		// has looked at from one it has not (Stats.Unpacked); a base arriving later changes
 		// the key, and it is searched then.
+		pk.tally.settle(h, PackAlone, Hash{}, 0)
 		if slices.Contains(tried, key) {
 			return nil
 		}
@@ -1708,6 +1716,7 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 	}
 	pk.mu.Unlock()
 	if done {
+		pk.tally.settle(h, PackTried, Hash{}, 0)
 		return nil
 	}
 	bl, err := a.store.OpenBlob(h)
@@ -1747,7 +1756,9 @@ func (pk *packer) blob(ctx context.Context, h Hash) error {
 		return err
 	case r.found != nil:
 		return pk.commit(ctx, h, size, r.found)
-	case r.conclusive:
+	}
+	pk.tally.settle(h, PackWhole, Hash{}, 0)
+	if r.conclusive {
 		return pk.addTried(h, key)
 	}
 	return nil
@@ -1837,9 +1848,14 @@ func (pk *packer) commit(ctx context.Context, h Hash, size int64, f *deltaFound)
 		stored = true
 		return nil
 	})
-	if err != nil || !stored {
+	if err != nil {
 		return err
 	}
+	if !stored {
+		pk.tally.settle(h, PackWhole, Hash{}, 0)
+		return nil
+	}
+	pk.tally.settle(h, PackDelta, f.base, f.size)
 	st.Set(f.size, 0)
 	pk.rep.Deltas++
 	pk.rep.Added += f.size

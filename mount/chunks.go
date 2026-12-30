@@ -41,6 +41,9 @@ type webChunks struct {
 	BaseSize int64      `json:"baseSize,omitempty"`
 	Windows  [][3]int64 `json:"windows,omitempty"`
 	Kept     [][2]int64 `json:"kept,omitempty"`
+	// Packed are a pack's cells of which more is known: which, and its PackedCell's bytes, Delta, Kept,
+	// Alone, Whole and Tried.
+	Packed [][6]int64 `json:"packed,omitempty"`
 }
 
 type chunksEvent struct {
@@ -87,6 +90,15 @@ func changedChunks(old, now reassemble.TaskChunks) webChunks {
 	for i, n := range now.Kept {
 		if n >= 0 && (i >= len(old.Kept) || old.Kept[i] != n) {
 			w.Kept = append(w.Kept, [2]int64{int64(i), n})
+		}
+	}
+	for i, c := range now.Packed {
+		var was reassemble.PackedCell
+		if i < len(old.Packed) {
+			was = old.Packed[i]
+		}
+		if c != was {
+			w.Packed = append(w.Packed, [6]int64{int64(i), c.Delta, c.Kept, c.Alone, c.Whole, c.Tried})
 		}
 	}
 	return w

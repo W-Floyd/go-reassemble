@@ -49,6 +49,8 @@ type TaskChunks struct {
 	BaseSize int64
 	Windows  []ChunkWindow
 	Kept     []int64
+	// Of a pack's blobs alone: what became of each cell's.
+	Packed []PackedCell
 }
 
 // ChunkWindow is the range of a delta's base one chunk is diffed against.
@@ -81,6 +83,8 @@ type chunkMap struct {
 	baseSize int64
 	windows  []ChunkWindow // not changed once set
 	kept     []int64
+
+	packed []PackedCell // nil until the first is
 }
 
 const chunkMade = 1 << 31
@@ -173,6 +177,20 @@ func (m *chunkMap) keep(i int, n int64) {
 	m.set(i, ChunkDone)
 }
 
+// pack adds what became of chunk i, a blob of a pack.
+func (m *chunkMap) pack(i int, c PackedCell) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.packed == nil {
+		m.packed = make([]PackedCell, len(m.ends))
+	}
+	m.packed[i/m.per].add(c)
+	m.version++
+}
+
 // merge makes each two cells one. There is an even number, each full.
 func (m *chunkMap) merge() {
 	if m.left == nil {
@@ -190,6 +208,11 @@ func (m *chunkMap) merge() {
 	for i := range k {
 		x, y := 2*i, 2*i+1
 		m.ends[i] = m.ends[y]
+		if m.packed != nil {
+			c := m.packed[x]
+			c.add(m.packed[y])
+			m.packed[i] = c
+		}
 		m.left[i] = m.left[x]&^chunkMade + m.left[y]&^chunkMade | (m.left[x]|m.left[y])&chunkMade
 		switch {
 		case m.left[i]&^chunkMade == 0:
@@ -201,6 +224,9 @@ func (m *chunkMap) merge() {
 		}
 	}
 	m.ends, m.states, m.left = m.ends[:k], m.states[:k], m.left[:k]
+	if m.packed != nil {
+		m.packed = m.packed[:k]
+	}
 	m.per *= 2
 }
 
@@ -409,7 +435,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 					c.Ends = append(c.Ends, m.ahead...)
 					c.States = append(c.States, make([]ChunkState, len(m.ahead))...)
 				}
-				c.BaseSize, c.Windows, c.Kept = m.baseSize, m.windows, slices.Clone(m.kept)
+				c.BaseSize, c.Windows, c.Kept, c.Packed = m.baseSize, m.windows, slices.Clone(m.kept), slices.Clone(m.packed)
 			}
 			m.mu.Unlock()
 		}

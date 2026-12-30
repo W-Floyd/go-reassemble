@@ -380,3 +380,71 @@ func BenchmarkChunkMap(b *testing.B) {
 		m.set(i, ChunkDone)
 	}
 }
+
+// TestPackTally: what became of a pack's blobs is known by cell, merged or not, by byte, and in all,
+// each blob's once.
+func TestPackTally(t *testing.T) {
+	for _, tt := range []struct {
+		merges int
+		cells  []PackedCell
+	}{
+		{0, []PackedCell{{Delta: 10, Kept: 3}, {Alone: 20}, {Whole: 30}, {Tried: 40}, {}, {}}},
+		{1, []PackedCell{{Delta: 10, Kept: 3, Alone: 20}, {Whole: 30, Tried: 40}, {}}},
+	} {
+		for _, before := range []int{0, 2, 4} { // settled before it is merged
+			a := &Archive{archive: &archive{}}
+			_, task := a.withTask(context.Background(), "packing", "", 210)
+			blobs, sizes, m := []Hash{}, map[Hash]int64{}, newChunkMap()
+			for i := range 6 {
+				h := Hash{byte(i + 1)}
+				blobs, sizes[h] = append(blobs, h), int64(10*(i+1))
+				m.add(sizes[h])
+			}
+			p := newPackTally(blobs, sizes, m)
+			task.setChunks(m)
+			task.packed.Store(p)
+			for i, o := range []PackOutcome{PackDelta, PackAlone, PackWhole, PackTried} {
+				if i == before {
+					for range tt.merges {
+						m.merge()
+					}
+				}
+				var base Hash
+				var kept int64
+				if o == PackDelta {
+					base, kept = Hash{9}, 3
+				}
+				p.settle(blobs[i], o, base, kept)
+				p.settle(blobs[i], PackWhole, Hash{}, 0)
+			}
+			p.settle(Hash{99}, PackWhole, Hash{}, 0)
+			if before == 4 {
+				for range tt.merges {
+					m.merge()
+				}
+			}
+			if got := a.Chunks(nil)[0].Packed; !slices.Equal(got, tt.cells) {
+				t.Errorf("merged %d times after %d: %v, want %v", tt.merges, before, got, tt.cells)
+			}
+			if got, want := *a.Ops()[0].Packed, (PackTotals{Deltas: 1, Was: 10, Now: 3, Whole: 2, Tried: 1}); got != want {
+				t.Errorf("in all %+v, want %+v", got, want)
+			}
+			for _, at := range []struct {
+				off  int64
+				want PackedBlob
+			}{
+				{0, PackedBlob{Hash{1}, 10, PackDelta, Hash{9}, 3}}, {9, PackedBlob{Hash{1}, 10, PackDelta, Hash{9}, 3}},
+				{10, PackedBlob{Hash{2}, 20, PackAlone, Hash{}, 0}}, {209, PackedBlob{Hash{6}, 60, PackPending, Hash{}, 0}},
+				{-1, PackedBlob{}}, {210, PackedBlob{}},
+			} {
+				if got, ok := a.PackedAt(task.id, at.off); got != at.want || ok != (at.want != PackedBlob{}) {
+					t.Errorf("at %d: %+v, %v, want %+v", at.off, got, ok, at.want)
+				}
+			}
+			task.End()
+			if _, ok := a.PackedAt(task.id, 0); ok {
+				t.Error("a pack that ended has a blob")
+			}
+		}
+	}
+}

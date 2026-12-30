@@ -235,6 +235,43 @@ func TestPackPlanOrder(t *testing.T) {
 	}
 }
 
+// TestPackOutcomes: a pack says what became of each blob, and the next, that it was tried.
+func TestPackOutcomes(t *testing.T) {
+	st, reg := memstore.New(), reassemble.NewRegistry()
+	if err := reg.RegisterOp(splice.Op{}); err != nil {
+		t.Fatal(err)
+	}
+	reg.SetDiffer(spliceDiffer{})
+	base := planNoise(1, 4<<10)
+	for _, f := range []struct {
+		path string
+		b    []byte
+	}{
+		{"a/like", append(slices.Clone(base), planNoise(2, 64)...)}, {"a/like", append(slices.Clone(base), planNoise(3, 64)...)},
+		{"b/unlike", planNoise(4, 4<<10)}, {"b/unlike", planNoise(5, 4<<10)},
+		{"c/alone", planNoise(6, 4<<10)},
+	} {
+		if err := st.AddPath(f.path, st.PutBlob(f.b).ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newArchive(t, st, reg, reassemble.WithDeltaMin(1))
+	for i, want := range []reassemble.PackTotals{{Deltas: 1, Was: 4160, Now: 64, Whole: 4}, {Whole: 2, Tried: 2}} {
+		if _, err := a.Pack(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var got *reassemble.PackTotals
+		for _, e := range a.Ended() {
+			if e.Kind == "packing" {
+				got = e.Packed
+			}
+		}
+		if got == nil || *got != want {
+			t.Errorf("pack %d: %+v, want %+v", i+1, got, want)
+		}
+	}
+}
+
 // spliceDiffer makes a delta of a target that starts as its base does.
 type spliceDiffer struct{}
 

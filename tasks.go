@@ -48,7 +48,8 @@ type Task struct {
 	stages bool // of Stages
 	small  bool // too small to report, there to be shown by Chunks alone
 
-	chunks atomic.Pointer[chunkMap] // nil if not known
+	chunks atomic.Pointer[chunkMap]  // nil if not known
+	packed atomic.Pointer[packTally] // a pack's
 }
 
 // TaskStatus is a snapshot of a Task, as Archive.Tasks gives it.
@@ -66,6 +67,9 @@ type TaskStatus struct {
 	// Children are the subtasks started so far, Finished of them ended: a container's
 	// members are found as it is read, so Children grows until the task ends.
 	Children, Finished int
+
+	// Packed is what a pack has come to so far, nil of any other task.
+	Packed *PackTotals
 
 	stages, small bool
 }
@@ -416,7 +420,7 @@ func (t *Task) status(now time.Time) TaskStatus {
 	t.bringUpToDate()
 	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
-		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small}
+		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small, Packed: t.packed.Load().sum()}
 	s.Rate, s.RateOver = t.rate.rate(now, t.done-t.from)
 	eta, from := t.eta, t.from
 	t.mu.Unlock()
@@ -452,7 +456,7 @@ const maxEnded = 64
 // rowEnded keeps how far t, a row, had got when it ended. ts.mu is held.
 func (ts *tasks) rowEnded(t *Task) {
 	t.mu.Lock()
-	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total, Started: t.start, Elapsed: time.Since(t.start)}
+	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total, Started: t.start, Elapsed: time.Since(t.start), Packed: t.packed.Load().sum()}
 	t.mu.Unlock()
 	if s.Total <= 0 {
 		return

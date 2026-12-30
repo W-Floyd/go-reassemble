@@ -83,15 +83,21 @@ left, as one name may take as long as all the others; an ingest shows where a zi
 it is opened. Containers read at random, not as a stream, show only the files under way: where the others
 are is known only once they are done.
 
-Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up;
-scroll to zoom, drag to move, Esc to see all. The pointer names a block and all it is in, with how far it
-is, and picks a chunk too narrow to see when it is beside it. Every chunk is kept up to 65,536 to a task;
-past that neighbours are merged in twos, and the page says how many a cell is. Where several share a pixel
-its column is split by their share of the bytes, and any state there has at least a pixel. Under a delta's
-strip is its base, each chunk tied to the window of it that it is diffed against: where most of the anchors
-they share say it sits, or, faint, a guess when they share none. Pink is how much of a chunk its delta had
-to hold. Changes come as server-sent events (`/api/mount/chunks`, admin only) at most every 100 ms, while
-the page is seen.
+Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up; scroll
+to zoom, drag to move, Esc to see all. The pointer names a block and all it is in, with how far it is, and
+picks a chunk too narrow to see when it is beside it. Every chunk is kept up to 65,536 to a task; past that
+neighbours are merged in twos, and the page says how many a cell is. Where several share a pixel its column is
+split by their share of the bytes, and any state there has at least a pixel. Under a delta's strip is its
+base, each chunk tied to the window of it that it is diffed against: where most of the anchors they share say
+it sits, or, faint, a guess when they share none. Pink is how much of a chunk its delta had to hold. Changes
+come as server-sent events (`/api/mount/chunks`, admin only) at most every 100 ms, while the page is seen.
+
+A pack's blocks are the blobs it goes through, left to right in about the order it should get to them, by
+what each is expected to cost. Each shows what became of it: a delta, pink by how much of the blob it still
+takes; kept whole, as nothing like it was found, or as no delta was worth it; or tried by an earlier pack
+against the same files. The pointer names the file, what holds it, and for a delta its base and what it
+saved (`/api/mount/packed`), looked up once it rests there. The pack's line sums up the savings so far. Like
+the rest this is of the pack under way: once it ends, only its line stays.
 
 **Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
 version or secrets changed, those being the ones the mount started with. It is the rescan a mount

@@ -255,6 +255,10 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 		reply(w, s, err)
 	})
 	mux.HandleFunc("GET /api/mount/chunks", func(w http.ResponseWriter, r *http.Request) { d.serveChunks(ctx, w, r) })
+	mux.HandleFunc("GET /api/mount/packed", func(w http.ResponseWriter, r *http.Request) {
+		b, err := d.packedAt(r)
+		reply(w, b, err)
+	})
 	mux.HandleFunc("GET /api/mount/history", func(w http.ResponseWriter, _ *http.Request) {
 		h, err := d.history()
 		reply(w, h, err)
@@ -374,6 +378,16 @@ type webTask struct {
 	Parts     []webTask             `json:"parts,omitempty"`
 	More      webRest               `json:"more"` // parts not in Parts
 	Idle      webRest               `json:"idle"` // and those with nothing to show for themselves yet
+	Packed    *webPackTotals        `json:"packed,omitempty"`
+}
+
+// webPackTotals are a reassemble.PackTotals.
+type webPackTotals struct {
+	Deltas int   `json:"deltas"`
+	Was    int64 `json:"was"`
+	Now    int64 `json:"now"`
+	Whole  int   `json:"whole"`
+	Tried  int   `json:"tried"`
 }
 
 // webRest sums up tasks not listed.
@@ -418,7 +432,7 @@ func webTasks(ops []reassemble.OpStatus, top bool) (ts []webTask, more, idle web
 			continue
 		}
 		t := webTask{ID: o.ID, Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
-			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Finishing: o.Finishing}
+			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Finishing: o.Finishing, Packed: (*webPackTotals)(o.Packed)}
 		if s := o.Step; s != nil {
 			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}
 		}
@@ -461,7 +475,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 		if t.Kind == statsOp {
 			continue
 		}
-		s.Ended = append(s.Ended, webTask{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Seconds: t.Elapsed.Seconds()})
+		s.Ended = append(s.Ended, webTask{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Seconds: t.Elapsed.Seconds(), Packed: (*webPackTotals)(t.Packed)})
 	}
 	d.logMu.Lock()
 	s.Log = append([]event{}, d.log...)

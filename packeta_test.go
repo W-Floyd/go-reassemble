@@ -147,11 +147,12 @@ func TestPackOrder(t *testing.T) {
 		bytes []int64
 		next  [][]int
 		want  []int // the order the blobs ready at the start run in
+		order []int // and all of them, by two workers
 	}{
-		{"the largest diff first", []packClass{classDiff, classSkip, classDiff}, []int64{mb30, 0, 30 * mb30}, [][]int{nil, nil, nil}, []int{2, 0, 1}},
+		{"the largest diff first", []packClass{classDiff, classSkip, classDiff}, []int64{mb30, 0, 30 * mb30}, [][]int{nil, nil, nil}, []int{2, 0, 1}, []int{2, 0, 1}},
 		{"a long chain before a longer diff alone", []packClass{classDiff, classDiff, classDiff, classDiff}, []int64{mb30, 3 * mb30, 3 * mb30, 2 * mb30},
-			[][]int{{1}, {2}, nil, nil}, []int{0, 3}}, // 0 heads 7 s of diffs, 3 is 2 s
-		{"ties by age", []packClass{classSkip, classSkip, classSkip}, []int64{0, 0, 0}, [][]int{nil, nil, nil}, []int{0, 1, 2}},
+			[][]int{{1}, {2}, nil, nil}, []int{0, 3}, []int{0, 3, 1, 2}}, // 0 heads 7 s of diffs, 3 is 2 s
+		{"ties by age", []packClass{classSkip, classSkip, classSkip}, []int64{0, 0, 0}, [][]int{nil, nil, nil}, []int{0, 1, 2}, []int{0, 1, 2}},
 	} {
 		e := newPackEstimator(1, tt.class, tt.bytes, tt.next)
 		r := &readyQueue{chain: e.chains()}
@@ -172,6 +173,10 @@ func TestPackOrder(t *testing.T) {
 		}
 		if !slices.Equal(got, tt.want) {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+		e.workers = 2
+		if got := e.order(waits); !slices.Equal(got, tt.order) {
+			t.Errorf("%s: all in order %v, want %v", tt.name, got, tt.order)
 		}
 	}
 }

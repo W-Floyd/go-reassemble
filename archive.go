@@ -65,11 +65,12 @@ type archive struct {
 	ingestAliases bool
 	ingestProofs  bool
 
-	pins    pins   // what GC must keep for this archive's work in progress (pins.go)
-	cache   lru    // kept between range reads (WithRangeCache)
-	builds  builds // built for random reads (WithBuildCache)
-	copies  copies // WithCopies
-	settled rescanSettled
+	pins     pins   // what GC must keep for this archive's work in progress (pins.go)
+	cache    lru    // kept between range reads (WithRangeCache)
+	overlays lru    // overlayOf's
+	builds   builds // built for random reads (WithBuildCache)
+	copies   copies // WithCopies
+	settled  rescanSettled
 	// planSlots bounds the plans looking up in the store at once (planLookups).
 	planSlots chan struct{}
 
@@ -137,7 +138,7 @@ func WithClock(now func() time.Time) Option { return func(a *Archive) { a.now = 
 
 func New(store Store, reg *Registry, opts ...Option) *Archive {
 	a := &Archive{store: store, archive: &archive{root: store, id: store.Identity(), reg: reg, maxDepth: 16, now: time.Now,
-		planSlots: make(chan struct{}, planLookups)}}
+		planSlots: make(chan struct{}, planLookups), overlays: lru{max: maxOverlays}}}
 	if cs, ok := store.(CopyStore); ok {
 		a.copies.CopyState = cs.CopyState()
 	} else {

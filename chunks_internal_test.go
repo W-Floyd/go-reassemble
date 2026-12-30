@@ -258,6 +258,38 @@ func TestCountSteps(t *testing.T) {
 	}
 }
 
+// TestPartsRead: what is built to read a part is under the read, not beside it in the name's place.
+func TestPartsRead(t *testing.T) {
+	a := &Archive{archive: &archive{progressMin: 1 << 40}}
+	ctx, top := a.countTask(context.Background(), "finding", "split files", "names", 2)
+	defer top.End()
+	ctx = countSteps(ctx, 2)()
+	for _, part := range []string{"x", "y"} {
+		rctx, r := StartTask(ctx, "read", part, 64)
+		for range 2 {
+			_, b := a.withTask(rctx, "build", "splice@1", 50<<20)
+			defer b.End()
+			b.setChunks(newChunkMap())
+		}
+		var got []string
+		for _, c := range a.Chunks(nil)[1:] {
+			got = append(got, fmt.Sprintf("%s %v %d+%d", c.Name, c.Under == top.id, c.At, c.Len))
+		}
+		if want := []string{part + " true 0+1", "splice@1 false 0+0", "splice@1 false 0+0"}; !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", part, got, want)
+		}
+		for _, c := range a.Chunks(nil) {
+			if c.Kind == "build" {
+				a.tasks.mu.Lock()
+				b := a.tasks.m[c.ID]
+				a.tasks.mu.Unlock()
+				b.End()
+			}
+		}
+		r.End()
+	}
+}
+
 func TestChunkWindows(t *testing.T) {
 	a := &Archive{archive: &archive{}}
 	_, ct := a.withTask(context.Background(), "chunks", "base", 0)

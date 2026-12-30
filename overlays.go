@@ -170,6 +170,24 @@ func (a *Archive) decodedFile(h Hash) (Hash, error) {
 	return h, nil
 }
 
+// maxOverlays bounds the bytes of Archive.overlays.
+const maxOverlays = 4 << 20
+
+// overlayOf is what the Overlayer i of ans says of part d, called name. It is kept: a part may be
+// in many containers, each asked again by every search, and the little read of it can take builds
+// of far more.
+func (a *Archive) overlayOf(ctx context.Context, ans analyzers, i int, d Digests, name string) (Overlay, error) {
+	key := ans.keys[i] + " " + d.ID.String() + " " + name
+	if o, ok := a.overlays.Get(key); ok {
+		return o.(Overlay), nil
+	}
+	o, err := ans.list[i].(Overlayer).Overlay(&joinedReader{ctx, a, []Digests{d}}, d.Size, name)
+	if err == nil {
+		a.overlays.Put(key, o, int64(len(key)+len(o.Name))+128)
+	}
+	return o, err
+}
+
 // overlaySet is the set container c holds whose first part is at path first, by the
 // Overlayer i of ans: not ok if they do not make up a file.
 func (a *Archive) overlaySet(ctx context.Context, ans analyzers, i int, c Hash, first string) (j joinSet, ok bool, err error) {
@@ -222,7 +240,7 @@ func (a *Archive) overlaySet(ctx context.Context, ans analyzers, i int, c Hash, 
 		if err != nil {
 			return j, false, err
 		}
-		o, err := ans.list[i].(Overlayer).Overlay(&joinedReader{ctx, a, []Digests{{h, size}}}, size, stem+"."+strconv.Itoa(n))
+		o, err := a.overlayOf(ctx, ans, i, Digests{h, size}, stem+"."+strconv.Itoa(n))
 		if ctx.Err() != nil {
 			return j, false, ctx.Err()
 		}

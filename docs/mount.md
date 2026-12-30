@@ -67,7 +67,8 @@ Each strip shows its chunks: waiting, under way, done, or stored already. They a
 delta's windows, the files of a container read as a stream and what is between them, a joined file's parts
 as they are hashed, and a build's segments, of objects of 8 MB or more (deltas of any size). What is done
 stays until its job ends, and a build (a verify's, say) shows all it is to do from the start, as its recipes
-say; looking for split files shows each name it is to look at, and under it what is built to tell; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
+say; looking for split files shows each name it is to look at, and under it the last part read and what is built for that, with no time
+left, as one name may take as long as all the others; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
 it is opened. Containers read at random, not as a stream, show only the files under way: where the others
 are is known only once they are done.
 

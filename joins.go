@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Joinable is an Analyzer of a format that says how long a file of it is, so that one cut
@@ -237,6 +238,7 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 	if n > 0 { // telling reads the parts, which may be builds
 		tctx, t := a.countTask(ctx, "finding", "split files", "names", int64(n))
 		defer t.End()
+		t.setETA(func() (time.Duration, bool) { return 0, true }) // one name may take as long as all the others
 		next = countSteps(tctx, n)
 	}
 	var out []joinSet
@@ -486,12 +488,7 @@ func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
 			return n, nil
 		}
 		want := min(int64(len(p)-n), d.Size-off)
-		rc, err := r.a.OpenRange(r.ctx, d.ID, off, want)
-		if err != nil {
-			return n, err
-		}
-		m, err := io.ReadFull(rc, p[n:n+int(want)])
-		rc.Close()
+		m, err := r.readPart(p[n:n+int(want)], d.ID, off)
 		if n += m; err != nil {
 			return n, err
 		}
@@ -501,6 +498,20 @@ func (r *joinedReader) ReadAt(p []byte, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// readPart is a task, for what is built to read it to be under.
+func (r *joinedReader) readPart(p []byte, h Hash, off int64) (int, error) {
+	ctx, t := StartTask(r.ctx, "read", h.String(), int64(len(p)))
+	defer t.End()
+	rc, err := r.a.OpenRange(ctx, h, off, int64(len(p)))
+	if err != nil {
+		return 0, err
+	}
+	defer rc.Close()
+	n, err := io.ReadFull(rc, p)
+	t.Add(int64(n))
+	return n, err
 }
 
 // JoinParts joins the files stored cut into parts, as Rescan does last, and does nothing else of

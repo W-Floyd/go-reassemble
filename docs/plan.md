@@ -279,6 +279,11 @@ remembers it under a well-known namespace -- `aes.KeyNote`, `aes.IVNote`, `zipcr
 key counts toward that analyzer's fingerprint the same way, so injecting one reopens what was
 left opaque before it was known.
 
+An encoder that made one object mostly made the next, so `lz4` keeps the libraries it found
+(`lz4.library`) and tries those before all it knows; as many frames come at once, one looks for its
+library and the rest wait to try that. This changes how soon a library is found, never what is accepted:
+every block is compared. So it is no part of a fingerprint, and a new one re-tries nothing.
+
 ## Store layout (filesystem)
 
 ```

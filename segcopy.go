@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"slices"
 	"sort"
@@ -238,12 +239,54 @@ func placeInputs(ctx context.Context, inputs []Input, n int, seg func(i int) (in
 		}
 		off += size
 	}
+	placeAt(ctx, at)
+}
+
+func placeAt(ctx context.Context, at map[*nodeInput]span) {
 	if t := TaskOf(ctx); t != nil {
 		t.layGhosts(at)
 	}
 	for in, s := range at {
 		in.ctx = placeIn(in.ctx, s.start, s.end-s.start)
 	}
+}
+
+// PlaceInputs has the builds of inputs shown where in the output of ctx's build what is made of them
+// goes, for an op that does not copy them there (CopySegments): one that compresses them, say. made
+// gives the output in order, as an input, or -1, and how many bytes come of it. Call it before inputs
+// are read. An input most of whose span others fill is not shown: it is at no one place.
+func PlaceInputs(ctx context.Context, inputs []Input, made iter.Seq2[int, int64]) {
+	t := TaskOf(ctx)
+	if t == nil || findTotal(t) < t.a.shownMin() {
+		return
+	}
+	at, of := map[*nodeInput]span{}, map[*nodeInput]int64{}
+	var off int64
+	for k, n := range made {
+		if k >= 0 {
+			if in, ok := inputs[k].(*nodeInput); ok && in.Size() >= in.a.shownMin() && TaskOf(in.ctx) == t {
+				s, ok := at[in]
+				if !ok {
+					s.start = off
+				}
+				at[in] = span{s.start, off + n}
+				of[in] += n
+			}
+		}
+		off += n
+	}
+	// One chunk, written as far as the build is: with none, an input at no place is shown as all of it.
+	m := layChunks(ctx, 1, func(int) int64 { return off })
+	if m == nil {
+		return
+	}
+	m.set(0, ChunkActive)
+	for in, s := range at {
+		if of[in] < s.len()/2 {
+			delete(at, in)
+		}
+	}
+	placeAt(ctx, at)
 }
 
 // piece is a run of one input's bytes within a range, or zeros (input -1).

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"runtime"
 	"sort"
 	"sync"
@@ -107,6 +108,7 @@ type Packer interface {
 // Build writes what p lays out, its blocks compressed on every core, each with a Packer of
 // its own.
 func (p *Plan) Build(ctx context.Context, env reassemble.Env, inputs []reassemble.Input, w io.Writer, packer func() (Packer, error)) error {
+	reassemble.PlaceInputs(ctx, inputs, made(p.pieces, p.segs, 0, p.pos))
 	return pack(ctx, w, p.pieces, packer, func(ctx context.Context, w io.Writer) error {
 		return reassemble.CopySegments(ctx, env, inputs, p.segs, w)
 	})
@@ -141,9 +143,32 @@ func (p *Plan) BuildRange(ctx context.Context, inputs []reassemble.Input, off, n
 	for _, q := range part {
 		plain += q.n
 	}
+	reassemble.PlaceInputs(ctx, inputs, made(part, segs, off, n))
 	return pack(ctx, &window{w, off - part[0].off, n}, part, packer, func(ctx context.Context, w io.Writer) error {
 		return reassemble.CopySegmentsRange(ctx, inputs, segs, 0, plain, w)
 	})
+}
+
+// made is what [off, off+n) of ps, laid out from segs, is made of: each segment's input, and its share
+// of the bytes, of a block by how much of it the segment holds.
+func made(ps []piece, segs []reassemble.Segment, off, n int64) iter.Seq2[int, int64] {
+	return func(yield func(int, int64) bool) {
+		for i, q := range ps {
+			end := len(segs)
+			if i+1 < len(ps) {
+				end = ps[i+1].seg - ps[0].seg
+			}
+			var plain, from int64
+			for _, s := range segs[q.seg-ps[0].seg : end] {
+				plain += s.Len
+				to := q.size() * plain / max(q.n, 1)
+				a, b := max(q.off+from, off), min(q.off+to, off+n)
+				if from = to; a < b && !yield(int(s.Input), b-a) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // window passes on n bytes after the first skip.

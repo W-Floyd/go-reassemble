@@ -531,6 +531,29 @@ func (a *Archive) gateStart() *idleGate {
 	return a.gate
 }
 
+// gateUse is the archive's gate for work that is no part of an ingest: open while none runs.
+func (a *Archive) gateUse() *idleGate {
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	if a.gate == nil {
+		a.gate = newIdleGate()
+		a.gate.setOpen(a.ingesting == 0)
+	}
+	a.gateUsers++
+	return a.gate
+}
+
+// idleTakes bounds what the pools that outlast their ingests work on at once: with many files stored
+// and still to be proven, each pool's workers would else have an object of their own open.
+func (a *Archive) idleTakes() chan struct{} {
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	if a.takes == nil {
+		a.takes = make(chan struct{}, max(a.jobs, 1))
+	}
+	return a.takes
+}
+
 // gateIngestEnded opens the gate to every core once no ingest's own work is running.
 func (a *Archive) gateIngestEnded() {
 	a.gateMu.Lock()

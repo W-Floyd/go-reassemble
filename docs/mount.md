@@ -16,6 +16,10 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
 - A file written is a plain file under `STORE/mount/files`, by its ref's name. Once nobody has had
   it open for writing for `--settle`, it is ingested, rebuilt from the store and checked
   (`--verify=false` skips that), named by its ref, and the copy deleted.
+- Ingests go before checks: a file ingested gives its place among `--ingests` to the next, and is
+  checked on cores no ingest wants. Copies unchecked take disk, so past 200 GB of them, or with less
+  than 100 GB free (or a twentieth of the disk, if less), nothing more is ingested until half that is
+  checked, or all of it if the disk is what is short.
 - The copy wins over the ref, so there is no other state: a daemon that died finds what is left to
   do by listing the directory. A ref keeps the previous version until the new one is stored.
 - Opened for writing meanwhile, the ingest is cancelled and starts over later. Writing to a
@@ -48,7 +52,9 @@ the other not:
 
 - `--http`, admin. **Status**: the store's totals, files waiting, what is being worked on, space, the
   log; pause, pack now, rescan, store a file now. **Deleted**: the last 200 versions deleted or replaced,
-  each put back by a click, from trash if gc took it. **Browse**: `serve`'s page as it is.
+  each put back by a click, from trash if gc took it. **Browse**: `serve`'s page, with the files
+  not stored yet too, to be downloaded as they are. One being stored lists what is found in it so far,
+  and says the list is not complete; what is stored of that opens as anything else does.
 - `--http-readonly`: the totals, and **Browse**. It has no route that changes anything, and of the mount
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.

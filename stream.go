@@ -40,6 +40,7 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 		var size int64
 		if inplace {
 			size = sec.Size()
+			partialOf(ctx).sized(size)
 		}
 		ctx, t = a.withTask(ctx, "object", hint.Path, size)
 		defer t.End()
@@ -529,6 +530,8 @@ func (p *pass) finish() error {
 	m.stored = ok
 	if ok {
 		p.chunks.set(m.chunk, ChunkReused)
+		_, end := partialChild(p.em.ctx, m.entry.Path, m.len)
+		end(Digests{m.h, m.len}, nil)
 	}
 	if !ok && m.final && m.tmp != nil {
 		p.scratch--
@@ -548,7 +551,9 @@ func (p *pass) ingest(m *passMember) {
 		ctx, t := p.a.withTask(placeIn(em.ctx, m.off, m.len), "object", hint.Path, m.len) // as ingestOnce's
 		defer t.End()
 		msrc.ReaderAt = ReportReads(ctx, msrc.ReaderAt, m.len)
+		ctx, end := partialChild(ctx, hint.Path, m.len)
 		d, kept, err := p.a.ingestSource(ctx, msrc, md, hint, em.depth, em.s, em.anc)
+		end(d, err)
 		if err == nil {
 			p.chunks.set(m.chunk, ChunkDone)
 		}

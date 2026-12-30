@@ -69,11 +69,11 @@ func TestJoinParts(t *testing.T) {
 					t.Fatal(err)
 				}
 				d.waiting[name] = &drop{name: name}
-				ingest, _ = d.next(t.Context())
-				if ingest == nil {
+				run, _ := d.next(t.Context())
+				if run == nil {
 					t.Fatalf("%s is not stored", name)
 				}
-				return ingest
+				return func() { run(func() {}) }
 			}
 			quiet := func() { d.changed = time.Now().Add(-90 * time.Minute) } // past Settle, not Pack
 			joined := func() (n int) {

@@ -70,11 +70,15 @@ type Object struct {
 
 type server struct {
 	a *reassemble.Archive
+	p Pending // nil if none is known
 }
 
 // Handler serves a's store.
-func Handler(a *reassemble.Archive) http.Handler {
+func Handler(a *reassemble.Archive, opts ...Option) http.Handler {
 	s := &server{a: a}
+	for _, o := range opts {
+		o(s)
+	}
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("reassemble browse", "1"))
 	huma.Register(api, huma.Operation{OperationID: "refs", Method: http.MethodGet, Path: "/api/refs", Summary: "List the refs under a prefix, one level of their names"}, s.refs)
@@ -83,6 +87,10 @@ func Handler(a *reassemble.Archive) http.Handler {
 	registerPlan(api, s)
 	huma.Register(api, huma.Operation{OperationID: "content", Method: http.MethodGet, Path: "/api/objects/{id}/content", Summary: "Read an object's bytes (Range requests honoured)"}, s.content)
 	registerParcel(mux, s)
+	if s.p != nil {
+		mux.HandleFunc("GET /api/pending", s.pending)
+		huma.Register(api, huma.Operation{OperationID: "partial", Method: http.MethodGet, Path: "/api/pending/members", Summary: "List what is found so far in a file being stored"}, s.partial)
+	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(page)
@@ -98,6 +106,8 @@ type refsInput struct {
 type RefDir struct {
 	Dirs []string `json:"dirs" doc:"the next elements of the names longer than one, sorted"`
 	Refs []Ref    `json:"refs" doc:"the refs named the prefix and one element, by name"`
+	// Pending are WithPending's.
+	Pending []PendingFile `json:"pending,omitempty" doc:"files so named still to be stored, by name"`
 }
 
 type refsOutput struct{ Body RefDir }
@@ -135,6 +145,7 @@ func (s *server) refs(_ context.Context, in *refsInput) (*refsOutput, error) {
 		out.Body.Refs = append(out.Body.Refs, Ref{name, h.String(), size})
 	}
 	slices.SortFunc(out.Body.Refs, func(x, y Ref) int { return strings.Compare(x.Name, y.Name) })
+	s.addPending(in.Prefix, &out.Body)
 	return out, nil
 }
 

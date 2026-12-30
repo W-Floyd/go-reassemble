@@ -273,10 +273,12 @@ func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member 
 		defer t.End()
 		obj := a.objectOf(octx, s.analyzers, j, d)
 		defer obj.close()
+		octx, end := partialChild(octx, j.path, d.Size)
 		_, err := a.decompose(octx, obj, depth, s, &ancestors{h: d.ID, size: d.Size, up: anc, parts: true})
 		if err == nil && obj.readFailures() > 0 {
 			err = fmt.Errorf("%s: its parts could not be read", j.path)
 		}
+		end(d, err)
 		return err
 	})
 	var no *UnjoinableError

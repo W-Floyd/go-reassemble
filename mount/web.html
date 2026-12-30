@@ -249,7 +249,7 @@ function render(s) {
   drawStack();
   $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
   rows('files', s.files.map(f => {
-    const why = { open: 'open for writing', storing: 'being stored', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];
+    const why = { open: 'open for writing', storing: 'being stored', checking: 'stored, to be checked', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];
     const now = (f.state === 'waiting' || f.state === 'failed') && !s.paused && f.due > 1;
     return el('tr', {}, el('td', { className: 'name' }, f.name, f.error ? el('div', { className: 'bad' }, f.error) : ''), el('td', { className: 'num' }, bytes(f.size)), el('td', { className: 'num dim' }, why),
       el('td', { className: 'act' }, now ? el('button', { onclick: e => act(e.target, '/store', { name: f.name }) }, f.state === 'failed' ? 'Try now' : 'Store now') : ''));
@@ -273,12 +273,13 @@ function firstAfter(ends, at) {
 }
 // shownFor is the task whose chunks to show for s: its own, or those of one over the whole of it: a
 // delta's, or else the nearest, the largest of them, kept while it lasts. With no chunks known, the
-// one with something at a place in it.
+// one with something at a place in it. One under way goes before any ended, whose chunks say nothing
+// of what is being done: a file is read through to name it, then again to go on with it.
 function shownFor(s, under) {
   let best = null, rank = null;
   const walk = (w, depth) => {
     const kids = under.get(w.id) || [];
-    const live = w.state === 1 ? 2 : 1, mine = [w.ends.length ? live : 0, w.ends.length || kids.some(k => k.len) ? live : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
+    const live = w.state === 1 ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
     for (const k of kids) if (!k.len) walk(k, depth + 1);

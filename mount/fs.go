@@ -40,6 +40,9 @@ type Options struct {
 	HTTP         string // admin
 	HTTPReadOnly string
 	Logf         func(format string, args ...any) // may be nil; called from several goroutines
+
+	maxUnchecked int64 // set in tests, else as the constants say
+	minFree      float64
 }
 
 // Serve mounts st, which a is of, at dir, an empty directory, until ctx is done or it is

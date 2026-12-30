@@ -117,7 +117,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 	var src *source
 	err = a.batch(func(a *Archive) error {
 		var err error
-		if pool, err = a.startIdle(actx, hint.Path, nil); err != nil {
+		if pool, err = a.startIdle(actx, hint.Path, a.idleTakes()); err != nil {
 			return err
 		}
 		s := a.newSession(a.analyzers())
@@ -557,7 +557,17 @@ func (a *Archive) record(s *session, hint Hint, h Hash) error {
 
 // ingest returns r's bytes, for the caller to discard, unless they became a blob.
 func (a *Archive) ingest(ctx context.Context, r io.Reader, hint Hint, depth int, s *session, anc *ancestors) (Digests, *source, error) {
-	return a.ingestOnce(ctx, r, hint, depth, s, anc)
+	if depth == 0 {
+		d, src, err := a.ingestOnce(ctx, r, hint, depth, s, anc)
+		if err == nil {
+			partialOf(ctx).finish(d)
+		}
+		return d, src, err
+	}
+	ctx, end := partialChild(ctx, hint.Path, 0) // ingestOnce says its size
+	d, src, err := a.ingestOnce(ctx, r, hint, depth, s, anc)
+	end(d, err)
+	return d, src, err
 }
 
 // lasting returns where alias workers can read src, a decomposed object, after the ingest
@@ -862,6 +872,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			} else {
 				reject(an, err)
 			}
+			partialOf(ctx).forget()
 			continue
 		}
 		if rec == nil {

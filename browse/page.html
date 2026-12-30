@@ -52,13 +52,13 @@
   </template>
 
   <!-- Refs: one level of their names at a time -->
-  <section x-show="!trail.length && !found && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
+  <section x-show="!trail.length && !found && !part && !loading" class="bg-white rounded-lg shadow-sm border border-slate-200">
     <div class="p-3 border-b border-slate-200 text-slate-600 break-all">
       <a href="#" class="text-blue-700 hover:underline">refs</a>
       <template x-for="(p, i) in prefixParts()" :key="i">
         <span>/ <a :href="'#refs=' + encodeURIComponent(prefixParts().slice(0, i + 1).join('/') + '/')" class="text-blue-700 hover:underline" x-text="p"></a></span>
       </template>
-      <span class="text-slate-500" x-text="'· ' + refs.dirs.length.toLocaleString() + ' folders, ' + refs.refs.length.toLocaleString() + ' refs'"></span>
+      <span class="text-slate-500" x-text="'· ' + refs.dirs.length.toLocaleString() + ' folders, ' + refs.refs.length.toLocaleString() + ' refs' + (refs.pending ? ', ' + refs.pending.length.toLocaleString() + ' not stored yet' : '')"></span>
     </div>
     <table class="w-full">
       <tbody>
@@ -74,12 +74,43 @@
             <td class="p-2 font-mono text-slate-500" x-text="short(r.id)"></td>
           </tr>
         </template>
-        <tr x-show="!refs.dirs.length && !refs.refs.length"><td colspan="3" class="p-2 text-slate-500">No refs.</td></tr>
+        <template x-for="f in refs.pending || []" :key="'p' + f.name">
+          <tr class="border-b border-slate-100 hover:bg-slate-50 text-slate-500">
+            <td class="p-2 break-all"><a :href="partialHash([f.name])" class="text-blue-700 hover:underline" x-text="f.name.slice(prefix.length)"></a> <a :href="'/api/pending?name=' + encodeURIComponent(f.name)" class="hover:underline" title="Download it as it is now">↓ download</a></td>
+            <td class="p-2 text-right tabular-nums" x-text="bytes(f.size)"></td>
+            <td class="p-2" x-text="{open: 'being written: part of it', storing: 'being stored', checking: 'stored, to be checked', waiting: 'to be stored', failed: 'not stored: see Status'}[f.state]"></td>
+          </tr>
+        </template>
+        <tr x-show="!refs.dirs.length && !refs.refs.length && !refs.pending"><td colspan="3" class="p-2 text-slate-500">No refs.</td></tr>
       </tbody>
     </table>
     <p x-show="shown < refs.dirs.length + refs.refs.length" class="p-2 text-slate-500" x-text="shown.toLocaleString() + ' of ' + (refs.dirs.length + refs.refs.length).toLocaleString() + ' shown'"
        x-init="const o = new IntersectionObserver(es => { if (es[0].isIntersecting && shown < refs.dirs.length + refs.refs.length) { shown += page; $nextTick(() => { o.unobserve($el); o.observe($el); }); } }, {rootMargin: '800px'}); o.observe($el)"></p>
   </section>
+
+  <!-- What is found so far in a file being stored -->
+  <template x-if="part && !loading">
+    <section class="bg-white rounded-lg shadow-sm border border-slate-200">
+      <div class="p-3 border-b border-slate-200 text-slate-600 break-all">
+        <a href="#" class="text-blue-700 hover:underline">refs</a>
+        <template x-for="(p, i) in partAt" :key="i"><span>/ <a :href="partialHash(partAt.slice(0, i + 1))" class="text-blue-700 hover:underline" x-text="p"></a></span></template>
+        <a :href="'/api/pending?name=' + encodeURIComponent(partAt[0])" class="ml-2 hover:underline" title="Download the whole file as it is now" x-show="partAt.length === 1">↓ download</a>
+      </div>
+      <p class="p-3 border-b border-amber-200 bg-amber-50 text-amber-900" x-text="part.state === 'waiting' ? 'Not being stored just now: nothing in it can be listed yet.' : 'Still being taken apart: this list is not complete. ' + part.found.toLocaleString() + ' found so far.'"></p>
+      <table class="w-full">
+        <tbody>
+          <template x-for="m in part.members" :key="m.path">
+            <tr class="border-b border-slate-100 hover:bg-slate-50">
+              <td class="p-2 break-all"><a :href="m.id ? hashOf([{id: m.id, name: m.path}]) : partialHash([...partAt, m.path])" class="text-blue-700 hover:underline" x-text="m.path"></a></td>
+              <td class="p-2 text-right tabular-nums" x-text="m.size ? bytes(m.size) : ''"></td>
+              <td class="p-2 text-slate-500" x-text="m.id ? short(m.id) : 'not complete' + (m.holds ? ': ' + m.holds.toLocaleString() + ' found so far' : '')" :class="m.id && 'font-mono'"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+      <p x-show="part.members.length < part.found" class="p-2 text-slate-500"><button type="button" class="text-blue-700 hover:underline" @click="shown += page; loadPart()" x-text="'Show more: ' + part.members.length.toLocaleString() + ' of ' + part.found.toLocaleString() + ' shown'"></button></p>
+    </section>
+  </template>
 
   <!-- Object -->
   <template x-if="trail.length && obj && !loading">
@@ -184,8 +215,9 @@
 <script>
 function browse() {
   return {
-    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', every: false, moreLoading: false, copied: false, plan: null, closed: {}, unpacker: false, rebuild: {},
+    refs: {dirs: [], refs: []}, prefix: '', trail: [], obj: null, found: null, query: '', filter: '', error: '', loading: false, shown: 500, page: 500, seq: 0, searched: '', every: false, moreLoading: false, copied: false, plan: null, closed: {}, unpacker: false, rebuild: {}, part: null, partAt: [],
     init() {
+      setInterval(() => { if (this.part && !this.loading && !document.hidden) this.loadPart(); }, 3000);
       fetch('/unpack/worker.js', { method: 'HEAD' }).then(r => { this.unpacker = r.ok; }, () => {});
       window.addEventListener('hashchange', () => this.route());
       this.$watch('filter', () => { this.shown = this.page; });
@@ -194,6 +226,18 @@ function browse() {
     // The hash is the trail: id:name segments, each URI-encoded, joined by "/".
     hashOf(trail) {
       return '#' + trail.map(t => encodeURIComponent(t.id + ':' + (t.name || ''))).join('/');
+    },
+    // partialHash is partial=NAME, then /PATH for each member down, each URI-encoded.
+    partialHash(at) { return '#partial=' + at.map(encodeURIComponent).join('/'); },
+    // loadPart lists what is found by now, and once it is stored goes to it there.
+    async loadPart() {
+      const seq = this.seq, [name, ...at] = this.partAt;
+      let part = null, error = '';
+      try { part = await this.get('/api/pending/members?limit=' + this.shown + '&name=' + encodeURIComponent(name) + at.map(p => '&at=' + encodeURIComponent(p)).join('')); }
+      catch (e) { error = e.message; }
+      if (seq !== this.seq) return;
+      if (part && part.id) return location.replace(this.hashOf([{ id: part.id, name: part.path || name }]));
+      this.part = part || this.part; this.error = error; this.loading = false;
     },
     current() { return this.trail[this.trail.length - 1]; },
     async route() {
@@ -205,6 +249,12 @@ function browse() {
         q = decodeURIComponent(h.slice(7, this.every ? -6 : undefined));
       }
       if (q !== null) this.query = this.searched = q;
+      this.part = null;
+      if (h.startsWith('partial=')) {
+        this.partAt = h.slice(8).split('/').map(decodeURIComponent);
+        this.trail = []; this.obj = this.found = null; this.error = ''; this.shown = this.page; this.loading = true; this.seq++;
+        return this.loadPart();
+      }
       const prefix = h.startsWith('refs=') ? decodeURIComponent(h.slice(5)) : null;
       this.trail = h && q === null && prefix === null ? h.split('/').map(s => {
         const v = decodeURIComponent(s), i = v.indexOf(':');

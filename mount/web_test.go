@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	cryptoaes "crypto/aes"
@@ -99,6 +100,31 @@ func TestWeb(t *testing.T) {
 	}
 
 	write("<script>1</script>")
+	for _, tt := range []struct {
+		base, path string
+		code       int
+		want       string
+	}{
+		{admin, "/api/refs", 200, `"dirs":["in"],"refs":[]}`},
+		{admin, "/api/refs?prefix=in", 200, `"dirs":[],"refs":[],"pending":[{"name":"in/a.html","size":18,"state":"waiting"}]}`},
+		{admin, "/api/pending?name=in/a.html", 200, "<script>1</script>"},
+		{admin, "/api/pending?name=in", 404, "no such file\n"},
+		{admin, "/api/pending?name=", 404, "no such file\n"},
+		{admin, "/api/pending?name=in/../in/a.html", 404, "no such file\n"},
+		{admin, "/api/pending?name=/in/a.html", 404, "no such file\n"},
+		{admin, "/api/pending?name=../../store.db", 404, "no such file\n"},
+		{read, "/api/refs?prefix=in", 200, `"dirs":[],"refs":[]}`},
+		{read, "/api/refs", 200, `"dirs":[],"refs":[]}`},
+		{read, "/api/pending?name=in/a.html", 404, "404 page not found\n"},
+	} {
+		code, body, h := askAt(tt.base, "GET", tt.path, "")
+		if code != tt.code || !strings.HasSuffix(strings.TrimSuffix(body, "\n"), strings.TrimSuffix(tt.want, "\n")) {
+			t.Errorf("%s: %d %s", tt.path, code, body)
+		}
+		if got := h.Get("Content-Disposition"); tt.want == "<script>1</script>" && (got != "attachment; filename*=UTF-8''a.html" || h.Get("Content-Type") != "application/octet-stream") {
+			t.Errorf("%s: shown, not saved: %q", tt.path, h)
+		}
+	}
 	post("pause", request{})
 	post("store", request{Name: name})
 	time.Sleep(50 * time.Millisecond)
@@ -110,6 +136,9 @@ func TestWeb(t *testing.T) {
 	one, err := st.Ref(name)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if code, body, _ := ask("GET", "/api/pending?name="+name, ""); code != 200 || body != "<script>1</script>" {
+		t.Errorf("stored since it was listed: %d %s", code, body)
 	}
 
 	// What must be turned away, though it names a real file.
@@ -360,7 +389,7 @@ func TestRescanAsked(t *testing.T) {
 	run()
 	is("stopped by an ingest", "due")
 	claim("while it runs", false)
-	ingest()
+	ingest(func() {})
 	claim("just after it", false)
 	d.changed = time.Now().Add(-2 * time.Hour)
 	d.unpacked = false // the ingest's
@@ -506,5 +535,81 @@ func TestReadOnlyKeepsKeys(t *testing.T) {
 	}
 	if s := get(d.readOnly(t.Context()), object+"/plan"); !strings.Contains(s, `"op":"aes-cbc@1"`) {
 		t.Errorf("the plan lost more than its params: %s", s)
+	}
+}
+
+// TestPartial asks what is found in a file as each container in it is stored, its ingest under way.
+func TestPartial(t *testing.T) {
+	tarOf := func(files ...string) string {
+		var b bytes.Buffer
+		w := tar.NewWriter(&b)
+		for i := 0; i < len(files); i += 2 {
+			w.WriteHeader(&tar.Header{Name: files[i], Mode: 0o644, Size: int64(len(files[i+1]))})
+			io.WriteString(w, files[i+1])
+		}
+		w.Close()
+		return b.String()
+	}
+	id := func(s string) string { return reassemble.DefaultHash.Sum([]byte(s)).String() }
+	b, c := strings.Repeat("b", 3000), strings.Repeat("c", 4000)
+	inner := tarOf("b/b", b, "c", c)
+	outer := tarOf("in.tar", inner, "z", b)
+	const at = "/api/pending/members?name=r/x.tar"
+	tests := []struct {
+		as, path string // asked as the container as is stored; "": once all is
+		code     int
+		want     string
+	}{
+		{"in.tar", at + "&at=in.tar", 200, `"path":"in.tar","size":SIZE,"state":"storing","found":2,"members":[{"path":"b/b","size":3000,"id":"` + id(b) + `"},{"path":"c","size":4000,"id":"` + id(c) + `"}]}`},
+		{"in.tar", at + "&at=in.tar&limit=1", 200, `"state":"storing","found":2,"members":[{"path":"b/b","size":3000,"id":"` + id(b) + `"}]}`},
+		{"in.tar", at + "&at=in.tar&at=c", 200, `"id":"` + id(c) + `","path":"c","size":4000,"state":"stored","found":0,"members":[]}`},
+		{"in.tar", at + "&at=c", 404, `"detail":"no such file found in it yet"}`},
+		{"in.tar", at + "2", 404, `}`},
+		{"x.tar", at + "&at=in.tar&at=c", 200, `"id":"` + id(inner) + `","path":"in.tar","size":SIZE,"state":"stored","found":0,"members":[]}`},
+		{"", at, 200, `"id":"` + id(outer) + `","size":SIZE,"state":"stored","found":0,"members":[]}`},
+	}
+	st, err := fsstore.Open(newStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	asked := map[string]bool{}
+	var h http.Handler
+	ask := func(as string) {
+		asked[as] = true
+		for _, tt := range tests {
+			if tt.as != as {
+				continue
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", tt.path, nil))
+			size := len(inner)
+			if as == "" {
+				size = len(outer)
+			}
+			if want := strings.ReplaceAll(tt.want, "SIZE", fmt.Sprint(size)); w.Code != tt.code || !strings.HasSuffix(strings.TrimSpace(w.Body.String()), want) {
+				t.Errorf("as %q was stored, %s: %d %s, want %d %s", as, tt.path, w.Code, w.Body, tt.code, want)
+			}
+		}
+	}
+	a := reassemble.New(st, builtin.Registry(), reassemble.WithObserver(func(e reassemble.Event) {
+		if s, ok := e.(reassemble.Stored); ok && s.Recipe != "" {
+			ask(s.Path)
+		}
+	}))
+	defer a.Close()
+	ctx, p := reassemble.TrackPartial(t.Context())
+	d := &drops{st: st, a: a, waiting: map[string]*drop{"r/x.tar": {name: "r/x.tar", partial: p}}}
+	h = d.admin(t.Context(), "")
+	if _, err := a.Ingest(ctx, strings.NewReader(outer), reassemble.Hint{Path: "x.tar"}); err != nil {
+		t.Fatal(err)
+	}
+	ask("")
+	if !asked["in.tar"] || !asked["x.tar"] {
+		t.Errorf("asked only as %v were stored", asked)
+	}
+	w := httptest.NewRecorder()
+	if d.readOnly(t.Context()).ServeHTTP(w, httptest.NewRequest("GET", at, nil)); w.Code != 404 {
+		t.Errorf("the read-only page lists what is not stored: %s", w.Body)
 	}
 }

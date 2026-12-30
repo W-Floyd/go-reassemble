@@ -108,7 +108,8 @@ type archive struct {
 	gateMu               sync.Mutex
 	gate                 *idleGate
 	gateUsers, ingesting int
-	aliasPinned          atomic.Int64 // bytes of scratch copies pinned for alias workers
+	takes                chan struct{} // idleTakes
+	aliasPinned          atomic.Int64  // bytes of scratch copies pinned for alias workers
 	// deltaHeld is what searches hold of deltaMem now; deltaPeak the most since Pack began.
 	deltaHeld, deltaPeak atomic.Int64
 	// notes counts Remember calls, so an ingest knows to retry what it left opaque.
@@ -1283,11 +1284,17 @@ func (a *Archive) Exists(h Hash) (bool, error) {
 // so that they count as lost, and an ingest of them stores them again.
 // Like every full build, it proves the provisional recipes it builds through.
 func (a *Archive) Verify(ctx context.Context, h Hash, aliases bool) (Digests, error) {
-	return a.verify(ctx, h, aliases, nil)
+	return a.verify(ctx, h, aliases, nil, nil)
 }
 
-// verify is Verify, counting the bytes built on count, if set.
-func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task) (Digests, error) {
+// VerifyIdle is Verify without aliases, on cores the ingests under way leave idle: on all, with none.
+func (a *Archive) VerifyIdle(ctx context.Context, h Hash) (Digests, error) {
+	defer a.gateRelease()
+	return a.verify(ctx, h, false, nil, a.gateUse())
+}
+
+// verify is Verify, counting the bytes built on count, if set, and as gate admits, if set.
+func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task, gate *idleGate) (Digests, error) {
 	release, err := a.pinRead(h)
 	if err != nil {
 		return Digests{}, err
@@ -1307,14 +1314,18 @@ func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task)
 	for i, r := range rows {
 		kinds[i] = r.Kind
 	}
-	ah := newAliasHasher(a.id, kinds, n.size, 0, nil)
+	ah, w, admitted, err := a.newHasher(ctx, kinds, n.size, gate, nil)
+	if err != nil {
+		return Digests{}, err
+	}
 	p, vctx := a.startStream(ctx, "verify", h.String(), n.size, nil)
 	p.arm()
 	if p == nil && count == nil && n.size >= a.shownMin() { // too small to report, but what it builds is shown under it
 		vctx, count = a.withTask(ctx, "verify", h.String(), n.size)
 		defer count.End()
 	}
-	_, err = a.execPlanned(vctx, n, &taskWriter{&progressWriter{w: ah, p: p}, count}, digestNone)
+	_, err = a.execPlanned(vctx, n, &taskWriter{&progressWriter{w: w, p: p}, count}, digestNone)
+	admitted()
 	p.stop()
 	d, got := ah.Sum()
 	if err == nil {
@@ -1887,7 +1898,7 @@ func (a *Archive) VerifyAll(ctx context.Context, hs []Hash, aliases bool, jobs i
 			// Not among Tasks, which show an object only from WithProgressMin's size: a count.
 			count := &Task{a: a}
 			prog.track(h, count)
-			_, err := a.verify(gctx, h, aliases, count)
+			_, err := a.verify(gctx, h, aliases, count, nil)
 			prog.end(h)
 			mu.Lock()
 			defer mu.Unlock()

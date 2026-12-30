@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -55,9 +56,9 @@ func (d *drops) serveWeb(addr, what, risk string, h http.Handler) (stop func(), 
 }
 
 // pages is what both servers have: page, the store's browser and API, and its totals.
-func (d *drops) pages(ctx context.Context, page []byte) (mux *http.ServeMux, store http.Handler) {
+func (d *drops) pages(ctx context.Context, page []byte, opts ...browse.Option) (mux *http.ServeMux, store http.Handler) {
 	mux = http.NewServeMux()
-	store = browse.Handler(d.a) // its page is at /, its API and their docs at paths of their own
+	store = browse.Handler(d.a, opts...) // its page is at /, its API and their docs at paths of their own
 	mux.Handle("GET /", store)
 	mux.Handle("POST "+browse.BlobsPath, store) // a read, its list of blobs too long for a URL
 	mux.HandleFunc("GET /browse", func(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +249,7 @@ func (d *drops) walkStats(ctx context.Context) (webStats, error) {
 
 // admin is the page that can change things.
 func (d *drops) admin(ctx context.Context, dir string) http.Handler {
-	mux, _ := d.pages(ctx, webPage)
+	mux, _ := d.pages(ctx, webPage, browse.WithPending(d))
 	mux.HandleFunc("GET /api/mount", func(w http.ResponseWriter, _ *http.Request) {
 		s, err := d.status(dir)
 		reply(w, s, err)
@@ -478,21 +479,76 @@ func (d *drops) status(dir string) (webStatus, error) {
 	}
 	slices.SortFunc(all, func(a, b *drop) int { return cmp.Or(a.due.Compare(b.due), cmp.Compare(a.name, b.name)) })
 	for _, w := range all[:min(len(all), maxListed)] {
-		f := waitingFile{Name: w.name, State: "waiting", Due: max(0, time.Until(w.due).Seconds())}
+		f := waitingFile{Name: w.name, State: w.state(), Due: max(0, time.Until(w.due).Seconds())}
 		if fi, err := os.Lstat(d.file(w.name)); err == nil {
 			f.Size = fi.Size()
 		}
-		switch {
-		case w.writers > 0:
-			f.State = "open"
-		case w.cancel != nil:
-			f.State = "storing"
-		case w.err != nil:
-			f.State, f.Error = "failed", w.err.Error()
+		if f.State == "failed" {
+			f.Error = w.err.Error()
 		}
 		s.Files = append(s.Files, f)
 	}
 	return s, nil
+}
+
+// state is w's, as waitingFile and browse.PendingFile have it. d.mu is held.
+func (w *drop) state() string {
+	switch {
+	case w.writers > 0:
+		return "open"
+	case w.checking:
+		return "checking"
+	case w.cancel != nil:
+		return "storing"
+	case w.err != nil:
+		return "failed"
+	}
+	return "waiting"
+}
+
+func (d *drops) PendingChildren(prefix string) (dirs []string, files []browse.PendingFile) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	seen := map[string]bool{}
+	for name, w := range d.waiting {
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		if el, _, isDir := strings.Cut(rest, "/"); isDir {
+			if !seen[el] {
+				seen[el] = true
+				dirs = append(dirs, el)
+			}
+			continue
+		}
+		f := browse.PendingFile{Name: name, State: w.state()}
+		if fi, err := os.Lstat(d.file(name)); err == nil {
+			f.Size = fi.Size()
+		}
+		files = append(files, f)
+	}
+	return dirs, files
+}
+
+// OpenPending opens only what is waiting: a name from outside is no path into the spool, or out of it.
+func (d *drops) OpenPending(name string) (*os.File, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.waiting[name] == nil {
+		return nil, fs.ErrNotExist
+	}
+	return os.Open(d.file(name))
+}
+
+func (d *drops) PartialOf(name string) (_ *reassemble.Partial, ok bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	w := d.waiting[name]
+	if w == nil {
+		return nil, false
+	}
+	return w.partial, true
 }
 
 // pause has no more ingests started, and stops a pack, join or rescan, until it is undone or the mount ends.

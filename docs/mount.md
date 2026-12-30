@@ -56,7 +56,7 @@ Two, each served only if given an address, and each a server of its own, so one 
 the other not:
 
 - `--http`, admin. **Status**: the store's totals, files waiting, what is being worked on, space, the
-  log; pause, pack now, rescan, gc, sweep, store a file now. **Deleted**: the last 200 versions deleted or replaced,
+  log; pause, pack now, rescan, gc, sweep, purge, store a file now. **Deleted**: the last 200 versions deleted or replaced,
   each put back by a click, from trash if gc took it. **Browse**: `serve`'s page, with the files
   not stored yet too, to be downloaded as they are. One being stored lists what is found in it so far,
   and says the list is not complete; what is stored of that opens as anything else does.
@@ -125,11 +125,11 @@ The number of objects and how they are made take a walk of every recipe (6 s for
 they are kept for 20 times as long as it took, 10 s at least, however many ask. The files, their size and
 the disk they take are read in moments, and so are as they are now.
 
-**Collect garbage** and **Sweep** are the `gc` and `sweep` commands, without their options, and ask first. An
-ingest stops either, and it starts again once nothing has happened for `--settle`; a pack or rescan
-gives way to them, and goes on after. What gc moves to trash can be restored until purged; what sweep destroys cannot.
-
-`purge` is on neither: admin shows what trash holds.
+**Collect garbage**, **Sweep** and **Purge** are the `gc`, `sweep` and `purge` commands, and ask
+first. An ingest stops any, and it starts again once nothing has happened for `--settle`; a pack or rescan
+gives way to them, and goes on after. What gc moves to trash can be restored until purged; what sweep and purge destroy
+cannot. Purge takes only what has been in trash for longer than the store's retention (`trash --retention`, 30
+days unless set), or for as long as is asked for this once (`purge --older-than`), 0 being all of it. Stopped, it keeps what it has done.
 
 ## Tested
 
@@ -171,8 +171,8 @@ was stored as fast as ever.
 
 ## Limits
 
-- **Trash.** What pack replaces takes its space until `purge`, 30 days on, which is still run by
-  hand: packing first costs a little space, then saves it.
+- **Trash.** What pack replaces takes its space until `purge`, 30 days on, which is run only
+  when asked for: packing first costs a little space, then saves it.
 - **Space.** A file takes its full size in the store's filesystem until ingested, and a full disk
   fails the write.
 - **One byte changed in a large stored file** copies it out and ingests it all again. Fine for

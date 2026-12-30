@@ -160,6 +160,9 @@ func TestWeb(t *testing.T) {
 		{"an action by GET", "GET", "/api/mount/pause", "", nil, 404},
 		{"a version the file never had", "POST", "/api/mount/restore", fmt.Sprintf(`{"name":%q,"id":%q}`, name, reassemble.Hash{1}), nil, 404},
 		{"a file that is what it would be restored to", "POST", "/api/mount/restore", restore, nil, 404},
+		{"a purge of what is yet to be deleted", "POST", "/api/mount/purge", `{"older":-1}`, nil, 409},
+		{"a purge of no age", "POST", "/api/mount/purge", `{"older":"0"}`, nil, 400},
+		{"a purge past any age", "POST", "/api/mount/purge", `{"older":1e300}`, nil, 409},
 		{"another name for a version", "POST", "/api/mount/restore", strings.Replace(restore, "in/", "out/", 1), nil, 404},
 	} {
 		if code, body, _ := ask(tt.method, tt.path, tt.body, tt.header...); code != tt.code {
@@ -201,6 +204,7 @@ func TestWeb(t *testing.T) {
 		{"POST", "/api/mount/rescan", "{}", 405},
 		{"POST", "/api/mount/gc", "{}", 405},
 		{"POST", "/api/mount/sweep", "{}", 405},
+		{"POST", "/api/mount/purge", "{}", 405},
 		{"POST", "/api/mount/restore", restore, 405},
 		{"POST", "/api/refs", "{}", 405},
 		{"DELETE", "/api/objects/" + one.String(), "", 405},
@@ -427,18 +431,25 @@ func TestRescanAsked(t *testing.T) {
 	}
 }
 
-// TestChoresAsked asks for a gc and a sweep: a pause holds either, an ingest stops it until all is
+// TestChoresAsked asks for a gc, a sweep and a purge: a pause holds any, an ingest stops it until all is
 // quiet, and then it takes what it should and nothing else.
 func TestChoresAsked(t *testing.T) {
 	file := tarOf(t, map[string][]byte{"a": bytes.Repeat([]byte("some text "), 5000)})
 	for _, tt := range []struct {
-		name string
-		says string // the log's, but for the time it took
+		what, name      string
+		keep            time.Duration
+		says            string // the log's, but for the time it took
+		stored, trashed bool   // what no ref reaches, after
+		body            string
 	}{
-		{"gc", "gc: 1 objects no ref reaches, 5 bytes, moved to trash, in "},
-		{"sweep", "swept: 1 files, 51.7 KB (51,712 bytes), destroyed; kept 1, 9 bytes, which their objects do not build without, in "},
+		{"gc", "gc", time.Hour, "gc: 1 objects no ref reaches, 5 bytes, moved to trash, in ", false, true, "{}"},
+		{"sweep", "sweep", time.Hour, "swept: 1 files, 51.7 KB (51,712 bytes), destroyed; kept 1, 9 bytes, which their objects do not build without, in ", true, false, "{}"},
+		{"purge", "purge", 0, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, "{}"},
+		{"purge of all, within the retention", "purge", time.Hour, "purged: 1 blobs and 0 recipes, 5 bytes on disk, destroyed, in ", false, false, `{"older":0}`},
+		{"purge of older than the retention", "purge", 0, "purged: 0 blobs and 0 recipes, 0 bytes on disk, destroyed, in ", false, true, `{"older":3600}`},
+		{"purge within the retention", "purge", time.Hour, "purged: 0 blobs and 0 recipes, 0 bytes on disk, destroyed, in ", false, true, "{}"},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(tt.what, func(t *testing.T) {
 			store := newStore(t)
 			st, err := fsstore.Open(store)
 			if err != nil {
@@ -461,6 +472,28 @@ func TestChoresAsked(t *testing.T) {
 			}
 			if err := st.SetRef("x.tar", named); err != nil {
 				t.Fatal(err)
+			}
+			if tt.name == "purge" {
+				if err := st.TrashBlob(stray, reassemble.ReasonGC); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.SetRetention(tt.keep); err != nil {
+				t.Fatal(err)
+			}
+			strayIs := func(when string, stored, trashed bool) {
+				t.Helper()
+				ok, err := st.StoredBlob(stray)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tot, err := st.TrashTotals()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok != stored || (tot.Blobs == 1) != trashed {
+					t.Errorf("%s: what no ref reaches is stored: %v, in trash: %v, want %v, %v", when, ok, tot.Blobs == 1, stored, trashed)
+				}
 			}
 			leave := func(b []byte) string {
 				t.Helper()
@@ -487,7 +520,7 @@ func TestChoresAsked(t *testing.T) {
 			post := func(path string) {
 				t.Helper()
 				w := httptest.NewRecorder()
-				h.ServeHTTP(w, httptest.NewRequest("POST", "/api/mount/"+path, strings.NewReader("{}")))
+				h.ServeHTTP(w, httptest.NewRequest("POST", "/api/mount/"+path, strings.NewReader(tt.body)))
 				if w.Code != 200 {
 					t.Fatalf("%s: %d %s", path, w.Code, w.Body)
 				}
@@ -498,8 +531,8 @@ func TestChoresAsked(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got := map[string]string{"gc": s.GC, "sweep": s.Sweep}
-				if got[tt.name] != want || got["gc"]+got["sweep"] != want {
+				got := map[string]string{"gc": s.GC, "sweep": s.Sweep, "purge": s.Purge}
+				if got[tt.name] != want || got["gc"]+got["sweep"]+got["purge"] != want {
 					t.Errorf("%s: %v, want %s %q alone", when, got, tt.name, want)
 				}
 			}
@@ -518,9 +551,7 @@ func TestChoresAsked(t *testing.T) {
 						t.Errorf("%s: %v", when, err)
 					}
 				}
-				if ok, err := st.StoredBlob(stray); err != nil || !ok {
-					t.Errorf("%s: what no ref reaches is stored: %v, %v", when, ok, err)
-				}
+				strayIs(when, tt.name != "purge", tt.name == "purge")
 			}
 			claim("not asked", false)
 			post("pause")
@@ -563,9 +594,7 @@ func TestChoresAsked(t *testing.T) {
 			if got := d.log[len(d.log)-1].Text; !strings.HasPrefix(got, tt.says) {
 				t.Errorf("logged %q, want %q…", got, tt.says)
 			}
-			if ok, err := st.StoredBlob(stray); err != nil || ok != (tt.name != "gc") {
-				t.Errorf("what no ref reaches is stored: %v, %v", ok, err)
-			}
+			strayIs("done", tt.stored, tt.trashed)
 			if _, err := os.Stat(spare); os.IsNotExist(err) != (tt.name == "sweep") {
 				t.Errorf("the file of what builds without it: %v", err)
 			}

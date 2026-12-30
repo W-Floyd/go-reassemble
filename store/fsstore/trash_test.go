@@ -486,7 +486,7 @@ func TestFlushTrash(t *testing.T) {
 	s.check(s.db.row(`SELECT seq FROM trash`, nil, &seq))
 	destroy := func(want int) {
 		t.Helper()
-		if gone, err := s.DestroyTrash(purge.Grant(), []int64{seq, 99}); err != nil || len(gone) != want {
+		if gone, err := s.DestroyTrash(purge.Grant(), []int64{seq, 99}, nil); err != nil || len(gone) != want {
 			t.Fatalf("destroyed %v, %v; want %d", gone, err, want)
 		}
 	}
@@ -535,7 +535,7 @@ func TestFlushTrash(t *testing.T) {
 			t.Error("destroyed without a permit")
 		}
 	}()
-	s.DestroyTrash(purge.Permit{}, nil)
+	s.DestroyTrash(purge.Permit{}, nil, nil)
 }
 
 // TestStoredAtOnce stores each of many blobs from several goroutines in one batch, whose

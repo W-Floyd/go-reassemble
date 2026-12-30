@@ -232,8 +232,9 @@ type Trashed struct {
 	Size    int64
 	Stored  int64 // on disk
 	Why     Reason
-	At      time.Time // by the clock then
-	Expired bool      // past the retention
+	At      time.Time     // by the clock then
+	Age     time.Duration // since, as the store counts it (Retention)
+	Expired bool          // past the retention
 }
 
 // TrashTotals is what trash holds.

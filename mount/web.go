@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -283,12 +284,17 @@ func (d *drops) admin(ctx context.Context, dir string) http.Handler {
 	do("gc/stop", func(request) error { d.choreAsked(&d.gc, false); return nil })
 	do("sweep", func(request) error { d.choreAsked(&d.sweep, true); return nil })
 	do("sweep/stop", func(request) error { d.choreAsked(&d.sweep, false); return nil })
+	do("purge", func(in request) error { return d.purgeAsked(in.Older) })
+	do("purge/stop", func(request) error { d.choreAsked(&d.purge, false); return nil })
 	do("store", func(in request) error { return d.storeNow(in.Name) })
 	do("restore", func(in request) error { return d.restore(ctx, in.Name, in.ID) })
 	return mux
 }
 
-type request struct{ Name, ID string }
+type request struct {
+	Name, ID string
+	Older    *float64 // seconds: purge's, in place of the retention
+}
 
 // guard keeps other sites' pages, and files of the store shown by the browser, from using the
 // page's API as the person looking at them.
@@ -346,6 +352,7 @@ type webStatus struct {
 	Rescan   string        `json:"rescan"`   // running, due, or "" if not asked for
 	GC       string        `json:"gc"`       // as Rescan
 	Sweep    string        `json:"sweep"`    // as Rescan
+	Purge    string        `json:"purge"`    // as Rescan
 	PackOwed bool          `json:"packOwed"` // it will be packed, once all is quiet or as asked
 	Unpacked bool          `json:"unpacked"`
 	Waiting  int           `json:"waiting"`
@@ -356,6 +363,8 @@ type webStatus struct {
 	Ended    []webTask     `json:"ended"`              // the last of Tasks, and their Parts, to end
 	Counting *webTask      `json:"counting,omitempty"` // the walk for the totals, in none of the others
 	Trash    int64         `json:"trash"`              // on disk
+	TrashAge float64       `json:"trashAge"`           // seconds since the oldest of it was deleted
+	Keep     float64       `json:"keep"`               // seconds what is deleted is kept
 	Free     int64         `json:"free"`
 	Total    int64         `json:"total"`
 	Log      []event       `json:"log"` // newest first
@@ -472,6 +481,14 @@ func (d *drops) status(dir string) (webStatus, error) {
 		return s, err
 	}
 	s.Trash = trash.Stored
+	if !trash.Oldest.IsZero() {
+		s.TrashAge = time.Since(trash.Oldest).Seconds()
+	}
+	keep, err := d.st.Retention()
+	if err != nil {
+		return s, err
+	}
+	s.Keep = keep.Seconds()
 	if s.Free, s.Total, err = d.st.DiskSpace(); err != nil {
 		return s, err
 	}
@@ -499,7 +516,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	} else if d.rescan {
 		s.Rescan = "due"
 	}
-	s.GC, s.Sweep = d.gc.state(), d.sweep.state()
+	s.GC, s.Sweep, s.Purge = d.gc.state(), d.sweep.state(), d.purge.state()
 	s.Waiting = len(d.waiting)
 	all := make([]*drop, 0, len(d.waiting))
 	for _, w := range d.waiting {
@@ -635,6 +652,28 @@ func (d *drops) choreAsked(c *chore, on bool) {
 		d.yield()
 	}
 	kick(d.packKick)
+}
+
+// purgeAsked starts a purge of what has been in trash for older seconds, or if nil for the
+// retention.
+func (d *drops) purgeAsked(older *float64) error {
+	var o *time.Duration
+	if older != nil {
+		if *older < 0 || *older > math.MaxInt64/1e9 {
+			return fmt.Errorf("%w: older than %g seconds", errRefused, *older)
+		}
+		v := time.Duration(*older * float64(time.Second))
+		o = &v
+	}
+	d.mu.Lock()
+	if d.purge.asked {
+		d.mu.Unlock()
+		return fmt.Errorf("%w: a purge is under way or due", errRefused)
+	}
+	d.purgeOlder = o
+	d.mu.Unlock()
+	d.choreAsked(&d.purge, true)
+	return nil
 }
 
 var errRefused = errors.New("refused")

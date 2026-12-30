@@ -1219,7 +1219,8 @@ reassemble gc [--dry-run]
 reassemble trash [--retention D]          what was deleted and can be restored; how long it is kept
 reassemble restore OBJECT... | --since T | --missing
                                           undo deletions; put back files an older store.db lacks
-reassemble purge [--dry-run]              destroy what is past the retention, once proven unneeded
+reassemble purge [--older-than D] [--dry-run]
+                                          destroy what is past the retention, or older than D, once proven unneeded
 reassemble cache [ls | warm OBJECT... | pin [--whole] OBJECT... | unpin OBJECT...]
                                           what copies are kept and why; pins and warming
 reassemble stats                          logical vs stored bytes, by op and by ref

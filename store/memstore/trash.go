@@ -103,7 +103,8 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 	all, keep := slices.Clone(s.trash), s.keep
 	s.mu.Unlock()
 	for _, t := range all {
-		t.Expired = time.Since(t.At) >= keep
+		t.Age = time.Since(t.At)
+		t.Expired = t.Age >= keep
 		if err := errors.Join(ctx.Err(), fn(t.Trashed)); err != nil {
 			return err
 		}
@@ -112,12 +113,16 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 }
 
 // DestroyTrash is fsstore's.
-func (s *Store) DestroyTrash(p purge.Permit, seqs []int64) (gone []int64, err error) {
+func (s *Store) DestroyTrash(p purge.Permit, seqs []int64, older *time.Duration) (gone []int64, err error) {
 	p.Check()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	keep := s.keep
+	if older != nil {
+		keep = *older
+	}
 	s.trash = slices.DeleteFunc(s.trash, func(t trashed) bool {
-		if !slices.Contains(seqs, t.Seq) || time.Since(t.At) < s.keep {
+		if !slices.Contains(seqs, t.Seq) || time.Since(t.At) < keep {
 			return false
 		}
 		gone = append(gone, t.Seq)

@@ -21,9 +21,9 @@ type destroyer interface {
 	// Join has proven so (destroyPart).
 	DestroyProven(p purge.Permit, h Hash) error
 	// DestroyTrash deletes the entries seqs of trash (Trashed.Seq) and returns those it did:
-	// not any within the retention, or not wholly in trash yet. What they take on disk is
+	// not any younger than older, or if that is nil than the retention, or not wholly in trash yet. What they take on disk is
 	// freed by FlushTrash, after the batch it is called in commits.
-	DestroyTrash(p purge.Permit, seqs []int64) (gone []int64, err error)
+	DestroyTrash(p purge.Permit, seqs []int64, older *time.Duration) (gone []int64, err error)
 	FlushTrash(p purge.Permit) error
 	// DestroyRefLog deletes RefLog's rows, not Kept, of refs that named olds.
 	DestroyRefLog(p purge.Permit, olds []Hash) (int, error)
@@ -82,9 +82,13 @@ type PurgeFailure struct {
 // PurgeOptions chooses what Purge does.
 type PurgeOptions struct {
 	DryRun bool // report, rebuild nothing, destroy nothing
+	// Older has this purge destroy what has been in trash for at least so long, whatever the
+	// store's Retention, which it goes by if nil. What refs named until they were moved or
+	// deleted within the Retention is reached all the same, and must build without what goes.
+	Older *time.Duration
 }
 
-// Purge destroys what has been in trash for longer than the store's Retention, on proof that
+// Purge destroys what has been in trash for longer than the store's Retention, or opts.Older, on proof that
 // it is not needed. It is the only thing that does, and nothing calls it but its user. (What
 // never was in trash, an ingest's bytes kept for a proof and a joined file's parts that its
 // caller brought, the archive may destroy itself, once proven: see JoinOptions.)
@@ -112,7 +116,7 @@ func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, er
 			return rep, err
 		}
 	}
-	p := &purger{a: a, d: d, rep: &rep, dry: opts.DryRun, done: map[int64]bool{}}
+	p := &purger{a: a, d: d, rep: &rep, dry: opts.DryRun, older: opts.Older, done: map[int64]bool{}}
 	if err := p.read(ctx, a); err != nil {
 		return rep, err
 	}
@@ -143,11 +147,12 @@ func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, er
 }
 
 type purger struct {
-	a    *Archive
-	d    destroyer
-	rep  *PurgeReport
-	dry  bool
-	done map[int64]bool // destroyed, or in a dry run to be
+	a     *Archive
+	d     destroyer
+	rep   *PurgeReport
+	dry   bool
+	older *time.Duration // PurgeOptions.Older
+	done  map[int64]bool // destroyed, or in a dry run to be
 
 	graph   *recipeGraph
 	live    map[Hash][]Hash // each object's inputs and views
@@ -184,7 +189,7 @@ func (p *purger) read(ctx context.Context, a *Archive) error {
 		return err
 	}
 	if err := a.store.Trash(ctx, func(t Trashed) error {
-		if t.Expired {
+		if p.old(t) {
 			p.expired = append(p.expired, t)
 		} else {
 			p.kept = append(p.kept, t.Object)
@@ -196,6 +201,13 @@ func (p *purger) read(ctx context.Context, a *Archive) error {
 	log, err := a.store.RefLog()
 	p.oldRefs = slices.ContainsFunc(log, func(c RefChange) bool { return !c.Kept })
 	return err
+}
+
+func (p *purger) old(t Trashed) bool {
+	if p.older != nil {
+		return t.Age >= *p.older
+	}
+	return t.Expired
 }
 
 // checkIndex checks that all of reached builds, as far as the index and files' sizes say.
@@ -393,7 +405,7 @@ func (p *purger) purgeObject(ctx context.Context, h Hash, ts []Trashed, t *Task)
 			if err != nil || !stands {
 				return err
 			}
-			gone, err = a.store.(destroyer).DestroyTrash(purge.Grant(), seqs)
+			gone, err = a.store.(destroyer).DestroyTrash(purge.Grant(), seqs, p.older)
 			return err
 		}); err != nil {
 			return nil, 0, err
@@ -462,7 +474,7 @@ func (p *purger) purgeUnreached(ctx context.Context) error {
 			for i, x := range ts {
 				seqs[i] = x.Seq
 			}
-			if gone, err = a.store.(destroyer).DestroyTrash(purge.Grant(), seqs); err != nil {
+			if gone, err = a.store.(destroyer).DestroyTrash(purge.Grant(), seqs, p.older); err != nil {
 				return err
 			}
 			if more {

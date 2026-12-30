@@ -16,9 +16,9 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/purge"
 )
 
-// DestroyTrash deletes those of seqs from trash that are past the retention and whose files
+// DestroyTrash deletes those of seqs from trash that are past older, or if nil the retention, and whose files
 // have moved there, and returns them. Their files go with the next FlushTrash.
-func (s *Store) DestroyTrash(p purge.Permit, seqs []int64) (gone []int64, err error) {
+func (s *Store) DestroyTrash(p purge.Permit, seqs []int64, older *time.Duration) (gone []int64, err error) {
 	p.Check()
 	var files []string
 	alone := false
@@ -26,6 +26,9 @@ func (s *Store) DestroyTrash(p purge.Permit, seqs []int64) (gone []int64, err er
 		now, keep, err := storeTime(on)
 		if err != nil {
 			return 0, err
+		}
+		if older != nil {
+			keep = *older
 		}
 		for _, seq := range seqs {
 			var file sql.NullString

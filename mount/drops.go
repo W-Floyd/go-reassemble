@@ -57,7 +57,8 @@ type drops struct {
 	rescanCut  bool // an ingest stopped it: it goes on once all is quiet
 	rescanning context.CancelFunc
 
-	gc, sweep chore
+	gc, sweep, purge chore
+	purgeOlder       *time.Duration // PurgeOptions.Older of the purge asked for
 
 	unjoined bool // files were stored since parts were last looked for (Archive.JoinParts)
 	joining  context.CancelFunc
@@ -70,10 +71,14 @@ type drops struct {
 
 // chore is work done only when asked for from the web page.
 type chore struct {
-	asked bool // and not done
-	cut   bool // an ingest stopped it: it starts again once all is quiet
+	name  string
+	do    func(context.Context) error // and log what it did
+	asked bool                        // and not done
+	cut   bool                        // an ingest stopped it: it starts again once all is quiet
 	stop  context.CancelFunc
 }
+
+func (d *drops) chores() []*chore { return []*chore{&d.gc, &d.sweep, &d.purge} }
 
 // state is "running", "due", or "" if not asked for.
 func (c *chore) state() string {
@@ -142,6 +147,7 @@ func openDrops(st *fsstore.Store, a *reassemble.Archive, o Options) (_ *drops, e
 	if err := os.MkdirAll(filepath.Join(d.spool, filepath.FromSlash(o.Prefix)), 0o755); err != nil {
 		return nil, err
 	}
+	d.gc, d.sweep, d.purge = chore{name: "gc", do: d.collect}, chore{name: "sweep", do: d.sweepLeft}, chore{name: "purge", do: d.purgeTrash}
 	if d.o.spare == nil {
 		d.o.spare = d.spare
 	}
@@ -930,7 +936,7 @@ func (d *drops) yield() {
 	if d.joining != nil {
 		d.joining()
 	}
-	for _, c := range []*chore{&d.gc, &d.sweep} {
+	for _, c := range d.chores() {
 		if c.stop != nil {
 			c.stop()
 		}
@@ -939,7 +945,7 @@ func (d *drops) yield() {
 
 // packs packs the store each time files have been stored and then nothing has happened for
 // o.Pack, or when asked to, joins the split files among them after o.Settle, and rescans the
-// store, collects or sweeps it when asked to, one at a time, until ctx is done. An ingest stops any: what it did is kept, and it goes on from there once all is quiet again.
+// store, collects, sweeps or purges it when asked to, one at a time, until ctx is done. An ingest stops any: what it did is kept, and it goes on from there once all is quiet again.
 func (d *drops) packs(ctx context.Context) {
 	for {
 		run, wait := d.nextPack(ctx)
@@ -960,10 +966,10 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	due := d.o.Pack > 0 && d.unpacked
-	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan && !d.unjoined && !d.gc.asked && !d.sweep.asked {
+	if d.paused || d.running > 0 || ctx.Err() != nil || !due && !d.packNow && !d.rescan && !d.unjoined && !slices.ContainsFunc(d.chores(), func(c *chore) bool { return c.asked }) {
 		return nil, max(d.o.Pack, time.Second)
 	}
-	for _, c := range []*chore{&d.gc, &d.sweep} { // before the rest, which may take hours
+	for _, c := range d.chores() { // before the rest, which may take hours
 		if !c.asked {
 			continue
 		}
@@ -1054,12 +1060,8 @@ func (d *drops) rescanRun(ctx context.Context) func() {
 func (d *drops) choreRun(ctx context.Context, c *chore) func() {
 	ctx, c.stop = context.WithCancel(ctx)
 	c.cut = false
-	name, do := "gc", d.collect
-	if c == &d.sweep {
-		name, do = "sweep", d.sweepLeft
-	}
 	return func() {
-		err := do(ctx)
+		err := c.do(ctx)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		stopped := ctx.Err() != nil
@@ -1071,7 +1073,7 @@ func (d *drops) choreRun(ctx context.Context, c *chore) func() {
 		}
 		c.asked = false
 		if err != nil {
-			d.logf("%s: %v", name, err)
+			d.logf("%s: %v", c.name, err)
 		}
 	}
 }
@@ -1100,6 +1102,34 @@ func (d *drops) sweepLeft(ctx context.Context) error {
 		}
 		d.logf("swept: %s files, %s, destroyed%s, in %s",
 			thousands(int64(rep.Files)), sizeText(rep.Bytes), kept, time.Since(start).Round(time.Millisecond))
+	}
+	return err
+}
+
+func (d *drops) purgeTrash(ctx context.Context) error {
+	start := time.Now()
+	d.mu.RLock()
+	older := d.purgeOlder
+	d.mu.RUnlock()
+	rep, err := d.a.Purge(ctx, reassemble.PurgeOptions{Older: older})
+	if err == nil || rep.Blobs+rep.Recipes > 0 {
+		var more string
+		if rep.Proven > 0 {
+			more = fmt.Sprintf("; %s objects, %s, rebuilt without it first", thousands(int64(rep.Proven)), sizeText(rep.ProvenBytes))
+		}
+		if rep.Waiting > 0 {
+			more += fmt.Sprintf("; %s more past the retention may still be needed", thousands(int64(rep.Waiting)))
+		}
+		d.logf("purged: %s blobs and %s recipes, %s on disk, destroyed%s, in %s",
+			thousands(int64(rep.Blobs)), thousands(int64(rep.Recipes)), sizeText(rep.Freed), more, time.Since(start).Round(time.Millisecond))
+	}
+	const most = 5 // to say, of what may be thousands
+	for _, f := range rep.Failed[:min(len(rep.Failed), most)] {
+		of := strings.Join(f.Refs[:min(len(f.Refs), most)], ", ")
+		if n := len(f.Refs) - most; n > 0 {
+			of += fmt.Sprintf(" and %s more", thousands(int64(n)))
+		}
+		d.logf("purge: %s does not build without what is in trash, which is kept: the restore command brings it back. It is of %s", f.Object, of)
 	}
 	return err
 }

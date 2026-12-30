@@ -608,7 +608,7 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 			if err != nil {
 				return err
 			}
-			t.Kind, t.Why, t.At, t.Expired = reassemble.TrashKind(kind), reassemble.Reason(why), time.Unix(0, wall), now-aged >= int64(keep)
+			t.Kind, t.Why, t.At, t.Age, t.Expired = reassemble.TrashKind(kind), reassemble.Reason(why), time.Unix(0, wall), time.Duration(now-aged), now-aged >= int64(keep)
 			return fn(t)
 		})
 	})

@@ -197,20 +197,31 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 
 func (c *command) purge() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "purge [--dry-run] [-v]",
+		Use:   "purge [--older-than DURATION] [--dry-run] [-v]",
 		Short: "destroy what has been in trash past the retention, once proven unneeded",
 		Long: `Destroy what has been in trash for longer than the store's retention (see trash). This is final,
 and the only command that destroys what a store has record of. First all that a ref reaches is checked to
 build, by the index; then each such object with something in trash is rebuilt from the disk
 without it, and its hash checked, before that goes. The first that does not build stops the purge,
 with what is left in trash kept, and is named with the refs that reach it. Interrupted, it can be
-run again. --dry-run does the first check, and says what would be rebuilt and destroyed.`,
+run again. --older-than takes what has been in trash for so long instead, for this once: 0s is all of it.
+What refs named until they were moved or deleted within the retention must build all the same.
+--dry-run does the first check, and says what would be rebuilt and destroyed.`,
 	}
+	older := cmd.Flags().String("older-than", "", "destroy what has been in trash for so long, such as 24h, not the retention")
 	dry := cmd.Flags().Bool("dry-run", false, "rebuild and destroy nothing, report what would be")
 	verbose := cmd.Flags().BoolP("verbose", "v", false, "log progress")
 	cmd.RunE = c.run(func(args []string) error {
 		if len(args) != 0 {
 			return usageError{"purge takes no arguments"}
+		}
+		o := reassemble.PurgeOptions{DryRun: *dry}
+		if cmd.Flags().Changed("older-than") {
+			d, err := time.ParseDuration(*older)
+			if err != nil || d < 0 {
+				return usageError{fmt.Sprintf("--older-than %q: want a duration such as 24h", *older)}
+			}
+			o.Older = &d
 		}
 		var opts []reassemble.Option
 		if err := c.addLogger(&opts, *verbose); err != nil {
@@ -221,7 +232,7 @@ run again. --dry-run does the first check, and says what would be rebuilt and de
 			return err
 		}
 		start := time.Now()
-		rep, err := a.Purge(c.ctx, reassemble.PurgeOptions{DryRun: *dry})
+		rep, err := a.Purge(c.ctx, o)
 		for _, f := range rep.Failed {
 			fmt.Fprintf(c.stdout, "does not build  %s  %v\n", f.Object, f.Err)
 			for _, r := range f.Refs {

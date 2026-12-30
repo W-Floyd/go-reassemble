@@ -42,7 +42,7 @@ It needs FUSE: /dev/fuse, and fusermount3 unless root, on Linux; macFUSE on macO
 	var o mount.Options
 	f.StringVar(&o.Prefix, "prefix", "", "mount only the refs under REFS/")
 	f.DurationVar(&o.Settle, "settle", 5*time.Second, "how long a file must go unwritten before it is ingested")
-	f.IntVar(&o.Ingests, "ingests", 4, "files to ingest at once")
+	f.IntVar(&o.Ingests, "ingests", 4, "files to work on at once, at most: another is begun only while cores are idle")
 	verify := f.Bool("verify", true, "rebuild each file from the store before deleting its copy")
 	f.DurationVar(&o.Pack, "pack", time.Minute, "how long nothing must happen before what was stored is packed; 0: never")
 	f.BoolVar(&o.Rescan, "rescan", true, "rescan the store at the start, if the analyzers or secrets changed since the last rescan")

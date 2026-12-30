@@ -28,7 +28,7 @@ import (
 type Options struct {
 	Prefix  string        // mount only the refs under Prefix + "/"
 	Settle  time.Duration // how long a file must go unwritten before it is ingested
-	Ingests int           // how many files are ingested at once, 1 at least
+	Ingests int           // how many files are worked on at once, at most: another is begun only while cores are idle
 	// SkipVerify deletes a file's copy, the only one, without first rebuilding it from the store.
 	SkipVerify bool
 	Pack       time.Duration // how long nothing must happen before what was stored is packed; 0: never
@@ -41,8 +41,7 @@ type Options struct {
 	HTTPReadOnly string
 	Logf         func(format string, args ...any) // may be nil; called from several goroutines
 
-	maxUnchecked int64 // set in tests, else as the constants say
-	minFree      float64
+	spare func() (bool, time.Duration) // set in tests: drops.spare
 }
 
 // Serve mounts st, which a is of, at dir, an empty directory, until ctx is done or it is

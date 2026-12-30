@@ -73,7 +73,7 @@ func TestJoinParts(t *testing.T) {
 				if run == nil {
 					t.Fatalf("%s is not stored", name)
 				}
-				return func() { run(func() {}) }
+				return func() { run() }
 			}
 			quiet := func() { d.changed = time.Now().Add(-90 * time.Minute) } // past Settle, not Pack
 			joined := func() (n int) {

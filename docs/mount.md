@@ -16,10 +16,9 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
 - A file written is a plain file under `STORE/mount/files`, by its ref's name. Once nobody has had
   it open for writing for `--settle`, it is ingested, rebuilt from the store and checked
   (`--verify=false` skips that), named by its ref, and the copy deleted.
-- Ingests go before checks: a file ingested gives its place among `--ingests` to the next, and is
-  checked on cores no ingest wants. Copies unchecked take disk, so past 200 GB of them, or with less
-  than 100 GB free (or a twentieth of the disk, if less), nothing more is ingested until half that is
-  checked, or all of it if the disk is what is short.
+- Files are finished one after another, not all at the end: another is begun beside those being worked on
+  only once they have left a quarter of the cores idle for 10 s, and no more than `--ingests` at once,
+  those being checked among them. Checking one takes cores as storing another does.
 - The parts of a zip (1 MB or more) that were rebuilt and matched for another file since the daemon
   started are not rebuilt again, while the store would build them the same way; a check waits for one
   another is rebuilding. If those are most of the file, only its other parts are rebuilt: the file's own

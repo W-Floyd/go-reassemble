@@ -43,17 +43,15 @@ type drops struct {
 	attrs   map[string]attr
 	kick    chan struct{}
 
-	changed   time.Time     // when a file last was, or an ingest ended
-	running   int           // files being stored, until they are checked
-	checks    chan struct{} // held by each being verified
-	checking  int           // those of running that are ingested, to be checked
-	unchecked int64         // the bytes of their copies
-	catchUp   bool          // no more are ingested until enough are checked
-	unpacked  bool          // files were stored since the last whole pack; so says unpackedFile, across mounts
-	packing   context.CancelFunc
-	packNow   bool // asked for
-	paused    bool // nothing is ingested, joined, packed or rescanned
-	packKick  chan struct{}
+	changed  time.Time     // when a file last was, or an ingest ended
+	running  int           // files being stored, until they are checked
+	used     time.Duration // the CPU time that had been used at usedAt, for spare
+	usedAt   time.Time
+	unpacked bool // files were stored since the last whole pack; so says unpackedFile, across mounts
+	packing  context.CancelFunc
+	packNow  bool // asked for
+	paused   bool // nothing is ingested, joined, packed or rescanned
+	packKick chan struct{}
 
 	rescan     bool // asked for, and not done
 	rescanCut  bool // an ingest stopped it: it goes on once all is quiet
@@ -101,8 +99,7 @@ type drop struct {
 	err      error               // of the last try, if it failed
 	cancel   context.CancelFunc  // of the ingest under way, else nil
 	partial  *reassemble.Partial // what that ingest has so far
-	copied   int64               // once ingested, the size of its copy, till checked
-	checking bool
+	checking bool                // ingested, not yet checked
 }
 
 // attr is what a ref does not keep of a file. It is a note in the store, and holds only while
@@ -119,12 +116,14 @@ const attrNote = "mount"
 func (t attr) note() string { b, _ := json.Marshal(t); return string(b) }
 
 func openDrops(st *fsstore.Store, a *reassemble.Archive, o Options) (_ *drops, err error) {
-	o.maxUnchecked = cmp.Or(o.maxUnchecked, maxUnchecked)
 	dir := filepath.Join(st.Dir(), "mount")
 	d := &drops{st: st, a: a, o: o, spool: filepath.Join(dir, "files"), tmp: filepath.Join(dir, "tmp"),
-		waiting: map[string]*drop{}, attrs: map[string]attr{}, kick: make(chan struct{}, 1), checks: make(chan struct{}, max(o.Ingests, 1)), changed: time.Now(), packKick: make(chan struct{}, 1)}
+		waiting: map[string]*drop{}, attrs: map[string]attr{}, kick: make(chan struct{}, 1), changed: time.Now(), packKick: make(chan struct{}, 1)}
 	if err := os.MkdirAll(filepath.Join(d.spool, filepath.FromSlash(o.Prefix)), 0o755); err != nil {
 		return nil, err
+	}
+	if d.o.spare == nil {
+		d.o.spare = d.spare
 	}
 	if d.lock, err = os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0o644); err != nil {
 		return nil, err
@@ -702,10 +701,9 @@ func (d *drops) work(ctx context.Context) {
 			run, wait := d.next(ctx)
 			if run != nil {
 				wg.Go(func() {
-					free := sync.OnceFunc(func() { <-slots; d.wake() })
-					run(free)
-					free()
-					d.wake() // it may have been behind (catchingUp)
+					run()
+					<-slots
+					d.wake()
 				})
 				break
 			}
@@ -722,9 +720,8 @@ func (d *drops) work(ctx context.Context) {
 	}
 }
 
-// next claims the drop longest due, or says how long until one is. run calls ingested once the
-// next may start, if it gets there.
-func (d *drops) next(ctx context.Context) (run func(ingested func()), wait time.Duration) {
+// next claims the drop longest due, or says how long until one is.
+func (d *drops) next(ctx context.Context) (run func(), wait time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.paused {
@@ -742,27 +739,27 @@ func (d *drops) next(ctx context.Context) (run func(ingested func()), wait time.
 	if wait := time.Until(w.due); wait > 0 {
 		return nil, wait
 	}
-	if d.catchingUp() {
-		return nil, time.Hour // woken as each is checked
+	if d.running > 0 {
+		if ok, wait := d.o.spare(); !ok {
+			return nil, wait
+		}
 	}
+	d.used, _, _ = reassemble.CPU()
+	d.usedAt = time.Now()
 	gen, name := w.gen, w.name
 	ctx, w.cancel = context.WithCancel(ctx)
 	ctx, w.partial = reassemble.TrackPartial(ctx)
 	d.running++
 	d.yield()
-	return func(ingested func()) {
+	return func() {
 		start := time.Now()
-		id, size, err := d.store(ctx, w, gen, name, ingested)
+		id, size, err := d.store(ctx, w, gen, name)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		stopped := ctx.Err() != nil
 		w.cancel()
 		w.cancel, w.partial = nil, nil
-		if w.checking {
-			w.checking = false
-			d.checking--
-			d.unchecked -= w.copied
-		}
+		w.checking = false
 		d.running--
 		kick(d.packKick)
 		d.changed = time.Now()
@@ -780,38 +777,29 @@ func (d *drops) next(ctx context.Context) (run func(ingested func()), wait time.
 	}, 0
 }
 
-// Copies ingested and not checked yet take disk: past maxUnchecked bytes of them, or with less than
-// minFree free (or a twentieth of the disk, if that is less), checking them goes first.
-const maxUnchecked, minFree = 200e9, 100e9
+// Another file is begun beside those being worked on once fewer than spareShare of the cores have been
+// in use for spareFor: so that the first is done as soon as it can be, and no core is idle for it.
+const spareFor, spareShare = 10 * time.Second, .75
 
-// catchingUp is whether nothing more is to be ingested until more is checked. d.mu is held.
-func (d *drops) catchingUp() bool {
-	if d.checking == 0 {
-		d.catchUp = false
-		return false
+// spare is whether the files being worked on leave cores idle, or how long until that is known.
+// d.mu is held.
+func (d *drops) spare() (bool, time.Duration) {
+	used, cores, ok := reassemble.CPU()
+	if !ok {
+		return true, 0
 	}
-	low := false
-	var s syscall.Statfs_t
-	if err := syscall.Statfs(d.spool, &s); err == nil {
-		free, all := float64(s.Bavail)*float64(s.Bsize), float64(s.Blocks)*float64(s.Bsize)
-		low = free < cmp.Or(d.o.minFree, min(minFree, all/20))
+	over := time.Since(d.usedAt)
+	if over < spareFor {
+		return false, spareFor - over
 	}
-	was := d.catchUp
-	switch {
-	case low || d.unchecked > d.o.maxUnchecked:
-		d.catchUp = true
-	case d.unchecked <= d.o.maxUnchecked/2:
-		d.catchUp = false
-	}
-	if d.catchUp && !was {
-		d.logf("%d files stored, of %s, are still to be checked: that goes before storing more", d.checking, sizeText(d.unchecked))
-	}
-	return d.catchUp
+	busy := (used - d.used).Seconds() / over.Seconds()
+	d.used, d.usedAt = used, time.Now()
+	return busy < spareShare*float64(cores), spareFor
 }
 
-// store ingests w's copy, calls ingested, and once it is checked sets its ref and deletes it, unless
+// store ingests w's copy, and once it is checked sets its ref and deletes it, unless
 // w is touched first.
-func (d *drops) store(ctx context.Context, w *drop, gen int, name string, ingested func()) (id reassemble.Hash, size int64, err error) {
+func (d *drops) store(ctx context.Context, w *drop, gen int, name string) (id reassemble.Hash, size int64, err error) {
 	f, err := os.Open(d.file(name))
 	if err != nil {
 		return id, 0, err // renamed since: tried again
@@ -829,11 +817,9 @@ func (d *drops) store(ctx context.Context, w *drop, gen int, name string, ingest
 		return id, 0, err
 	}
 	d.mu.Lock()
-	w.checking, w.copied = true, fi.Size()
-	d.checking++
-	d.unchecked += w.copied
+	w.checking = true
 	d.mu.Unlock()
-	ingested()
+	defer d.a.FinishFirst()()
 	if err := proven(); err != nil {
 		return id, 0, err
 	}
@@ -862,15 +848,8 @@ func (d *drops) store(ctx context.Context, w *drop, gen int, name string, ingest
 	return dg.ID, dg.Size, nil
 }
 
-// verify rebuilds what name's copy was stored as, but for the parts already rebuilt for another, on
-// cores no ingest wants.
+// verify rebuilds what name's copy was stored as, but for the parts already rebuilt for another.
 func (d *drops) verify(ctx context.Context, dg reassemble.Digests, name string) (err error) {
-	select {
-	case d.checks <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-d.checks }()
 	job := d.a.StartStages(ctx, "verifying", path.Base(name), dg.Size)
 	defer func() { job.End(err) }()
 	if _, err := d.a.VerifyIngested(job.In(0), dg.ID); err != nil {

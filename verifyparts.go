@@ -164,7 +164,7 @@ func (a *Archive) partsOf(ctx context.Context, n *node) ([]*builtPart, []Segment
 }
 
 // VerifyIngested is Verify of an object an ingest has just stored, without aliases, on cores the
-// ingests under way leave idle: on all, with none. The parts of a container that it has verified
+// ingests under way leave idle (but see FinishFirst): on all, with none. The parts of a container that it has verified
 // since the archive was opened, in another, are not built again while they would be built the same
 // way, nor those another call is building: it waits for that. If they are most of h, the rest is
 // checked part by part, and h itself, whose recipe the ingest proved, is not hashed.

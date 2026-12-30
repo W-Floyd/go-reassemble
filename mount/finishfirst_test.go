@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,19 +17,18 @@ import (
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
 
-// TestIngestFirst stores two files, one at a time, the first held as it begins to be verified: the
-// second is ingested meanwhile, unless too much is unchecked already.
-func TestIngestFirst(t *testing.T) {
+// TestFinishFirst stores two files, the first held as it begins to be verified: the second is begun
+// meanwhile only if the first leaves cores idle, and there is room.
+func TestFinishFirst(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
-		maxUnchecked int64
-		minFree      float64
-		ingested     int // when the first is let go
+		name     string
+		ingests  int
+		spare    bool
+		ingested int // when the first is let go
 	}{
-		{"room", 1 << 30, 1, 2},
-		{"room for one", 3000, 1, 2},
-		{"too much unchecked", 2999, 1, 1},
-		{"disk full", 1 << 30, 1e30, 1},
+		{"cores idle", 2, true, 2},
+		{"cores busy", 2, false, 1},
+		{"no room", 1, true, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st, err := fsstore.Open(newStore(t))
@@ -36,6 +37,7 @@ func TestIngestFirst(t *testing.T) {
 			}
 			defer st.Close()
 			ingested, verifying, goOn := make(chan string, 2), make(chan string, 2), make(chan struct{})
+			var checking atomic.Bool
 			a := reassemble.New(st, builtin.Registry(), reassemble.WithProgressMin(1), reassemble.WithObserver(func(e reassemble.Event) {
 				switch e := e.(type) {
 				case reassemble.TaskEnded:
@@ -44,13 +46,14 @@ func TestIngestFirst(t *testing.T) {
 					}
 				case reassemble.TaskStarted:
 					if e.Status.Kind == "verifying" {
+						checking.Store(true)
 						verifying <- e.Status.Name
 						<-goOn
 					}
 				}
 			}))
 			defer a.Close()
-			d, err := openDrops(st, a, Options{Ingests: 1, Logf: t.Logf, maxUnchecked: tt.maxUnchecked, minFree: tt.minFree})
+			d, err := openDrops(st, a, Options{Ingests: tt.ingests, Logf: t.Logf, spare: func() (bool, time.Duration) { return tt.spare && checking.Load(), time.Millisecond }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,7 +67,8 @@ func TestIngestFirst(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			worked := make(chan struct{})
 			go func() { d.work(ctx); close(worked) }()
-			defer func() { cancel(); <-worked }()
+			letGo := sync.OnceFunc(func() { close(goOn) })
+			defer func() { letGo(); cancel(); <-worked }()
 			recv := func(c chan string, want string) {
 				t.Helper()
 				select {
@@ -95,15 +99,12 @@ func TestIngestFirst(t *testing.T) {
 			if _, err := st.Ref("a"); err == nil {
 				t.Error("a has its ref before it is checked")
 			}
-			close(goOn)
+			letGo()
 			for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 				d.mu.RLock()
-				n, checking, unchecked := len(d.waiting)+d.running, d.checking, d.unchecked
+				n := len(d.waiting) + d.running
 				d.mu.RUnlock()
 				if n == 0 {
-					if checking != 0 || unchecked != 0 {
-						t.Errorf("all stored, but %d files, %d bytes unchecked", checking, unchecked)
-					}
 					break
 				}
 				if time.Now().After(end) {

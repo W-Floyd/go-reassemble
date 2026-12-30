@@ -109,6 +109,7 @@ type archive struct {
 	gateMu               sync.Mutex
 	gate                 *idleGate
 	gateUsers, ingesting int
+	finishing            int           // FinishFirst
 	takes                chan struct{} // idleTakes
 	aliasPinned          atomic.Int64  // bytes of scratch copies pinned for alias workers, and by holdSpan
 	// deltaHeld is what searches hold of deltaMem now; deltaPeak the most since Pack began.

@@ -401,7 +401,7 @@ func TestRescanAsked(t *testing.T) {
 	run()
 	is("stopped by an ingest", "due")
 	claim("while it runs", false)
-	ingest(func() {})
+	ingest()
 	claim("just after it", false)
 	d.changed = time.Now().Add(-2 * time.Hour)
 	d.unpacked = false // the ingest's

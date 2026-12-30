@@ -530,7 +530,7 @@ func (g *idleGate) setOpen(v bool) {
 
 // gateStart is the archive's gate for a starting ingest's alias work: one for every pool
 // alive, so that pools outlasting their ingests (IngestDeferred) share the idle cores rather
-// than each taking them. It admits only idle cores while any ingest's own work runs.
+// than each taking them. It admits only idle cores while any ingest's own work runs, but for FinishFirst.
 func (a *Archive) gateStart() *idleGate {
 	a.gateMu.Lock()
 	defer a.gateMu.Unlock()
@@ -539,7 +539,7 @@ func (a *Archive) gateStart() *idleGate {
 	}
 	a.gateUsers++
 	a.ingesting++
-	a.gate.setOpen(false)
+	a.gateSet()
 	return a.gate
 }
 
@@ -549,7 +549,7 @@ func (a *Archive) gateUse() *idleGate {
 	defer a.gateMu.Unlock()
 	if a.gate == nil {
 		a.gate = newIdleGate()
-		a.gate.setOpen(a.ingesting == 0)
+		a.gateSet()
 	}
 	a.gateUsers++
 	return a.gate
@@ -570,9 +570,36 @@ func (a *Archive) idleTakes() chan struct{} {
 func (a *Archive) gateIngestEnded() {
 	a.gateMu.Lock()
 	defer a.gateMu.Unlock()
-	if a.ingesting--; a.ingesting == 0 && a.gate != nil {
-		a.gate.setOpen(true)
+	a.ingesting--
+	a.gateSet()
+}
+
+// gateSet opens the gate, or has it admit only idle cores. gateMu is held.
+func (a *Archive) gateSet() {
+	if a.gate != nil {
+		a.gate.setOpen(a.ingesting == 0 || a.finishing > 0)
 	}
+}
+
+// FinishFirst has what is left to do of files ingested (IngestDeferred's wait, VerifyIngested) take
+// cores as the ingests under way do, not only those they leave idle, until done is called: so that
+// files are finished one after another, not all at the end.
+func (a *Archive) FinishFirst() (done func()) {
+	add := func(n int) {
+		a.gateMu.Lock()
+		defer a.gateMu.Unlock()
+		a.finishing += n
+		a.gateSet()
+	}
+	add(1)
+	return sync.OnceFunc(func() { add(-1) })
+}
+
+// CPU is the CPU time the process has used, and how many cores there are for it, a core's hardware
+// threads counted as one. ok is false if it is not known.
+func CPU() (used time.Duration, cores int, ok bool) {
+	used, ok = processCPU()
+	return used, gateCores(runtime.GOMAXPROCS(0), physicalCores()), ok
 }
 
 // gateRelease stops the gate once no pool uses it.

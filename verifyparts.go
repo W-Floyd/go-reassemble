@@ -260,6 +260,9 @@ func (a *Archive) verifyParts(ctx context.Context, n *node, parts []*builtPart, 
 	ctx, t := a.withTask(ctx, "verify", n.hash.String(), n.size)
 	defer t.End()
 	cells := layChunks(ctx, len(segs), func(i int) int64 { return segs[i].Len })
+	if cells != nil {
+		cells.anyOrder.Store(true)
+	}
 	at := make([]int64, len(segs))
 	var off int64
 	for i, s := range segs {

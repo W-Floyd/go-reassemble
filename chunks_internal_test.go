@@ -111,6 +111,21 @@ func TestChunks(t *testing.T) {
 	if ct.End(); len(a.Chunks(nil)) != 0 {
 		t.Error("an ended task's chunks are shown")
 	}
+	for _, tt := range []struct {
+		kind     string
+		anyOrder bool
+		front    int64
+	}{{"build", false, 7}, {"read", false, 7}, {"verify", false, 7}, {"verify", true, 0}, {"join", false, 0}} {
+		ctx, k := a.withTask(context.Background(), tt.kind, "x", 10)
+		m := layChunks(ctx, len(segs), func(i int) int64 { return segs[i].Len })
+		m.anyOrder.Store(tt.anyOrder)
+		m.set(1, ChunkActive)
+		k.Set(7, 0)
+		if got := a.Chunks(nil); len(got) != 1 || got[0].Front != tt.front {
+			t.Errorf("%s, in any order %v: %+v, want written to %d", tt.kind, tt.anyOrder, got, tt.front)
+		}
+		k.End()
+	}
 }
 
 // TestChunksPlaced: a task with no chunks is there if it lies at a known place in its parent's

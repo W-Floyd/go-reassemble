@@ -41,7 +41,7 @@ type TaskChunks struct {
 	Per    int
 	Ends   []int64 // the offset each ends at
 	States []ChunkState
-	// Front is how far a build has written, in order, what is before it of a chunk under way
+	// Front is how far a build or verify has written, in order, what is before it of a chunk under way
 	// being done; or with no Ends how much is done. It changes without Version.
 	Front int64
 	// Of a delta's windows alone: the size of its base, Name; where in it each chunk's window
@@ -66,7 +66,8 @@ const MaxChunks = 1 << 16
 
 // chunkMap is a task's chunks. The methods of a nil one do nothing.
 type chunkMap struct {
-	segments bool // of layChunks
+	segments bool        // of layChunks
+	anyOrder atomic.Bool // the segments are not done one after another: there is no Front
 
 	mu      sync.Mutex
 	version uint64
@@ -370,7 +371,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		if t.unit == "bytes" {
 			x.c.Total = t.total
-			if x.m == nil || t.stages || x.m.segments && (t.kind == "build" || t.kind == "read") {
+			if x.m == nil || t.stages || x.m.segments && !x.m.anyOrder.Load() && (t.kind == "build" || t.kind == "read" || t.kind == "verify") {
 				x.c.Front = t.done
 			}
 		}

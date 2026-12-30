@@ -302,4 +302,17 @@ func TestEnded(t *testing.T) {
 	if got := a.Ended(); len(got) != maxEnded || got[0].Name != "last" {
 		t.Errorf("%d kept, from %s", len(got), got[0].Name)
 	}
+	pass, pt = a.withTask(t.Context(), "joining", "", 100)
+	for range 2 * maxEnded {
+		_, k := a.withTask(pass, "object", "part", 1)
+		k.End()
+	}
+	pt.End()
+	count := map[string]int{}
+	for _, s := range a.Ended() {
+		count[s.Name]++
+	}
+	if count["last"] != 31 || count["part"] != 32 || count[""] != 1 {
+		t.Errorf("after a pass of many parts, kept %v", count)
+	}
 }

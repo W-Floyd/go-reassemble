@@ -303,8 +303,8 @@ func TestWebTasks(t *testing.T) {
 			t.Errorf("%s: the walk for the totals: %+v", tt.name, counting)
 		}
 		// As the parts of a pass, too.
-		ts, more, idle := webTasks(beside)
-		pass, _, _ := webTasks([]reassemble.OpStatus{{Op: "packing", Unit: "bytes", Done: 1, Total: 2, Parts: tt.ops}})
+		ts, more, idle := webTasks(beside, true)
+		pass, _, _ := webTasks([]reassemble.OpStatus{{Op: "packing", Unit: "bytes", Done: 1, Total: 2, Parts: tt.ops}}, true)
 		for _, got := range []webTask{{Parts: ts, More: more, Idle: idle}, pass[0]} {
 			var names []string
 			for _, p := range got.Parts {
@@ -316,6 +316,18 @@ func TestWebTasks(t *testing.T) {
 			if s := strings.Join(names, " "); s != tt.want || got.More != tt.more || got.Idle != tt.idle {
 				t.Errorf("%s: %q, more %v, idle %v, want %q, %v, %v", tt.name, s, got.More, got.Idle, tt.want, tt.more, tt.idle)
 			}
+		}
+	}
+	// Between two steps a task has nothing to show: a top one is listed all the same, once it is no new one.
+	for _, tt := range []struct {
+		elapsed time.Duration
+		top     bool
+		listed  int
+	}{{2 * time.Second, true, 0}, {3 * time.Second, true, 1}, {time.Hour, false, 0}} {
+		o := op("super.img", 0, 9)
+		o.Elapsed = tt.elapsed
+		if ts, _, idle := webTasks([]reassemble.OpStatus{o}, tt.top); len(ts) != tt.listed || idle.N != 1-tt.listed {
+			t.Errorf("after %v, top %v: %d listed, %d idle", tt.elapsed, tt.top, len(ts), idle.N)
 		}
 	}
 }

@@ -391,8 +391,13 @@ func (r *webRest) add(o reassemble.OpStatus) {
 
 const maxListed, maxTasks = 200, 8
 
-// webTasks lists the maxTasks of ops longest at it, and sums up the rest.
-func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
+// idleFor is how long a top task may have nothing to show and not be listed: one at it for longer is
+// only between two steps.
+const idleFor = 3 * time.Second
+
+// webTasks lists the maxTasks of ops, the top ones or the parts of one, longest at it, and sums up the
+// rest.
+func webTasks(ops []reassemble.OpStatus, top bool) (ts []webTask, more, idle webRest) {
 	ts = []webTask{}
 	for _, o := range ops { // oldest first
 		if len(o.Parts) == 1 && o.Object == "" && o.Parts[0].Op == "object" && o.Total > 0 && o.Parts[0].Total == o.Total {
@@ -403,7 +408,7 @@ func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 		switch {
 		case o.Op == "aliases" && o.Done > 0 && o.Done >= o.Total && o.Step == nil: // caught up
 			continue
-		case o.Done == 0 && o.Step == nil && len(o.Parts) == 0:
+		case o.Done == 0 && o.Step == nil && len(o.Parts) == 0 && (!top || o.Elapsed < idleFor || o.Op == "aliases"):
 			if o.Op != "aliases" { // beside each ingest, waiting for what it finds
 				idle.add(o)
 			}
@@ -417,7 +422,7 @@ func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 		if s := o.Step; s != nil {
 			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}
 		}
-		t.Parts, t.More, t.Idle = webTasks(o.Parts)
+		t.Parts, t.More, t.Idle = webTasks(o.Parts, false)
 		ts = append(ts, t)
 	}
 	return ts, more, idle
@@ -450,7 +455,7 @@ func (d *drops) status(dir string) (webStatus, error) {
 	}
 	ops, counting := splitCounting(d.a.Ops())
 	s.Counting = counting
-	s.Tasks, s.More, s.Idle = webTasks(ops)
+	s.Tasks, s.More, s.Idle = webTasks(ops, true)
 	s.Ended = []webTask{}
 	for _, t := range d.a.Ended() {
 		if t.Kind == statsOp {

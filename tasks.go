@@ -461,7 +461,20 @@ func (ts *tasks) rowEnded(t *Task) {
 		s.Done = s.Total
 	}
 	if len(ts.ended) == maxEnded {
-		ts.ended = slices.Delete(ts.ended, 0, 1)
+		// The oldest, but parts have half at most: a pass has thousands, and would leave no top task's
+		// end to be seen.
+		i, first, parts := 0, -1, 0
+		for k, e := range ts.ended {
+			if e.Parent != 0 {
+				if parts++; first < 0 {
+					first = k
+				}
+			}
+		}
+		if parts > maxEnded/2 {
+			i = first
+		}
+		ts.ended = slices.Delete(ts.ended, i, i+1)
 	}
 	ts.ended = append(ts.ended, s)
 }

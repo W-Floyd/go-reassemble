@@ -206,12 +206,16 @@ function endJob(j, t) {
   if (!whole) return;
   for (const { s, of } of j.blocks) { s.state = 2; of.states = of.states.map(s => s === 3 ? 3 : 2); of.state = 2; of.front = of.total; }
 }
+let filled = 0; // when last
 function fillJobs(tasks, ended) {
+  // Not looked at for long (a page hidden asks nothing), what ended meanwhile is no news.
+  const missed = Date.now() - filled > endedStays;
+  filled = Date.now();
   const of = new Map(tasks.map(t => [t.id, t]));
   for (const j of jobs) {
     const t = of.get(j.id);
     if (t) { of.delete(j.id); fillJob(j, t); }
-    else if (!j.ended) endJob(j, ended.get(j.id));
+    else if (!j.ended) { endJob(j, ended.get(j.id)); if (missed) j.ended = 1; }
   }
   for (const t of of.values()) {
     let j = jobs.find(j => j.ended);

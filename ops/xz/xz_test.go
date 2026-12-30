@@ -2,6 +2,7 @@ package xz
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"hash/crc32"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/W-Floyd/go-lzma/lzma"
 	"github.com/W-Floyd/go-lzma/xz"
@@ -176,5 +178,105 @@ func TestIndex(t *testing.T) {
 				t.Errorf("%d bytes, %v", b.Len(), err)
 			}
 		})
+	}
+}
+
+func TestShapeOf(t *testing.T) {
+	program := func(plain int, f func(*xz.Program)) []byte {
+		p := xz.New(lzma.XZ5_8_5, 6, false)
+		p.Threaded = false
+		f(&p)
+		b, err := p.Compress(nil, noise(1, plain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	one := program(5000, func(*xz.Program) {})
+	small := program(5000, func(p *xz.Program) { p.LZMA.DictSize = 3 << 19 })
+	filters := program(5000, func(p *xz.Program) {
+		p.Filters = []xz.Filter{{ID: xz.Delta, Start: 4}, {ID: xz.ARM64}}
+	})
+	threads := program(5000, func(p *xz.Program) { p.Threaded, p.BlockSize = true, 999 })
+	for _, c := range []struct {
+		name string
+		b    []byte
+		want Shape
+		ok   bool
+	}{
+		{"one block", one, Shape{5000, 8 << 20, 1}, true},
+		{"a dictionary not a power of 2", small, Shape{5000, 3 << 19, 1}, true},
+		{"filters", filters, Shape{5000, 8 << 20, 1}, true},
+		{"blocks with sizes", threads, Shape{5000, 8 << 20, 6}, true},
+		{"streams, zeros between, the larger dictionary last", slices.Concat(small, []byte{0, 0, 0, 0}, one, []byte{0, 0, 0, 0}), Shape{10_000, 8 << 20, 2}, true},
+		{"of nothing", file(t, nil, 0), Shape{}, true},
+		{"the largest dictionary", program(5000, func(p *xz.Program) { p.LZMA.DictSize = 256 << 20 }), Shape{5000, 256 << 20, 1}, true},
+		{"a dictionary over that", program(5000, func(p *xz.Program) { p.LZMA.DictSize = 384 << 20 }), Shape{}, false},
+		{"that, after a stream", slices.Concat(one, program(5000, func(p *xz.Program) { p.LZMA.DictSize = 1 << 30 })), Shape{}, false},
+		{"cut short", one[:len(one)-1], Shape{}, false},
+		{"bytes after it", append(slices.Clone(one), 1, 2, 3, 4), Shape{}, false},
+		{"zeros not by 4 after it", append(slices.Clone(one), 0, 0), Shape{}, false},
+	} {
+		got, err := ShapeOf(c.b)
+		if (err == nil) != c.ok || c.ok && got != c.want {
+			t.Errorf("%s: %+v, %v; want %+v", c.name, got, err, c.want)
+		}
+	}
+	for i := range threads { // no byte wrong makes it panic, or claim more than a file may
+		for _, v := range []byte{0, 1, 0x7f, 0xff} {
+			b := slices.Clone(threads)
+			b[i] = v
+			if s, err := ShapeOf(b); err == nil && (s.Plain > MaxPlain || s.Dict > maxDict) {
+				t.Fatalf("byte %d as %d: %+v", i, v, s)
+			}
+		}
+	}
+	// An index with its checksum right that claims what no file may hold.
+	x := []byte{0, 2, 16, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 16, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 0}
+	x = binary.LittleEndian.AppendUint32(x, crc32.ChecksumIEEE(x))
+	foot := binary.LittleEndian.AppendUint32(nil, uint32(len(x)/4-1))
+	foot = append(foot, one[6:8]...)
+	block := one[12:28]
+	b := slices.Concat(one[:12], block, block, x, binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(foot)), foot, []byte("YZ"))
+	if StreamLen(b) != len(b) {
+		t.Fatal("the stream is not one")
+	}
+	if s, err := ShapeOf(b); err == nil {
+		t.Errorf("sizes that overflow: %+v", s)
+	}
+}
+
+func TestBudget(t *testing.T) {
+	b := newBudget(100)
+	a, err := b.acquire(t.Context(), 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := b.upTo(9, 15); k != 2 {
+		t.Errorf("%d shares of 15 beside 60, want 2", k)
+	}
+	b.release(30)
+	ctx, cancel := context.WithCancel(t.Context())
+	gone := make(chan error)
+	go func() { _, err := b.acquire(ctx, 50); gone <- err }()
+	cancel()
+	if err := <-gone; err != context.Canceled {
+		t.Errorf("cancelled, waiting: %v", err)
+	}
+	got := make(chan func())
+	go func() { r, _ := b.acquire(t.Context(), 500); got <- r }()
+	select {
+	case <-got:
+		t.Error("one over all of it, beside another")
+	case <-time.After(20 * time.Millisecond):
+	}
+	a()
+	r := <-got // alone
+	if k := b.upTo(9, 1); k != 0 {
+		t.Errorf("%d shares past the limit", k)
+	}
+	r()
+	if b.used != 0 {
+		t.Errorf("%d bytes held at the end", b.used)
 	}
 }

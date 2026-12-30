@@ -1354,6 +1354,9 @@ hold their own ops to the same rules.
    release's is a delta of 46 KB to another's, where the archive is 3.7 MB that no delta
    shrinks. A second kernel took 5.4 MB, not 9.0. The tar stays whole: its files took 18 MB,
    and 4.5 MB of rows for each release.
+   Files are searched at once within `--tune xz-memory`, each on one core: six kernels took
+   18 s, not the 71 s of one at a time. What a file needs is read from its headers and index
+   first, as a small one may claim a dictionary of 4 GiB.
    Not yet: ranges of an `.xz` file by its index, and 7-Zip's encoders.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Legacy frames

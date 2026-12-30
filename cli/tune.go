@@ -11,6 +11,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/ops/lzma"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/W-Floyd/go-reassemble/ops/xz"
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
 )
 
@@ -173,6 +174,14 @@ var tunables = []tunable{
 			n, err := sizeOrZero(v)
 			if err == nil {
 				lzma.SetMemory(n)
+			}
+			return nil, err
+		}},
+	{"xz-memory", "memory searches for the encoder of .xz files may take, by estimate (some 200 MB for one of 30 MB at level 6), and rebuilds of them past one encoder each; past it searches wait, and a rebuild runs fewer encoders at once", "8G",
+		func(v string) (reassemble.Option, error) {
+			n, err := parseSize(v)
+			if err == nil {
+				xz.SetMemory(n)
 			}
 			return nil, err
 		}},

@@ -26,15 +26,17 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
-func (Analyzer) Parallel() string { return "encoders tried, and blocks compressed, on every core" }
+func (Analyzer) Parallel() string {
+	return "files at once, and up to 8 blocks of each, as far as the op's SetMemory allows"
+}
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	return size >= 32 && op.IsHeader(head)
 }
 
-// searching is held by the one file searched at a time: each takes every core, and memory for an
-// encoder on each.
-var searching = make(chan struct{}, 1)
+// maxWorkers is how many blocks of a file are compressed at once. The encoders are tried on one
+// core for each block: more shorten a search by a twentieth, each with memory of its own.
+const maxWorkers = 8
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	if obj.Size() > op.MaxPlain {
@@ -82,13 +84,19 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 // find gives the params that rebuild file, what it holds, and an index for that. It has compressed
 // all of it by them.
 func find(ctx context.Context, file []byte) (p op.Params, plain, index []byte, err error) {
-	select {
-	case searching <- struct{}{}:
-		defer func() { <-searching }()
-	case <-ctx.Done():
-		return p, nil, nil, ctx.Err()
+	size := int64(len(file))
+	shape, err := op.ShapeOf(file) // before anything takes memory for what the file claims
+	if err != nil {
+		return p, nil, nil, err
 	}
-	r, plain, err := goxz.Search{Limit: op.MaxPlain}.Find(ctx, file)
+	reassemble.ReportBehind(ctx, 0, size) // it was read, and nothing done
+	workers := int64(max(1, min(maxWorkers, shape.Blocks)))
+	release, err := op.Reserve(ctx, 2*shape.Plain+size+workers*op.EncoderMemory(shape.Dict, shape.Plain))
+	if err != nil {
+		return p, nil, nil, err
+	}
+	defer release()
+	r, plain, err := goxz.Search{Search: golzma.Search{Workers: int(workers)}, Limit: op.MaxPlain}.Find(ctx, file)
 	if errors.Is(err, golzma.ErrNotFound) {
 		return p, nil, nil, errors.New("xz: no known encoder makes it")
 	} else if err != nil {
@@ -100,7 +108,9 @@ func find(ctx context.Context, file []byte) (p op.Params, plain, index []byte, e
 	if p, err = op.ParamsOf(r); err != nil {
 		return p, nil, nil, err
 	}
+	reassemble.ReportBehind(ctx, size/2, size)
 	again, index, err := op.Compress(ctx, p, plain)
+	reassemble.ReportBehind(ctx, size, size)
 	if err == nil && !bytes.Equal(again, file) {
 		err = errors.New("xz: its encoder makes another file")
 	}

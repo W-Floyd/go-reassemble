@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 
 	"github.com/W-Floyd/go-lzma/lzma"
@@ -228,7 +229,9 @@ func (Op) Encodes() {}
 // Estimate: 29 MB to 3.7 MB at level 6, in 2.6 s by an index, 5.4 s without.
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1e6} }
 
-func (Op) Parallel() string { return "Build: blocks, and stretches of them by an index, on every core" }
+func (Op) Parallel() string {
+	return "Build: blocks, and stretches of them by an index, on as many cores as SetMemory allows"
+}
 
 func parse(params json.RawMessage) (xz.Recipe, int64, error) {
 	var p Params
@@ -272,9 +275,20 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	}
 	var file []byte
 	if splits != nil {
-		if file, err = r.CompressSplit(ctx, nil, plain, splits, 0); err != nil {
+		dict, blocks := uint32(0), 0
+		for _, s := range r.Streams {
+			blocks += len(s.Blocks)
+			for _, b := range s.Blocks {
+				dict = max(dict, b.DictSize)
+			}
+		}
+		// The first encoder is what a build takes at least.
+		n := EncoderMemory(dict, int64(len(plain)))
+		more := held.upTo(min(runtime.GOMAXPROCS(0), blocks+len(plain)/spacing)-1, n)
+		if file, err = r.CompressSplit(ctx, nil, plain, splits, 1+more); err != nil {
 			splits = nil
 		}
+		held.release(int64(more) * n)
 	}
 	if err := ctx.Err(); err != nil {
 		return err

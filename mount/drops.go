@@ -768,7 +768,7 @@ func (d *drops) next(ctx context.Context) (run func(ingested func()), wait time.
 		d.changed = time.Now()
 		switch {
 		case err == nil:
-			d.record(event{ID: id.String(), Name: name, Text: fmt.Sprintf("%s  %d bytes in %s", name, size, time.Since(start).Round(time.Millisecond))})
+			d.record(event{ID: id.String(), Name: name, Text: fmt.Sprintf("%s  %s in %s", name, sizeText(size), time.Since(start).Round(time.Millisecond))})
 		case w.gen != gen || stopped: // touch set when it is due, or the mount is ending
 		default:
 			w.fails++
@@ -804,7 +804,7 @@ func (d *drops) catchingUp() bool {
 		d.catchUp = false
 	}
 	if d.catchUp && !was {
-		d.logf("%d files stored, of %d bytes, are still to be checked: that goes before storing more", d.checking, d.unchecked)
+		d.logf("%d files stored, of %s, are still to be checked: that goes before storing more", d.checking, sizeText(d.unchecked))
 	}
 	return d.catchUp
 }
@@ -976,7 +976,7 @@ func (d *drops) nextPack(ctx context.Context) (run func(), wait time.Duration) {
 		d.packing()
 		d.packing = nil
 		if err == nil || rep.Deltas > 0 {
-			d.logf("packed: %d deltas, %d bytes moved to trash for %d, in %s", rep.Deltas, rep.Trashed, rep.Added, rep.Elapsed.Round(time.Millisecond))
+			d.logf("packed: %s deltas of %s in place of %s, moved to trash, in %s", thousands(int64(rep.Deltas)), sizeText(rep.Added), sizeText(rep.Trashed), rep.Elapsed.Round(time.Millisecond))
 		}
 		switch {
 		case stopped:
@@ -1010,8 +1010,8 @@ func (d *drops) rescanRun(ctx context.Context) func() {
 			}
 		}
 		if !stopped || rep.Tried > 0 {
-			d.logf("rescanned: %d blobs tried, %d decomposed, %d revised, %d joined, %d bytes moved to trash, %d objects do not build, in %s",
-				rep.Tried, rep.Decomposed, rep.Revised, rep.Joined, rep.Trashed, len(rep.Unbuildable), time.Since(start).Round(time.Millisecond))
+			d.logf("rescanned: %d blobs tried, %d decomposed, %d revised, %d joined, %s moved to trash, %d objects do not build, in %s",
+				rep.Tried, rep.Decomposed, rep.Revised, rep.Joined, sizeText(rep.Trashed), len(rep.Unbuildable), time.Since(start).Round(time.Millisecond))
 		}
 		if stopped {
 			d.rescanCut = d.rescan
@@ -1041,7 +1041,7 @@ func (d *drops) joinRun(ctx context.Context) func() {
 			if err := d.owePack(); err != nil {
 				d.logf("%v", err)
 			}
-			d.logf("split files joined: %d, %d bytes moved to trash, in %s", rep.Joined, rep.Trashed, time.Since(start).Round(time.Millisecond))
+			d.logf("split files joined: %d, %s moved to trash, in %s", rep.Joined, sizeText(rep.Trashed), time.Since(start).Round(time.Millisecond))
 		}
 		if stopped {
 			return

@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -25,6 +26,9 @@ import (
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 )
+
+// storedIn is what is logged of a file stored.
+var storedIn = regexp.MustCompile(` bytes\)? in `)
 
 // mounted serves the store at store on dir until stop is called.
 func mounted(t *testing.T, store, dir string, o Options) (st *fsstore.Store, stop func()) {
@@ -43,7 +47,7 @@ func mounted(t *testing.T, store, dir string, o Options) (st *fsstore.Store, sto
 	o.Logf = func(format string, args ...any) {
 		if said != nil {
 			said(format, args...)
-		} else if s := fmt.Sprintf(format, args...); !strings.Contains(s, " mounted at ") && !strings.Contains(s, " bytes in ") && !strings.HasPrefix(s, "packed: ") {
+		} else if s := fmt.Sprintf(format, args...); !strings.Contains(s, " mounted at ") && !storedIn.MatchString(s) && !strings.HasPrefix(s, "packed: ") {
 			t.Error(s)
 		}
 	}
@@ -346,7 +350,7 @@ func TestRenameMovesNoData(t *testing.T) {
 				store, dir := newStore(t), t.TempDir()
 				var stores atomic.Int32
 				o := Options{Logf: func(format string, args ...any) {
-					if strings.Contains(fmt.Sprintf(format, args...), " bytes in ") {
+					if storedIn.MatchString(fmt.Sprintf(format, args...)) {
 						stores.Add(1)
 					}
 				}}

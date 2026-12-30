@@ -18,6 +18,7 @@ import (
 	partcloneana "github.com/W-Floyd/go-reassemble/analyze/partclone"
 	"github.com/W-Floyd/go-reassemble/analyze/qcdt"
 	"github.com/W-Floyd/go-reassemble/analyze/signedimg"
+	"github.com/W-Floyd/go-reassemble/analyze/singleimg"
 	"github.com/W-Floyd/go-reassemble/analyze/sparse"
 	sqliteblobana "github.com/W-Floyd/go-reassemble/analyze/sqliteblob"
 	"github.com/W-Floyd/go-reassemble/analyze/squashfs"
@@ -73,7 +74,7 @@ func Registry() *reassemble.Registry {
 	for _, a := range []struct {
 		a reassemble.Analyzer
 		p int
-	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {squashfs.Analyzer{}, 149}, {erofs.Analyzer{}, 148}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {super.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {f3s.Analyzer{}, 144}, {efd.Analyzer{}, 143}, {efd.Stream{}, 142}, {bootimg.Analyzer{}, 140}, {qcdt.Analyzer{}, 135}, {fdt.Analyzer{}, 134}, {uimage.Analyzer{}, 132}, {signedimg.Analyzer{}, 131}, {zimage.Analyzer{}, 130}, {tagrec.Analyzer{}, 125}, {elfsym.Analyzer{}, 122}, {lz4ana.Analyzer{}, 120}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {zipvfsana.NDSC{}, 89}, {zlibseqana.HAFZ{}, 85}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}, {cpioscan.Analyzer{}, 0}, {zlibseqana.Scan{}, -1}} {
+	}{{zip.Analyzer{}, 300}, {gzip.Analyzer{}, 250}, {tar.Analyzer{}, 200}, {ext4.Analyzer{}, 150}, {squashfs.Analyzer{}, 149}, {erofs.Analyzer{}, 148}, {ubifs.Analyzer{}, 148}, {sparse.Analyzer{}, 147}, {super.Analyzer{}, 147}, {ubi.Analyzer{}, 146}, {partcloneana.Analyzer{}, 145}, {f3s.Analyzer{}, 144}, {efd.Analyzer{}, 143}, {efd.Stream{}, 142}, {bootimg.Analyzer{}, 140}, {singleimg.Analyzer{}, 139}, {qcdt.Analyzer{}, 135}, {fdt.Analyzer{}, 134}, {uimage.Analyzer{}, 132}, {signedimg.Analyzer{}, 131}, {zimage.Analyzer{}, 130}, {tagrec.Analyzer{}, 125}, {elfsym.Analyzer{}, 122}, {lz4ana.Analyzer{}, 120}, {cpio.Analyzer{}, 100}, {zipvfsana.Analyzer{}, 90}, {zipvfsana.NDSC{}, 89}, {zlibseqana.HAFZ{}, 85}, {sqliteblobana.Analyzer{}, 80}, {zlibstream.Analyzer{}, 60}, {deflate.Analyzer{}, 50}, {zipcryptoana.New(r, nil), 40}, {cpioscan.Analyzer{}, 0}, {zlibseqana.Scan{}, -1}} {
 		if err := r.RegisterAnalyzer(a.a, a.p); err != nil {
 			panic(err)
 		}

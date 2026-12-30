@@ -346,6 +346,22 @@ func makeLZ4(b []byte, r golz4.Release, f lz4frame.Program) []byte {
 	return f.Compress(nil, b)
 }
 
+// makeSingle is a SINGLE_N_LONELY image of files, without its last record.
+func makeSingle(files []file) []byte {
+	b := append([]byte("SINGLE_N_LONELY"), make([]byte, 241)...)
+	for _, f := range files {
+		h := make([]byte, 256)
+		copy(h, f.name)
+		binary.LittleEndian.PutUint64(h[248:], uint64(len(f.data)))
+		b = append(append(b, h...), f.data...)
+		b = append(b, make([]byte, (4096-len(f.data)%4096)%4096)...)
+	}
+	return b
+}
+
+// singleEnd is a SINGLE_N_LONELY image's last record.
+var singleEnd = append([]byte("LONELY_N_SINGLE"), make([]byte, 241)...)
+
 // makeSigned is payload behind a boot image header that says it is size bytes, and a signature's.
 func makeSigned(payload []byte, size int) []byte {
 	h := make([]byte, 1024)
@@ -622,6 +638,7 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	nzOther, _, _ := makeZipvfs(zvLiterals, slices.Repeat(sqlPages[:1], len(same)), same, nil)
 	zi := makeZImage(makeGzip(makeTar(files)))
+	single := slices.Concat(makeSingle(files), singleEnd)
 	legacy := makeLZ4(makeTar(files), golz4.V1_8_2, lz4frame.Program{Level: 12, Legacy: true})
 	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
 	tests := []ingestCase{
@@ -698,6 +715,16 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "lz4, cut short", data: lz[:len(lz)-9]},
 		{name: "lz4, bytes after it", data: append(slices.Clone(lz), 0)},
 		{name: "lz4, its header checksum wrong", data: flip(file{data: lz}, "", 6).data},
+		{name: "single image", data: single, wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "single image, more after its end", data: slices.Concat(single, makeTar(files)[:5000]), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "single image without its last record", data: makeSingle(files), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "single image that ends in a header", data: single[:len(single)-100], wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "single image, an empty file in it", data: slices.Concat(makeSingle(append([]file{{name: "empty"}}, files...)), singleEnd), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "single image in another", data: slices.Concat(makeSingle([]file{{"inner.bin", single}}), singleEnd), wantOp: "splice@1", members: 3, streamed: true, passes: 1},
+		{name: "single image.gz", data: makeGzip(single), wantOp: "splice@1", members: 3, passes: 1},
+		{name: "single image of nothing", data: slices.Concat(makeSingle(nil), singleEnd)},
+		{name: "single image, a file cut short", data: single[:3000]},
+		{name: "single image, a size past any", data: slices.Concat(single[:256+248], bytes.Repeat([]byte{0xff}, 8), single[512:])},
 		{name: "signed image of lz4", data: append(makeSigned(lz, len(lz)), make([]byte, 11)...), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "signed image, its payload cut short", data: makeSigned(lz, len(lz)+1)},
 		{name: "signed image of nothing", data: makeSigned(nil, 0)},

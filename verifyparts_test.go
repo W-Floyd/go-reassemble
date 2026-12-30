@@ -214,6 +214,14 @@ func TestVerifyIngestedAtOnce(t *testing.T) {
 			}
 			if tt.stop {
 				stop()
+			} else {
+				elsewhere := func(h reassemble.Hash) bool {
+					return slices.ContainsFunc(a.Ops(), func(o reassemble.OpStatus) bool { return o.Object == h.String() && o.Elsewhere })
+				}
+				until(t, func() bool { return elsewhere(y) })
+				if elsewhere(x) {
+					t.Error("the first, which builds them, is said to wait for another")
+				}
 			}
 			close(op.gate)
 			if err := <-first; (err != nil) != tt.stop {

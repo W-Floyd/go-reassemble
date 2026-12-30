@@ -38,6 +38,8 @@ type OpStatus struct {
 	// Waiting is set while all that is left of it to do waits for cores the ingests under way leave
 	// idle, and has for a while: when it will be done is not known then.
 	Waiting bool `json:",omitempty"`
+	// Elsewhere is Waiting, but for what another op is doing, that this one needs too.
+	Elsewhere bool `json:",omitempty"`
 	// Step is what an op on one object is at. nil: nothing under it.
 	Step *Step `json:",omitempty"`
 	// Finishing is set once an object is read to its end, or as good as: Done stands still
@@ -111,14 +113,16 @@ func (kids subtasks) op(t TaskStatus) OpStatus {
 	if op.Finishing != nil {
 		op.ETA = 0 // the reading's
 	}
-	if op.Waiting = kids.waiting(t); op.Waiting {
+	op.Waiting = kids.waiting(t)
+	op.Elsewhere = !op.Waiting && kids.elsewhere(t)
+	if op.Waiting || op.Elsewhere {
 		op.ETA = 0
 	}
 	return op
 }
 
-// waitShown is how long all of an op waits for idle cores before that is said of it: it takes them a
-// chunk at a time.
+// waitShown is how long all of an op waits before that is said of it: it takes idle cores a chunk at
+// a time.
 const waitShown = 3 * time.Second
 
 func (kids subtasks) waiting(t TaskStatus) bool {
@@ -132,6 +136,14 @@ func (kids subtasks) waiting(t TaskStatus) bool {
 	}
 	walk(t)
 	return waits > 0 && holds == 0 && since >= waitShown
+}
+
+// elsewhere is whether t, or the one task under it, waits for another's work and has none of its own.
+func (kids subtasks) elsewhere(t TaskStatus) bool {
+	for len(kids[t.ID]) == 1 {
+		t = kids[t.ID][0]
+	}
+	return len(kids[t.ID]) == 0 && t.gateWaits+t.gateHolds == 0 && t.elsewhere >= waitShown
 }
 
 func (kids subtasks) step(t TaskStatus) *Step {

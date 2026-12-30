@@ -54,6 +54,7 @@ type Task struct {
 	// has some, and gateAt when that last changed but by one more waiting.
 	gateWaits, gateHolds int
 	gateAt               time.Time
+	elsewhereAt          time.Time // since when it waits for what another task does; zero if it does not
 
 	chunks atomic.Pointer[chunkMap]  // nil if not known
 	packed atomic.Pointer[packTally] // a pack's
@@ -81,6 +82,7 @@ type TaskStatus struct {
 	stages, small, behind bool
 	gateWaits, gateHolds  int
 	gateFor               time.Duration // since gateAt
+	elsewhere             time.Duration // since elsewhereAt; 0 if it does not wait so
 }
 
 type taskKey struct{}
@@ -195,6 +197,19 @@ func (t *Task) gateMove(waits, holds int) {
 	t.gateWaits += waits
 	t.gateHolds += holds
 	t.gateAt = time.Now()
+}
+
+// waitElsewhere says whether t waits for what another task is doing.
+func (t *Task) waitElsewhere(on bool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.elsewhereAt = time.Time{}
+	if on {
+		t.elsewhereAt = time.Now()
+	}
 }
 
 // UsualPace is the bytes a second that ReportCost's are taken at.
@@ -481,6 +496,9 @@ func (t *Task) status(now time.Time) TaskStatus {
 		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small, behind: t.behind,
 		gateWaits: t.gateWaits, gateHolds: t.gateHolds, gateFor: now.Sub(t.gateAt), Packed: t.packed.Load().sum()}
 	s.Rate, s.RateOver = t.rate.rate(now, t.done-t.from)
+	if !t.elsewhereAt.IsZero() {
+		s.elsewhere = now.Sub(t.elsewhereAt)
+	}
 	eta, from := t.eta, t.from
 	t.mu.Unlock()
 	if eta != nil {

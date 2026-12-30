@@ -312,8 +312,10 @@ func (a *Archive) verifyParts(ctx context.Context, n *node, parts []*builtPart, 
 	}
 	for _, p := range later {
 		for p.wait != nil {
+			t.waitElsewhere(true)
 			select {
 			case <-p.wait:
+				t.waitElsewhere(false)
 			case <-gctx.Done():
 				if err := g.Wait(); err != nil {
 					return err

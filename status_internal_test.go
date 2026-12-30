@@ -23,6 +23,7 @@ func TestOpsOf(t *testing.T) {
 		t.gateWaits, t.gateHolds, t.gateFor = waits, holds, since
 		return t
 	}
+	elsewhere := func(t TaskStatus, d time.Duration) TaskStatus { t.elsewhere = d; return t }
 	step := func(kind, name string, done, total int64) *Step {
 		return &Step{Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
 	}
@@ -80,6 +81,14 @@ func TestOpsOf(t *testing.T) {
 			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second, Step: step("alias", "y", 5, 100)}}},
 		{"one has just had its turn", []TaskStatus{gated(timed(task(1, 0, "aliases", "x", 5, 100)), 3, 0, time.Minute), gated(task(2, 1, "alias", "y", 5, 100), 0, 0, time.Second)},
 			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second, Step: step("alias", "y", 5, 100)}}},
+		{"waiting for another's work", []TaskStatus{timed(task(1, 0, "verifying", "x", 5, 100)), elsewhere(task(2, 1, "verify", "x", 5, 100), 3*time.Second)},
+			[]OpStatus{{Rate: 2.5, RateOver: 40 * time.Second, Elsewhere: true, Step: step("verify", "x", 5, 100)}}},
+		{"for another's work, not for long", []TaskStatus{timed(elsewhere(task(1, 0, "verify", "x", 5, 100), 3*time.Second-1))},
+			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second}}},
+		{"for another's work, and doing its own", []TaskStatus{timed(elsewhere(task(1, 0, "verify", "x", 5, 100), time.Minute)), task(2, 1, "build", "cat@1", 1, 2)},
+			[]OpStatus{{ETA: time.Minute, Rate: 2.5, RateOver: 40 * time.Second, Step: step("build", "cat@1", 1, 2)}}},
+		{"for another's work, and for idle cores", []TaskStatus{timed(elsewhere(gated(task(1, 0, "verify", "x", 5, 100), 1, 0, time.Minute), time.Minute))},
+			[]OpStatus{{Rate: 2.5, RateOver: 40 * time.Second, Waiting: true}}},
 		{"but for what is too small to report", []TaskStatus{task(1, 0, "verify", "x", 5, 100), tiny(task(2, 1, "build", "cat@1", 1, 2))}, []OpStatus{{}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -371,9 +371,10 @@ type webTask struct {
 	Done      int64                 `json:"done"`
 	Total     int64                 `json:"total"`
 	Seconds   float64               `json:"seconds"`
-	Expected  float64               `json:"expected"`          // seconds in all; 0: unknown
-	Left      float64               `json:"left"`              // seconds; 0: unknown
-	Waiting   bool                  `json:"waiting,omitempty"` // for idle cores
+	Expected  float64               `json:"expected"`            // seconds in all; 0: unknown
+	Left      float64               `json:"left"`                // seconds; 0: unknown
+	Waiting   bool                  `json:"waiting,omitempty"`   // for idle cores
+	Elsewhere bool                  `json:"elsewhere,omitempty"` // waiting for what another does
 	Step      *webTask              `json:"step,omitempty"`
 	Finishing *reassemble.Finishing `json:"finishing,omitempty"`
 	Parts     []webTask             `json:"parts,omitempty"`
@@ -433,7 +434,7 @@ func webTasks(ops []reassemble.OpStatus, top bool) (ts []webTask, more, idle web
 			continue
 		}
 		t := webTask{ID: o.ID, Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
-			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Waiting: o.Waiting, Finishing: o.Finishing, Packed: (*webPackTotals)(o.Packed)}
+			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Waiting: o.Waiting, Elsewhere: o.Elsewhere, Finishing: o.Finishing, Packed: (*webPackTotals)(o.Packed)}
 		if s := o.Step; s != nil {
 			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}
 		}

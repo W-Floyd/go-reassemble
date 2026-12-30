@@ -151,7 +151,7 @@ function restOf(s) {
 // stageOf is what tells how far t is: a file's stage, of its own.
 const stageOf = t => t.object && t.parts && t.parts.length ? t.parts.at(-1) : t;
 const early = t => t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
-const leftOf = t => t.waiting ? 'waiting for idle cores' : t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
+const leftOf = t => t.waiting ? 'waiting for idle cores' : t.elsewhere ? 'waiting for the same parts being verified' : t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
 // savedBy is what a pack has come to.
 function savedBy(p) {
   if (!p) return [];

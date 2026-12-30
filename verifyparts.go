@@ -3,6 +3,7 @@ package reassemble
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -79,9 +80,9 @@ type way struct {
 
 // wayOf identifies how n is built: by which recipes, of which blobs. A blob read or a recipe
 // chosen otherwise, anywhere under it, is another way.
-func wayOf(n *node, seen map[*node]way) (way, error) {
+func wayOf(n *node, seen map[*node]way) way {
 	if w, ok := seen[n]; ok {
-		return w, nil
+		return w
 	}
 	w := way{sure: !n.provisional, held: n.isHeld()}
 	h := sha256.New()
@@ -89,27 +90,33 @@ func wayOf(n *node, seen map[*node]way) (way, error) {
 		h.Write([]byte("blob"))
 		h.Write(n.hash[:])
 	} else {
-		id, err := n.recipeID()
-		if err != nil {
-			return w, err
+		// Not the recipe's ID: encoding all those under one 5 GB zip took over 13 s.
+		field := func(b []byte) {
+			var n [8]byte
+			binary.LittleEndian.PutUint64(n[:], uint64(len(b)))
+			h.Write(n[:])
+			h.Write(b)
 		}
 		h.Write([]byte("recipe"))
-		h.Write(id[:])
-		for _, in := range n.inputs {
+		h.Write(n.hash[:])
+		field([]byte(n.recipe.Op))
+		field(n.recipe.Params)
+		for i, in := range n.inputs {
 			if in == nil {
-				continue // inline: of the recipe's ID
+				h.Write([]byte("data"))
+				field(n.recipe.Inputs[i].Data)
+				continue
 			}
-			k, err := wayOf(in, seen)
-			if err != nil {
-				return w, err
-			}
+			k := wayOf(in, seen)
+			h.Write([]byte("made"))
+			h.Write(in.hash[:])
 			h.Write(k.id[:])
 			w.held, w.sure = w.held || k.held, w.sure && k.sure
 		}
 	}
 	h.Sum(w.id[:0])
 	seen[n] = w
-	return w, nil
+	return w
 }
 
 // partsOf are the parts n is ranges of, by its recipe, which was proven when it was stored: with
@@ -144,10 +151,7 @@ func (a *Archive) partsOf(ctx context.Context, n *node) ([]*builtPart, []Segment
 		if p == nil {
 			p = &builtPart{n: c}
 			if c.size >= leastPart {
-				w, err := wayOf(c, seen)
-				if err != nil {
-					return nil, nil, err
-				}
+				w := wayOf(c, seen)
 				p.way, p.keyed, p.sure = w.id, !w.held, w.sure
 			}
 			of[c.hash] = p
@@ -174,11 +178,14 @@ func (a *Archive) VerifyIngested(ctx context.Context, h Hash) (Digests, error) {
 	defer release()
 	p := a.plannerFor(ctx)
 	p.noHeld = true // what another ingest holds may never be stored
+	_, p.task = a.countTask(ctx, "plan", h.String(), "objects", 0)
+	defer p.task.End() // if it has not
 	n, err := p.plan(h)
 	if err != nil {
 		return Digests{}, err
 	}
 	parts, segs, err := a.partsOf(ctx, n)
+	p.task.End()
 	if err != nil {
 		return Digests{}, err
 	}

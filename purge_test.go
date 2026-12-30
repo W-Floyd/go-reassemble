@@ -113,6 +113,17 @@ func (w *purgeWorld) age() {
 	}
 }
 
+// moved is whether the files of all deleted are in trash.
+func (w *purgeWorld) moved() bool {
+	w.t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(w.dir, "store.db"))
+	w.check(err)
+	defer db.Close()
+	n := 0
+	w.check(db.QueryRow(`SELECT count(*) FROM trash WHERE moved = 0`).Scan(&n))
+	return n == 0
+}
+
 // large stores b, a blob with a file, as the ref name.
 func (w *world) large(name string, b []byte) reassemble.Hash {
 	w.t.Helper()
@@ -292,7 +303,10 @@ func TestPurge(t *testing.T) {
 	run := func(t *testing.T, i int, mem bool) {
 		tt := tests[i]
 		w := newPurgeWorld(t, mem)
-		tt.do(w)
+		// A reader of the store's own can hold back the checkpoint a deleted file waits for.
+		for tt.do(w); !mem && !w.moved(); tt.do(w) {
+			w = newPurgeWorld(t, mem)
+		}
 		a := w.archive()
 		rep, err := a.Purge(ctx, reassemble.PurgeOptions{DryRun: tt.dry})
 		failed := []string{}

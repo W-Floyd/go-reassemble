@@ -996,7 +996,7 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 		at, logged = a.committed()
 		_, t := a.countTask(ctx, "freeing", path, "recipes", 0)
 		defer t.End()
-		c = &buildCheck{ctx: ctx, gone: gone, dropped: dropped, task: t}
+		c = &buildCheck{ctx: ctx, gone: gone, dropped: dropped, count: func(n int) { t.Add(int64(n)) }}
 		return c.builds(a, d.ID)
 	}
 	// With the write lock: whether what builds found holds, by what was committed since.

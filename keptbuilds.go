@@ -27,20 +27,20 @@ type keptBuild struct {
 	in []int32
 }
 
-// builds reports whether h builds from what is committed; false may only mean that this does not
-// tell. Files go missing without the store knowing, so the blobs it stands on are looked at
-// again, but for those in whole, which it adds to.
-func (k *keptBuilds) builds(ctx context.Context, a *Archive, h Hash, whole map[Hash]bool) (bool, error) {
+// among is those of hs that build from what is committed; one left out may only be one this does
+// not tell of. Files go missing without the store knowing, so the blobs it stands on are looked at
+// again, but for those in whole, which it adds to. count is buildCheck's.
+func (k *keptBuilds) among(ctx context.Context, a *Archive, hs []Hash, whole map[Hash]bool, count func(int)) (map[Hash]bool, error) {
 	pc, ok := a.root.(PlanChanger)
 	if !ok || pc.Uncommitted() {
-		return false, nil
+		return nil, nil
 	}
 	a = &Archive{archive: a.archive, store: a.root}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	gen, err := pc.Generation() // before anything is read: what changes meanwhile is dropped next time
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if k.c != nil && gen != k.gen {
 		if hs, ok := pc.PlanChanges(k.gen, gen); ok {
@@ -54,25 +54,40 @@ func (k *keptBuilds) builds(ctx context.Context, a *Archive, h Hash, whole map[H
 	}
 	k.gen = gen
 	c := k.c
-	c.ctx, c.whole = ctx, whole
+	c.ctx, c.whole, c.count = ctx, whole, count
 	c.seen, c.waits, c.todo = map[Hash]bool{}, map[Hash][]*waitingRecipe{}, nil // what did not build may now
-	defer func() { c.ctx, c.whole, c.seen, c.waits, c.todo = nil, nil, nil, nil, nil }()
-	if ok, err := c.builds(a, h); !ok || err != nil {
-		return false, err
+	defer func() { c.ctx, c.whole, c.count, c.seen, c.waits, c.todo = nil, nil, nil, nil, nil, nil }()
+	for _, h := range hs { // looked up together
+		c.want(h)
 	}
-	blobs := k.under(c.ok[h], whole)
+	var found []int32
+	for _, h := range hs {
+		if ok, err := c.builds(a, h); err != nil {
+			return nil, err
+		} else if ok {
+			found = append(found, int32(c.ok[h]))
+		}
+	}
+	blobs := k.under(found, whole)
 	damaged, err := a.damaged(ctx, blobs)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(damaged) > 0 {
 		k.drop(slices.Collect(maps.Keys(damaged)))
-		return false, nil
 	}
 	for _, b := range blobs {
-		whole[b] = true
+		if !damaged[b] {
+			whole[b] = true
+		}
 	}
-	return true, nil
+	out := make(map[Hash]bool, len(found))
+	for _, h := range hs {
+		if c.ok[h] > 0 {
+			out[h] = true
+		}
+	}
+	return out, nil
 }
 
 // note records what h, just numbered, was found from: r's inputs, or nothing.
@@ -110,10 +125,10 @@ func (k *keptBuilds) drop(hs []Hash) {
 	}
 }
 
-// under is what object n stands on that has no inputs, but for those in not.
-func (k *keptBuilds) under(n int, not map[Hash]bool) (out []Hash) {
+// under is what the objects numbered in todo stand on that has no inputs, but for those in not.
+func (k *keptBuilds) under(todo []int32, not map[Hash]bool) (out []Hash) {
 	seen := make([]bool, len(k.by)+1)
-	for todo := []int32{int32(n)}; len(todo) > 0; {
+	for len(todo) > 0 {
 		n := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
 		if seen[n] {

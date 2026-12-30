@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // buildCheck finds what builds from what is stored: an object does if it is a blob, or a
@@ -20,7 +21,10 @@ type buildCheck struct {
 	barred  map[Hash]bool // objects taken as not to be had at all
 	dropped map[Hash]bool // recipes, by ID, taken as deleted
 	proven  bool          // gone's provisional recipes count: they are about to be settled
-	task    *Task         // counts the recipes read; may be nil
+	count   func(n int)   // told of recipes read; may be nil
+	// base is those of hs that build whatever else c is told, with no need to look under them; may
+	// be nil.
+	base func(ctx context.Context, hs []Hash) (map[Hash]bool, error)
 
 	ok    map[Hash]int  // what builds, numbered from 1 as found: each from what is numbered below it
 	seen  map[Hash]bool // looked up, or in todo
@@ -81,6 +85,18 @@ func (c *buildCheck) want(h Hash) {
 }
 
 func (c *buildCheck) read(a *Archive, hs []Hash) error {
+	if c.base != nil {
+		known, err := c.base(c.ctx, hs)
+		if err != nil {
+			return err
+		}
+		for h := range known {
+			c.found(h, nil)
+		}
+		if hs = slices.DeleteFunc(hs, func(h Hash) bool { return known[h] }); len(hs) == 0 {
+			return nil
+		}
+	}
 	var blobs map[Hash]bool
 	recipes := map[Hash][]*Recipe{}
 	if pl, ok := a.store.(PlanLookup); ok {
@@ -128,7 +144,9 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 			c.found(h, nil)
 			continue
 		}
-		c.task.Add(int64(len(recipes[h])))
+		if c.count != nil {
+			c.count(len(recipes[h]))
+		}
 		for _, r := range recipes[h] {
 			if ok, err := c.usable(a, r, blobs[h]); err != nil {
 				return err
@@ -355,26 +373,48 @@ func (s *session) builds(ctx context.Context, a *Archive, h Hash) (bool, error) 
 	b := &s.checked
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	count, end := a.countLate(ctx, h)
+	defer end()
+	// What is committed is asked of what is kept of the ingests before: an object just decomposed
+	// is not, but most of what it is made of may be.
+	var base func(context.Context, []Hash) (map[Hash]bool, error)
 	if len(s.barred) == 0 {
 		if b.whole == nil {
 			b.whole = map[Hash]bool{}
 		}
-		if ok, err := a.kept.builds(ctx, a, h, b.whole); ok || err != nil {
-			return ok, err
+		base = func(ctx context.Context, hs []Hash) (map[Hash]bool, error) {
+			return a.kept.among(ctx, a, hs, b.whole, count)
 		}
 	}
 	fresh := b.c == nil
 	if fresh {
 		b.c = &buildCheck{barred: s.barred}
 	}
-	b.c.ctx = ctx
+	b.c.ctx, b.c.base, b.c.count = ctx, base, count
 	ok, err := b.c.builds(a, h)
 	if ok || err != nil || fresh {
 		return ok, err
 	}
 	// What it read may have been stored since.
-	b.c = &buildCheck{ctx: ctx, barred: s.barred, ok: b.c.ok, n: b.c.n, seen: map[Hash]bool{}, waits: map[Hash][]*waitingRecipe{}}
+	b.c = &buildCheck{ctx: ctx, base: base, count: count, barred: s.barred, ok: b.c.ok, n: b.c.n, seen: map[Hash]bool{}, waits: map[Hash][]*waitingRecipe{}}
 	return b.c.builds(a, h)
+}
+
+// countLateAfter is how long a check goes on before it is a task: most take no time.
+var countLateAfter = time.Second
+
+// countLate counts the recipes read to tell whether h builds, as a task once that takes a while.
+// Call end when done.
+func (a *Archive) countLate(ctx context.Context, h Hash) (count func(n int), end func()) {
+	start, read := time.Now(), int64(0)
+	var t *Task
+	return func(n int) {
+		read += int64(n)
+		if t == nil && time.Since(start) >= countLateAfter {
+			_, t = a.countTask(ctx, "rebuildable", h.String(), "recipes", 0)
+		}
+		t.Set(read, 0)
+	}, func() { t.End() }
 }
 
 // UnbuildableReport is what Unbuildable found.

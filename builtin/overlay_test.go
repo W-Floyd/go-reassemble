@@ -38,8 +38,8 @@ func overlayPart(raw []byte, from, to int) []byte {
 	return slices.Concat(h, before, body, after)
 }
 
-// TestOverlay: a rescan lays the spans of the parts one container holds out as their file, if
-// they are all there and something decomposes it. All that was ingested still builds.
+// TestOverlay: the spans of the parts one container holds are laid out as their file, if they are
+// all there and something decomposes it, by its ingest, or else by a rescan. All that was ingested still builds.
 func TestOverlay(t *testing.T) {
 	const mib = 1 << 20
 	random := func(seed byte, n int) []byte {
@@ -106,8 +106,28 @@ func TestOverlay(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer fs.Close()
-			for _, st := range []reassemble.Store{memstore.New(), fs} {
+			later, err := fsstore.Init(filepath.Join(t.TempDir(), "l"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer later.Close()
+			for _, st := range []reassemble.Store{memstore.New(), fs, later} {
 				a := newArchive(t, st, reg, reassemble.WithLog(t.Logf))
+				if st == later { // by a rescan, what was ingested having been left as it was
+					a = newArchive(t, st, reg, reassemble.WithEffort(reassemble.EffortStore))
+				}
+				views := func() map[reassemble.Hash]string {
+					joined := map[reassemble.Hash]string{}
+					if err := st.ViewRows(func(v reassemble.View) error {
+						if v.By == "join@1" {
+							joined[v.ID] = v.Name
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					return joined
+				}
 				id := func(b []byte) reassemble.Hash { return reassemble.DefaultHash.Sum(b) }
 				all := map[reassemble.Hash][]byte{}
 				ingest := func(name string, b []byte) {
@@ -129,9 +149,17 @@ func TestOverlay(t *testing.T) {
 				for _, f := range tt.loose {
 					ingest(f.name, f.data)
 				}
+				atIngest, byRescan := len(tt.want), 0
+				if st == later {
+					atIngest, byRescan = 0, len(tt.want)
+					a = newArchive(t, st, reg, reassemble.WithLog(t.Logf))
+				}
+				if n := len(views()); n != atIngest {
+					t.Errorf("%d joined at ingest, want %d", n, atIngest)
+				}
 				rep, err := a.Rescan(ctx)
-				if err != nil || rep.Joined != len(tt.want) {
-					t.Fatalf("rescan: %+v, %v; want %d joined", rep, err, len(tt.want))
+				if err != nil || rep.Joined != byRescan || st != later && rep.Tried+rep.Revised != 0 {
+					t.Fatalf("rescan: %+v, %v; want %d joined, and nothing else to do but of what was not analyzed", rep, err, byRescan)
 				}
 				if rep, err := newArchive(t, st, reg).Rescan(ctx); err != nil || rep.Joined+rep.Tried+rep.Revised != 0 {
 					t.Errorf("rescan again: %+v, %v; want nothing done", rep, err)
@@ -142,14 +170,9 @@ func TestOverlay(t *testing.T) {
 				if _, err := a.GC(ctx, reassemble.GCOptions{PruneRecipes: true}); err != nil {
 					t.Fatal(err)
 				}
-				joined := map[reassemble.Hash]string{}
-				if err := st.ViewRows(func(v reassemble.View) error {
-					if v.By == "join@1" {
-						joined[v.ID] = v.Name
-					}
-					return nil
-				}); err != nil || len(joined) != len(tt.want) {
-					t.Errorf("%d joined files are views, %v; want %d", len(joined), err, len(tt.want))
+				joined := views()
+				if len(joined) != len(tt.want) {
+					t.Errorf("%d joined files are views, want %d", len(joined), len(tt.want))
 				}
 				for _, w := range tt.want {
 					if joined[id(w)] != "system.img" {

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"path"
@@ -15,8 +16,8 @@ import (
 
 // Overlayer is an Analyzer of a format that carries a span of a file, which a set of such
 // parts makes up, each saying where its own goes: an Android sparse image split to be flashed.
-// It lists one member, the span. Rescan lays the spans of a set out as that file, zeros where
-// there is none, if an analyzer then decomposes it.
+// It lists one member, the span. Ingest, or Rescan, lays the spans of a set out as that file,
+// zeros where there is none, if an analyzer then decomposes it.
 type Overlayer interface {
 	Analyzer
 	// Overlay returns where the span r carries goes, r being a file of size bytes called name
@@ -177,15 +178,131 @@ const maxOverlays = 4 << 20
 // in many containers, each asked again by every search, and the little read of it can take builds
 // of far more.
 func (a *Archive) overlayOf(ctx context.Context, ans analyzers, i int, d Digests, name string) (Overlay, error) {
-	key := ans.keys[i] + " " + d.ID.String() + " " + name
+	key := overlayKey(ans, i, d.ID, name)
 	if o, ok := a.overlays.Get(key); ok {
 		return o.(Overlay), nil
 	}
 	o, err := ans.list[i].(Overlayer).Overlay(&joinedReader{ctx, a, []Digests{d}}, d.Size, name)
 	if err == nil {
-		a.overlays.Put(key, o, int64(len(key)+len(o.Name))+128)
+		a.keepOverlay(key, o)
 	}
 	return o, err
+}
+
+func overlayKey(ans analyzers, i int, h Hash, name string) string {
+	return ans.keys[i] + " " + h.String() + " " + name
+}
+
+func (a *Archive) keepOverlay(key string, o Overlay) {
+	a.overlays.Put(key, o, int64(len(key)+len(o.Name))+128)
+}
+
+// overlayRead keeps what an, i of ans, says of the part obj, whose bytes are at hand. Failing, it is
+// asked again.
+func (a *Archive) overlayRead(ans analyzers, i int, an Analyzer, obj Object) {
+	name := obj.Hint().Path
+	if o, err := an.(Overlayer).Overlay(obj, obj.Size(), name); err == nil {
+		a.keepOverlay(overlayKey(ans, i, obj.Digests().ID, name), o)
+	}
+}
+
+// overlaysPart is whether an is an Overlayer, and p a numbered part's path.
+func overlaysPart(an Analyzer, p string) bool {
+	_, overlays := an.(Overlayer)
+	_, _, numbered := overlayPart(p)
+	return overlays && numbered
+}
+
+// storeSpan stores src, the span d a numbered part carries, as it is. Its container, once all of it
+// is stored, joins it to the others (joinSpans), and it is no file of its own: only if that does not
+// is it analyzed, at the end of the ingest.
+func (a *Archive) storeSpan(src *source, d Digests, hint Hint, s *session) (Digests, *source, error) {
+	if err := a.storeBytes(src, d); err != nil {
+		return d, nil, err
+	}
+	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path})
+	s.leaveUntried(opaqueObject{h: d.ID, hint: hint, span: d.Size})
+	return d, nil, a.record(s, hint, d.ID)
+}
+
+// joinSpans joins the sets of spans that the container rec was just stored for holds, as a rescan
+// would (overlaySets), but with the spans still stored as they are. anc is the container, and those
+// above it. What is not joined is left as it is.
+func (a *Archive) joinSpans(ctx context.Context, rec *Recipe, depth int, s *session, anc *ancestors) error {
+	if _, ok := a.reg.Op(spliceOp); !ok || !s.retries || depth >= a.maxDepth || rec.Meta == nil {
+		return nil
+	}
+	done := map[string]bool{} // stems
+	for _, e := range rec.Meta.Entries {
+		stem, n, ok := overlayPart(e.Path)
+		if !ok || n != 0 || done[stem] || e.Input < 0 || e.Input >= len(rec.Inputs) || rec.Inputs[e.Input].Ref == nil {
+			continue
+		}
+		done[stem] = true
+		if err := a.joinSpansOf(ctx, rec.Target.ID, e.Path, rec.Inputs[e.Input].Ref.ID, depth, s, anc); err != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			a.logf("%s %s: not joined: %v", rec.Target.ID, stem, err)
+		}
+	}
+	return nil
+}
+
+// joinSpansOf is joinSpans of the set whose first part is c's member first.
+func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member Hash, depth int, s *session, anc *ancestors) error {
+	h, err := a.decodedFile(member)
+	if err != nil {
+		return err
+	}
+	i, _, err := a.spanOf(s.analyzers, h)
+	if err != nil || i < 0 {
+		return err
+	}
+	j, ok, err := a.overlaySet(ctx, s.analyzers, i, c, first)
+	if err != nil || !ok {
+		return err
+	}
+	tried, err := a.store.Tried(j.parts[0].ID, triedJoin)
+	if err != nil || slices.Contains(tried, j.key) || slices.Contains(tried, j.failed) {
+		return err
+	}
+	key := j.key
+	d, err := a.join(ctx, s.analyzers, j, &RescanReport{}, nil, func(d Digests) error {
+		octx, t := a.withTask(ctx, "object", j.path, d.Size)
+		defer t.End()
+		obj := a.objectOf(octx, s.analyzers, j, d)
+		defer obj.close()
+		_, err := a.decompose(octx, obj, depth, s, &ancestors{h: d.ID, size: d.Size, up: anc, parts: true})
+		if err == nil && obj.readFailures() > 0 {
+			err = fmt.Errorf("%s: its parts could not be read", j.path)
+		}
+		return err
+	})
+	var no *UnjoinableError
+	switch {
+	case errors.As(err, &no):
+		a.logf("%s %s: %v", j.parts[0].ID, j.path, no)
+		key = j.failed
+	case err != nil:
+		return err
+	default:
+		s.idle.add(d, nil, nil)
+		for _, p := range j.parts { // no file of its own: a rescan would build it to look into it
+			if isGap(p) {
+				continue
+			}
+			if tried, err := a.store.Tried(p.ID, ""); err != nil {
+				return err
+			} else if len(tried) > 0 {
+				continue
+			}
+			if err := a.store.AddTried(p.ID, "", []string{TriedRaw}); err != nil {
+				return err
+			}
+		}
+	}
+	return a.store.AddTried(j.parts[0].ID, triedJoin, []string{key})
 }
 
 // overlaySet is the set container c holds whose first part is at path first, by the

@@ -4,8 +4,8 @@
 //
 // An image split to flash in parts is files that each declare all of it and hold a span: one
 // becomes that span alone, not the image with most of it zeros, which would cost its whole
-// size each and could be taken for a file system whose files are zeros. A rescan lays the
-// spans of a container's parts out as the image (Overlay).
+// size each and could be taken for a file system whose files are zeros. The spans of a
+// container's parts are laid out as the image (Overlay).
 package sparse
 
 import (

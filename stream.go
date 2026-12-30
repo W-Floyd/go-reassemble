@@ -84,7 +84,7 @@ func (a *Archive) ingestOnce(ctx context.Context, r io.Reader, hint Hint, depth 
 		sniff = headSize + 1
 	}
 	var d Digests
-	if an, st, key := a.streamerFor(head, sniff, hint, depth, s); st != nil {
+	if an, st, key := a.streamerFor(head, sniff, hint, depth, s); st != nil && (anc == nil || !anc.span) {
 		var ok bool
 		if d, ok, err = a.stream(ctx, an, st, key, src, br, slices.Clone(head), hint, depth, s, anc); err != nil {
 			return Digests{}, nil, err
@@ -278,8 +278,12 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	}
 	a.logf("%s %s: %s, proven from one pass", d.ID, hint.Path, rec.Op)
 	a.observe(Stored{ID: d.ID, Size: d.Size, Path: hint.Path, Recipe: rec.Op})
+	of := &ancestors{h: d.ID, size: d.Size, up: anc, src: src}
+	if err := a.joinSpans(ctx, rec, depth+1, s, of); err != nil {
+		return d, true, err
+	}
 	if v, ok := an.(Viewer); ok {
-		em := &emitter{a: a, depth: depth + 1, s: s, anc: &ancestors{h: d.ID, up: anc, src: src}, noHold: true}
+		em := &emitter{a: a, depth: depth + 1, s: s, anc: of, noHold: true}
 		defer em.release()
 		if err := a.views(ctx, an, v, &fileObject{src: src, d: d, hint: hint}, em, rec, viewsWhole); err != nil {
 			return d, true, err

@@ -121,7 +121,7 @@ func (a *Archive) IngestDeferred(ctx context.Context, r io.Reader, hint Hint) (d
 			return err
 		}
 		s := a.newSession(a.analyzers())
-		s.idle = pool
+		s.idle, s.retries = pool, true
 		ictx := ctx
 		if sec, ok := inPlace(r); ok {
 			s.changed = watch(r)
@@ -209,6 +209,9 @@ func (a *Archive) retry(ctx context.Context, s *session) error {
 func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o opaqueObject) error {
 	if open, err := a.isOpaque(o.h); err != nil || !open { // opened meanwhile
 		return err
+	}
+	if o.span > 0 {
+		s.idle.add(Digests{o.h, o.span}, nil, nil)
 	}
 	tried, err := a.store.Tried(o.h, o.hint.Kind)
 	if err != nil {
@@ -304,7 +307,7 @@ func (a *Archive) recordStored(s *session, hint Hint, d Digests, depth int, anc 
 			return err
 		}
 		if untried && s.open(nil, hint.Kind) && !anc.has(d) {
-			s.leaveUntried(opaqueObject{d.ID, hint})
+			s.leaveUntried(opaqueObject{h: d.ID, hint: hint})
 		}
 	}
 	return a.record(s, hint, d.ID)
@@ -324,6 +327,8 @@ type session struct {
 
 	idle *idlePool // nil without WithIngestAliases
 
+	retries bool // untried is, once the ingest has read all
+
 	changed func() error // an error once the file read in place has changed; may be nil
 
 	top    *streamProgress // the top object's, if its size is known
@@ -334,6 +339,7 @@ type session struct {
 type opaqueObject struct {
 	h    Hash
 	hint Hint
+	span int64 // its size, if a span left for joinSpans
 }
 
 // errChanged is returned by an ingest whose file changed while it was read.
@@ -406,6 +412,7 @@ type ancestors struct {
 	up      *ancestors
 	src     *source // h's bytes, if read in this ingest: what its children are read in place from
 	parts   bool    // h is read from what is stored of its parts (partsObject)
+	span    bool    // what is read from it is its span of a file it is a part of (joinSpans)
 }
 
 // inParts reports whether what is read in place from c is read from stored parts of an object:
@@ -628,6 +635,9 @@ func (a *Archive) ingestSource(ctx context.Context, src *source, d Digests, hint
 		}
 		return a.adoptSource(src, d, hint, depth, s)
 	}
+	if anc != nil && anc.span {
+		return a.storeSpan(src, d, hint, s)
+	}
 	obj := &fileObject{src: src, d: d, hint: hint}
 	ok, err = a.decompose(ctx, obj, depth, s, &ancestors{h: d.ID, size: d.Size, up: anc, src: src})
 	if err != nil {
@@ -689,7 +699,7 @@ func (a *Archive) decomposed(ctx context.Context, obj *fileObject, ok bool, src 
 	}
 	if !ok {
 		s.mu.Lock()
-		s.opaque = append(s.opaque, opaqueObject{d.ID, hint})
+		s.opaque = append(s.opaque, opaqueObject{h: d.ID, hint: hint})
 		s.mu.Unlock()
 	}
 	if ok && !a.keepBlobs {
@@ -821,6 +831,7 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 		if rf != nil {
 			failed = rf.readFailures()
 		}
+		em.span = s.retries && depth > 0 && overlaysPart(an, hint.Path)
 		rec, err := a.propose(actx, an, obj, em)
 		at.End()
 		if err := s.unchanged(); err != nil {
@@ -877,6 +888,12 @@ func (a *Archive) decompose(ctx context.Context, obj Object, depth int, s *sessi
 			err = a.views(ctx, an, viewer, obj, em, rec, end)
 		} else {
 			err = em.dropDecoded(rec)
+		}
+		if err == nil && em.span {
+			a.overlayRead(s.analyzers, i, an, obj)
+		}
+		if err == nil {
+			err = a.joinSpans(ctx, rec, depth+1, s, anc)
 		}
 		if c := concatenatorOf(s.analyzers, rec.Meta); c != nil && err == nil {
 			if _, _, jerr := a.joinMembers(ctx, c, rec, hint, depth+1, s, anc); jerr != nil {
@@ -1246,6 +1263,7 @@ type emitter struct {
 	given   []View // the analyzer's so far, recorded once it ends (recordViews)
 	// reserved is the proof hold granted the analyzer running (HoldForProof).
 	reserved int64
+	span     bool // the child is one (ancestors.span)
 
 	mu      sync.Mutex
 	held    []heldChild       // children whose bytes it holds
@@ -1266,7 +1284,13 @@ func (e *emitter) HoldForProof(size int64) bool {
 }
 
 func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
-	d, src, err := e.a.ingest(e.placed(r), r, hint, e.depth, e.s, e.anc)
+	anc := e.anc
+	if e.span {
+		c := *anc
+		c.span = true
+		anc = &c
+	}
+	d, src, err := e.a.ingest(e.placed(r), r, hint, e.depth, e.s, anc)
 	if err == nil {
 		e.recordOrigin(d.ID, r)
 	}

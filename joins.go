@@ -515,9 +515,9 @@ func (r *joinedReader) readPart(p []byte, h Hash, off int64) (int, error) {
 }
 
 // JoinParts joins the files stored cut into parts, as Rescan does last, and does nothing else of
-// it: for once files were ingested, as Ingest does not join, their parts coming in any order. Of
-// the report only Joined, Trashed and Unbuildable are set. With nothing to join it costs a read
-// of the paths recorded, and a few small ones of what is named as a part.
+// it: for once files were ingested, as Ingest joins only spans (joinSpans), other parts coming in
+// any order. Of the report only Joined, Trashed and Unbuildable are set. With nothing to join it
+// costs a read of the paths recorded, and a few small ones of what is named as a part.
 func (a *Archive) JoinParts(ctx context.Context) (RescanReport, error) {
 	defer a.writing()()
 	var rep RescanReport
@@ -537,7 +537,7 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 	lost = map[string]bool{}
 	for _, j := range sets {
 		key := j.key
-		_, err := a.join(ctx, ans, j, rep, nil)
+		_, err := a.join(ctx, ans, j, rep, nil, nil)
 		var u *UnbuildableError
 		var no *UnjoinableError
 		if errors.As(err, &no) {
@@ -698,7 +698,7 @@ func (a *Archive) Join(ctx context.Context, parts []Hash, hint Hint, opts JoinOp
 		}
 		j := newJoinSet(ans, i, hint.Path, ds)
 		j.proof = proof
-		if d, err = a.join(ctx, ans, j, &rep, pp); err != nil {
+		if d, err = a.join(ctx, ans, j, &rep, pp, nil); err != nil {
 			return Joined{}, err
 		}
 		if err := a.recordPath(hint, d.ID); err != nil {
@@ -765,8 +765,12 @@ func joinedParts(r *Recipe) []Digests {
 	return out
 }
 
-// join makes the file of j's parts, or fails with an UnjoinableError.
-func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport, pp *partsProof) (Digests, error) {
+// join makes the file of j's parts, or fails with an UnjoinableError. open has the analyzers
+// decompose it, if not decomposeParts.
+func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *RescanReport, pp *partsProof, open func(d Digests) error) (Digests, error) {
+	if open == nil {
+		open = func(d Digests) error { return a.decomposeParts(ctx, ans, j, d) }
+	}
 	size := sizeOf(j.parts)
 	tctx, t := a.withTask(ctx, "join", j.path, size)
 	defer t.End()
@@ -814,7 +818,7 @@ func (a *Archive) join(ctx context.Context, ans analyzers, j joinSet, rep *Resca
 	ok, err := opened()
 	t.End() // what follows shows for itself
 	if err == nil && !ok {
-		if err = a.decomposeParts(ctx, ans, j, d); err == nil {
+		if err = open(d); err == nil {
 			ok, err = opened()
 		}
 	}
@@ -916,25 +920,30 @@ func (a *Archive) readParts(ctx context.Context, j joinSet) (Digests, []byte, er
 	return d, head.b, err
 }
 
-// decomposeParts has the analyzers decompose d, j's parts end to end, read where they are.
-func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, d Digests) error {
+// objectOf is d, j's parts end to end, read where they are.
+func (a *Archive) objectOf(ctx context.Context, ans analyzers, j joinSet, d Digests) *partsObject {
 	starts := make([]int64, len(j.parts))
 	for i := range starts[1:] {
 		starts[i+1] = starts[i] + j.parts[i].Size
 	}
-	hint := Hint{Path: j.path}
+	obj := &partsObject{a: a, ctx: ctx, parts: j.parts, starts: starts, d: d, hint: Hint{Path: j.path}}
+	if j.overlaid {
+		obj.zero = map[Hash]bool{{}: true}
+	} else {
+		obj.again = ans.key(j.i, "")
+	}
+	return obj
+}
+
+// decomposeParts has the analyzers decompose d, j's parts end to end, read where they are.
+func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, d Digests) error {
 	return concurrently(ctx, a, "joining", []Hash{d.ID}, func(h Hash) Hash { return h }, map[Hash]int64{d.ID: d.Size}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, h)
 		defer claimed.release()
 		octx, t := a.withTask(objParent(ctx, prog, false, h), "object", j.path, d.Size)
 		defer t.End()
 		prog.track(h, t)
-		obj := &partsObject{a: a, ctx: octx, parts: j.parts, starts: starts, d: d, hint: hint}
-		if j.overlaid {
-			obj.zero = map[Hash]bool{{}: true}
-		} else {
-			obj.again = ans.key(j.i, "")
-		}
+		obj := a.objectOf(octx, ans, j, d)
 		defer obj.close()
 		s := a.newSession(ans)
 		s.idle, s.barred = pool, setOf(h)

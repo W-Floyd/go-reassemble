@@ -717,7 +717,7 @@ The joined file J is then a `splice@1` of its parts and a view of the first, and
 `splice@1` range of J, its bytes going if J builds without the parts. The two form a cycle, as
 a gzip and its contents may. J is offered to later analyzer versions as a blob pack replaced
 is. A set that failed is recorded on its first part (kind `#join`), under the analyzer's key,
-and tried again only once that changes. Ingest does not join: parts may come in any order.
+and tried again only once that changes. Ingest does not join these: parts may come in any order.
 The mount does, once all is quiet (`JoinParts`).
 Not joined: parts of three or more where several releases have middle parts of one size, as
 nothing says which go together; gzip, whose length only a full read would show.
@@ -729,6 +729,12 @@ has the names: every release calls its parts the same, and nothing in the parts 
 is missing, but a container is whole. So loose files are not joined. The parts must be numbered from
 0 without a gap, declare one size, and their spans follow each other; and an analyzer must decompose
 J, or the set is tried again once any analyzer changes.
+
+As a container is whole once read, ingest joins these itself (`joinSpans`): a span is stored as it
+is, not analyzed, and once the container's recipe is, the spans are laid out and J decomposed, so
+nothing packs or decomposes a span only for it to go. Spans that make up no file are analyzed at the
+end of the ingest, as if they were not parts. Rescans still look: for what older versions stored, and
+where the container itself was only decomposed by one.
 
 A split zip (`X.z01`, `X.z02`, …, `X.zip`; APPNOTE 8.5) says how it was cut (`Splittable`): its last
 part says how many there are, and its directory which part, and where in it, each member starts.

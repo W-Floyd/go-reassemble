@@ -407,7 +407,13 @@ function blocksOf(s, under, column) {
     let next = level + (basesOf(b) ? 3 : 1);
     if (of.total && !basesOf(b)) {
       const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
-      for (const k of kidsOf(of, under)) if (k.len && (k.id > 0 || seen(level + 1, at(k.at), at(k.at + k.len)))) next = Math.max(next, lay(k, level + 1, at(k.at), at(k.at + k.len), b));
+      const below = new Map(); // by where it starts, the level after what is there: what was done there next goes under it
+      for (const k of kidsOf(of, under)) {
+        const to = below.get(k.at) || level + 1;
+        if (!k.len || k.id < 0 && !seen(to, at(k.at), at(k.at + k.len))) continue;
+        const after = lay(k, to, at(k.at), at(k.at + k.len), b);
+        below.set(k.at, after); next = Math.max(next, after);
+      }
     }
     if (of.op === 'build') for (const k of kidsOf(of, under).filter(k => !k.len && k.op === 'build' && k.total >= of.total / 2).sort((a, b) => a.id - b.id)) next = lay(k, next, lo, hi, b, false, true);
     for (const k of more) next = lay(k, next, lo, hi, b, false, true, true);
@@ -515,9 +521,10 @@ function overCell() {
   const before = narrow(i - 1) ? y - ends[i - 1] : Infinity, after = narrow(i + 1) ? ends[i] - y : Infinity;
   return { j, b, i: Math.min(before, after) > 3 * px * scale ? i : before <= after ? i - 1 : i + 1, at: y };
 }
-const nameOf = t => t.op === 'rebuildable' ? verbs[t.op] + (t.front ? ', ' + t.front.toLocaleString() + ' recipes' : '') : (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
+const nameOf = t => t.op === 'rebuildable' ? verbs[t.op] + (t.front ? ', ' + amountOf(t, t.front) : '') : (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
-const labelOf = b => b.whole ? nameOf(b.s) + ', ' + bytes(b.s.total) : b.joined ? b.s.name + (b.s.op === 'join' ? ', join' : ', unpack') + (b.s.state === 1 ? 'ing' : 'ed') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+const amountOf = (t, n = t.total) => t.unit ? n.toLocaleString() + ' ' + (n === 1 ? t.unit.replace(/s$/, '') : t.unit) : bytes(n);
+const labelOf = b => b.whole ? nameOf(b.s) + ', ' + amountOf(b.s) : b.joined ? b.s.name + (b.s.op === 'join' ? ', join' : ', unpack') + (b.s.state === 1 ? 'ing' : 'ed') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
 // asked for once the pointer rests there.
 const packed = new Map();
@@ -566,7 +573,8 @@ function say(hit) {
   if (p && t.op === 'packing') text += ': ' + packedText(p, t.states[i]);
   else if (t.bare) text += ': ' + about(j.t);
   else if (t.id === j.t.id && j.t.unit !== 'bytes') text += ': ' + about(j.t) + (i < 0 ? '' : '; number ' + (i + 1).toLocaleString() + ': ' + stateNames[t.states[i]]);
-  else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === 1 ? bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total) : bytes(t.total) + ', ' + stateNames[t.state]);
+  else if (t.unit && n && t.per === 1) text += i < 0 ? '' : ': ' + t.unit.replace(/s$/, '') + ' ' + (i + 1).toLocaleString() + ' of ' + n.toLocaleString() + ', ' + stateNames[t.states[i]];
+  else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === 1 ? amountOf(t, Math.min(t.front, t.total)) + ' of ' + amountOf(t) : amountOf(t) + ', ' + stateNames[t.state]);
   else {
     let done = 0;
     for (const s of t.states) if (s > 1) done++;
@@ -758,7 +766,7 @@ function onChunks(ev) {
     if (t.reset) {
       s.ends = []; s.states = []; s.kept = []; s.packed = []; s.windows = t.windows || null; s.baseSize = t.baseSize || 0;
     }
-    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, state: t.state, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0, below: t.below || 0 });
+    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, unit: t.unit, total: t.total, state: t.state, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0, below: t.below || 0 });
     s.ends.length = t.from;
     let at = t.from ? s.ends[t.from - 1] : 0;
     for (const n of t.lens) s.ends.push(at += n);

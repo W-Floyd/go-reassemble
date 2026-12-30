@@ -180,7 +180,12 @@ func TestChunksPlaced(t *testing.T) {
 		{"ended", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, true}, {"c", "build", "d", 5, 3, 5, false}, {kind: "end", name: "d"}, {kind: "end", name: "c"}, {kind: "end", name: "b"}},
 			[]string{"row  0+0", "b row 20+50 done", "c b 0+0 done", "d c 3+5 done"}},
 		{"ended, then done over", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, true}, {kind: "end", name: "b"}, {"row", "build", "e", 50, 20, 50, false}},
-			[]string{"row  0+0", "e row 20+50"}},
+			[]string{"row  0+0", "b row 20+50 done", "e row 20+50"}},
+		{"ended, then other things done at its place, some often", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "plan", "p", 50, 20, 50, false}, {kind: "end", name: "p"}, {"row", "read", "r1", 50, 20, 50, false}, {kind: "end", name: "r1"}, {"row", "read", "r2", 50, 20, 50, false}, {kind: "end", name: "r2"},
+			{"row", "build", "1", 50, 20, 50, false}, {kind: "end", name: "1"}, {"row", "build", "2", 50, 20, 50, false}, {kind: "end", name: "2"}, {"row", "build", "3", 50, 20, 50, false}, {kind: "end", name: "3"}, {"row", "build", "4", 50, 20, 50, false}, {kind: "end", name: "4"}, {"row", "build", "5", 50, 20, 50, false}, {kind: "end", name: "5"}},
+			[]string{"row  0+0", "p row 20+50 done", "r2 row 20+50 done", "2 row 20+50 done", "3 row 20+50 done", "4 row 20+50 done", "5 row 20+50 done"}},
+		{"to come, and first read at its place", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "to come", "x", 50, 20, 50, false}, {"row", "read", "r", 50, 20, 50, false}, {kind: "end", name: "r"}},
+			[]string{"row  0+0", "x row 20+50 waiting", "r row 20+50 done"}},
 		{"ended, nothing known of it", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, false}, {kind: "end", name: "c"}},
 			[]string{"row  0+0", "b row 20+50"}},
 		{"ended, little", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, true}, {kind: "end", name: "a"},
@@ -208,7 +213,11 @@ func TestChunksPlaced(t *testing.T) {
 		{"ended, some of it not built", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 10, 50, false}, {"b", "to come", "x", 20, 0, 20, false}, {"b", "to come", "y", 50, 0, 0, false}, {kind: "written", name: "b", total: 50}, {kind: "end", name: "b"}},
 			[]string{"row  0+0", "b row 10+50 done", "x b 0+20 reused", "y b 0+0 reused"}},
 		{"given up, some of it not reached", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 10, 50, false}, {"b", "to come", "x", 20, 30, 20, false}, {kind: "written", name: "b", total: 25}, {kind: "end", name: "b"}},
-			[]string{"row  0+0", "b row 10+50 done"}},
+			[]string{"row  0+0", "b row 10+50 done", "x b 30+20 reused"}},
+		{"ended before what is under it", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 10, 50, true}, {"b", "build", "x", 20, 30, 20, true}, {"x", "build", "y", 20, 0, 0, true}, {kind: "end", name: "b"}},
+			[]string{"row  0+0", "b row 10+50 done", "x b 30+20 done", "y x 0+0 done"}},
+		{"ended before what is under it, that then ended", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 10, 50, true}, {"b", "build", "x", 20, 30, 20, true}, {kind: "end", name: "b"}, {kind: "end", name: "x"}},
+			[]string{"row  0+0", "b row 10+50 done", "x b 30+20 done"}},
 	} {
 		a := &Archive{archive: &archive{progressMin: 1 << 40}}
 		ctxs, ids := map[string]context.Context{"": context.Background()}, map[uint64]string{}
@@ -570,8 +579,8 @@ func TestCountShown(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 	end()
-	if got = a.Chunks(nil); len(got) != 2 {
-		t.Errorf("ended, still shown: %+v", got)
+	if got = a.Chunks(nil); len(got) != 3 || got[2].State != ChunkDone || got[2].Front != 12 || got[2].Total != 12 || got[2].Unit != "recipes" {
+		t.Errorf("ended: %+v", got)
 	}
 }
 

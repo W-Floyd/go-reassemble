@@ -434,7 +434,15 @@ func (a *Archive) joinSpansOf(ctx context.Context, c Hash, first string, member 
 	if done, err := a.overlayDone(s.analyzers, ps); err != nil || done {
 		return err
 	}
-	j, ok, err := a.overlaySet(func() context.Context { return ctx }, s.analyzers, ps)
+	fctx, t := a.countTask(ctx, "finding", ps.stem, "parts", int64(len(ps.spans)))
+	step, left := countSteps(fctx, len(ps.spans)), len(ps.spans)
+	j, ok, err := a.overlaySet(func() context.Context { left--; return step() }, s.analyzers, ps)
+	if err == nil {
+		for ; left >= 0; left-- { // those not looked at, and the end
+			step()
+		}
+	}
+	t.End()
 	if err != nil || !ok {
 		return err
 	}

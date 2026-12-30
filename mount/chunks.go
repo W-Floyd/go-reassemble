@@ -24,6 +24,7 @@ type webChunks struct {
 	Row   uint64 `json:"row"` // the webTask it is under
 	Op    string `json:"op"`
 	Name  string `json:"name"`
+	Unit  string `json:"unit,omitempty"`  // what it counts, if not bytes
 	Under uint64 `json:"under,omitempty"` // the task it is part of, and where in it: len 0: all
 	At    int64  `json:"at,omitempty"`
 	Len   int64  `json:"len,omitempty"`
@@ -95,7 +96,7 @@ func below(c reassemble.TaskChunks) uint64 {
 }
 
 func changedChunks(old, now reassemble.TaskChunks) webChunks {
-	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, State: int(now.State), Per: now.Per, Below: below(now), Lens: []int64{}, Runs: [][3]int{}}
+	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Unit: now.Unit, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, State: int(now.State), Per: now.Per, Below: below(now), Lens: []int64{}, Runs: [][3]int{}}
 	if old.Per != now.Per || len(old.Windows) != len(now.Windows) || len(now.Ends) < len(old.Ends) {
 		w.Reset, old = true, reassemble.TaskChunks{}
 		w.BaseSize = now.BaseSize

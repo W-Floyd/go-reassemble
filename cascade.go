@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"sync"
 )
@@ -13,7 +14,8 @@ import (
 type ghost struct {
 	id         uint64
 	kind, name string
-	at         span // in its parent's object; none: all of it
+	unit       string // what it counted, if not bytes
+	at         span   // in its parent's object; none: all of it
 	total      int64
 	state      ChunkState // waiting, done, or reused: read, but not built
 	m          *chunkMap
@@ -67,6 +69,7 @@ const (
 	ghostCells      = 16384
 	leastGhostCells = 16
 	maxWholeGhosts  = 4 // builds over all of one parent, ended: checks, of which there may be any number
+	maxPlacedGhosts = 4 // of one kind at one place, ended
 	maxToComeCells  = 4096
 	maxLaidParams   = 4 << 20 // bytes of a recipe's params read only to show what is to come
 )
@@ -129,12 +132,13 @@ func (t *Task) takeGhost(p *Task) {
 		if g.kind == "object" && g.at.len() == 0 && g.state != ChunkWaiting && p.objects > 1 {
 			return true // not all p's holds after all, so somewhere unknown in it
 		}
-		if g.at != at || at.len() == 0 && (g.state != ChunkWaiting || g.name != t.name) {
+		if g.at == at && at.len() > 0 && g.kind == "read" && t.kind == "read" {
+			return true // one of hundreds, maybe: only the last is shown
+		}
+		if g.at != at || g.state != ChunkWaiting || g.kind != t.kind || at.len() == 0 && g.name != t.name {
 			return false
 		}
-		if g.state == ChunkWaiting {
-			was = g
-		}
+		was = g
 		return true
 	})
 	p.mu.Unlock()
@@ -154,10 +158,27 @@ func (t *Task) takeGhost(p *Task) {
 	t.chunks.CompareAndSwap(nil, was.m)
 }
 
-// remember keeps t, ended, for as long as p, its parent, goes on. share is t's of its row's object.
-func (t *Task) remember(p *Task, share float64) {
+// outliver is a task under one that ends first, as a build begun ahead of need may be, and those under it.
+type outliver struct {
+	t    *Task
+	kids []outliver
+}
+
+// outlivers are those of t, ending. ts.mu is held.
+func (ts *tasks) outlivers(t *Task) (out []outliver) {
+	for _, k := range ts.m {
+		if k.parent == t.id {
+			out = append(out, outliver{k, ts.outlivers(k)})
+		}
+	}
+	return out
+}
+
+// asGhost is t as it stays, share its part of its row's object. What outlives it is done as far as it
+// needed that.
+func (t *Task) asGhost(share float64, outlive []outliver) *ghost {
 	t.mu.Lock()
-	g := &ghost{id: t.id, kind: t.kind, name: t.name, at: t.at.span(), total: t.total, state: ChunkDone}
+	g := &ghost{id: t.id, kind: t.kind, name: t.name, at: t.at.span(), total: t.total, state: ChunkDone, unit: t.counts()}
 	if g.total == 0 {
 		g.total = t.done
 	}
@@ -167,14 +188,7 @@ func (t *Task) remember(p *Task, share float64) {
 		m.set(m.add(g.total), ChunkDone)
 	}
 	for _, k := range t.ghosts {
-		if k.state == ChunkWaiting {
-			var front int64
-			if t.done >= g.total { // else it may not have been in order
-				front = g.total
-			}
-			if !k.readBy(m, front, g.total) {
-				continue
-			}
+		if k.state == ChunkWaiting { // not needed after all, or read from a cache
 			k = k.reused()
 		}
 		g.kids = append(g.kids, k)
@@ -184,6 +198,32 @@ func (t *Task) remember(p *Task, share float64) {
 		g.m = m.coarse(cellsFor(share))
 		g.total = max(g.total, g.m.end)
 	}
+	for _, o := range outlive {
+		of := share
+		if o.t.at.n > 0 {
+			of *= float64(o.t.at.n) / float64(max(g.total, o.t.at.n))
+		}
+		o.t.mu.Lock()
+		bare := o.t.unit != "bytes" && o.t.at.n == 0 && o.t.chunks.Load() == nil // never shown
+		o.t.mu.Unlock()
+		if !bare && !o.t.tooSmall(of) {
+			g.kids = append(g.kids, o.t.asGhost(of, o.kids))
+		}
+	}
+	return g
+}
+
+// counts is what t counts, "" if bytes. t.mu is held.
+func (t *Task) counts() string {
+	if t.unit == "bytes" {
+		return ""
+	}
+	return t.unit
+}
+
+// remember keeps t, ended, for as long as p, its parent, goes on. share is t's of its row's object.
+func (t *Task) remember(p *Task, share float64, outlive []outliver) {
+	g := t.asGhost(share, outlive)
 	if t.a.tasks.passPart(t, p) {
 		g.kids = slices.Clone(g.kids)
 		for i, k := range g.kids {
@@ -196,17 +236,24 @@ func (t *Task) remember(p *Task, share float64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n, check := 0, func(k *ghost) bool { return k.kind == "build" && k.at.len() == 0 && k.state != ChunkWaiting }
+	most := maxPlacedGhosts
+	switch {
+	case whole && g.kind == "build":
+		most = maxWholeGhosts
+	case whole:
+		most = math.MaxInt
+	case g.kind == "read": // as takeGhost
+		most = 1
+	}
+	like := func(k *ghost) bool { return k.kind == g.kind && k.at == g.at && k.state != ChunkWaiting }
+	n := 0
 	for _, k := range p.ghosts {
-		if check(k) {
+		if like(k) {
 			n++
 		}
 	}
 	p.ghosts = append(slices.DeleteFunc(slices.Clone(p.ghosts), func(k *ghost) bool {
-		if !whole {
-			return k.at == g.at
-		}
-		drop := g.kind == "build" && check(k) && n >= maxWholeGhosts
+		drop := like(k) && n >= most
 		if drop {
 			n--
 		}

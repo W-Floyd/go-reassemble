@@ -26,12 +26,13 @@ type TaskChunks struct {
 	ID         uint64 // the task's
 	Op         uint64 // the one of Status's Ops it is under
 	Kind, Name string
+	Unit       string // what it counts, if not bytes
 	// Under is the task it is part of, 0 for Op's own, and At and Len the bytes of that one's
 	// object it is over: all of them if Len is 0.
 	Under   uint64
 	At, Len int64
 	// State is waiting for a build to come, as the recipes say, reused for one that was not needed, what
-	// it makes being at hand, and done for a task that has ended under one still going: all but
+	// it makes being at hand, or no more of it read, and done for a task that has ended under one still going: all but
 	// small members of a container.
 	State ChunkState
 	// Below is, of a build to come, what it is, and so what is to come under it.
@@ -453,7 +454,8 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 				x.c.Front = t.done
 			}
 		}
-		if t.unit != "bytes" && x.m == nil {
+		x.c.Unit = t.counts()
+		if x.c.Unit != "" && x.m == nil {
 			x.c.Front = t.done
 		}
 		x.work = x.m == nil && t.behind
@@ -482,17 +484,19 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		return x
 	}
 	var shows []*shown
+	stay := map[uint64]bool{} // tasks shown as they were when what they were under ended
 	var show func(gs []*ghost, under *shown) bool
 	show = func(gs []*ghost, under *shown) (any bool) {
 		for _, g := range gs {
 			if g.state == ChunkWaiting && g.readBy(under.m, under.c.Front, under.c.Total) {
 				g = g.reused()
 			}
-			x := &shown{c: TaskChunks{ID: g.id, Op: under.c.Op, Kind: g.kind, Name: g.name, Under: under.c.ID, At: g.at.start, Len: g.at.len(), Total: g.total, State: g.state, Below: g.below, Per: 1}, m: g.m, want: true}
+			x := &shown{c: TaskChunks{ID: g.id, Op: under.c.Op, Kind: g.kind, Name: g.name, Unit: g.unit, Under: under.c.ID, At: g.at.start, Len: g.at.len(), Total: g.total, State: g.state, Below: g.below, Per: 1}, m: g.m, want: true}
 			if g.state >= ChunkDone {
 				x.c.Front = g.total
 			}
 			shows = append(shows, x)
+			stay[g.id] = true
 			show(g.kids, x)
 			any = true
 		}
@@ -512,7 +516,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	}
 	a.tasks.mu.Unlock()
 	for _, x := range all {
-		if x.want {
+		if x.want && !stay[x.c.ID] {
 			shows = append(shows, x)
 		}
 	}

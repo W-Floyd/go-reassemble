@@ -90,7 +90,9 @@ the containers not looked at before, and is not done where there are none; an in
 it is opened; under a file found stored already, the check that it can still be rebuilt, once that takes over a second, with how many recipes it has read. An image of logical partitions shows them all from the start. Other containers read at random, not as a stream, show only the files under way: where the others
 are is known only once they are done. A file joined from a container's members, as a split image is, is at
 no one place in it: its joining is a strip below all of them, as wide as the container, and its unpacking
-another below that. What a strip has shown as done stays so.
+another below that. Before it, the check of whether the container's parts of an image go together has a strip, a chunk for
+each part, and what is built to read it. What a strip has shown as done stays so, and stays there: what is done next at the same place, as a file checked,
+then read, has a strip below it.
 
 Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up; scroll
 to zoom, drag to move, Esc or the button under it, there while zoomed in, to see all. Drag the grip under it to make the view higher or lower, kept in

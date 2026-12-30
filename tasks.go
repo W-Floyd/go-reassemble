@@ -451,20 +451,23 @@ func (t *Task) End() {
 	delete(t.a.tasks.m, t.id)
 	p := t.a.tasks.m[t.parent]
 	share, shown := 0., false
+	var outlive []outliver
 	if t.a.tasks.isRow(t) {
 		t.a.tasks.rowEnded(t)
 		if p != nil && unit == "bytes" && t.at.n > 0 { // a pass's part, now shown as some of the pass
 			share = float64(t.at.n) / float64(max(findTotal(p), t.at.n))
 			shown = share >= leastShown
 		}
-	} else if t.at.n > 0 && unit != "bytes" { // a check, which leaves nothing done there
 	} else if t.at.n > 0 || !t.a.tasks.isRow(p) && (t.kind != "object" || p.only()) {
 		share = t.a.tasks.within(t)
 		shown = !t.tooSmall(share)
 	}
+	if shown {
+		outlive = t.a.tasks.outlivers(t)
+	}
 	t.a.tasks.mu.Unlock()
 	if m := t.chunks.Load(); shown && (m == nil || m.windows == nil) {
-		t.remember(p, share)
+		t.remember(p, share, outlive)
 	}
 	if p != nil {
 		p.mu.Lock()

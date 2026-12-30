@@ -183,7 +183,15 @@ func TestOverlay(t *testing.T) {
 			}
 			defer later.Close()
 			for _, st := range []reassemble.Store{memstore.New(), fs, later} {
-				a := newArchive(t, st, reg, reassemble.WithLog(t.Logf))
+				var mu sync.Mutex
+				var looked []string // at what parts, and how many
+				a := newArchive(t, st, reg, reassemble.WithLog(t.Logf), reassemble.WithObserver(func(e reassemble.Event) {
+					if e, ok := e.(reassemble.TaskEnded); ok && e.Status.Kind == "finding" {
+						mu.Lock()
+						defer mu.Unlock()
+						looked = append(looked, fmt.Sprint(e.Status.Name, " ", e.Status.Done, "/", e.Status.Total))
+					}
+				}))
 				if st == later { // by a rescan, what was ingested having been left as it was
 					a = newArchive(t, st, reg, reassemble.WithEffort(reassemble.EffortStore))
 				}
@@ -224,6 +232,12 @@ func TestOverlay(t *testing.T) {
 				if st == later {
 					atIngest, byRescan = 0, len(tt.want)
 					a = newArchive(t, st, reg, reassemble.WithLog(t.Logf))
+				}
+				if tt.want != nil && st != later {
+					first := slices.Concat(tt.tars, tt.zips)[0]
+					if want := fmt.Sprintf("img/system.img_sparsechunk %d/%[1]d", len(first)); !slices.Contains(looked, want) {
+						t.Errorf("the ingest is shown to look at %q, not %q", looked, want)
+					}
 				}
 				if n := len(views()); n != atIngest {
 					t.Errorf("%d joined at ingest, want %d", n, atIngest)

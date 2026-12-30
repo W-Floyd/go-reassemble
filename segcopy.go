@@ -228,7 +228,7 @@ func placeInputs(ctx context.Context, inputs []Input, n int, seg func(i int) (in
 	for i := range n {
 		k, size := seg(i)
 		if k >= 0 {
-			if in, ok := inputs[k].(*nodeInput); ok && in.Size() >= in.a.progressMin && TaskOf(in.ctx) == TaskOf(ctx) { // others have no task
+			if in, ok := inputs[k].(*nodeInput); ok && in.Size() >= in.a.shownMin() && TaskOf(in.ctx) == TaskOf(ctx) { // others have no task
 				s, ok := at[in]
 				if !ok {
 					s.start = off

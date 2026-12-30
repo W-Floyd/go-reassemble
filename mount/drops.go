@@ -764,12 +764,22 @@ func (d *drops) store(ctx context.Context, w *drop, gen int, name string) (id re
 		return id, 0, err // renamed since: tried again
 	}
 	defer f.Close()
-	dg, err := d.a.Ingest(ctx, f, reassemble.Hint{Path: path.Base(name)})
+	fi, err := f.Stat()
+	if err != nil {
+		return id, 0, err
+	}
+	sizes := []int64{fi.Size(), fi.Size()}
+	if d.o.SkipVerify {
+		sizes = sizes[:1]
+	}
+	job := d.a.StartStages(ctx, "storing", path.Base(name), sizes...)
+	defer func() { job.End(err) }()
+	dg, err := d.a.Ingest(job.In(0), f, reassemble.Hint{Path: path.Base(name)})
 	if err != nil {
 		return id, 0, err
 	}
 	if !d.o.SkipVerify {
-		if _, err := d.a.Verify(ctx, dg.ID, false); err != nil {
+		if _, err := d.a.Verify(job.In(1), dg.ID, false); err != nil {
 			return id, 0, fmt.Errorf("does not rebuild: %w", err)
 		}
 	}

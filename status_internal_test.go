@@ -16,6 +16,8 @@ func TestOpsOf(t *testing.T) {
 		t.ETA, t.Rate, t.RateOver = time.Minute, 2.5, 40*time.Second
 		return t
 	}
+	staged := func(t TaskStatus) TaskStatus { t.stages = true; return t }
+	tiny := func(t TaskStatus) TaskStatus { t.small = true; return t }
 	step := func(kind, name string, done, total int64) *Step {
 		return &Step{Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
 	}
@@ -61,6 +63,9 @@ func TestOpsOf(t *testing.T) {
 				{ID: 3, Op: "pack", Object: "a", Unit: "bytes", Total: 50, Step: step("diff", "base", 7, 50)},
 				{ID: 4, Op: "pack", Object: "b", Unit: "bytes", Total: 50},
 			}}, {}}},
+		{"an object's stage", []TaskStatus{staged(task(1, 0, "storing", "x", 9950, 20000)), task(2, 1, "ingest", "x", 9950, 10000), task(3, 2, "check", "cat@1", 5, 9)},
+			[]OpStatus{{Parts: []OpStatus{{ID: 2, Op: "ingest", Object: "x", Unit: "bytes", Done: 9950, Total: 10000, Step: step("check", "cat@1", 5, 9), Finishing: &Finishing{Checks: 1, Done: 5, Total: 9}}}}}},
+		{"but for what is too small to report", []TaskStatus{task(1, 0, "verify", "x", 5, 100), tiny(task(2, 1, "build", "cat@1", 1, 2))}, []OpStatus{{}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := opsOf(tt.tasks)

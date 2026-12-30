@@ -409,7 +409,7 @@ func (a *Archive) rescanMembers(ctx context.Context, ans analyzers, ts []Target,
 	return concurrently(ctx, a, "joining", ts, func(t Target) Hash { return t.ID }, sizes, hints.kind, func(a *Archive, tg Target, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, tg.ID)
 		defer claimed.release()
-		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", hints.name(tg.ID), tg.Size)
+		octx, t := a.withTask(objParent(ctx, prog, objTasks, tg.ID), "object", hints.name(tg.ID), tg.Size)
 		defer t.End()
 		prog.track(tg.ID, t)
 		rs, err := a.store.Recipes(tg.ID)
@@ -513,11 +513,11 @@ func deleteHints(hs []Hint, del func(Hint) (bool, error)) ([]Hint, error) {
 // objParent is the context an object's task starts under: ctx, so each is a top task of its
 // own with objTasks, else the pass's task. Either way the pass credits the object from its
 // task's tree.
-func objParent(ctx context.Context, prog *progress, objTasks bool) context.Context {
+func objParent(ctx context.Context, prog *progress, objTasks bool, h Hash) context.Context {
 	if objTasks {
 		return ctx
 	}
-	return context.WithValue(ctx, taskKey{}, prog.task)
+	return prog.under(ctx, h)
 }
 
 type rescanItem struct {
@@ -545,7 +545,7 @@ func (a *Archive) rescanBlobs(ctx context.Context, ans analyzers, todo []rescanI
 			mu.Unlock()
 			return nil
 		}
-		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", hints.name(b.h), b.size)
+		octx, t := a.withTask(objParent(ctx, prog, objTasks, b.h), "object", hints.name(b.h), b.size)
 		defer t.End()
 		prog.track(b.h, t)
 		ok := false
@@ -683,7 +683,7 @@ func (a *Archive) rescanBuilt(ctx context.Context, todo []rescanJob, prov map[Ha
 	return concurrently(ctx, a, "revising", todo, func(j rescanJob) Hash { return j.h }, sizes, hints.kind, func(a *Archive, j rescanJob, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, j.h)
 		defer claimed.release()
-		octx, t := a.withTask(objParent(ctx, prog, objTasks), "object", hints.name(j.h), tgt[j.h].Size)
+		octx, t := a.withTask(objParent(ctx, prog, objTasks, j.h), "object", hints.name(j.h), tgt[j.h].Size)
 		defer t.End()
 		prog.track(j.h, t)
 		packed := prov[j.h] == nil

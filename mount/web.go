@@ -294,7 +294,7 @@ type waitingFile struct {
 }
 
 type webTask struct {
-	ID        uint64                `json:"id,omitempty"` // webChunks.Row
+	ID        uint64                `json:"id,omitempty"` // of a top one, webChunks.Row
 	Op        string                `json:"op"`
 	Object    string                `json:"object"`
 	Unit      string                `json:"unit"`
@@ -330,9 +330,9 @@ func webTasks(ops []reassemble.OpStatus) (ts []webTask, more, idle webRest) {
 	ts = []webTask{}
 	for _, o := range ops { // oldest first
 		if len(o.Parts) == 1 && o.Object == "" && o.Parts[0].Op == "object" && o.Total > 0 && o.Parts[0].Total == o.Total {
-			verb := o.Op // a pass over one object: they are one row
+			id, verb := o.ID, o.Op // a pass over one object: they are one row
 			o = o.Parts[0]
-			o.Op = verb
+			o.ID, o.Op = id, verb
 		}
 		switch {
 		case o.Op == "aliases" && o.Done > 0 && o.Done >= o.Total && o.Step == nil: // caught up

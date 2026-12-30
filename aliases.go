@@ -431,7 +431,7 @@ func (a *Archive) aliasOne(ctx context.Context, h Hash, size int64, kinds []Dige
 	want := Digests{h, size}
 	var t *Task
 	if size >= a.progressMin { // its bytes hashed, under the alias run or pool
-		ctx, t = a.withTask(ctx, "alias", h.String(), size)
+		ctx, t = a.withTask(prog.under(ctx, h), "alias", h.String(), size)
 		defer t.End()
 		prog.track(h, t)
 	}

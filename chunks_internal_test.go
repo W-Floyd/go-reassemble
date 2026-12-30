@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -89,11 +90,11 @@ func TestChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := a.Chunks(nil)
-	if len(got) != 2 || got[0].ID != bt.id || got[0].Op != bt.id || got[0].Under != 0 || got[0].Ends != nil {
+	if len(got) != 3 || got[0].ID != pt.id || got[1].ID != bt.id || got[1].Op != pt.id || got[1].Under != pt.id || got[1].Ends != nil {
 		t.Fatalf("what the build is under: %+v", got)
 	}
-	got = got[1:]
-	if got[0].ID != ct.id || got[0].Op != bt.id || got[0].Under != bt.id || got[0].Total != 10 || got[0].Per != 1 ||
+	got = got[2:]
+	if got[0].ID != ct.id || got[0].Op != pt.id || got[0].Under != bt.id || got[0].Total != 10 || got[0].Per != 1 ||
 		!slices.Equal(got[0].Ends, []int64{4, 10}) || !slices.Equal(got[0].States, []ChunkState{ChunkDone, ChunkDone}) {
 		t.Fatalf("build: %+v", got)
 	}
@@ -101,10 +102,10 @@ func TestChunks(t *testing.T) {
 		t.Errorf("written to %d before anything was", got[0].Front)
 	}
 	ct.Set(7, 0)
-	if got = a.Chunks(nil)[1:]; got[0].Front != 7 {
+	if got = a.Chunks(nil)[2:]; got[0].Front != 7 {
 		t.Errorf("written to %d, want 7", got[0].Front)
 	}
-	if again := a.Chunks(map[uint64]uint64{ct.id: got[0].Version}); len(again) != 2 || again[1].Ends != nil {
+	if again := a.Chunks(map[uint64]uint64{ct.id: got[0].Version}); len(again) != 3 || again[2].Ends != nil {
 		t.Errorf("unchanged: %+v", again)
 	}
 	if ct.End(); len(a.Chunks(nil)) != 0 {
@@ -145,14 +146,19 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"row  0+0", "e row 20+50"}},
 		{"ended, nothing known of it", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, false}, {kind: "end", name: "c"}},
 			[]string{"row  0+0", "b row 20+50"}},
-		{"ended, too little or too deep", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, true}, {kind: "end", name: "a"},
+		{"ended, too little", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, true}, {kind: "end", name: "a"},
 			{"row", "build", "b", 1 << 20, 0, 1 << 20, false}, {"b", "build", "c", 1 << 20, 0, 1 << 20, false}, {"c", "build", "d", 1 << 20, 0, 1 << 20, true}, {kind: "end", name: "d"}},
-			[]string{"row  0+0", "b row 0+1048576", "c b 0+1048576"}},
+			[]string{"row  0+0", "b row 0+1048576", "c b 0+1048576", "d c 0+1048576 done"}},
+		{"of a pass, however little", []task{{"", "packing", "", 1 << 20, 0, 0, true}, {"", "pack", "x", 2, 10, 2, false}, {"x", "build", "b", 2, 0, 1, false}, {"", "pack", "y", 2, 12, 2, false}},
+			[]string{"  0+0", "x pass 10+2", "b x 0+1", "y pass 12+2"}},
+		{"of a pass, ended", []task{{"", "packing", "", 100, 0, 0, true}, {"", "pack", "x", 50, 10, 50, false}, {"x", "build", "b", 50, 0, 25, true}, {kind: "end", name: "b"}, {kind: "end", name: "x"}},
+			[]string{"  0+0", "x pass 10+50 done", "b x 0+25 done"}},
 		{"ended, its place unknown", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"row", "object", "y", 9, 0, 0, true}, {kind: "end", name: "x"}, {kind: "end", name: "y"}},
 			[]string{"row  0+0"}},
 	} {
 		a := &Archive{archive: &archive{progressMin: 1 << 40}}
-		ctxs, ids, names := map[string]context.Context{"": context.Background()}, map[uint64]string{}, map[string]uint64{}
+		ctxs, ids := map[string]context.Context{"": context.Background()}, map[uint64]string{}
+		var top uint64
 		for _, x := range tt.tasks {
 			if x.kind == "end" {
 				TaskOf(ctxs[x.name]).End()
@@ -168,7 +174,8 @@ func TestChunksPlaced(t *testing.T) {
 				m.add(x.total)
 				k.setChunks(m)
 			}
-			ctxs[x.name], ids[k.id], names[x.name] = ctx, x.name, k.id
+			ctxs[x.name], ids[k.id] = ctx, cmp.Or(x.name, "pass")
+			top = cmp.Or(top, k.id)
 		}
 		var got []string
 		for _, c := range a.Chunks(nil) {
@@ -177,7 +184,7 @@ func TestChunksPlaced(t *testing.T) {
 				s += map[ChunkState]string{ChunkDone: " done"}[c.State]
 			}
 			got = append(got, s)
-			if c.Op != names["row"] {
+			if c.Op != top {
 				t.Errorf("%s: %s is of row %s", tt.name, c.Name, ids[c.Op])
 			}
 		}

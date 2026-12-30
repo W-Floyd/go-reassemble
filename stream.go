@@ -213,7 +213,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	defer em.release() // before cancel: members ingested meanwhile are as good on any path
 	sized := src.size >= 0
 	p := &pass{a: a, br: br, dg: a.newDigester(src.size), hd: a.newHeadDigester(), size: src.size, routing: true, em: em, cancel: cancel, group: NewGroup()}
-	if src.size < 0 || src.size >= a.progressMin {
+	if src.size < 0 || src.size >= a.shownMin() {
 		p.chunks = newChunkMap()
 		at.setChunks(p.chunks)
 		if f, ok := an.(Foreteller); ok && sized {

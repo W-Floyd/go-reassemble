@@ -1626,7 +1626,7 @@ func (pk *packer) schedule(ctx context.Context, blobs []Hash, sizes map[Hash]int
 					return gctx.Err()
 				}
 				prog.begin(blobs[i])
-				bctx, bt := pk.a.withTask(context.WithValue(gctx, diffCostKey{}, est.wholeDiff), "pack", blobs[i].String(), sizes[blobs[i]])
+				bctx, bt := pk.a.withTask(context.WithValue(prog.under(gctx, blobs[i]), diffCostKey{}, est.wholeDiff), "pack", blobs[i].String(), sizes[blobs[i]])
 				est.begin(i, bt) // a whole diff's progress cannot be seen
 				err := pk.blob(bctx, blobs[i])
 				bt.End()

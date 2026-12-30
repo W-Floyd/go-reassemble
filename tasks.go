@@ -45,6 +45,8 @@ type Task struct {
 	// is set once those to come are among them.
 	ghosts []*ghost
 	laid   bool
+	stages bool // of Stages
+	small  bool // too small to report, there to be shown by Chunks alone
 
 	chunks atomic.Pointer[chunkMap] // nil if not known
 }
@@ -64,6 +66,8 @@ type TaskStatus struct {
 	// Children are the subtasks started so far, Finished of them ended: a container's
 	// members are found as it is read, so Children grows until the task ends.
 	Children, Finished int
+
+	stages, small bool
 }
 
 type taskKey struct{}
@@ -184,6 +188,7 @@ func (a *Archive) startUnitTask(parent uint64, kind, name, unit string, total in
 
 func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, total int64) *Task {
 	t := &Task{a: a, parent: parent, kind: kind, name: name, unit: unit, total: total, start: time.Now(), at: at}
+	t.small = kind == "build" && !a.reported(unit, total)
 	t.rate.sample(t.start, 0)
 	a.tasks.mu.Lock()
 	if a.tasks.m == nil {
@@ -199,9 +204,11 @@ func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, 
 	}
 	a.tasks.mu.Unlock()
 	if p != nil {
-		p.mu.Lock()
-		p.children++
-		p.mu.Unlock()
+		if !t.small {
+			p.mu.Lock()
+			p.children++
+			p.mu.Unlock()
+		}
 		t.takeGhost(p)
 	}
 	if a.reported(unit, total) {
@@ -228,7 +235,7 @@ func (t *Task) setRefresh(refresh func()) {
 func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) (context.Context, *Task) {
 	var parent uint64
 	var at place
-	if p := TaskOf(ctx); p != nil && p.a == a {
+	if p := TaskOf(ctx); p != nil && p.a.archive == a.archive { // of any handle of it
 		parent, at = p.id, placeOf(ctx, p)
 	}
 	t := a.startTaskAt(at, parent, kind, name, "bytes", total)
@@ -240,7 +247,7 @@ func (a *Archive) withTask(ctx context.Context, kind, name string, total int64) 
 func (a *Archive) countTask(ctx context.Context, kind, name, unit string, total int64) (context.Context, *Task) {
 	var parent uint64
 	var at place
-	if p := TaskOf(ctx); p != nil && p.a == a {
+	if p := TaskOf(ctx); p != nil && p.a.archive == a.archive { // of any handle of it
 		parent, at = p.id, placeOf(ctx, p)
 	}
 	t := a.startTaskAt(at, parent, kind, name, unit, total)
@@ -368,6 +375,10 @@ func (t *Task) End() {
 	share, shown := 0., false
 	if t.a.tasks.isRow(t) {
 		t.a.tasks.rowEnded(t)
+		if p != nil && unit == "bytes" && t.at.n > 0 { // a pass's part, now shown as some of the pass
+			share = float64(t.at.n) / float64(max(findTotal(p), t.at.n))
+			shown = share >= leastShown
+		}
 	} else if unit == "bytes" && t.at.n > 0 || t.kind != "object" && !t.a.tasks.isRow(p) {
 		var depth int
 		share, depth = t.a.tasks.within(t)
@@ -379,7 +390,9 @@ func (t *Task) End() {
 	}
 	if p != nil {
 		p.mu.Lock()
-		p.finished++
+		if !t.small {
+			p.finished++
+		}
 		if unit == "bytes" && t.kind == "object" { // an analysis ended is an attempt, its object not done
 			p.finishedBytes += total
 		}
@@ -403,7 +416,7 @@ func (t *Task) status(now time.Time) TaskStatus {
 	t.bringUpToDate()
 	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
-		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished}
+		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small}
 	s.Rate, s.RateOver = t.rate.rate(now, t.done-t.from)
 	eta, from := t.eta, t.from
 	t.mu.Unlock()
@@ -499,12 +512,15 @@ func (a *Archive) workDone(tops []*Task) map[*Task]float64 {
 	a.tasks.mu.Lock()
 	nodes := make(map[uint64]*node, len(a.tasks.m))
 	for id, t := range a.tasks.m {
+		if t.small {
+			continue
+		}
 		t.mu.Lock()
 		nodes[id] = &node{done: t.done, total: t.total, finished: t.finishedBytes, bytes: t.unit == "bytes", object: t.kind == "object", behind: t.behind}
 		t.mu.Unlock()
 	}
 	for id, t := range a.tasks.m {
-		if p := nodes[t.parent]; p != nil && t.parent != 0 {
+		if p := nodes[t.parent]; p != nil && t.parent != 0 && !t.small {
 			p.kids = append(p.kids, id)
 		}
 	}

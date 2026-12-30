@@ -229,6 +229,12 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 	if err != nil {
 		return nil, err
 	}
+	if n := len(sets) + len(splits); n+len(firsts) > 0 { // telling reads the parts, which may be builds
+		var t *Task
+		ctx, t = a.countTask(ctx, "finding", "split files", "names", int64(n))
+		defer t.End()
+	}
+	found := TaskOf(ctx)
 	var out []joinSet
 	for _, stem := range slices.Sorted(maps.Keys(sets)) {
 		s := sets[stem]
@@ -262,6 +268,7 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 			}
 			out = append(out, js...)
 		}
+		found.Add(1)
 	}
 	for _, stem := range slices.Sorted(maps.Keys(splits)) {
 		js, err := a.splitSetsOf(ctx, ans, splitBy, splits[stem])
@@ -269,6 +276,7 @@ func (a *Archive) joinSets(ctx context.Context, ans analyzers) ([]joinSet, error
 			return nil, err
 		}
 		out = append(out, js...)
+		found.Add(1)
 	}
 	// One tried is dropped only now: it still makes another with its first part ambiguous.
 	var ferr error
@@ -898,7 +906,7 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 	return concurrently(ctx, a, "joining", []Hash{d.ID}, func(h Hash) Hash { return h }, map[Hash]int64{d.ID: d.Size}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, pool *idlePool) error {
 		claimed := claimObject(a, h)
 		defer claimed.release()
-		octx, t := a.withTask(objParent(ctx, prog, false), "object", j.path, d.Size)
+		octx, t := a.withTask(objParent(ctx, prog, false, h), "object", j.path, d.Size)
 		defer t.End()
 		prog.track(h, t)
 		obj := &partsObject{a: a, ctx: octx, parts: j.parts, starts: starts, d: d, hint: hint}

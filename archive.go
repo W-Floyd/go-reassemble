@@ -1141,9 +1141,8 @@ func (a *Archive) buildRange(ctx context.Context, node *node, off, n int64, w io
 		// a recipe-less node here means the planner broke that invariant.
 		return fmt.Errorf("reassemble: %s: no recipe to build a range from", node.hash)
 	}
-	if n >= a.progressMin { // a task of the range's bytes, as runInner makes of an input's
-		var t *Task
-		ctx, t = a.withTask(ctx, "build", node.recipe.Op, n)
+	ctx, t := a.buildTask(ctx, node, n) // of the range's bytes, as runInner's is of an input's
+	if t != nil {
 		defer t.End()
 		w = &taskWriter{w: w, t: t}
 	}
@@ -1309,6 +1308,10 @@ func (a *Archive) verify(ctx context.Context, h Hash, aliases bool, count *Task)
 	ah := newAliasHasher(a.id, kinds, n.size, 0, nil)
 	p, vctx := a.startStream(ctx, "verify", h.String(), n.size, nil)
 	p.arm()
+	if p == nil && count == nil && n.size >= a.shownMin() { // too small to report, but what it builds is shown under it
+		vctx, count = a.withTask(ctx, "verify", h.String(), n.size)
+		defer count.End()
+	}
 	_, err = a.execPlanned(vctx, n, &taskWriter{&progressWriter{w: ah, p: p}, count}, digestNone)
 	p.stop()
 	d, got := ah.Sum()
@@ -1377,12 +1380,24 @@ func (a *Archive) execPlanned(ctx context.Context, n *node, w io.Writer, mode di
 	return dg.Sum(), nil
 }
 
+// buildTask is ctx carrying a task for a build of size bytes of n, if large enough to show. One under
+// no task is a read of n: nothing else says what is read.
+func (a *Archive) buildTask(ctx context.Context, n *node, size int64) (context.Context, *Task) {
+	top := TaskOf(ctx) == nil
+	switch {
+	case n.recipe == nil || size < a.shownMin() || top && size < a.progressMin:
+		return ctx, nil
+	case top && n.hash != Hash{}:
+		return a.withTask(ctx, "read", n.hash.String(), size)
+	}
+	return a.withTask(ctx, "build", n.recipe.Op, size)
+}
+
 // runInner builds n as an input of what is being built, checking its size: its hash is
 // checked only withInnerChecks, since a wrong input makes a wrong output, which is checked.
 func (a *Archive) runInner(ctx context.Context, n *node, w io.Writer) error {
-	if n.recipe != nil && n.size >= a.progressMin { // a task under what reads it, its own inputs' under it
-		var t *Task
-		ctx, t = a.withTask(ctx, "build", n.recipe.Op, n.size)
+	ctx, t := a.buildTask(ctx, n, n.size) // under what reads it, its own inputs' under it
+	if t != nil {
 		defer t.End()
 		w = &taskWriter{w: w, t: t}
 	}

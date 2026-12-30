@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"strings"
@@ -40,6 +41,7 @@ type progress struct {
 	// chunks are the task's, one a blob, and chunkOf which is each one's, until it ends.
 	chunks  *chunkMap
 	chunkOf map[Hash]int
+	places  map[Hash]span // of each blob in the task's object
 }
 
 // DefaultProgressEvery is how often long passes log and report their progress
@@ -68,14 +70,25 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.chunks, p.chunkOf = newChunkMap(), make(map[Hash]int, len(blobs))
+	p.chunks, p.chunkOf, p.places = newChunkMap(), make(map[Hash]int, len(blobs)), make(map[Hash]span, len(blobs))
 	for _, h := range blobs {
 		if _, ok := p.chunkOf[h]; !ok {
+			at := p.chunks.end
 			p.chunkOf[h] = p.chunks.add(sizes[h])
+			p.places[h] = span{at, at + sizes[h]}
 		}
 	}
 	p.task.setChunks(p.chunks)
 	return p
+}
+
+// under is ctx for h's work, under the pass's task.
+func (p *progress) under(ctx context.Context, h Hash) context.Context {
+	if p == nil {
+		return ctx
+	}
+	at := p.places[h]
+	return placeIn(context.WithValue(ctx, taskKey{}, p.task), at.start, at.len())
 }
 
 // newCountProgress is newProgress for a pass whose work is about the same for each blob,

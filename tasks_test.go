@@ -257,7 +257,7 @@ func TestPassOfOneTimeLeft(t *testing.T) {
 				return nil
 			}
 			first = false
-			_, o := a.withTask(objParent(t.Context(), prog, false), "object", "x", 10e9)
+			_, o := a.withTask(objParent(t.Context(), prog, false, h), "object", "x", 10e9)
 			defer o.End()
 			prog.track(h, o)
 			o.Set(5e9, 0)

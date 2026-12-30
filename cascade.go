@@ -19,8 +19,8 @@ type ghost struct {
 }
 
 const (
-	// ghostDepth is how many places deep in its row's object a ghost may be: the page shows no more.
-	ghostDepth = 2
+	// ghostDepth is how many places deep in its row's object a ghost may be.
+	ghostDepth = 16
 	// ghostCells bounds the cells of the ghosts at one depth of a row, but for leastGhostCells each.
 	ghostCells      = 16384
 	leastGhostCells = 16
@@ -47,8 +47,11 @@ func findTotal(t *Task) int64 {
 // isRow is whether t is shown in a row of its own: a top task, or a pass's part. ts.mu is held.
 func (ts *tasks) isRow(t *Task) bool {
 	p := ts.m[t.parent]
-	return p == nil || p.parent == 0 && p.name == ""
+	return p == nil || ts.passPart(t, p)
 }
+
+// passPart is whether t, under p, is one of the objects of a pass.
+func (ts *tasks) passPart(t, p *Task) bool { return p.parent == 0 && p.name == "" }
 
 // within is how much of its row's object t is over, and how many places deep. ts.mu is held.
 func (ts *tasks) within(t *Task) (share float64, depth int) {
@@ -104,6 +107,12 @@ func (t *Task) remember(p *Task, share float64) {
 		g.m = m.coarse(cellsFor(share))
 		g.total = max(g.total, g.m.end)
 	}
+	if t.a.tasks.passPart(t, p) {
+		g.kids = slices.Clone(g.kids)
+		for i, k := range g.kids {
+			g.kids[i] = k.shrunk(share)
+		}
+	}
 	whole := g.at.len() == 0
 	if whole && g.m == nil && len(g.kids) == 0 {
 		return
@@ -126,6 +135,25 @@ func (t *Task) remember(p *Task, share float64) {
 		}
 		return drop
 	}), g)
+}
+
+// shrunk is g, share of its row's object, with no more of it than that is to have.
+func (g *ghost) shrunk(share float64) *ghost {
+	c := *g
+	if c.m != nil {
+		c.m = c.m.coarse(cellsFor(share))
+	}
+	c.kids = nil
+	for _, k := range g.kids {
+		of := share
+		if k.at.len() > 0 {
+			of *= float64(k.at.len()) / float64(max(g.total, k.at.len()))
+		}
+		if of >= leastShown {
+			c.kids = append(c.kids, k.shrunk(of))
+		}
+	}
+	return &c
 }
 
 func cellsFor(share float64) int { return max(int(ghostCells*share), leastGhostCells) }
@@ -201,7 +229,7 @@ func (t *Task) layGhosts(at map[*nodeInput]span) {
 // toCome is the build of n, for at of what reads it, share of its row's object and depth places deep
 // in it. nil if it is no build, or too small to show.
 func (a *Archive) toCome(n *node, at span, share float64, depth int) *ghost {
-	if n == nil || n.recipe == nil || n.op == nil || n.size < a.progressMin || share < leastShown || depth > ghostDepth {
+	if n == nil || n.recipe == nil || n.op == nil || n.size < a.shownMin() || share < leastShown || depth > ghostDepth {
 		return nil
 	}
 	a.tasks.mu.Lock()

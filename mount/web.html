@@ -25,14 +25,12 @@ td.name { overflow-wrap: anywhere; } td.num, th.num { text-align: right; white-s
 a { color: var(--link); } .bad { color: var(--bad); }
 button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: inherit; cursor: pointer; }
 button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor: default; }
-/* A lane is of one size whatever its task is at, so nothing below it moves. */
-.lane { border-top: 1px solid var(--line); padding: 6px 14px 8px; } .lane.ended > :not(.kids) { opacity: .35; }
-.lane > .kids { margin: 8px -14px -8px 20px; } .lane > .kids:empty { display: none; } .lane .kids .lane { padding-right: 14px; }
-.lane .line { display: flex; gap: 12px; height: 21px; } .lane .line > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lane .line > :last-child { flex: none; width: 9rem; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.slot { height: 18px; margin-top: 3px; position: relative; } .slot.tall { height: 66px; }
-.slot .bar { height: 18px; border-radius: 3px; background: var(--line); overflow: hidden; } .slot .bar i { display: block; height: 100%; width: 0; background: var(--done); }
-.slot canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; border-radius: 3px; background: var(--card); touch-action: pan-y; } .slot canvas[hidden] { display: none; }
+#stack { padding: 0 14px 6px; } #stack canvas { display: block; width: 100%; border-radius: 3px; cursor: pointer; touch-action: pan-y; }
+#hover { height: 42px; margin-top: 6px; overflow: hidden; overflow-wrap: anywhere; }
+/* A job's line is of one height whatever it is at, so nothing below it moves. */
+.job { display: flex; gap: 12px; height: 32px; line-height: 21px; border-top: 1px solid var(--line); padding: 5px 14px; cursor: pointer; } .job.ended { opacity: .45; }
+.job > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .job > :first-child { flex: 0 1 auto; min-width: 6rem; } .job > :nth-child(2) { flex: 1 1 0; min-width: 6rem; }
+.job > :last-child { flex: none; min-width: 10rem; text-align: right; font-variant-numeric: tabular-nums; }
 .key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 12px; vertical-align: -1px; }
 #error { padding: 10px 14px; border: 1px solid var(--bad); border-radius: 8px; color: var(--bad); }
 </style>
@@ -54,7 +52,7 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
       <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
-    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="Under a strip is what its chunks are made of, each where it goes: to come, under way and done. Scroll over one to zoom, drag to move, double-click to see all of it. Under a delta's is its base, tied to the chunks diffed against each part of it; a faint tie is a guess"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored already<i style="background:var(--new)"></i>new bytes in a delta <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
+    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored already<i style="background:var(--new)"></i>new bytes in a delta <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div class="dim" id="hover"></div></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
     <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
     <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
     <section><div class="head"><h2>What is made again when read</h2><span class="dim">not kept as it is, but built from what is</span></div><table><thead><tr><th>How</th><th class="num">Objects</th><th class="num">Size once built</th></tr></thead><tbody id="ops"></tbody></table><div class="foot dim">A file in an archive in an image counts at each layer, so sizes come to more than was stored. They are not space on disk.</div></section>
@@ -129,18 +127,7 @@ function barOf(t) {
   if (st && st.done && st.done < st.total) return [st.done, st.total];
   return t.expected > t.seconds ? [t.seconds, t.expected] : null;
 }
-const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for', freeing: 'checking nothing needs the parts of' };
-// A lane shows one task, and those under it in lanes of their own.
-function newLane() {
-  const what = el('span'), time = el('span'), text = el('span'), about = el('span', { className: 'dim' }), fill = el('i'), hover = el('span', { hidden: true }), count = el('span');
-  const l = { id: 0, top: null, blocks: [], view: null, over: null, tall: false, kids: [], what, time, text, about, fill, hover, count, ended: 0 };
-  l.canvas = el('canvas', { hidden: true });
-  l.slot = el('div', { className: 'slot' }, el('div', { className: 'bar' }, fill), l.canvas);
-  watchPointer(l);
-  l.inner = el('div', { className: 'kids' });
-  l.box = el('div', { className: 'lane' }, el('div', { className: 'line' }, what, time), el('div', { className: 'line dim' }, el('span', {}, text, count, hover), about), l.slot, l.inner);
-  return l;
-}
+const verbs = { aliases: 'checking', packing: 'packing the store', pack: 'delta for', freeing: 'checking nothing needs the parts of', finding: 'looking for' };
 // put sets an element's pieces, leaving alone those that are the same: a link is not replaced
 // under the pointer.
 function put(at, pieces) {
@@ -151,72 +138,84 @@ function put(at, pieces) {
     else if (old.textContent !== text || (old.href || '') !== (p.href || '')) old.replaceWith(p);
   });
 }
-const showBases = () => $('bases').checked;
-// stretch gives l room for more than a strip, for good: a lane that shrank again would move the rest.
-function stretch(l, need) { if (need && !l.tall) l.slot.classList.toggle('tall', l.tall = true); }
-function fillLane(l, t, ended) {
-  const out = [], st = t.step, bar = barOf(t), say = (...p) => { if (out.length) out.push('; '); out.push(...p.filter(x => x !== '')); };
-  const early = t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
-  if (t.finishing) say(finishing(t.finishing));
-  else if (t.done) say(amount(t));
-  else if (t.total && t.unit === 'bytes') say(bytes(t.total));
-  if (st && !(t.finishing && t.finishing.Total)) {
-    const of = amount(st);
-    say(st.op + (st.object ? against[st.op] || ' ' : ''), named(st.object), of ? ', ' + of : '');
-  }
-  if (t.expected && t.seconds > t.expected) say('estimated at ' + left(t.expected));
-  const rest = restOf(t);
-  if (rest) say(rest);
-  if (l.id !== t.id) { l.top = l.view = null; l.blocks = []; l.gone = 0; }
-  l.id = t.id; l.op = t.op; l.ended = 0;
-  l.box.classList.remove('ended');
-  stretch(l, t.op === 'pack' && showBases());
-  put(l.what, [(verbs[t.op] || t.op) + ' ', named(t.object)]);
-  put(l.text, out);
-  l.time.textContent = left(t.seconds);
-  l.about.textContent = t.left && !t.finishing && !early ? 'about ' + left(t.left) + ' left' : '';
-  l.fill.style.width = bar ? 100 * Math.min(1, bar[0] / bar[1]) + '%' : 0;
-  fillLanes(l.inner, l.kids, t.parts || [], ended);
-}
 // restOf sums up those of s's tasks (or parts, those of a task) not listed.
 function restOf(s) {
   const say = (r, text) => r && r.n ? [r.n.toLocaleString() + text + (r.bytes ? ' (' + bytes(r.bytes) + ')' : '')] : [];
   return [...say(s.more, ' more in hand'), ...say(s.idle, ' in hand, with no progress to report yet')].join('; ');
 }
-// endLane says how far l's task, ended, had got: its last chunks may not have been seen to.
-function endLane(l, t) {
-  if (!t) return;
-  const whole = t.total && t.done >= t.total;
-  put(l.text, [whole ? 'done, ' + amount({ ...t, total: 0 }) : 'ended' + (t.done ? ' at ' + amount(t) : '')]);
-  l.time.textContent = left(t.seconds);
-  if (!whole) return;
-  l.fill.style.width = '100%';
-  for (const { s, of } of l.blocks) { s.state = 2; of.states = of.states.map(s => s || 2).map(s => s === 1 ? 2 : s); of.state = 2; of.front = of.total; }
-  draw(l);
+// stageOf is what tells how far t is: a file's stage, of its own.
+const stageOf = t => t.object && t.parts && t.parts.length ? t.parts.at(-1) : t;
+const early = t => t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
+const leftOf = t => t.left && !stageOf(t).finishing && !early(t) ? 'about ' + left(t.left) + ' left' : '';
+// about is what job t is at.
+function about(t) {
+  const at = stageOf(t), st = at.step, out = [], stage = at === t ? '' : at.op + ' ';
+  if (at.finishing) out.push(stage + finishing(at.finishing));
+  else if (at.done) out.push(stage + amount(at));
+  else if (at.total && at.unit === 'bytes') out.push(stage + bytes(at.total));
+  if (st && !(at.finishing && at.finishing.Total)) {
+    const of = amount(st);
+    out.push(st.op + (st.object ? (against[st.op] || ' ') + (/^[0-9a-f]{64}$/.test(st.object) ? st.object.slice(0, 12) : st.object) : '') + (of ? ', ' + of : ''));
+  }
+  if (at.expected && at.seconds > at.expected) out.push('estimated at ' + left(at.expected));
+  if (at === t && t.parts && t.parts.length) out.push((t.parts.length + t.more.n + t.idle.n).toLocaleString() + ' in hand');
+  else if (at === t && t.idle.n) out.push('starting');
+  return out.join('; ');
 }
-// fillLanes keeps each task in the lane it was given. The lane of one ended stays, for the next
-// to take, and goes only once it has been empty for laneStays and is last.
-const laneStays = 60000;
-function fillLanes(at, lanes, tasks, ended) {
-  const now = Date.now(), of = new Map(tasks.map(t => [t.id, t]));
-  for (const l of lanes) {
-    const t = of.get(l.id);
-    if (t) { of.delete(l.id); fillLane(l, t, ended); }
-    else {
-      if (!l.ended) { l.ended = now; l.box.classList.add('ended'); l.about.textContent = ''; endLane(l, ended.get(l.id)); }
-      fillLanes(l.inner, l.kids, [], ended);
-    }
+// jobs are the slots of the stack, left to right, each a task and its line below. A job keeps its
+// slot; one ended stays, greyed, for the next to take, and goes after endedStays if none does.
+const jobs = [], endedStays = 60000;
+const leastWide = () => Math.min(.08, .5 / jobs.length);
+function newJob() {
+  const j = { id: 0, t: null, wide: 0, x: 0, blocks: [], ended: 0, gone: 0, what: el('span'), text: el('span', { className: 'dim' }), time: el('span', { className: 'dim' }) };
+  j.row = el('div', { className: 'job', onclick: e => { if (!e.target.closest('a')) zoomTo(j, 0, 1); } }, j.what, j.text, j.time);
+  return j;
+}
+function fillJob(j, t) {
+  if (j.id !== t.id) {
+    if (view && view.some(([k]) => k === j)) view = null;
+    j.blocks = []; j.gone = 0;
+  }
+  j.id = t.id; j.t = t; j.ended = 0;
+  j.row.classList.remove('ended');
+  put(j.what, [(verbs[t.op] || t.op) + ' ', named(t.object)]);
+  const text = about(t), rest = leftOf(t);
+  put(j.text, [text]); j.text.title = text;
+  put(j.time, [(rest ? rest + ' · ' : '') + left(t.seconds)]);
+}
+// endJob says how far j's task, ended, had got: its last chunks may not have been seen to.
+function endJob(j, t) {
+  j.ended = Date.now();
+  j.row.classList.add('ended');
+  if (!t) return put(j.time, ['ended']);
+  const whole = t.total && t.done >= t.total;
+  // A file's bytes count at each stage: how many is no size of its.
+  put(j.text, [t.op === 'storing' ? whole ? 'done' : 'ended at ' + Math.floor(100 * t.done / t.total) + '%' : whole ? 'done, ' + amount({ ...t, total: 0 }) : 'ended' + (t.done ? ' at ' + amount(t) : '')]);
+  put(j.time, [left(t.seconds)]);
+  j.t = { ...t, parts: [] };
+  if (!whole) return;
+  for (const { s, of } of j.blocks) { s.state = 2; of.states = of.states.map(s => s === 3 ? 3 : 2); of.state = 2; of.front = of.total; }
+}
+function fillJobs(tasks, ended) {
+  const of = new Map(tasks.map(t => [t.id, t]));
+  for (const j of jobs) {
+    const t = of.get(j.id);
+    if (t) { of.delete(j.id); fillJob(j, t); }
+    else if (!j.ended) endJob(j, ended.get(j.id));
   }
   for (const t of of.values()) {
-    const free = lanes.filter(l => l.ended);
-    let l = free.find(l => l.op === t.op) || free.find(l => (l.op === 'pack') === (t.op === 'pack'));
-    if (!l) { l = newLane(); lanes.push(l); at.append(l.box); }
-    fillLane(l, t, ended);
+    let j = jobs.find(j => j.ended);
+    if (!j) { jobs.push(j = newJob()); $('tasks').append(j.row); }
+    fillJob(j, t);
   }
-  while (lanes.length && lanes.at(-1).ended && now - lanes.at(-1).ended > laneStays && !lanes.at(-1).kids.length && !$('work').matches(':hover')) lanes.pop().box.remove();
+  const over = $('work').matches(':hover');
+  for (let i = jobs.length; i-- > 0;) if (jobs[i].ended && Date.now() - jobs[i].ended > endedStays && !over) {
+    if (view && view.some(([k]) => k === jobs[i])) view = null;
+    jobs.splice(i, 1)[0].row.remove();
+  }
+  if (!jobs.length) deepest = leastDeep;
+  $('stack').hidden = !jobs.length;
 }
-const lanes = [];
-function allLanes(ls = lanes) { return ls.flatMap(l => [l, ...allLanes(l.kids)]); }
 function render(s) {
   $('where').textContent = s.dir + ' · store ' + s.store + (s.prefix ? ' · only ' + s.prefix + '/' : '');
   const failed = s.files.filter(f => f.state === 'failed').length;
@@ -234,9 +233,9 @@ function render(s) {
     stat(bytes(s.trash), 'in trash, until purge is run'),
     stat(bytes(s.free), 'free of ' + bytes(s.total)),
     stat(s.packing ? 'now' : s.packOwed ? 'due' : s.unpacked ? 'off' : 'done', 'packing what was stored'));
-  fillLanes($('tasks'), lanes, s.tasks, new Map((s.ended || []).map(t => [t.id, t])));
+  fillJobs(s.tasks, new Map((s.ended || []).map(t => [t.id, t])));
   $('rest').textContent = restOf(s) || (s.tasks.length ? 'Nothing else in hand' : 'Nothing in hand');
-  placeStrips();
+  drawStack();
   $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
   rows('files', s.files.map(f => {
     const why = { open: 'open for writing', storing: 'being stored', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];
@@ -247,11 +246,14 @@ function render(s) {
   rows('log', s.log.map(l => el('tr', {}, el('td', { className: 'num dim', style: 'width:1%' }, new Date(l.time).toLocaleString()), el('td', { className: 'name' }, l.id ? objectLink(l.id, l.name, l.text) : l.text))), 'Nothing yet.');
 }
 // strips are the tasks in hand with chunks, or a known place in another, by task, kept up to date
-// by the events of watchChunks. A lane shows its task's, and under each chunk what is being made
-// of it, that one's chunks and so on: levels deep.
+// by the events of watchChunks.
 const strips = new Map();
 const stateNames = ['waiting', 'under way', 'done', 'stored already'];
-const levels = 3, stripHigh = 18, levelHigh = 24, baseTop = 50;
+const stripHigh = 18, levelHigh = 24, leastDeep = 3;
+let deepest = leastDeep; // levels shown: more as they are reached, no fewer until all has ended
+let view = null; // the ends of what is shown, each a job and how far across it: null: all
+let over = null; // the pointer: how far across the stack, 0 to 1, and down it
+const showBases = () => $('bases').checked;
 // firstAfter is the first cell that ends after byte at.
 function firstAfter(ends, at) {
   let lo = 0, hi = ends.length;
@@ -274,145 +276,213 @@ function shownFor(s, under) {
   s.shown = best.id;
   return best;
 }
-// blocksOf lays out s and what is under it: each block's task, whose chunks it shows, its level, and
-// the bytes of the top one's object it is over.
+// blocksOf lays out s, all of a job, and what is under it: each block's task, whose chunks it shows,
+// its level, and where across the job it is.
 function blocksOf(s, under) {
   const out = [];
   const lay = (s, level, lo, hi, up) => {
-    const of = shownFor(s, under), b = { s, of, level, lo, hi, up, deeper: null };
+    const of = shownFor(s, under), b = { s, of, level, lo, hi, up };
     out.push(b);
-    if (!of.total) return;
-    for (const k of under.get(of.id) || []) if (k.len) {
-      if (level + 1 === levels) { b.deeper ||= k; continue; }
-      const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
-      lay(k, level + 1, at(k.at), at(k.at + k.len), b);
-    }
+    if (!of.total || basesOf(b)) return;
+    const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
+    for (const k of under.get(of.id) || []) if (k.len) lay(k, level + 1, at(k.at), at(k.at + k.len), b);
   };
-  lay(s, 0, 0, shownFor(s, under).total || 1, null);
+  lay(s, 0, 0, 1, null);
   return out;
 }
-const viewOf = l => l.view || [0, l.blocks[0]?.hi || 1];
-function watchPointer(l) {
-  const c = l.canvas;
-  const at = e => { const r = c.getBoundingClientRect(), [a, b] = viewOf(l); return a + (b - a) * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
-  const look = (a, b) => {
-    const all = viewOf({ blocks: l.blocks })[1], w = Math.min(all, Math.max(b - a, Math.min(4096, all)));
-    a = Math.max(0, Math.min(a, all - w));
-    l.view = w < all ? [a, a + w] : null;
-    draw(l);
-  };
-  c.addEventListener('wheel', e => {
-    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || e.deltaY > 0 && !l.view) return; // seen whole, the page scrolls
+const basesOf = b => b.of.windows && showBases();
+// stripOf is a job with no chunks known, its bar as one.
+function stripOf(t) {
+  const bar = barOf(stageOf(t)) || [0, 1];
+  return { id: t.id, op: t.op, name: t.object, state: 1, ends: [], states: [], kept: [], per: 1, windows: null, total: bar[1], front: bar[0], bare: true };
+}
+const across = ([j, f]) => j.x + j.wide * f;
+const viewed = () => view ? view.map(across) : [0, 1];
+function jobAt(x) {
+  const j = jobs.findLast(j => j.x <= x) || jobs[0];
+  return [j, Math.max(0, Math.min(1, (x - j.x) / (j.wide || 1)))];
+}
+function look(a, b) {
+  const w = Math.min(1, Math.max(b - a, 1e-8));
+  a = Math.max(0, Math.min(a, 1 - w));
+  view = w < 1 ? [jobAt(a), jobAt(a + w)] : null;
+  drawStack();
+}
+function zoomTo(j, lo, hi) { view = jobs.length === 1 && lo === 0 && hi === 1 ? null : [[j, lo], [j, hi]]; drawStack(); }
+const stack = $('stack').firstChild;
+{
+  const at = e => { const r = stack.getBoundingClientRect(), [a, b] = viewed(); return a + (b - a) * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
+  stack.addEventListener('wheel', e => {
+    if (!jobs.length || Math.abs(e.deltaY) <= Math.abs(e.deltaX) || e.deltaY > 0 && !view) return; // seen whole, the page scrolls
     e.preventDefault();
-    const x = at(e), [a, b] = viewOf(l), k = Math.exp(Math.max(-50, Math.min(50, e.deltaY)) / 100);
+    const x = at(e), [a, b] = viewed(), k = Math.exp(Math.max(-50, Math.min(50, e.deltaY)) / 100);
     look(x - (x - a) * k, x + (b - x) * k);
   }, { passive: false });
-  c.addEventListener('pointerdown', e => {
-    if (!l.view) return;
-    const x0 = e.clientX, [a, b] = l.view, wide = c.clientWidth, ended = new AbortController();
-    addEventListener('pointermove', m => { const d = (x0 - m.clientX) / wide * (b - a); look(a + d, b + d); }, { signal: ended.signal });
+  let dragged = false;
+  stack.addEventListener('pointerdown', e => {
+    dragged = false;
+    const x0 = e.clientX, [a, b] = viewed(), wide = stack.clientWidth, ended = new AbortController();
+    addEventListener('pointermove', m => {
+      if (!view || !dragged && Math.abs(m.clientX - x0) < 4) return;
+      dragged = true;
+      const d = (x0 - m.clientX) / wide * (b - a); look(a + d, b + d);
+    }, { signal: ended.signal });
     for (const up of ['pointerup', 'pointercancel']) addEventListener(up, () => ended.abort(), { signal: ended.signal });
   });
-  c.addEventListener('dblclick', () => { l.view = null; draw(l); });
-  c.addEventListener('pointermove', e => { l.over = { at: at(e), y: e.offsetY }; draw(l); });
-  c.addEventListener('pointerleave', () => { l.over = null; draw(l); });
+  stack.addEventListener('click', () => {
+    const hit = dragged ? null : overCell();
+    if (!hit) return;
+    let b = hit.b;
+    const seen = b => view && view.every(([j, f], i) => j === hit.j && f === (i ? b.hi : b.lo));
+    while (b && seen(b)) b = b.up;
+    if (b) zoomTo(hit.j, b.lo, b.hi); else { view = null; drawStack(); }
+  });
+  addEventListener('keydown', e => { if (e.key === 'Escape' && view) { view = null; drawStack(); } });
+  stack.addEventListener('pointermove', e => { over = { x: e.offsetX / stack.clientWidth, y: e.offsetY }; drawSoon(); });
+  stack.addEventListener('pointerleave', () => { over = null; drawSoon(); });
 }
 const cellsOf = t => t.ends.length ? t : { ends: [t.total || 1], states: [t.state], kept: [], per: 1 };
 // overCell is the block under the pointer and its cell there, or one beside it too narrow to point
 // at: what is between a container's files is often less than a pixel.
-function overCell(l) {
-  if (!l.over || !l.blocks.length) return null;
-  const { at, y } = l.over, level = Math.floor(y / levelHigh), [v, w] = viewOf(l), wide = (w - v) / (l.canvas.clientWidth || 1);
-  if (y > levelHigh * level + stripHigh || showsBase(l) && level) return null;
+function overCell() {
+  if (!over || !jobs.length) return null;
+  const [v, w] = viewed(), x = v + (w - v) * over.x, level = Math.floor(over.y / levelHigh), [j, at] = jobAt(x), px = (w - v) / (stack.clientWidth || 1) / (j.wide || 1);
+  if (over.y > levelHigh * level + stripHigh) return null;
   const off = b => Math.max(b.lo - at, at - b.hi, 0);
-  const b = l.blocks.filter(b => b.level === level && off(b) <= 3 * wide).sort((x, y) => off(x) - off(y) || y.s.id - x.s.id)[0];
+  let b = null;
+  for (const k of j.blocks) if (k.level === level && off(k) <= 3 * px && (!b || off(k) < off(b) || off(k) === off(b) && k.s.id > b.s.id)) b = k;
   if (!b) return null;
-  const { ends } = cellsOf(b.of), scale = (b.of.total || 1) / (b.hi - b.lo), px = wide * scale, x = Math.min((Math.max(at, b.lo) - b.lo) * scale, (b.of.total || 1) - 1);
-  const start = j => j ? ends[j - 1] : 0, narrow = j => j >= 0 && j < ends.length && ends[j] - start(j) < 4 * px;
-  const i = firstAfter(ends, x);
-  if (i >= ends.length) return null;
-  if (narrow(i)) return { b, i };
-  const before = narrow(i - 1) ? x - ends[i - 1] : Infinity, after = narrow(i + 1) ? ends[i] - x : Infinity;
-  return { b, i: Math.min(before, after) > 3 * px ? i : before <= after ? i - 1 : i + 1 };
+  const { ends } = cellsOf(b.of), total = b.of.total || 1, scale = total / (b.hi - b.lo), y = Math.min((Math.max(at, b.lo) - b.lo) * scale, total * (1 - 1e-9));
+  const start = i => i ? ends[i - 1] : 0, narrow = i => i >= 0 && i < ends.length && ends[i] - start(i) < 4 * px * scale;
+  const i = firstAfter(ends, y);
+  if (i >= ends.length) return { j, b, i: -1 };
+  if (narrow(i)) return { j, b, i };
+  const before = narrow(i - 1) ? y - ends[i - 1] : Infinity, after = narrow(i + 1) ? ends[i] - y : Infinity;
+  return { j, b, i: Math.min(before, after) > 3 * px * scale ? i : before <= after ? i - 1 : i + 1 };
 }
 const nameOf = t => (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
-// say has l tell what is under the pointer, or else how many of its chunks are done.
-function say(l) {
-  const top = l.blocks[0]?.of, hit = overCell(l);
-  l.hover.hidden = !hit; l.text.hidden = l.count.hidden = !!hit;
-  const many = t => t.per > 1 ? ', ' + t.per + ' chunks to a cell' : '';
-  if (hit) {
-    const { b, i } = hit, t = b.of, n = t.ends.length, from = i ? t.ends[i - 1] : 0;
-    let text = '';
-    for (let u = b; u.up; u = u.up) text = nameOf(u.s) + (text && ' › ' + text);
-    if (text) text += ': ';
-    if (n) text += (t.per > 1 ? 'cell ' : 'chunk ') + (i + 1).toLocaleString() + ' of ' + n.toLocaleString() + many(t) + ', ' + bytes(t.ends[i] - from) + ' at ' + bytes(from) + ', ' + stateNames[t.states[i]] + (t.windows ? diffedAgainst(t, i, t.ends[i] - from) : '');
-    else text += t.state === 1 ? bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total) : bytes(t.total) + ', ' + stateNames[t.state];
-    if (b.deeper) text += '; in it ' + nameOf(b.deeper);
-    l.hover.textContent = text;
-    return;
+// labelOf is b's name, less what it shares with the one above it.
+const labelOf = b => b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+// say tells what is under the pointer.
+function say(hit) {
+  if (!hit) return $('hover').textContent = view ? 'Esc to see all in hand' : '';
+  const { j, b, i } = hit, t = b.of, path = [], n = t.ends.length, from = i > 0 ? t.ends[i - 1] : 0;
+  for (let u = b; u; u = u.up) path.unshift(labelOf(u));
+  if (t !== b.s) path.push(nameOf(t));
+  let text = path.join(' › ');
+  if (t.bare) text += ': ' + about(j.t);
+  else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === 1 ? bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total) : bytes(t.total) + ', ' + stateNames[t.state]);
+  else {
+    let done = 0;
+    for (const s of t.states) if (s > 1) done++;
+    text += ': ' + done.toLocaleString() + ' of ' + n.toLocaleString() + (t.per > 1 ? ' cells (' + t.per + ' chunks each)' : n === 1 ? ' chunk' : ' chunks') + ' done, of ' + bytes(t.total) + '; ' + (t.per > 1 ? 'cell ' : 'chunk ') + (i + 1).toLocaleString() + ': ' +
+      bytes(t.ends[i] - from) + ' at ' + bytes(from) + ', ' + stateNames[t.states[i]] + (t.windows ? diffedAgainst(t, i, t.ends[i] - from) : '');
   }
-  const n = top ? top.states.length : 0;
-  let done = 0;
-  for (let i = 0; i < n; i++) if (top.states[i] > 1) done++;
-  l.count.textContent = (n ? '; ' + done.toLocaleString() + ' of ' + n.toLocaleString() + (top.per > 1 ? ' cells' : n === 1 ? ' chunk' : ' chunks') + many(top) : '') + (l.view ? '; ' + bytes(l.view[0]) + ' to ' + bytes(l.view[1]) + ' shown' : '');
+  const known = new Map([j.t, ...j.t.parts || []].map(t => [t.id, t]));
+  for (let u = b; u && !j.ended; u = u.up) if (known.has(u.s.id)) { const rest = leftOf(known.get(u.s.id)); if (rest) text += '; ' + labelOf(u) + ': ' + rest; break; }
+  $('hover').textContent = text;
 }
 function diffedAgainst(s, i, size) {
   const [off, len, anchors] = s.windows[i], kept = s.kept[i];
   return (kept >= 0 ? ', ' + bytes(kept) + ' of it new (' + (100 * kept / size).toFixed(1) + '%)' : '') + '; against ' + bytes(len) + ' at ' + bytes(off) + ' of the base, ' +
     (anchors ? 'where ' + anchors.toLocaleString() + (anchors === 1 ? ' anchor matches' : ' anchors match') : 'a guess: no anchor matches');
 }
-const showsBase = l => !!l.blocks[0]?.of.windows && showBases();
-// baseView is the part of the base to show: all of it, or if zoomed what the chunks seen are against.
-function baseView(l, s, a, b) {
-  if (!l.view) return [0, s.baseSize || 1];
-  let lo = Infinity, hi = 0;
-  for (let j = firstAfter(s.ends, a); j < s.ends.length && (j ? s.ends[j - 1] : 0) < b; j++) {
-    lo = Math.min(lo, s.windows[j][0]); hi = Math.max(hi, s.windows[j][0] + s.windows[j][1]);
+// drawBase shows under block k, its chunks from byte a to b at pixels X0 to X1, its base, each chunk tied
+// to its window there: all of the base, or if k is not seen whole what those chunks are against.
+function drawBase(g, k, chunk, X0, X1, a, b, dpr, color) {
+  const s = k.of, W = X1 - X0, top = (k.level * levelHigh + stripHigh) * dpr, foot = (k.level + 2) * levelHigh * dpr, high = stripHigh * dpr;
+  const first = firstAfter(s.ends, a), seen = j => j < s.ends.length && (j ? s.ends[j - 1] : 0) < b;
+  let c = 0, d = s.baseSize || 1;
+  if (a > 0 || b < s.total) {
+    let lo = Infinity, hi = 0;
+    for (let j = first; seen(j); j++) { lo = Math.min(lo, s.windows[j][0]); hi = Math.max(hi, s.windows[j][0] + s.windows[j][1]); }
+    if (hi > lo) [c, d] = [lo, hi];
   }
-  return hi > lo ? [lo, hi] : [0, s.baseSize || 1];
-}
-function drawBase(l, g, W, dpr, color, a, b) {
-  const s = l.blocks[0].of, top = stripHigh * dpr, foot = baseTop * dpr, high = (66 - baseTop) * dpr, [c, d] = baseView(l, s, a, b);
-  const x = at => (at - a) / (b - a) * W, u = at => (at - c) / (d - c) * W;
-  g.fillStyle = color[0]; g.fillRect(0, foot, W, high);
-  const over = overCell(l)?.i ?? -1;
+  const x = at => X0 + (at - a) / (b - a) * W, u = at => X0 + (at - c) / (d - c) * W;
+  g.fillStyle = color[0]; g.fillRect(X0, foot, W, high);
   const tie = (j, alpha) => {
-    const [off, len, anchors] = s.windows[j], x0 = Math.max(0, x(j ? s.ends[j - 1] : 0)), x1 = Math.min(W, x(s.ends[j])), u0 = u(off), u1 = u(off + len);
+    const [off, len, anchors] = s.windows[j], x0 = Math.max(X0, x(j ? s.ends[j - 1] : 0)), x1 = Math.min(X1, x(s.ends[j])), u0 = u(off), u1 = u(off + len);
     g.globalAlpha = alpha; g.fillStyle = color[s.states[j] || (anchors ? 2 : 0)];
     g.fillRect(u0, foot, Math.max(1, u1 - u0), high);
     if (!anchors) g.globalAlpha = alpha / 2; // only a guess
     g.beginPath(); g.moveTo(x0, top); g.lineTo(x1, top); g.lineTo(u1, foot); g.lineTo(u0, foot); g.fill();
   };
-  for (let j = firstAfter(s.ends, a); j < s.ends.length && (j ? s.ends[j - 1] : 0) < b; j++) if (j !== over) tie(j, s.states[j] ? .3 : .1);
-  if (over >= 0) tie(over, .8);
-  g.globalAlpha = 1;
+  for (let j = first; seen(j); j++) if (j !== chunk) tie(j, s.states[j] ? .3 : .1);
+  if (chunk >= 0 && s.windows[chunk]) tie(chunk, .8);
 }
-function draw(l) {
-  say(l);
-  const c = l.canvas, dpr = devicePixelRatio || 1, W = Math.round(c.clientWidth * dpr), tall = Math.round(c.clientHeight * dpr);
-  if (!W || !tall || !l.blocks.length) return; // not in the page
-  if (c.width !== W) c.width = W;
-  if (c.height !== tall) c.height = tall;
-  const g = c.getContext('2d');
-  const probe = el('i'); document.body.append(probe); // resolves light-dark(), which a canvas cannot
-  const color = ['--line', '--active', '--done', '--reused', '--new'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
-  probe.remove();
-  g.clearRect(0, 0, W, tall);
-  const [a, b] = viewOf(l), base = showsBase(l);
-  for (const k of l.blocks) {
-    if (k.level && base) continue;
-    const x0 = Math.max(0, (k.lo - a) / (b - a) * W), x1 = Math.min(W, (k.hi - a) / (b - a) * W);
-    if (x1 <= 0 || x0 >= W) continue;
-    const X0 = Math.min(W - 1, Math.floor(x0)), X1 = Math.max(X0 + 1, Math.round(x1)), y = Math.round(k.level * levelHigh * dpr);
-    if (k.level) { // what ties it to the chunk it is of
-      const gap = Math.round((levelHigh - stripHigh) * dpr);
-      g.globalAlpha = .35; g.fillStyle = color[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = 1;
-    }
-    const scale = (k.of.total || 1) / (k.hi - k.lo);
-    drawCells(g, cellsOf(k.of), k.of.front, color, dpr, X0, X1, y, (a + X0 * (b - a) / W - k.lo) * scale, (b - a) / W * scale);
+// settle gives each job its share of the width, by its size, moving there a step at a time. It is
+// whether any is still to move.
+function settle() {
+  const size = j => !j.ended && j.t.unit === 'bytes' ? Math.max(j.t.total, j.t.done) : 0;
+  const least = leastWide(), all = jobs.reduce((n, j) => n + size(j), 0);
+  let moving = false, sum = 0;
+  for (const j of jobs) {
+    const to = least + (1 - least * jobs.length) * (all ? size(j) / all : 1 / jobs.length), by = to - j.wide;
+    if (Math.abs(by) > 5e-4) { j.wide += by * .25; moving = true; } else j.wide = to;
+    sum += j.wide;
   }
-  if (base && tall > stripHigh * dpr) drawBase(l, g, W, dpr, color, a, b);
+  let x = 0;
+  for (const j of jobs) { j.wide /= sum; j.x = x; x += j.wide; }
+  return moving;
+}
+function drawStack() {
+  if (!jobs.length) return;
+  const under = new Map();
+  for (const s of strips.values()) if (s.under) { const k = under.get(s.under); k ? k.push(s) : under.set(s.under, [s]); }
+  for (const j of jobs) {
+    if (!j.ended) { // else as it was
+      const s = strips.get(j.id);
+      // Its last strips stay a moment: its next may be about to come, or the job to end.
+      if (s) j.gone = 0;
+      if (s || !j.blocks.length || j.blocks[0].s.bare || Date.now() - (j.gone ||= Date.now()) > 3000) j.blocks = blocksOf(s || stripOf(j.t), under);
+    }
+    for (const b of j.blocks) deepest = Math.max(deepest, b.level + (basesOf(b) ? 3 : 1));
+  }
+  const moving = settle(), high = deepest * levelHigh - levelHigh + stripHigh;
+  stack.style.height = high + 'px';
+  const hit = overCell();
+  say(hit);
+  const dpr = devicePixelRatio || 1, W = Math.round(stack.clientWidth * dpr), H = Math.round(high * dpr);
+  if (!W) return; // not in the page
+  if (stack.width !== W) stack.width = W;
+  if (stack.height !== H) stack.height = H;
+  const g = stack.getContext('2d');
+  const probe = el('i'); document.body.append(probe); // resolves light-dark(), which a canvas cannot
+  const [card, text, ...color] = ['--card', '--dim', '--line', '--active', '--done', '--reused', '--new'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
+  probe.remove();
+  g.clearRect(0, 0, W, H);
+  g.font = 11 * dpr + 'px system-ui, sans-serif'; g.textBaseline = 'middle';
+  const [a, b] = viewed(), px = x => (x - a) / (b - a) * W;
+  for (const j of jobs) {
+    const past = [], alpha = j.ended ? .35 : 1, end = px(j.x + j.wide) - (j === jobs.at(-1) ? 0 : 3 * dpr); // the last pixel drawn of each level
+    if (end <= 0 || px(j.x) >= W) continue;
+    for (const k of j.blocks) {
+      const lo = px(j.x + j.wide * k.lo), hi = Math.min(end, px(j.x + j.wide * k.hi)), x0 = Math.max(0, lo), x1 = Math.min(W, hi);
+      if (x1 <= 0 || x0 >= W || x1 <= x0) continue;
+      const X0 = Math.min(W - 1, Math.floor(x0)), X1 = Math.max(X0 + 1, Math.round(x1)), y = Math.round(k.level * levelHigh * dpr);
+      if (X1 - X0 === 1 && past[k.level] === X0) continue; // one of many in a pixel
+      past[k.level] = X1 - 1;
+      g.globalAlpha = alpha;
+      if (k.level) { // what ties it to the chunk it is of
+        const gap = Math.round((levelHigh - stripHigh) * dpr);
+        g.globalAlpha = .35 * alpha; g.fillStyle = color[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = alpha;
+      }
+      const total = k.of.total || 1, each = total / (px(j.x + j.wide * k.hi) - lo), first = Math.max(0, (X0 - lo) * each);
+      drawCells(g, cellsOf(k.of), k.of.front, color, dpr, X0, X1, y, first, each);
+      if (basesOf(k)) drawBase(g, k, hit && hit.b === k ? hit.i : -1, X0, X1, first, Math.min(total, first + (X1 - X0) * each), dpr, color);
+      g.globalAlpha = alpha;
+      if (X1 - X0 > 48 * dpr) {
+        let name = labelOf(k), room = X1 - X0 - 12 * dpr, wide = g.measureText(name).width;
+        if (wide > room) { name = name.slice(0, Math.max(1, Math.floor(name.length * room / wide) - 1)) + '…'; wide = g.measureText(name).width; }
+        const mid = y + stripHigh * dpr / 2;
+        g.globalAlpha = .8 * alpha; g.fillStyle = card; g.fillRect(X0 + 2 * dpr, mid - 7 * dpr, wide + 6 * dpr, 14 * dpr);
+        g.globalAlpha = alpha; g.fillStyle = text; g.fillText(name, X0 + 5 * dpr, mid + dpr / 2);
+      }
+      if (hit && hit.b === k) { g.strokeStyle = text; g.lineWidth = dpr; g.strokeRect(X0 + dpr / 2, y + dpr / 2, Math.max(0, X1 - X0 - dpr), stripHigh * dpr - dpr); }
+    }
+  }
+  g.globalAlpha = 1;
+  if (moving) drawSoon();
 }
 // drawCells gives each column of pixels from X0 to X1, each bytes from byte first on, a band for each
 // state, as high as its share of the bytes there, and never less than a pixel: one chunk left among
@@ -445,25 +515,8 @@ function drawCells(g, s, front, color, dpr, X0, X1, top, first, each) {
     if (s.ends[j] - (j ? s.ends[j - 1] : 0) >= 5 * dpr * each) g.clearRect(X0 + Math.round((s.ends[j] - first) / each), top, Math.ceil(dpr), H);
   }
 }
-// placeStrips gives each lane whose task has strips a canvas of them in place of its bar.
-function placeStrips() {
-  const under = new Map();
-  for (const s of strips.values()) if (s.under) { const k = under.get(s.under); k ? k.push(s) : under.set(s.under, [s]); }
-  for (const l of allLanes()) {
-    if (l.ended) continue; // as it was
-    const s = strips.get(l.id);
-    // Its last strips stay a moment: its next may be about to come, or the lane to end.
-    if (!s && l.blocks.length && Date.now() - (l.gone ||= Date.now()) < 3000) continue;
-    l.gone = 0;
-    l.blocks = s ? blocksOf(s, under) : [];
-    l.canvas.hidden = !s;
-    if (l.top !== (l.blocks[0]?.of.id ?? null)) { l.top = l.blocks[0]?.of.id ?? null; l.view = null; }
-    stretch(l, l.blocks.length > 1 || showsBase(l));
-    draw(l);
-  }
-}
 let chunks = null, drawing = 0;
-const drawSoon = () => drawing ||= requestAnimationFrame(() => { drawing = 0; placeStrips(); });
+const drawSoon = () => drawing ||= requestAnimationFrame(() => { drawing = 0; drawStack(); });
 function onChunks(ev) {
   for (const id of ev.gone || []) strips.delete(id);
   for (const t of ev.tasks || []) {
@@ -499,7 +552,6 @@ addEventListener('resize', drawSoon);
 $('bases').checked = localStorage.getItem('bases') !== 'no';
 $('bases').addEventListener('change', () => {
   localStorage.setItem('bases', showBases() ? 'yes' : 'no');
-  for (const l of allLanes()) l.slot.classList.toggle('tall', l.tall = l.op === 'pack' ? showBases() : l.tall);
   drawSoon();
 });
 async function histories() {

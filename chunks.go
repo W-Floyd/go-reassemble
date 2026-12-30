@@ -23,7 +23,7 @@ const (
 // with none known is there for where it lies in another's, or for those under it: it has no Ends.
 type TaskChunks struct {
 	ID         uint64 // the task's
-	Op         uint64 // the OpStatus it is under: one of Status's Ops, or of their Parts
+	Op         uint64 // the one of Status's Ops it is under
 	Kind, Name string
 	// Under is the task it is part of, 0 for Op's own, and At and Len the bytes of that one's
 	// object it is over: all of them if Len is 0.
@@ -253,7 +253,7 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 	t.mu.Lock()
 	total, unit := t.total, t.unit
 	t.mu.Unlock()
-	if unit != "bytes" || total < t.a.progressMin {
+	if unit != "bytes" || total < t.a.shownMin() {
 		return nil
 	}
 	if m := t.chunks.Load(); m != nil && !m.segments {
@@ -274,6 +274,11 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 	t.setChunks(m)
 	return m
 }
+
+// maxShownMin is the most a build must be of to be shown by Chunks, however few are reported.
+const maxShownMin = 8 << 20
+
+func (a *Archive) shownMin() int64 { return min(a.progressMin, maxShownMin) }
 
 // leastShown is the least part of its row's object a task with no chunks is shown for.
 const leastShown = 1. / 4096
@@ -303,7 +308,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		if t.unit == "bytes" {
 			x.c.Total = t.total
-			if x.m == nil || x.m.segments && t.kind == "build" {
+			if x.m == nil || x.m.segments && (t.kind == "build" || t.kind == "read") {
 				x.c.Front = t.done
 			}
 		}
@@ -314,10 +319,14 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 			x.m.mu.Unlock()
 		}
 		p := a.tasks.m[t.parent]
-		if p == nil || p.parent == 0 && p.name == "" { // a pass's parts have rows of their own
+		if p == nil {
 			return x
 		}
 		up := look(p)
+		if a.tasks.passPart(t, p) { // shown however little of the pass it is, and what is in it as of its own
+			x.c.Op, x.c.Under, x.c.At, x.c.Len = p.id, p.id, t.at.off, t.at.n
+			return x
+		}
 		x.c.Op, x.c.Under, x.lost, x.of = up.c.Op, p.id, up.lost, up.of
 		if t.at.n > 0 {
 			x.c.At, x.c.Len = t.at.off, t.at.n

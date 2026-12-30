@@ -53,28 +53,32 @@ the other not:
   says only how many files wait. Recipes' params are left out of build plans, as those of
   decrypted files hold the key or password; what they decrypted can be read like the rest.
 
-**Working on** lists what is in hand (`Archive.Status`): how much is done and the time left, what an object
-read to its end still waits for, and under a pack or rescan each blob, its step and its time against the
-estimate. The 8 longest at it, the rest summed up. Each keeps its lane, all of one size: one ended stays,
-greyed, saying how far it had got, until another takes it, and goes a minute after if none does, so the page
-does not move under the pointer. A pass over one object is one row with it.
+**Working on** is one stack (`Archive.Status`, `Archive.Chunks`). Its top strip is all in hand, each job as
+wide as its size, 8% at least: a file from its start until it is verified, a pack, a rescan. Under each part
+of a job is what that is made of, at its place in it, and so on down, as deep as it goes: a file stored in
+an image, a delta in the blob a pack is at. The stack gets deeper as levels are reached, and no shallower
+until all has ended. Below it each job has one line: how much is done, what an object read to its end still
+waits for, and the time left. The 8 longest at it are shown, the rest summed up. One ended stays, greyed,
+saying how far it had got, until another takes its place, and goes a minute after if none does. A pass over
+one object is one job with it.
 
-Under a task a strip shows each chunk of its object at its place (`Archive.Chunks`): waiting, under way,
-done, or stored already. The chunks are the objects of a pass (a pack, a rescan), a delta's windows, the
-files of a container read as a stream and what is between them, a joined file's parts as they are hashed,
-and a build's segments, of objects of 64 MB or more (deltas of any size). Below it, down to three levels, is
-what each chunk is made of, at its place in it: a file stored in an image, a delta in the blob a pack is at.
-What is done stays there until the task ends, and a build (a verify's, say) shows all it is to do from the
-start, as its recipes say; an ingest shows where a zip's files are from the start, by its directory, but not
-what is in one until it is opened. Containers read at random, not as a stream, show only the files under
-way: where the others are is known only once they are done. Scroll over a strip to zoom, drag to move,
-double-click to see all of it; the pointer picks a chunk too narrow to see when it is beside it. Every chunk
-is kept up to 65,536 to a task; past that neighbours are merged in twos, and the strip says how many a cell
-is. Where several share a pixel its column is split by their share of the bytes, and any state there has at
-least a pixel. Under a delta's own strip is its base instead, each chunk tied to the window of it that it is
-diffed against: where most of the anchors they share say it sits, or, faint, a guess when they share none.
-Pink is how much of a chunk its delta had to hold. Changes come as server-sent events (`/api/mount/chunks`,
-admin only) at most every 100 ms, while the page is seen.
+Each strip shows its chunks: waiting, under way, done, or stored already. They are the objects of a pass, a
+delta's windows, the files of a container read as a stream and what is between them, a joined file's parts
+as they are hashed, and a build's segments, of objects of 8 MB or more (deltas of any size). What is done
+stays until its job ends, and a build (a verify's, say) shows all it is to do from the start, as its recipes
+say; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
+it is opened. Containers read at random, not as a stream, show only the files under way: where the others
+are is known only once they are done.
+
+Click a block, or a job's line, to fill the width with it and all beneath it, and again to go back up;
+scroll to zoom, drag to move, Esc to see all. The pointer names a block and all it is in, with how far it
+is, and picks a chunk too narrow to see when it is beside it. Every chunk is kept up to 65,536 to a task;
+past that neighbours are merged in twos, and the page says how many a cell is. Where several share a pixel
+its column is split by their share of the bytes, and any state there has at least a pixel. Under a delta's
+strip is its base, each chunk tied to the window of it that it is diffed against: where most of the anchors
+they share say it sits, or, faint, a guess when they share none. Pink is how much of a chunk its delta had
+to hold. Changes come as server-sent events (`/api/mount/chunks`, admin only) at most every 100 ms, while
+the page is seen.
 
 **Rescan** is the `rescan` command: it offers what is stored to analyzers that have not tried it, or whose
 version or secrets changed, those being the ones the mount started with. It is the rescan a mount

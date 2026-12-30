@@ -39,7 +39,8 @@ type OpStatus struct {
 	// Finishing is set once an object is read to its end, or as good as: Done stands still
 	// there while what is left goes on.
 	Finishing *Finishing `json:",omitempty"`
-	// Parts are what a pass over many objects (a pack, a rescan) has in hand, oldest first.
+	// Parts are what a pass over many objects (a pack, a rescan) has in hand, oldest first, or the
+	// stage one object is at (Stages).
 	Parts []OpStatus `json:",omitempty"`
 }
 
@@ -79,12 +80,15 @@ type subtasks map[uint64][]TaskStatus
 func opsOf(ts []TaskStatus) []OpStatus {
 	kids := subtasks{}
 	for _, t := range ts {
+		if t.small {
+			continue
+		}
 		kids[t.Parent] = append(kids[t.Parent], t)
 	}
 	var ops []OpStatus
 	for _, t := range kids[0] {
 		op := kids.op(t)
-		if t.Name == "" {
+		if t.Name == "" || t.stages {
 			op.Step = nil // only one of its parts'
 			for _, k := range kids[t.ID] {
 				op.Parts = append(op.Parts, kids.op(k))

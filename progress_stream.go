@@ -110,10 +110,15 @@ func (p *streamProgress) worked() (int64, time.Time) {
 	return max(done-p.a.owed(p.task.id), 0), armedAt
 }
 
-// eta is the time left, from the pace since armed.
+// eta is the time left, from the pace since armed; 0 if unknown.
 func (p *streamProgress) eta() time.Duration {
 	done, armedAt := p.worked()
-	if armedAt.IsZero() || done == 0 || done >= p.total {
+	return p.etaAt(done, armedAt)
+}
+
+func (p *streamProgress) etaAt(done int64, armedAt time.Time) time.Duration {
+	// Under a thousandth tells no pace: a container's first header, say, its first file still being worked on.
+	if armedAt.IsZero() || done <= p.total/1000 || done >= p.total {
 		return 0
 	}
 	return time.Duration(float64(time.Since(armedAt)) * float64(p.total-done) / float64(done))
@@ -138,9 +143,7 @@ func (p *streamProgress) log() {
 	if p.objects != nil {
 		ev.Objects = p.objects.Load()
 	}
-	if !armedAt.IsZero() && done > 0 && done < p.total {
-		ev.ETA = time.Duration(float64(time.Since(armedAt)) * float64(p.total-done) / float64(done))
-	}
+	ev.ETA = p.etaAt(done, armedAt)
 	p.a.observe(ev)
 }
 

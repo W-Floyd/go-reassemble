@@ -147,9 +147,32 @@ func TestStreamProgressFrontier(t *testing.T) {
 		if p.frontier != tt.want || p.furthest() != tt.far {
 			t.Errorf("%s: frontier %d, furthest %d; want %d, %d", tt.name, p.frontier, p.furthest(), tt.want, tt.far)
 		}
+		if eta := p.eta(); (eta > 0) != (tt.worked > 0 && tt.worked < 100) {
+			t.Errorf("%s: %v left, %d worked", tt.name, eta, tt.worked)
+		}
 		if w, _ := p.worked(); w != tt.worked {
 			t.Errorf("%s: worked %d, want %d", tt.name, w, tt.worked)
 		}
+	}
+}
+
+// TestETA: too little done tells no pace.
+func TestETA(t *testing.T) {
+	a := &Archive{archive: &archive{}}
+	_, task := a.withTask(context.Background(), "ingest", "x", 7_000_000_000)
+	p := &streamProgress{a: a, task: task, total: 7_000_000_000}
+	for _, tt := range []struct {
+		done int64
+		want time.Duration
+	}{
+		{0, 0}, {53, 0}, {7_000_000, 0}, {70_000_000, 99 * time.Minute}, {3_500_000_000, time.Minute}, {7_000_000_000, 0},
+	} {
+		if got := p.etaAt(tt.done, time.Now().Add(-time.Minute)); got.Round(time.Second) != tt.want {
+			t.Errorf("%d done: %v left, want %v", tt.done, got, tt.want)
+		}
+	}
+	if got := p.etaAt(3_500_000_000, time.Time{}); got != 0 {
+		t.Errorf("not begun: %v left", got)
 	}
 }
 

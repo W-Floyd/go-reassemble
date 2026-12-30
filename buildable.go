@@ -26,12 +26,17 @@ type buildCheck struct {
 	seen  map[Hash]bool // looked up, or in todo
 	todo  []Hash
 	waits map[Hash][]*waitingRecipe
+	n     int // the last number in ok
+
+	kept  *keptBuilds   // to note there what each is found from; may be nil
+	whole map[Hash]bool // with kept: blobs seen to be there, not only recorded
 }
 
 // waitingRecipe is a recipe with inputs not yet found to build.
 type waitingRecipe struct {
 	target Hash
 	left   int
+	r      *Recipe
 }
 
 func setOf(hs ...Hash) map[Hash]bool {
@@ -69,7 +74,7 @@ func (c *buildCheck) start() {
 }
 
 func (c *buildCheck) want(h Hash) {
-	if !c.seen[h] {
+	if !c.seen[h] && c.ok[h] == 0 {
 		c.seen[h] = true
 		c.todo = append(c.todo, h)
 	}
@@ -117,7 +122,10 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 		case c.barred[h]:
 			continue
 		case c.given[h] || blobs[h] && !c.gone[h] && !damaged[h]:
-			c.found(h)
+			if c.whole != nil {
+				c.whole[h] = true
+			}
+			c.found(h, nil)
 			continue
 		}
 		c.task.Add(int64(len(recipes[h])))
@@ -127,7 +135,7 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 			} else if !ok {
 				continue
 			}
-			w := &waitingRecipe{target: h}
+			w := &waitingRecipe{target: h, r: r}
 			for _, in := range r.Inputs {
 				if in.Ref != nil && c.ok[in.Ref.ID] == 0 {
 					w.left++
@@ -135,7 +143,7 @@ func (c *buildCheck) read(a *Archive, hs []Hash) error {
 				}
 			}
 			if w.left == 0 {
-				c.found(h)
+				c.found(h, r)
 				break
 			}
 			for _, in := range r.Inputs {
@@ -228,19 +236,24 @@ func (a *Archive) storedBlob(h Hash) (bool, error) {
 	return err == nil, err
 }
 
-// found records that h builds, and what that completes.
-func (c *buildCheck) found(h Hash) {
-	stack := []Hash{h}
+// found records that h builds, by r, or nil if stored, and what that completes.
+func (c *buildCheck) found(h Hash, r *Recipe) {
+	stack := []*waitingRecipe{{target: h, r: r}}
 	for len(stack) > 0 {
-		h := stack[len(stack)-1]
+		by := stack[len(stack)-1]
+		h := by.target
 		stack = stack[:len(stack)-1]
 		if c.ok[h] > 0 {
 			continue
 		}
-		c.ok[h] = len(c.ok) + 1
+		c.n++
+		c.ok[h] = c.n
+		if c.kept != nil {
+			c.kept.note(h, by.r)
+		}
 		for _, w := range c.waits[h] {
 			if w.left--; w.left == 0 {
-				stack = append(stack, w.target)
+				stack = append(stack, w)
 			}
 		}
 		delete(c.waits, h)
@@ -326,8 +339,9 @@ func (a *Archive) buildsNow(ctx context.Context, h Hash) (bool, error) {
 // sessionBuilds is a session's buildCheck. What was found to build still does: whatever is
 // deleted since was checked not to be needed (free).
 type sessionBuilds struct {
-	mu sync.Mutex
-	c  *buildCheck
+	mu    sync.Mutex
+	c     *buildCheck
+	whole map[Hash]bool // blobs this session has seen to be there (keptBuilds)
 }
 
 // builds reports whether h builds from what is stored, without the object s decomposes if
@@ -341,6 +355,14 @@ func (s *session) builds(ctx context.Context, a *Archive, h Hash) (bool, error) 
 	b := &s.checked
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(s.barred) == 0 {
+		if b.whole == nil {
+			b.whole = map[Hash]bool{}
+		}
+		if ok, err := a.kept.builds(ctx, a, h, b.whole); ok || err != nil {
+			return ok, err
+		}
+	}
 	fresh := b.c == nil
 	if fresh {
 		b.c = &buildCheck{barred: s.barred}
@@ -351,7 +373,7 @@ func (s *session) builds(ctx context.Context, a *Archive, h Hash) (bool, error) 
 		return ok, err
 	}
 	// What it read may have been stored since.
-	b.c = &buildCheck{ctx: ctx, barred: s.barred, ok: b.c.ok, seen: map[Hash]bool{}, waits: map[Hash][]*waitingRecipe{}}
+	b.c = &buildCheck{ctx: ctx, barred: s.barred, ok: b.c.ok, n: b.c.n, seen: map[Hash]bool{}, waits: map[Hash][]*waitingRecipe{}}
 	return b.c.builds(a, h)
 }
 

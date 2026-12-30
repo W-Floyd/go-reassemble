@@ -59,7 +59,8 @@ type archive struct {
 	progressMin   int64        // WithProgressMin
 	progressEvery atomic.Int64 // WithProgressEvery, in nanoseconds
 	tasks         tasks        // work in flight, for Tasks and Status
-	looks         lookCache    // planning's lookups, kept between plans
+	kept          keptBuilds
+	looks         lookCache // planning's lookups, kept between plans
 
 	ingestAliases bool
 	ingestProofs  bool

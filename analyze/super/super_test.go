@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -180,5 +181,33 @@ func TestSuper(t *testing.T) {
 				t.Errorf("rebuilt otherwise: %v", err)
 			}
 		})
+	}
+}
+
+// TestSuperShown: the partitions are shown from the start, each done once it is ingested.
+func TestSuperShown(t *testing.T) {
+	x := func(name string, at int) partition { return partition{name, []extent{{at: at, n: 64 << 10}}} }
+	data := image(1<<20, 1, x("a", 128<<10), x("b", 512<<10), x("c", 576<<10))
+	var ar *reassemble.Archive
+	var got []string
+	ar = reassemble.New(memstore.New(), builtin.Registry(), reassemble.WithProgressMin(1), reassemble.WithConcurrency(1), reassemble.WithObserver(func(e reassemble.Event) {
+		if s, ok := e.(reassemble.Stored); ok {
+			for _, c := range ar.Chunks(nil) {
+				if c.Name == "super@1" {
+					got = append(got, fmt.Sprint(s.Path, c.Ends, c.States))
+				}
+			}
+		}
+	}))
+	defer ar.Close()
+	if _, err := ar.Ingest(t.Context(), bytes.NewReader(data), reassemble.Hint{Path: "super.img"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{
+		"a[131072 196608 524288 589824 655360 1048576] [0 1 0 0 0 0]",
+		"b[131072 196608 524288 589824 655360 1048576] [0 2 0 1 0 0]",
+		"c[131072 196608 524288 589824 655360 1048576] [0 2 0 2 1 0]",
+	}; !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
 	}
 }

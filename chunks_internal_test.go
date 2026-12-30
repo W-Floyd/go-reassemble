@@ -1,6 +1,7 @@
 package reassemble
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -427,6 +428,56 @@ func TestCoarse(t *testing.T) {
 	for s, want := range map[span]bool{{0, 1}: true, {0, 21}: true, {5, 7}: true, {15, 22}: false, {21, 28}: false, {36, 45}: true, {55, 66}: false} {
 		if m.passed(s) != want {
 			t.Errorf("%v passed: %v", s, !want)
+		}
+	}
+}
+
+// TestShowFiles: a file is as its child is, whole or in pieces, and what is between by what is said of it.
+func TestShowFiles(t *testing.T) {
+	const w, x, d = ChunkWaiting, ChunkActive, ChunkDone
+	obj := &fileObject{src: &source{ReaderAt: bytes.NewReader(make([]byte, 100)), size: 100}, d: Digests{Size: 100}}
+	files := []Piece{{10, 20}, {30, 5}, {50, 10}, {60, 10}}
+	section := func(r io.ReaderAt, off, n int64) io.Reader { return io.NewSectionReader(r, off, n) }
+	for _, tt := range []struct {
+		name  string
+		kind  string
+		least int64
+		do    func(k *Task, between func(from, to int64))
+		want  []ChunkState // [0,10) 10-30 30-35 35-50 50-60 60-70 70-100
+	}{
+		{"to come", "analyze", 0, func(*Task, func(from, to int64)) {}, []ChunkState{w, w, w, w, w, w, w}},
+		{"one under way, in pieces", "analyze", 0, func(k *Task, _ func(from, to int64)) {
+			k.showChild(section(NewPieces(obj, []Piece{{50, 10}, {-1, 7}, {10, 20}}), 0, 37), obj, x)
+		}, []ChunkState{w, x, w, w, x, w, w}},
+		{"of adjacent pieces", "analyze", 0, func(k *Task, _ func(from, to int64)) {
+			k.showChild(section(NewPieces(obj, []Piece{{50, 10}, {60, 10}}), 0, 20), obj, d)
+		}, []ChunkState{w, w, w, w, d, d, w}},
+		{"part of a file, and of another object", "analyze", 0, func(k *Task, _ func(from, to int64)) {
+			k.showChild(section(obj, 12, 18), obj, d)
+			k.showChild(section(obj, 0, 9), obj, d)
+			k.showChild(section(bytes.NewReader(make([]byte, 100)), 50, 10), obj, d)
+		}, []ChunkState{w, w, w, w, w, w, w}},
+		{"what is between", "analyze", 0, func(_ *Task, between func(from, to int64)) {
+			between(0, 10)
+			between(30, 30)
+			between(35, 50)
+			between(70, 100)
+		}, []ChunkState{d, w, w, d, w, w, d}},
+		{"of no analysis", "object", 0, func(_ *Task, between func(from, to int64)) { between(0, 10) }, nil},
+		{"too small", "analyze", 101, func(_ *Task, between func(from, to int64)) { between(0, 10) }, nil},
+	} {
+		a := &Archive{archive: &archive{progressMin: tt.least}}
+		ctx, k := a.withTask(context.Background(), tt.kind, "x", 100)
+		tt.do(k, ShowFiles(ctx, 100, files))
+		var got []ChunkState
+		for _, c := range a.Chunks(nil) {
+			got = append(got, c.States...)
+			if !slices.Equal(c.Ends, []int64{10, 30, 35, 50, 60, 70, 100}) {
+				t.Errorf("%s: ends %v", tt.name, c.Ends)
+			}
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
 		}
 	}
 }

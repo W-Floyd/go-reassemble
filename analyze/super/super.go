@@ -242,6 +242,11 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		end = e.at + e.n
 	}
+	files := make([]reassemble.Piece, len(at))
+	for i, e := range at {
+		files[i] = reassemble.Piece{Off: e.at, Len: e.n}
+	}
+	between := reassemble.ShowFiles(ctx, size, files)
 
 	children := make([]func() (reassemble.InputSpec, error), len(ps))
 	for i, p := range ps {
@@ -272,12 +277,14 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		if err := r.add(ctx, done, e.at); err != nil {
 			return nil, err
 		}
+		between(done, e.at)
 		b.Input(ins[e.of], e.off, e.n)
 		done = e.at + e.n
 	}
 	if err := r.add(ctx, done, size); err != nil {
 		return nil, err
 	}
+	between(done, size)
 	return b.Finish(emit)
 }
 

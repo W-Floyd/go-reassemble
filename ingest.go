@@ -1333,8 +1333,11 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 		c.span = true
 		anc = &c
 	}
+	t := TaskOf(e.ctx)
+	t.showChild(r, e.obj, ChunkActive)
 	d, src, err := e.a.ingest(e.placed(r), r, hint, e.depth, e.s, anc)
 	if err == nil {
+		t.showChild(r, e.obj, ChunkDone)
 		e.recordOrigin(d.ID, r)
 	}
 	return e.settle(d, src, err)

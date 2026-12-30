@@ -3,6 +3,7 @@ package reassemble
 import (
 	"cmp"
 	"context"
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -68,6 +69,7 @@ const MaxChunks = 1 << 16
 // chunkMap is a task's chunks. The methods of a nil one do nothing.
 type chunkMap struct {
 	segments bool        // of layChunks, or a joined file's parts
+	files    bool        // of ShowFiles
 	anyOrder atomic.Bool // the segments are not done one after another: there is no Front
 
 	mu      sync.Mutex
@@ -315,6 +317,64 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 	}
 	t.setChunks(m)
 	return m
+}
+
+// ShowFiles shows, as the chunks of the analysis ctx carries, where in its object of size bytes the
+// files are that an analyzer which reads at offsets is to emit, and what is between them: in order,
+// none over another. A file is under way and then done as its child is, if that is read from where it
+// lies (Pieces). Call done once what is between them, in [from, to), is dealt with.
+func ShowFiles(ctx context.Context, size int64, files []Piece) (done func(from, to int64)) {
+	t := TaskOf(ctx)
+	if t == nil || t.kind != "analyze" || size < t.a.shownMin() || 2*len(files) >= MaxChunks {
+		return func(_, _ int64) {}
+	}
+	m := newChunkMap()
+	m.files = true
+	for _, f := range files {
+		if f.Off > m.end {
+			m.addLocked(f.Off - m.end)
+		}
+		m.addLocked(f.Len)
+	}
+	if size > m.end {
+		m.addLocked(size - m.end)
+	}
+	t.setChunks(m)
+	return func(from, to int64) { m.setIn(span{from, to}, ChunkDone) }
+}
+
+// setIn says the chunks that lie in s are at st. There is one a cell.
+func (m *chunkMap) setIn(s span, st ChunkState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i, _ := slices.BinarySearch(m.ends, s.start+1)
+	if i > 0 && m.ends[i-1] < s.start || i == 0 && s.start > 0 {
+		i++
+	}
+	for ; i < len(m.ends) && m.ends[i] <= s.end; i++ {
+		if m.states[i] != st {
+			m.states[i] = st
+			m.version++
+		}
+	}
+}
+
+// showChild says the files of ShowFiles that r reads are at st.
+func (t *Task) showChild(r io.Reader, obj Object, st ChunkState) {
+	if t == nil {
+		return
+	}
+	m := t.chunks.Load()
+	if m == nil || !m.files {
+		return
+	}
+	if o, ok := originOf(r); ok && o.params == nil && same(o.from, obj) {
+		for _, p := range o.pieces {
+			if p.Off >= 0 {
+				m.setIn(span{p.Off, p.Off + p.Len}, st)
+			}
+		}
+	}
 }
 
 // countSteps shows each of the n things the task ctx carries counts as a chunk. next is the context

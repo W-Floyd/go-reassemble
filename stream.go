@@ -234,6 +234,7 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 			return Digests{}, false, err
 		}
 		p.routing = false
+		at.setChunks(nil) // it goes no further, but the reading does
 		if err := p.drain(); err != nil {
 			return Digests{}, false, err
 		}
@@ -250,6 +251,13 @@ func (a *Archive) stream(ctx context.Context, an Analyzer, st Streamer, key stri
 	}
 	if serr != nil {
 		a.logf("%s %s: %s stream failed, analyzing in place: %v", d.ID, hint.Path, an.ID(), serr)
+		if ok, err := a.Exists(d.ID); err != nil {
+			return d, false, err
+		} else if ok && p.chunks != nil {
+			m := newChunkMap()
+			m.set(m.add(d.Size), ChunkReused)
+			at.setChunks(m)
+		}
 		return d, false, nil
 	}
 	// As decompose would find: nothing new to do, or this analyzer to be skipped.

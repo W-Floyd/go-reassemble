@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -118,5 +120,51 @@ func TestZipForetold(t *testing.T) {
 	}
 	if n := len(got); n != 10 || got[n-1] != int64(len(z)) || got[1]-got[0] != 3_000_000 || got[4]-got[3] != 2_000_000 {
 		t.Errorf("chunks end at %v, of %d bytes", got, len(z))
+	}
+}
+
+// TestIngestedShown: once a file is read, all of it is shown as such, whether or not its stream could
+// be followed to the end, and as stored already if it was.
+func TestIngestedShown(t *testing.T) {
+	good := makeZip([]file{{"a", rnd(343, 30_000)}, {"b", rnd(344, 2_000_000)}, {"c", rnd(345, 900_000)}}, zip.Store)
+	bad := bytes.Clone(good) // its second member says it is longer than the zip
+	h := bad[4+bytes.Index(bad[4:], []byte("PK\x03\x04")):]
+	binary.LittleEndian.PutUint16(h[6:], 0)
+	binary.LittleEndian.PutUint32(h[18:], 1<<30)
+	binary.LittleEndian.PutUint32(h[22:], 1<<30)
+	const done, reused = reassemble.ChunkDone, reassemble.ChunkReused
+	for _, tt := range []struct {
+		name   string
+		z      []byte
+		states [2][]reassemble.ChunkState // ingested, and again
+	}{
+		{"streamed", good, [2][]reassemble.ChunkState{
+			{done, done, done, done, done, done, done, done, done, done},
+			{done, reused, done, done, reused, done, done, reused, done, done}}},
+		{"its stream failed", bad, [2][]reassemble.ChunkState{nil, {reused}}},
+	} {
+		a := newArchive(t, memstore.New(), Registry(), reassemble.WithProgressMin(1))
+		for i, want := range tt.states {
+			size := int64(len(tt.z))
+			s := a.StartStages(t.Context(), "storing", "x.zip", size, size)
+			if _, err := a.Ingest(s.In(0), bytes.NewReader(tt.z), reassemble.Hint{Path: "x.zip"}); err != nil {
+				t.Fatal(err)
+			}
+			s.In(1)
+			var got []reassemble.ChunkState
+			for _, c := range a.Chunks(nil) {
+				if c.Kind != "analyze" || len(c.Ends) == 0 {
+					continue
+				}
+				got = append(got, c.States...)
+				if end := c.Ends[len(c.Ends)-1]; end != size {
+					t.Errorf("%s, round %d: shown to %d of %d", tt.name, i, end, size)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, round %d: %v, want %v", tt.name, i, got, want)
+			}
+			s.End(nil)
+		}
 	}
 }

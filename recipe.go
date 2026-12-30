@@ -174,6 +174,29 @@ type Recipe struct {
 	Params json.RawMessage `json:"params"`
 	Inputs []InputSpec     `json:"inputs"`
 	Meta   *Meta           `json:"meta,omitempty"`
+
+	known *knownID // of one read from a store
+}
+
+// knownID is a recipe's ID, and what it had when it was given: with other fields, or a copy's
+// replaced, it is not its ID.
+type knownID struct {
+	id     Hash
+	schema int
+	target Target
+	op     string
+	params []byte
+	inputs []InputSpec
+}
+
+func sameSlice[T any](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// SetID has ID give id, which a store kept r under, rather than encode r. Call it before r is shared.
+// The elements of Params and Inputs are not to change after it.
+func (r *Recipe) SetID(id Hash) {
+	r.known = &knownID{id, r.Schema, r.Target, r.Op, r.Params, r.Inputs}
 }
 
 // OpID parses the recipe's op.
@@ -229,6 +252,9 @@ func (r *Recipe) Encode() ([]byte, error) {
 // is stored once. It names a recipe, not an object, so it is SHA-256 whatever the store's
 // identity hash: the same recipe has the same ID in every store.
 func (r *Recipe) ID() (Hash, error) {
+	if k := r.known; k != nil && k.schema == r.Schema && k.target == r.Target && k.op == r.Op && sameSlice(k.params, r.Params) && sameSlice(k.inputs, r.Inputs) {
+		return k.id, nil
+	}
 	c := *r
 	c.Meta = nil
 	b, err := c.Encode()
@@ -236,6 +262,35 @@ func (r *Recipe) ID() (Hash, error) {
 		return Hash{}, err
 	}
 	return sha256.Sum256(b), nil
+}
+
+// EncodeID is Encode and ID, for little more than either.
+func (r *Recipe) EncodeID() ([]byte, Hash, error) {
+	b, err := r.Encode()
+	if err != nil {
+		return nil, Hash{}, err
+	}
+	if r.Meta == nil {
+		return b, sha256.Sum256(b), nil
+	}
+	m, err := json.Marshal(r.Meta)
+	if err == nil {
+		m, err = Canonical(m)
+	}
+	if err != nil {
+		return nil, Hash{}, err
+	}
+	// Keys are sorted, so only inputs are before it: hex, numbers and base64, none of which hold it.
+	m = append([]byte(`,"meta":`), m...)
+	i := bytes.Index(b, m[:len(`,"meta":`)])
+	if i < 0 || !bytes.HasPrefix(b[i:], m) {
+		id, err := r.ID()
+		return b, id, err
+	}
+	h := sha256.New()
+	h.Write(b[:i])
+	h.Write(b[i+len(m):])
+	return b, Hash(h.Sum(nil)), nil
 }
 
 // DecodeRecipe parses and validates a recipe, rejecting unknown fields.

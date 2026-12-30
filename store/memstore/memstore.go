@@ -297,11 +297,7 @@ func (s *Store) LookupForPlan(hs []reassemble.Hash) (map[reassemble.Hash]int64, 
 
 func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	defer s.changed(r.Target.ID)
-	id, err := r.ID()
-	if err != nil {
-		return id, err
-	}
-	b, err := r.Encode()
+	b, id, err := r.EncodeID()
 	if err != nil {
 		return id, err
 	}
@@ -311,6 +307,7 @@ func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	c.SetID(id)
 	m := s.recipes[r.Target.ID]
 	if m == nil {
 		m = map[reassemble.Hash]*reassemble.Recipe{}
@@ -342,6 +339,7 @@ func (s *Store) ReplaceMeta(target, id reassemble.Hash, m *reassemble.Meta) erro
 	if err != nil {
 		return err
 	}
+	n.SetID(id)
 	s.recipes[target][id] = n
 	s.revise(n)
 	s.addEmpty(target)

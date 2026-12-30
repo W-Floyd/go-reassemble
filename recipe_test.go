@@ -1,6 +1,8 @@
 package reassemble
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"strings"
 	"testing"
 )
@@ -61,6 +63,58 @@ func TestRecipeID(t *testing.T) {
 	}
 	if got := id.String(); got != recipeIDPin {
 		t.Errorf("ID changed: got %s, want %s", got, recipeIDPin)
+	}
+}
+
+// TestKnownID: a recipe read from a store has the ID it was kept under, and one made from it by
+// changing any of its fields has its own. EncodeID gives what Encode and ID do.
+func TestKnownID(t *testing.T) {
+	kept := Hash{9} // no recipe's own, to tell which is given
+	for _, tt := range []struct {
+		name   string
+		change func(r *Recipe)
+		kept   bool
+	}{
+		{"as read", func(r *Recipe) {}, true},
+		{"meta", func(r *Recipe) { r.Meta = &Meta{Tool: "t"} }, true},
+		{"no meta", func(r *Recipe) { r.Meta = nil }, true},
+		{"op", func(r *Recipe) { r.Op = "splice@2" }, false},
+		{"target", func(r *Recipe) { r.Target.ID[0]++ }, false},
+		{"size", func(r *Recipe) { r.Target.Size++ }, false},
+		{"params", func(r *Recipe) { r.Params = []byte(`{"a":2}`) }, false},
+		{"params alike", func(r *Recipe) { r.Params = bytes.Clone(r.Params) }, false},
+		{"an input more", func(r *Recipe) { r.Inputs = append(r.Inputs, InputSpec{Data: []byte("x")}) }, false},
+		{"an input less", func(r *Recipe) { r.Inputs = r.Inputs[:1] }, false},
+		{"no inputs", func(r *Recipe) { r.Inputs = []InputSpec{} }, false},
+		{"meta as another key says it", func(r *Recipe) {
+			r.Op, r.Meta = "splice@3", &Meta{Entries: []Entry{{Path: `a","meta":{"tool":"t"}`}}}
+		}, false},
+	} {
+		r := &Recipe{Schema: 1, Target: Target{Hash{1}, 3}, Op: "splice@1", Params: []byte(`{"meta":{"tool":"t"}}`),
+			Inputs: []InputSpec{RefTo(Hash{2}, 2), {Data: []byte(`,"meta":`)}}, Meta: &Meta{Tool: "t", Analyzer: `<x>,"meta":`}}
+		r.SetID(kept)
+		c := *r
+		tt.change(&c)
+		plain := Recipe{Schema: c.Schema, Target: c.Target, Op: c.Op, Params: c.Params, Inputs: c.Inputs}
+		b, err := plain.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		own := Hash(sha256.Sum256(b))
+		want := own
+		if tt.kept {
+			want = kept
+		}
+		if got, err := c.ID(); err != nil || got != want {
+			t.Errorf("%s: ID %s, %v, want %s", tt.name, got, err, want)
+		}
+		enc, err := c.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, id, err := c.EncodeID(); err != nil || !bytes.Equal(b, enc) || id != own {
+			t.Errorf("%s: EncodeID %s, %v, want %s of\n%s", tt.name, id, err, own, enc)
+		}
 	}
 }
 

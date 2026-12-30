@@ -991,17 +991,14 @@ func decodeRecipe(target, id, z []byte) (*reassemble.Recipe, error) {
 		return nil, fmt.Errorf("fsstore: recipe %x builds %s, not %x", id, r.Target.ID, target)
 	}
 	if len(id) == len(key) {
+		r.SetID(key)
 		decodedRecipes.put(key, z, r, int64(len(b))*2) // about what decoding holds
 	}
 	return r, nil
 }
 
 func (s *Store) PutRecipe(r *reassemble.Recipe) (reassemble.Hash, error) {
-	id, err := r.ID()
-	if err != nil {
-		return id, err
-	}
-	b, err := r.Encode()
+	b, id, err := r.EncodeID()
 	if err != nil {
 		return id, err
 	}

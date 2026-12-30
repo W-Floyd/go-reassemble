@@ -84,7 +84,49 @@ func readAt(a *reassemble.Archive, h reassemble.Hash, off, n int64) ([]byte, err
 	return io.ReadAll(r)
 }
 
-// A small range of an object of many inputs looks up the few it touches, the first time and,
+// partReads read the n bytes of h from off, or part, an object that is those cut from h.
+var partReads = []struct {
+	name string
+	read func(a *reassemble.Archive, h reassemble.Hash, size int64, part reassemble.Hash, off, n int64) ([]byte, error)
+}{
+	{"range", func(a *reassemble.Archive, h reassemble.Hash, _ int64, _ reassemble.Hash, off, n int64) ([]byte, error) {
+		return readAt(a, h, off, n)
+	}},
+	{"analyzer", func(a *reassemble.Archive, h reassemble.Hash, size int64, _ reassemble.Hash, off, n int64) ([]byte, error) {
+		b := make([]byte, n)
+		return b, reassemble.ReadBuilt(context.Background(), a, h, size, b, off)
+	}},
+	{"analyzer of a part", func(a *reassemble.Archive, _ reassemble.Hash, _ int64, part reassemble.Hash, _, n int64) ([]byte, error) {
+		b := make([]byte, n)
+		return b, reassemble.ReadBuilt(context.Background(), a, part, n, b, 0)
+	}},
+	{"build of a part", func(a *reassemble.Archive, _ reassemble.Hash, _ int64, part reassemble.Hash, _, _ int64) ([]byte, error) {
+		var b bytes.Buffer
+		err := a.Build(context.Background(), part, &b)
+		return b.Bytes(), err
+	}},
+	{"open of a part", func(a *reassemble.Archive, _ reassemble.Hash, _ int64, part reassemble.Hash, _, _ int64) ([]byte, error) {
+		r, _, err := a.Open(context.Background(), part)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		return io.ReadAll(r)
+	}},
+}
+
+// cutFrom stores the recipe of the n bytes of whole from off, cut from it.
+func cutFrom(t *testing.T, st reassemble.Store, whole []byte, off, n int64) reassemble.Hash {
+	t.Helper()
+	r := spliced(t, st, splice.ID, whole[off:off+n], reassemble.RefTo(st.Identity().Digests(whole).ID, int64(len(whole))))
+	r.Params, _ = json.Marshal(splice.Params{Segments: []splice.Segment{{0, off, n}}})
+	if _, err := st.PutRecipe(r); err != nil {
+		t.Fatal(err)
+	}
+	return r.Target.ID
+}
+
+// A small range of an object of many inputs, or an object cut from it, looks up the few it touches, the first time and,
 // but for what has changed, never again: others' commits do not empty the cache.
 func TestRangeLooksUpItsInputs(t *testing.T) {
 	for _, s := range []struct {
@@ -133,7 +175,22 @@ func TestRangeLooksUpItsInputs(t *testing.T) {
 			if err := newArchive(t, st, reg).Build(context.Background(), h, io.Discard); err != nil {
 				t.Fatal(err)
 			}
+			const at, cut = 65 << 10, 100 << 10 // more than is read to sniff it
+			part := cutFrom(t, st, body, at, cut)
 			ps := newPlanStore(st)
+			for _, m := range partReads {
+				if m.name == "analyzer" { // splice has no Random: it is built from its start
+					continue
+				}
+				ps.looked = 0
+				got, err := m.read(newArchive(t, ps, reg), h, int64(len(body)), part, at, cut)
+				if err != nil || !bytes.Equal(got, body[at:at+cut]) {
+					t.Fatalf("%s: %d bytes, %v", m.name, len(got), err)
+				}
+				if ps.looked > 16 {
+					t.Errorf("%s: %d objects looked up, want at most 16", m.name, ps.looked)
+				}
+			}
 			a := newArchive(t, ps, reg)
 			check := func(when string, most int) {
 				t.Helper()
@@ -274,17 +331,23 @@ func TestRangeFallsBack(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, rg := range [][2]int64{{0, 10}, {cut - 10, 20}, {n - 10, 10}, {0, n}} {
-				// Each by an archive that has planned nothing, then by one that has.
-				a := reassemble.New(st, reg) // not newArchive: objects are deleted under it
-				t.Cleanup(func() { a.Close() })
-				for range 2 {
-					got, err := readAt(a, d.ID, rg[0], rg[1])
-					if tt.fails && rg[0]+rg[1] > cut {
-						if u := (*reassemble.UnbuildableError)(nil); !errors.As(err, &u) {
-							t.Errorf("[%d, +%d): %v, want an UnbuildableError", rg[0], rg[1], err)
+				part := d.ID
+				if rg[1] < n {
+					part = cutFrom(t, st, x, rg[0], rg[1])
+				}
+				for _, m := range partReads {
+					// Each by an archive that has planned nothing, then by one that has.
+					a := reassemble.New(st, reg) // not newArchive: objects are deleted under it
+					t.Cleanup(func() { a.Close() })
+					for range 2 {
+						got, err := m.read(a, d.ID, n, part, rg[0], rg[1])
+						if tt.fails && rg[0]+rg[1] > cut {
+							if u := (*reassemble.UnbuildableError)(nil); !errors.As(err, &u) {
+								t.Errorf("%s [%d, +%d): %v, want an UnbuildableError", m.name, rg[0], rg[1], err)
+							}
+						} else if !tt.fails && (err != nil || !bytes.Equal(got, x[rg[0]:rg[0]+rg[1]])) {
+							t.Errorf("%s [%d, +%d): %d bytes, %v", m.name, rg[0], rg[1], len(got), err)
 						}
-					} else if !tt.fails && (err != nil || !bytes.Equal(got, x[rg[0]:rg[0]+rg[1]])) {
-						t.Errorf("[%d, +%d): %d bytes, %v", rg[0], rg[1], len(got), err)
 					}
 				}
 			}

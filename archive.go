@@ -894,7 +894,7 @@ func (a *Archive) Build(ctx context.Context, h Hash, w io.Writer) error {
 		return err
 	}
 	defer release()
-	n, err := a.plannerFor(ctx).plan(h)
+	n, err := a.planBuild(ctx, h)
 	if err != nil {
 		return err
 	}
@@ -930,7 +930,7 @@ func (a *Archive) Open(ctx context.Context, h Hash) (io.ReadCloser, int64, error
 	if err != nil {
 		return nil, 0, err
 	}
-	n, err := a.plannerFor(ctx).plan(h)
+	n, err := a.planBuild(ctx, h)
 	if err != nil {
 		release()
 		return nil, 0, err
@@ -1389,6 +1389,11 @@ func (a *Archive) execPlanned(ctx context.Context, n *node, w io.Writer, mode di
 		_, err := a.exec(ctx, n, w, digestNone)
 		return err
 	}); err != nil {
+		if isLazy(err) { // the last choice tried failed: say why none builds it
+			if _, perr := a.planWhole(ctx, n.hash); perr != nil {
+				err = perr
+			}
+		}
 		return Digests{}, err
 	}
 	return dg.Sum(), nil

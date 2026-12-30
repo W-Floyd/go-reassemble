@@ -74,6 +74,28 @@ func (a *Archive) planRange(ctx context.Context, h Hash) (*node, error) {
 	return n, err
 }
 
+// planBuild plans h to be built whole: lazily if it is a small part of what it is cut from,
+// such as one of the parts an image is stored to build.
+func (a *Archive) planBuild(ctx context.Context, h Hash) (*node, error) {
+	n, err := a.planRange(ctx, h)
+	if err != nil || n.lazy == nil || !n.provisional && n.isCut() {
+		return n, err
+	}
+	return a.planWhole(ctx, h)
+}
+
+// isCut is whether n's op copies ranges of its inputs, and n is under half of them.
+func (n *node) isCut() bool {
+	if _, ok := n.op.(Layout); !ok {
+		return false
+	}
+	var in int64
+	for _, i := range n.recipe.Inputs {
+		in += i.Size()
+	}
+	return n.size < in/2
+}
+
 // choose picks how to read h, an input of the last of at: the bytes the store or an ingest
 // has, else the recipe, not in skip, estimated cheapest by its own inputs' sizes, one whose op
 // builds ranges first. ahead are objects likely wanted next, to look up with it.

@@ -1014,8 +1014,9 @@ type builtObject struct {
 	release func()
 	r       io.ReaderAt
 	rerr    error
-	rmu     sync.RWMutex // reads of r against discard
+	rmu     sync.RWMutex // reads of r against discard and rebuild
 	gone    bool
+	whole   bool         // planned whole
 	failed  atomic.Int64 // reads that failed short of the end
 }
 
@@ -1044,16 +1045,17 @@ func (o *builtObject) readAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if head == nil || off+int64(len(p)) > int64(len(head)) {
-		o.once.Do(func() { o.rerr = o.build() })
-		if o.rerr != nil {
-			return 0, o.rerr
+		o.once.Do(func() {
+			if o.rerr = o.build(o.a.planRange); isLazy(o.rerr) {
+				o.rebuild()
+			}
+		})
+		n, err := o.readBuilt(p, off)
+		if isLazy(err) {
+			o.rebuild()
+			n, err = o.readBuilt(p, off)
 		}
-		o.rmu.RLock()
-		defer o.rmu.RUnlock()
-		if o.gone {
-			return 0, fmt.Errorf("reassemble: %s read after its analysis: %w", o.h, context.Canceled)
-		}
-		return o.r.ReadAt(p, off)
+		return n, err
 	}
 	{
 		if off >= int64(len(head)) {
@@ -1080,16 +1082,41 @@ func (o *builtObject) buildHead() ([]byte, error) {
 	return b, err
 }
 
+func (o *builtObject) readBuilt(p []byte, off int64) (int, error) {
+	o.rmu.RLock()
+	defer o.rmu.RUnlock()
+	if o.gone {
+		return 0, fmt.Errorf("reassemble: %s read after its analysis: %w", o.h, context.Canceled)
+	}
+	if o.rerr != nil {
+		return 0, o.rerr
+	}
+	return o.r.ReadAt(p, off)
+}
+
+// rebuild reads the object by a whole plan from here on, a choice made lazily having failed.
+func (o *builtObject) rebuild() {
+	o.rmu.Lock()
+	defer o.rmu.Unlock()
+	if o.whole || o.gone {
+		return
+	}
+	o.whole = true
+	o.letGo()
+	o.rerr = o.build(o.a.planFor)
+}
+
 // build reads the object at random as an op reads an input: through its op if Random, else
 // from a build of it shared with its other readers, read as it is written. Built whole and
 // checked first, a 2 GiB image waited for all of it before its analyzer read an inode. What
-// is read is unchecked: the recipe an analyzer proposes from it is checked as any is.
-func (o *builtObject) build() error {
+// is read is unchecked: the recipe an analyzer proposes from it is checked as any is. Planned
+// lazily, a part cut from an image of 400,000 objects looks up those it is made of.
+func (o *builtObject) build(plan func(context.Context, Hash) (*node, error)) error {
 	release, err := o.a.pinRead(o.h)
 	if err != nil {
 		return err
 	}
-	n, err := o.a.planFor(o.ctx, o.h)
+	n, err := plan(o.ctx, o.h)
 	if err != nil {
 		release()
 		return err
@@ -1108,12 +1135,17 @@ func (o *builtObject) discard() {
 	o.rmu.Lock()
 	o.gone = true
 	o.rmu.Unlock()
+	o.letGo()
+}
+
+func (o *builtObject) letGo() {
 	if o.in != nil {
 		o.in.close()
 	}
 	if o.release != nil {
 		o.release()
 	}
+	o.in, o.release = nil, nil
 }
 
 // Parts are those of the recipes that join it.

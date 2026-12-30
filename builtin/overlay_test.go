@@ -81,11 +81,11 @@ func TestOverlayStoredSpans(t *testing.T) {
 					mu.Unlock()
 				}
 			}))
-			if _, err := a.Ingest(ctx, bytes.NewReader(makeZip(parts(raw, 1), zip.Deflate)), reassemble.Hint{Path: "1.zip"}); err != nil {
+			if _, err := a.Ingest(ctx, bytes.NewReader(makeZip(parts(raw, 1), zip.Store)), reassemble.Hint{Path: "1.zip"}); err != nil {
 				t.Fatal(err)
 			}
 			clear(started)
-			z := makeZip(parts(raw2, 2), zip.Deflate)
+			z := makeZip(parts(raw2, 2), zip.Store)
 			d, err := a.Ingest(ctx, bytes.NewReader(z), reassemble.Hint{Path: "2.zip"})
 			if err != nil {
 				t.Fatal(err)

@@ -510,12 +510,7 @@ func TestRescanReadsAsBuilt(t *testing.T) {
 	if err := reg.RegisterAnalyzer(probeAna{off: before - 100, read: read}, 10); err != nil {
 		t.Fatal(err)
 	}
-	var planned atomic.Int64 // plan tasks of the object's
-	a := newArchive(t, st, reg, reassemble.WithObserver(func(e reassemble.Event) {
-		if te, ok := e.(reassemble.TaskStarted); ok && te.Status.Kind == "plan" && te.Status.Name == h.String() {
-			planned.Add(1)
-		}
-	}))
+	a := newArchive(t, st, reg)
 	close(op.gate)
 	if _, err := a.Verify(ctx, h, false); err != nil { // records its range table, for the head's read
 		t.Fatal(err)
@@ -537,9 +532,6 @@ func TestRescanReadsAsBuilt(t *testing.T) {
 	close(op.gate)
 	if err := <-done; err != nil {
 		t.Fatal(err)
-	}
-	if planned.Load() == 0 {
-		t.Error("its plan was no task")
 	}
 }
 

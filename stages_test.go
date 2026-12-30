@@ -24,10 +24,13 @@ func TestStages(t *testing.T) {
 		batch := &Archive{archive: a.archive} // another handle of it, as an ingest has
 		_, k := batch.withTask(s.In(tt.stage), "ingest", "x", tt.of)
 		k.Set(tt.done, 0)
+		c := a.Chunks(nil) // before the status, which brings it up to date too
+		if c[0].Front != tt.want {
+			t.Errorf("%d of %d of stage %d: drawn done to %d, want %d", tt.done, tt.of, tt.stage, c[0].Front, tt.want)
+		}
 		if got := s.t.status(time.Now()); got.Done != tt.want || got.Total != 200 {
 			t.Errorf("%d of %d of stage %d: %d of %d, want %d of 200", tt.done, tt.of, tt.stage, got.Done, got.Total, tt.want)
 		}
-		c := a.Chunks(nil)
 		at := c[len(c)-1]
 		if !slices.Equal(c[0].States, []ChunkState{tt.first, tt.second}) || at.Under != c[0].ID || at.At != int64(100*tt.stage) || at.Len != 100 {
 			t.Errorf("%+v", c)

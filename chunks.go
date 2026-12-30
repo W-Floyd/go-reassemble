@@ -346,6 +346,19 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	}
 	all := map[uint64]*shown{}
 	a.tasks.mu.Lock()
+	var staged []*Task
+	for _, t := range a.tasks.m {
+		t.mu.Lock()
+		if t.stages {
+			staged = append(staged, t)
+		}
+		t.mu.Unlock()
+	}
+	a.tasks.mu.Unlock()
+	for _, t := range staged { // which takes tasks.mu
+		t.bringUpToDate()
+	}
+	a.tasks.mu.Lock()
 	var look func(t *Task) *shown
 	look = func(t *Task) *shown {
 		if x := all[t.id]; x != nil {
@@ -356,7 +369,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		if t.unit == "bytes" {
 			x.c.Total = t.total
-			if x.m == nil || x.m.segments && (t.kind == "build" || t.kind == "read") {
+			if x.m == nil || t.stages || x.m.segments && (t.kind == "build" || t.kind == "read") {
 				x.c.Front = t.done
 			}
 		}

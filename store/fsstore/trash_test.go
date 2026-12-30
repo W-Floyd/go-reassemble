@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -563,5 +564,54 @@ func TestStoredAtOnce(t *testing.T) {
 	}
 	if tot, err := st.Totals(); err != nil || tot.Blobs != n || tot.Bytes != n*100 {
 		t.Errorf("totals %+v, %v", tot, err)
+	}
+}
+
+// TestOwedToCommit: a commit, which holds up every other writer, has only the name of a file placed
+// to sync, but all of one that was there already, by whom it is not known.
+func TestOwedToCommit(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		there bool
+	}{{"placed", false}, {"there already", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			st, err := Init(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := stream(2, LargeBlob)
+			s := &trashStore{st, t, data, reassemble.DefaultHash.Digests(data)}
+			defer func() { s.Close() }()
+			dst := s.filePath(s.d.ID, false)
+			if tt.there {
+				s.check(os.MkdirAll(filepath.Dir(dst), 0o755))
+				s.check(os.WriteFile(dst, s.data, 0o444))
+			}
+			want := unsynced{dirs: []string{filepath.Dir(dst)}}
+			if tt.there {
+				want = unsynced{files: []string{dst}}
+			}
+			src := filepath.Join(s.TempDir(), "put")
+			s.check(os.WriteFile(src, s.data, 0o600))
+			s.check(s.BatchScope(func(v reassemble.Store) error {
+				b := v.(*Store).db.own
+				if err := v.(*Store).place(src, false, s.d); err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(b.toSync, want) {
+					t.Errorf("owed %+v, want %+v", b.toSync, want)
+				}
+				if err := v.(*Store).Checkpoint(); err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(b.toSync, unsynced{}) {
+					t.Errorf("owed %+v once committed", b.toSync)
+				}
+				return nil
+			}))
+			if ok, err := s.StoredBlob(s.d.ID); err != nil || !ok {
+				t.Errorf("stored: %v, %v", ok, err)
+			}
+		})
 	}
 }

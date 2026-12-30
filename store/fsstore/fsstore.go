@@ -732,15 +732,27 @@ func (s *Store) adoptRaw(path string, d reassemble.Digests) error {
 	return s.place(src, z, d)
 }
 
-// syncPaths makes files, and their renames into place, durable.
-func syncPaths(files []string) error {
+// unsynced is what a commit has to make durable first.
+type unsynced struct {
+	files []string // and their names
+	dirs  []string // the names in them alone
+}
+
+func (u *unsynced) add(v unsynced) {
+	u.files, u.dirs = append(u.files, v.files...), append(u.dirs, v.dirs...)
+}
+
+func (u unsynced) sync() error {
 	var s syncer
 	dirs := map[string]bool{}
-	for _, p := range files {
+	for _, p := range u.files {
 		if err := s.sync(p); err != nil {
 			return err
 		}
 		dirs[filepath.Dir(p)] = true
+	}
+	for _, d := range u.dirs {
+		dirs[d] = true
 	}
 	for d := range dirs {
 		if err := s.sync(d); err != nil {

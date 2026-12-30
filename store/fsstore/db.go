@@ -353,7 +353,8 @@ type base struct {
 // syncs the files it wrote before committing, so no row (nor recipe) outlives its file
 // after a power loss, and moves the files it deleted to trash only once the commit is durable,
 // so a rollback or a power loss cannot leave a row without its file, or an object with
-// neither its blob nor the recipe that replaced it.
+// neither its blob nor the recipe that replaced it. A file's bytes are synced before the write
+// lock is waited for (place): only its name is while the batch holds up others.
 type batch struct {
 	id      uint64
 	beginMu sync.Mutex // one begin at a time, and not as the batch ends or commits
@@ -377,7 +378,7 @@ type batch struct {
 	allMu  sync.Mutex // one writeAll at a time: its goroutines share the transaction
 
 	pendingMu sync.Mutex
-	toSync    []string
+	toSync    unsynced
 	files     bool // it deleted the rows of files (settleFiles)
 	purged    []string
 }
@@ -450,20 +451,20 @@ func (d *db) cur() *batch {
 	return nil
 }
 
-// deferSync has b sync p before it next commits. stmtMu is held.
-func (b *batch) deferSync(p string) {
+// deferSync has b sync u before it next commits. stmtMu is held.
+func (b *batch) deferSync(u unsynced) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
-	b.toSync = append(b.toSync, p)
+	b.toSync.add(u)
 }
 
 // end marks b ended for statements, and takes what it deferred.
-func (b *batch) end() (sync []string, files bool) {
+func (b *batch) end() (sync unsynced, files bool) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	b.done.Store(true)
 	sync, files = b.toSync, b.files
-	b.toSync, b.files = nil, false
+	b.toSync, b.files = unsynced{}, false
 	return sync, files
 }
 
@@ -1191,7 +1192,7 @@ func (s *Store) finish(b *batch, err error) error {
 		err = *broken
 	}
 	if err == nil {
-		err = syncPaths(toSync)
+		err = toSync.sync()
 	}
 	if tx != nil {
 		if err != nil {
@@ -1245,11 +1246,11 @@ func (s *Store) Checkpoint() error {
 	// waits on a WAL checkpoint, which a transaction of the batch's would hold up.
 	b.pendingMu.Lock()
 	toSync := b.toSync
-	b.toSync = nil
+	b.toSync = unsynced{}
 	b.pendingMu.Unlock()
-	if err := syncPaths(toSync); err != nil {
+	if err := toSync.sync(); err != nil {
 		b.pendingMu.Lock() // not committed: the batch's end still owes them
-		b.toSync = append(toSync, b.toSync...)
+		b.toSync.add(toSync)
 		b.pendingMu.Unlock()
 		return err
 	}

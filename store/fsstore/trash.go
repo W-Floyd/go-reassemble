@@ -403,6 +403,12 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 	if err := os.Chmod(src, 0o444); err != nil {
 		return err
 	}
+	// Before the lock: a sync takes as long as hundreds of rows. Past the device's cache it goes
+	// with its name.
+	var early syncer
+	if err := early.sync(src); err != nil {
+		return err
+	}
 	return s.db.writeAll([]reassemble.Hash{d.ID}, func(on querier, b *batch) (int64, error) {
 		live, err := liveFile(on, f)
 		if err != nil {
@@ -427,7 +433,9 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 				return 0, err
 			}
 		}
+		owed := unsynced{files: []string{dst}}
 		if !there {
+			owed = unsynced{dirs: []string{filepath.Dir(dst)}}
 			if err := os.Rename(src, dst); err != nil {
 				return 0, err
 			}
@@ -439,8 +447,8 @@ func (s *Store) place(src string, z bool, d reassemble.Digests) error {
 		}
 		// The row commits only once the file is durable (a batch syncs before committing).
 		if b != nil {
-			b.deferSync(dst)
-		} else if err := syncPaths([]string{dst}); err != nil {
+			b.deferSync(owed)
+		} else if err := owed.sync(); err != nil {
 			return 0, err
 		}
 		return replaceRow(on, d.ID, blobRow{size: d.Size, zstd: z, file: true, stored: sql.NullInt64{Int64: fi.Size(), Valid: true}})

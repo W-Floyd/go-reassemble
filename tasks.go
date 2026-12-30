@@ -41,6 +41,11 @@ type Task struct {
 	finishedBytes int64
 	rate          rateMeter // of done past from
 
+	// ghosts are the tasks under it that are not under way, for Chunks: replaced, not changed. laid
+	// is set once those to come are among them.
+	ghosts []*ghost
+	laid   bool
+
 	chunks atomic.Pointer[chunkMap] // nil if not known
 }
 
@@ -91,9 +96,10 @@ func placeOf(ctx context.Context, t *Task) place {
 
 // tasks are an archive's tasks in flight.
 type tasks struct {
-	mu   sync.Mutex
-	next uint64
-	m    map[uint64]*Task
+	ended []TaskStatus // Ended's
+	mu    sync.Mutex
+	next  uint64
+	m     map[uint64]*Task
 	// sampling is whether sampleRates runs, as it does while there is a top task.
 	sampling bool
 }
@@ -196,6 +202,7 @@ func (a *Archive) startTaskAt(at place, parent uint64, kind, name, unit string, 
 		p.mu.Lock()
 		p.children++
 		p.mu.Unlock()
+		t.takeGhost(p)
 	}
 	if a.reported(unit, total) {
 		a.observe(TaskStarted{Status: t.status(time.Now())})
@@ -358,7 +365,18 @@ func (t *Task) End() {
 	t.a.tasks.mu.Lock()
 	delete(t.a.tasks.m, t.id)
 	p := t.a.tasks.m[t.parent]
+	share, shown := 0., false
+	if t.a.tasks.isRow(t) {
+		t.a.tasks.rowEnded(t)
+	} else if unit == "bytes" && t.at.n > 0 || t.kind != "object" && !t.a.tasks.isRow(p) {
+		var depth int
+		share, depth = t.a.tasks.within(t)
+		shown = share >= leastShown && depth <= ghostDepth
+	}
 	t.a.tasks.mu.Unlock()
+	if m := t.chunks.Load(); shown && (m == nil || m.windows == nil) {
+		t.remember(p, share)
+	}
 	if p != nil {
 		p.mu.Lock()
 		p.finished++
@@ -414,6 +432,33 @@ func (ts *tasks) moved() (started, done int64) {
 		t.mu.Unlock()
 	}
 	return int64(ts.next), done
+}
+
+const maxEnded = 64
+
+// rowEnded keeps how far t, a row, had got when it ended. ts.mu is held.
+func (ts *tasks) rowEnded(t *Task) {
+	t.mu.Lock()
+	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total, Started: t.start, Elapsed: time.Since(t.start)}
+	t.mu.Unlock()
+	if s.Total <= 0 {
+		return
+	}
+	if s.Parent != 0 && s.Done > 0 && s.Done >= heldAt(s.Total) { // a pass's part gets no further
+		s.Done = s.Total
+	}
+	if len(ts.ended) == maxEnded {
+		ts.ended = slices.Delete(ts.ended, 0, 1)
+	}
+	ts.ended = append(ts.ended, s)
+}
+
+// Ended are the last tasks to have ended of those Status lists, as Ops or Parts, oldest first: how
+// far each had got, of a known Total. One short of its Total failed, was stopped, or found it had no more to do.
+func (a *Archive) Ended() []TaskStatus {
+	a.tasks.mu.Lock()
+	defer a.tasks.mu.Unlock()
+	return slices.Clone(a.tasks.ended)
 }
 
 // Tasks reports every task in flight, parents before their children, for a status page to

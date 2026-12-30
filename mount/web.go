@@ -278,6 +278,7 @@ type webStatus struct {
 	Tasks    []webTask     `json:"tasks"`
 	More     webRest       `json:"more"` // tasks not in Tasks
 	Idle     webRest       `json:"idle"`
+	Ended    []webTask     `json:"ended"` // the last of Tasks, and their Parts, to end
 	Trash    int64         `json:"trash"` // on disk
 	Free     int64         `json:"free"`
 	Total    int64         `json:"total"`
@@ -367,6 +368,10 @@ func (d *drops) status(dir string) (webStatus, error) {
 		return s, err
 	}
 	s.Tasks, s.More, s.Idle = webTasks(d.a.Ops())
+	s.Ended = []webTask{}
+	for _, t := range d.a.Ended() {
+		s.Ended = append(s.Ended, webTask{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Seconds: t.Elapsed.Seconds()})
+	}
 	d.logMu.Lock()
 	s.Log = append([]event{}, d.log...)
 	d.logMu.Unlock()

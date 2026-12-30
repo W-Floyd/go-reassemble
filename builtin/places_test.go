@@ -30,7 +30,7 @@ func TestChunksPlaces(t *testing.T) {
 	second := int64(512 + 70_144 + 512) // where in outer igz is
 
 	var mu sync.Mutex
-	seen := map[string]bool{} // "kind name under-kind at+len"
+	seen := map[string]bool{} // "kind name under-kind at+len", and if so " to come" or " done"
 	var a *reassemble.Archive
 	a = newArchive(t, memstore.New(), Registry(), reassemble.WithProgressMin(1), reassemble.WithObserver(func(e reassemble.Event) {
 		x, ok := e.(reassemble.TaskStarted)
@@ -43,8 +43,16 @@ func TestChunksPlaces(t *testing.T) {
 		for _, c := range a.Chunks(nil) {
 			cs[c.ID] = c
 		}
-		if c, ok := cs[x.Status.ID]; ok {
-			seen[fmt.Sprintf("%s %s in %s %d+%d", c.Kind, c.Name, cs[c.Under].Name, c.At, c.Len)] = true
+		for _, c := range cs {
+			s := fmt.Sprintf("%s %s in %s %d+%d", c.Kind, c.Name, cs[c.Under].Name, c.At, c.Len)
+			switch {
+			case c.State == reassemble.ChunkWaiting:
+				seen[s+" to come"] = true
+			case c.State == reassemble.ChunkDone:
+				seen[s+" done"] = true
+			case c.ID == x.Status.ID:
+				seen[s] = true
+			}
 		}
 	}))
 	expect := func(want ...string) {
@@ -75,5 +83,6 @@ func TestChunksPlaces(t *testing.T) {
 	if _, err := a.Verify(context.Background(), d.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	expect(fmt.Sprintf("build splice@1 in splice@1 %d+%d", second, len(igz)))
+	b := fmt.Sprintf("build splice@1 in splice@1 %d+%d", second, len(igz))
+	expect(b+" to come", b, "build splice@1 in preflate@1 0+0 to come")
 }

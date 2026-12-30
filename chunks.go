@@ -29,10 +29,13 @@ type TaskChunks struct {
 	// object it is over: all of them if Len is 0.
 	Under   uint64
 	At, Len int64
+	// State is waiting for a build to come, as the recipes say, and done for a task that has ended
+	// under one still going: both only if large enough in Op's object to show, and not too deep.
+	State ChunkState
 	// Total is the object's bytes, if known: more than the last of Ends while its chunks
 	// are still being found.
 	Total int64
-	// Version changes whenever Ends or States do, or Total with no Ends.
+	// Version changes whenever Ends, States or State do, or Total with no Ends.
 	Version uint64
 	// Per is how many chunks each of States is: 1, unless there are more than MaxChunks.
 	Per    int
@@ -254,7 +257,8 @@ func layChunks(ctx context.Context, n int, size func(i int) int64) *chunkMap {
 const leastShown = 1. / 4096
 
 // Chunks are the tasks in flight whose chunks are known, or that lie at a known place in
-// another's object, and those they are under, oldest first. One whose Version is that in have,
+// another's object, and those they are under, oldest first; and under them those to come and those
+// ended (TaskChunks.State). One whose Version is that in have,
 // by task, comes with no Ends or States, nor what it says of a delta. Safe to call at any time,
 // from any goroutine.
 func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
@@ -272,7 +276,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		if x := all[t.id]; x != nil {
 			return x
 		}
-		x := &shown{c: TaskChunks{ID: t.id, Op: t.id, Kind: t.kind, Name: t.name, Per: 1}, m: t.chunks.Load(), of: 1}
+		x := &shown{c: TaskChunks{ID: t.id, Op: t.id, Kind: t.kind, Name: t.name, State: ChunkActive, Per: 1}, m: t.chunks.Load(), of: 1}
 		all[t.id] = x
 		t.mu.Lock()
 		if t.unit == "bytes" {
@@ -303,9 +307,29 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		}
 		return x
 	}
+	var shows []*shown
+	var show func(gs []*ghost, under *shown) bool
+	show = func(gs []*ghost, under *shown) (any bool) {
+		for _, g := range gs {
+			if g.state == ChunkWaiting && g.at.len() > 0 && under.m != nil && under.m.passed(g.at) {
+				continue // it was not built: read from a cache, say
+			}
+			x := &shown{c: TaskChunks{ID: g.id, Op: under.c.Op, Kind: g.kind, Name: g.name, Under: under.c.ID, At: g.at.start, Len: g.at.len(), Total: g.total, State: g.state, Per: 1}, m: g.m, want: true}
+			if g.state == ChunkDone {
+				x.c.Front = g.total
+			}
+			shows = append(shows, x)
+			show(g.kids, x)
+			any = true
+		}
+		return any
+	}
 	for _, t := range a.tasks.m {
 		x := look(t)
-		if x.lost || x.m == nil && (x.c.Len == 0 || x.of < leastShown) {
+		t.mu.Lock()
+		gs := t.ghosts
+		t.mu.Unlock()
+		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 || x.of < leastShown) {
 			continue
 		}
 		for ; x != nil && !x.want; x = all[x.c.Under] {
@@ -313,13 +337,15 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		}
 	}
 	a.tasks.mu.Unlock()
-	var out []TaskChunks
 	for _, x := range all {
-		if !x.want {
-			continue
+		if x.want {
+			shows = append(shows, x)
 		}
+	}
+	var out []TaskChunks
+	for _, x := range shows {
 		c := &x.c
-		if c.Version = uint64(c.Total); x.m != nil {
+		if c.Version = uint64(c.Total)<<2 | uint64(c.State); x.m != nil {
 			v, ok := have[c.ID]
 			m := x.m
 			m.mu.Lock()

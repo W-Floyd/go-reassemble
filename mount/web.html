@@ -54,7 +54,7 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
       <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
-    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="Under a strip is what is being made of its chunks, each where it goes. Scroll over one to zoom, drag to move, double-click to see all of it. Under a delta's is its base, tied to the chunks diffed against each part of it; a faint tie is a guess"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored already<i style="background:var(--new)"></i>new bytes in a delta <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
+    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="Under a strip is what its chunks are made of, each where it goes: to come, under way and done. Scroll over one to zoom, drag to move, double-click to see all of it. Under a delta's is its base, tied to the chunks diffed against each part of it; a faint tie is a guess"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored already<i style="background:var(--new)"></i>new bytes in a delta <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
     <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
     <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
     <section><div class="head"><h2>What is made again when read</h2><span class="dim">not kept as it is, but built from what is</span></div><table><thead><tr><th>How</th><th class="num">Objects</th><th class="num">Size once built</th></tr></thead><tbody id="ops"></tbody></table><div class="foot dim">A file in an archive in an image counts at each layer, so sizes come to more than was stored. They are not space on disk.</div></section>
@@ -154,7 +154,7 @@ function put(at, pieces) {
 const showBases = () => $('bases').checked;
 // stretch gives l room for more than a strip, for good: a lane that shrank again would move the rest.
 function stretch(l, need) { if (need && !l.tall) l.slot.classList.toggle('tall', l.tall = true); }
-function fillLane(l, t) {
+function fillLane(l, t, ended) {
   const out = [], st = t.step, bar = barOf(t), say = (...p) => { if (out.length) out.push('; '); out.push(...p.filter(x => x !== '')); };
   const early = t.done && t.done < t.total / 100 && t.seconds < 30; // too little done to tell by
   if (t.finishing) say(finishing(t.finishing));
@@ -176,31 +176,42 @@ function fillLane(l, t) {
   l.time.textContent = left(t.seconds);
   l.about.textContent = t.left && !t.finishing && !early ? 'about ' + left(t.left) + ' left' : '';
   l.fill.style.width = bar ? 100 * Math.min(1, bar[0] / bar[1]) + '%' : 0;
-  fillLanes(l.inner, l.kids, t.parts || []);
+  fillLanes(l.inner, l.kids, t.parts || [], ended);
 }
 // restOf sums up those of s's tasks (or parts, those of a task) not listed.
 function restOf(s) {
   const say = (r, text) => r && r.n ? [r.n.toLocaleString() + text + (r.bytes ? ' (' + bytes(r.bytes) + ')' : '')] : [];
   return [...say(s.more, ' more in hand'), ...say(s.idle, ' in hand, with no progress to report yet')].join('; ');
 }
+// endLane says how far l's task, ended, had got: its last chunks may not have been seen to.
+function endLane(l, t) {
+  if (!t) return;
+  const whole = t.total && t.done >= t.total;
+  put(l.text, [whole ? 'done, ' + amount({ ...t, total: 0 }) : 'ended' + (t.done ? ' at ' + amount(t) : '')]);
+  l.time.textContent = left(t.seconds);
+  if (!whole) return;
+  l.fill.style.width = '100%';
+  for (const { s, of } of l.blocks) { s.state = 2; of.states = of.states.map(s => s || 2).map(s => s === 1 ? 2 : s); of.state = 2; of.front = of.total; }
+  draw(l);
+}
 // fillLanes keeps each task in the lane it was given. The lane of one ended stays, for the next
 // to take, and goes only once it has been empty for laneStays and is last.
 const laneStays = 60000;
-function fillLanes(at, lanes, tasks) {
+function fillLanes(at, lanes, tasks, ended) {
   const now = Date.now(), of = new Map(tasks.map(t => [t.id, t]));
   for (const l of lanes) {
     const t = of.get(l.id);
-    if (t) { of.delete(l.id); fillLane(l, t); }
+    if (t) { of.delete(l.id); fillLane(l, t, ended); }
     else {
-      if (!l.ended) { l.ended = now; l.box.classList.add('ended'); l.about.textContent = ''; }
-      fillLanes(l.inner, l.kids, []);
+      if (!l.ended) { l.ended = now; l.box.classList.add('ended'); l.about.textContent = ''; endLane(l, ended.get(l.id)); }
+      fillLanes(l.inner, l.kids, [], ended);
     }
   }
   for (const t of of.values()) {
     const free = lanes.filter(l => l.ended);
     let l = free.find(l => l.op === t.op) || free.find(l => (l.op === 'pack') === (t.op === 'pack'));
     if (!l) { l = newLane(); lanes.push(l); at.append(l.box); }
-    fillLane(l, t);
+    fillLane(l, t, ended);
   }
   while (lanes.length && lanes.at(-1).ended && now - lanes.at(-1).ended > laneStays && !lanes.at(-1).kids.length && !$('work').matches(':hover')) lanes.pop().box.remove();
 }
@@ -223,7 +234,7 @@ function render(s) {
     stat(bytes(s.trash), 'in trash, until purge is run'),
     stat(bytes(s.free), 'free of ' + bytes(s.total)),
     stat(s.packing ? 'now' : s.packOwed ? 'due' : s.unpacked ? 'off' : 'done', 'packing what was stored'));
-  fillLanes($('tasks'), lanes, s.tasks);
+  fillLanes($('tasks'), lanes, s.tasks, new Map((s.ended || []).map(t => [t.id, t])));
   $('rest').textContent = restOf(s) || (s.tasks.length ? 'Nothing else in hand' : 'Nothing in hand');
   placeStrips();
   $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
@@ -254,7 +265,7 @@ function shownFor(s, under) {
   let best = null, rank = null;
   const walk = (w, depth) => {
     const kids = under.get(w.id) || [];
-    const mine = [w.ends.length ? 1 : 0, w.ends.length || kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
+    const live = w.state === 1 ? 2 : 1, mine = [w.ends.length ? live : 0, w.ends.length || kids.some(k => k.len) ? live : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
     for (const k of kids) if (!k.len) walk(k, depth + 1);
@@ -306,7 +317,7 @@ function watchPointer(l) {
   c.addEventListener('pointermove', e => { l.over = { at: at(e), y: e.offsetY }; draw(l); });
   c.addEventListener('pointerleave', () => { l.over = null; draw(l); });
 }
-const cellsOf = t => t.ends.length ? t : { ends: [t.total || 1], states: [1], kept: [], per: 1 }; // none known: all of it is under way
+const cellsOf = t => t.ends.length ? t : { ends: [t.total || 1], states: [t.state], kept: [], per: 1 };
 // overCell is the block under the pointer and its cell there, or one beside it too narrow to point
 // at: what is between a container's files is often less than a pixel.
 function overCell(l) {
@@ -336,7 +347,7 @@ function say(l) {
     for (let u = b; u.up; u = u.up) text = nameOf(u.s) + (text && ' › ' + text);
     if (text) text += ': ';
     if (n) text += (t.per > 1 ? 'cell ' : 'chunk ') + (i + 1).toLocaleString() + ' of ' + n.toLocaleString() + many(t) + ', ' + bytes(t.ends[i] - from) + ' at ' + bytes(from) + ', ' + stateNames[t.states[i]] + (t.windows ? diffedAgainst(t, i, t.ends[i] - from) : '');
-    else text += bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total);
+    else text += t.state === 1 ? bytes(Math.min(t.front, t.total)) + ' of ' + bytes(t.total) : bytes(t.total) + ', ' + stateNames[t.state];
     if (b.deeper) text += '; in it ' + nameOf(b.deeper);
     l.hover.textContent = text;
     return;
@@ -396,7 +407,7 @@ function draw(l) {
     const X0 = Math.min(W - 1, Math.floor(x0)), X1 = Math.max(X0 + 1, Math.round(x1)), y = Math.round(k.level * levelHigh * dpr);
     if (k.level) { // what ties it to the chunk it is of
       const gap = Math.round((levelHigh - stripHigh) * dpr);
-      g.globalAlpha = .35; g.fillStyle = color[1]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = 1;
+      g.globalAlpha = .35; g.fillStyle = color[k.s.state]; g.fillRect(X0, y - gap, X1 - X0, gap); g.globalAlpha = 1;
     }
     const scale = (k.of.total || 1) / (k.hi - k.lo);
     drawCells(g, cellsOf(k.of), k.of.front, color, dpr, X0, X1, y, (a + X0 * (b - a) / W - k.lo) * scale, (b - a) / W * scale);
@@ -428,11 +439,10 @@ function drawCells(g, s, front, color, dpr, X0, X1, top, first, each) {
       g.fillStyle = color[k]; g.fillRect(x, top + y - h, 1, h); y -= h;
     }
   }
-  // Lines between cells, once wide enough to tell apart.
-  g.fillStyle = color[0];
+  // Gaps between cells, once wide enough to tell apart.
   const last = first + (X1 - X0) * each;
   for (let j = firstAfter(s.ends, first); j < s.ends.length && s.ends[j] < last; j++) {
-    if (s.ends[j] - (j ? s.ends[j - 1] : 0) >= 5 * dpr * each) g.fillRect(X0 + Math.round((s.ends[j] - first) / each), top, Math.ceil(dpr), H);
+    if (s.ends[j] - (j ? s.ends[j - 1] : 0) >= 5 * dpr * each) g.clearRect(X0 + Math.round((s.ends[j] - first) / each), top, Math.ceil(dpr), H);
   }
 }
 // placeStrips gives each lane whose task has strips a canvas of them in place of its bar.
@@ -462,7 +472,7 @@ function onChunks(ev) {
     if (t.reset) {
       s.ends = []; s.states = []; s.kept = []; s.windows = t.windows || null; s.baseSize = t.baseSize || 0;
     }
-    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0 });
+    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, state: t.state, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0 });
     s.ends.length = t.from;
     let at = t.from ? s.ends[t.from - 1] : 0;
     for (const n of t.lens) s.ends.push(at += n);

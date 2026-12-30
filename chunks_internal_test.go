@@ -117,7 +117,7 @@ func TestChunks(t *testing.T) {
 func TestChunksPlaced(t *testing.T) {
 	type task struct {
 		under  string // "": ctx's
-		kind   string
+		kind   string // "end": name's ends
 		name   string
 		total  int64
 		at, n  int64 // in under's
@@ -126,7 +126,7 @@ func TestChunksPlaced(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		tasks []task
-		want  []string // each "name under at+len", of row "row"
+		want  []string // each "name under at+len", of row "row", and whether it is done
 	}{
 		{"nothing placed", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "build", "b", 100, 0, 0, false}}, nil},
 		{"placed", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "analyze", "an", 100, 0, 0, false}, {"an", "object", "m", 50, 20, 50, false}},
@@ -139,10 +139,25 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"row  0+0", "plain row 0+0"}},
 		{"somewhere in it", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"x", "build", "y", 9, 1, 8, true}, {"row", "object", "z", 9, 4, 9, false}},
 			[]string{"row  0+0", "z row 4+9"}},
+		{"ended", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, true}, {"c", "build", "d", 5, 3, 5, false}, {kind: "end", name: "d"}, {kind: "end", name: "c"}, {kind: "end", name: "b"}},
+			[]string{"row  0+0", "b row 20+50 done", "c b 0+0 done", "d c 3+5 done"}},
+		{"ended, then done over", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, true}, {kind: "end", name: "b"}, {"row", "build", "e", 50, 20, 50, false}},
+			[]string{"row  0+0", "e row 20+50"}},
+		{"ended, nothing known of it", []task{{"", "verify", "row", 100, 0, 0, true}, {"row", "build", "b", 50, 20, 50, false}, {"b", "build", "c", 10, 0, 0, false}, {kind: "end", name: "c"}},
+			[]string{"row  0+0", "b row 20+50"}},
+		{"ended, too little or too deep", []task{{"", "verify", "row", 1 << 20, 0, 0, true}, {"row", "build", "a", 255, 0, 255, true}, {kind: "end", name: "a"},
+			{"row", "build", "b", 1 << 20, 0, 1 << 20, false}, {"b", "build", "c", 1 << 20, 0, 1 << 20, false}, {"c", "build", "d", 1 << 20, 0, 1 << 20, true}, {kind: "end", name: "d"}},
+			[]string{"row  0+0", "b row 0+1048576", "c b 0+1048576"}},
+		{"ended, its place unknown", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"row", "object", "y", 9, 0, 0, true}, {kind: "end", name: "x"}, {kind: "end", name: "y"}},
+			[]string{"row  0+0"}},
 	} {
 		a := &Archive{archive: &archive{progressMin: 1 << 40}}
 		ctxs, ids, names := map[string]context.Context{"": context.Background()}, map[uint64]string{}, map[string]uint64{}
 		for _, x := range tt.tasks {
+			if x.kind == "end" {
+				TaskOf(ctxs[x.name]).End()
+				continue
+			}
 			ctx := ctxs[x.under]
 			if x.n > 0 {
 				ctx = placeIn(ctx, x.at, x.n)
@@ -157,7 +172,11 @@ func TestChunksPlaced(t *testing.T) {
 		}
 		var got []string
 		for _, c := range a.Chunks(nil) {
-			got = append(got, fmt.Sprintf("%s %s %d+%d", c.Name, ids[c.Under], c.At, c.Len))
+			s := fmt.Sprintf("%s %s %d+%d", c.Name, ids[c.Under], c.At, c.Len)
+			if c.State != ChunkActive {
+				s += map[ChunkState]string{ChunkDone: " done"}[c.State]
+			}
+			got = append(got, s)
 			if c.Op != names["row"] {
 				t.Errorf("%s: %s is of row %s", tt.name, c.Name, ids[c.Op])
 			}
@@ -203,6 +222,34 @@ func TestChunkWindows(t *testing.T) {
 	if c.BaseSize != 20 || !slices.Equal(c.Windows, []ChunkWindow{{5, 4, 7}, {0, 12, 0}}) || !slices.Equal(c.Kept, []int64{-1, 2}) ||
 		!slices.Equal(c.States, []ChunkState{ChunkWaiting, ChunkDone}) {
 		t.Errorf("%+v", c)
+	}
+}
+
+func TestCoarse(t *testing.T) {
+	const w, a, d, r = ChunkWaiting, ChunkActive, ChunkDone, ChunkReused
+	m := newChunkMap()
+	for i, s := range []ChunkState{d, d, r, r, d, r, w, w, d, w, a} {
+		m.add(int64(i + 1))
+		m.set(i, s)
+	}
+	for _, tt := range []struct {
+		n, per int
+		ends   []int64
+		states []ChunkState
+	}{
+		{11, 1, []int64{1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66}, []ChunkState{d, d, r, r, d, r, w, w, d, w, a}},
+		{6, 2, []int64{3, 10, 21, 36, 55, 66}, []ChunkState{d, r, d, w, a, a}},
+		{2, 6, []int64{21, 66}, []ChunkState{d, a}},
+		{1, 11, []int64{66}, []ChunkState{a}},
+	} {
+		if c := m.coarse(tt.n); c.per != tt.per || !slices.Equal(c.ends, tt.ends) || !slices.Equal(c.states, tt.states) || c.end != 66 {
+			t.Errorf("in %d: %d a cell, %v %v", tt.n, c.per, c.ends, c.states)
+		}
+	}
+	for s, want := range map[span]bool{{0, 1}: true, {0, 21}: true, {5, 7}: true, {15, 22}: false, {21, 28}: false, {36, 45}: true, {55, 66}: false} {
+		if m.passed(s) != want {
+			t.Errorf("%v passed: %v", s, !want)
+		}
 	}
 }
 

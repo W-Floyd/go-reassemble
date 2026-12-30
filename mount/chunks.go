@@ -27,6 +27,7 @@ type webChunks struct {
 	At    int64  `json:"at,omitempty"`
 	Len   int64  `json:"len,omitempty"`
 	Total int64  `json:"total"`
+	State int    `json:"state"`           // of it all: waiting, under way or done
 	Per   int    `json:"per"`             // chunks to a cell
 	Reset bool   `json:"reset,omitempty"` // what is known of it is void: it is new, or its chunks are others
 	// Lens are the cells' lengths from the From'th on, in place of what was there.
@@ -50,7 +51,7 @@ type chunksEvent struct {
 }
 
 func changedChunks(old, now reassemble.TaskChunks) webChunks {
-	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, Per: now.Per, Lens: []int64{}, Runs: [][3]int{}}
+	w := webChunks{ID: now.ID, Row: now.Op, Op: now.Kind, Name: now.Name, Under: now.Under, At: now.At, Len: now.Len, Total: now.Total, State: int(now.State), Per: now.Per, Lens: []int64{}, Runs: [][3]int{}}
 	if old.Per != now.Per || len(old.Windows) != len(now.Windows) || len(now.Ends) < len(old.Ends) {
 		w.Reset, old = true, reassemble.TaskChunks{}
 		w.BaseSize = now.BaseSize

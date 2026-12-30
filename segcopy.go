@@ -221,7 +221,7 @@ func CopySegmentsRange(ctx context.Context, inputs []Input, segs []Segment, off,
 }
 
 // placeInputs has the builds of inputs shown where in the output they go, from the first of its n
-// segments that reads each to the last. seg gives a segment's input and length.
+// segments that reads each to the last, now for those to come. seg gives a segment's input and length.
 func placeInputs(ctx context.Context, inputs []Input, n int, seg func(i int) (input int, n int64)) {
 	at := map[*nodeInput]span{}
 	var off int64
@@ -237,6 +237,9 @@ func placeInputs(ctx context.Context, inputs []Input, n int, seg func(i int) (in
 			}
 		}
 		off += size
+	}
+	if t := TaskOf(ctx); t != nil {
+		t.layGhosts(at)
 	}
 	for in, s := range at {
 		in.ctx = placeIn(in.ctx, s.start, s.end-s.start)

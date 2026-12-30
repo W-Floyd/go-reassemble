@@ -3,6 +3,7 @@ package reassemble
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"testing"
@@ -270,5 +271,35 @@ func TestPassOfOneTimeLeft(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestEnded: how far each row had got is there once it ends, and no other task is.
+func TestEnded(t *testing.T) {
+	a := &Archive{archive: &archive{progressMin: 1 << 40}}
+	pass, pt := a.withTask(t.Context(), "joining", "", 100)
+	part, x := a.withTask(pass, "object", "x", 100)
+	_, under := a.withTask(part, "build", "b", 100)
+	_, short := a.withTask(t.Context(), "verify", "v", 100)
+	for _, tt := range []struct {
+		t    *Task
+		done int64
+	}{{under, 100}, {x, 99}, {short, 99}, {pt, 40}} { // a pass's part is held at 99% until it ends
+		tt.t.Set(tt.done, 0)
+		tt.t.End()
+	}
+	var got []string
+	for _, s := range a.Ended() {
+		got = append(got, fmt.Sprintf("%s %s %d of %d", s.Kind, s.Name, s.Done, s.Total))
+	}
+	if want := []string{"object x 100 of 100", "verify v 99 of 100", "joining  40 of 100"}; !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
+	}
+	for range 2 * maxEnded {
+		_, k := a.withTask(t.Context(), "gc", "last", 1)
+		k.End()
+	}
+	if got := a.Ended(); len(got) != maxEnded || got[0].Name != "last" {
+		t.Errorf("%d kept, from %s", len(got), got[0].Name)
 	}
 }

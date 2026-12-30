@@ -83,7 +83,7 @@ Each strip shows its chunks: waiting, under way, done, or stored already. They a
 delta's windows, the files of a container read as a stream and what is between them, a joined file's parts
 as they are hashed, and a build's segments, of objects of 8 MB or more (deltas of any size). What is done
 stays until its job ends, and a build (a verify's, say) shows all it is to do from the start, as its recipes
-say, and as stored already what it then need not build, another having just built it; looking for split files shows each name it is to look at, and under it the last part read and what is built for that, with no time
+say, and as stored already what it then need not build, another having just built it, and in a row each what it builds of inputs that go to no one place in it, a whole image read to make a part's hash tree, say; looking for split files shows each name it is to look at, and under it the last part read and what is built for that, with no time
 left, as one name may take as long as all the others; looking for split images shows each part it is to read, of
 the containers not looked at before, and is not done where there are none; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until
 it is opened; under a file found stored already, the check that it can still be rebuilt, once that takes over a second, with how many recipes it has read. An image of logical partitions shows them all from the start. Other containers read at random, not as a stream, show only the files under way: where the others

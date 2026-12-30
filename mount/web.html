@@ -321,18 +321,21 @@ function joinedOf(s, under) {
   return out;
 }
 // blocksOf lays out s, all of a job, and what is under it: each block's task, whose chunks it shows,
-// its level, and where across the job it is. A file joined from its members goes below all of them, as
-// wide as what holds them.
+// its level, and where across the job it is. A build shows its own, and each build of an input that goes
+// to no one place in it has a row under it, as wide: of a whole image, say, to make a part of it. One
+// of less than half its size is not all of it, and not shown. A file joined from its members goes below
+// all of them, as wide as what holds them.
 function blocksOf(s, under) {
   const out = [];
-  const lay = (s, level, lo, hi, up, joined) => { // the first level below it
-    const of = shownFor(s, under), b = { s, of, level, lo, hi, up, joined };
+  const lay = (s, level, lo, hi, up, joined, whole) => { // the first level below it
+    const of = s.op === 'build' ? s : shownFor(s, under), b = { s, of, level, lo, hi, up, joined, whole };
     out.push(b);
     let next = level + (basesOf(b) ? 3 : 1);
     if (of.total && !basesOf(b)) {
       const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
       for (const k of under.get(of.id) || []) if (k.len) next = Math.max(next, lay(k, level + 1, at(k.at), at(k.at + k.len), b));
     }
+    if (of.op === 'build') for (const k of (under.get(of.id) || []).filter(k => !k.len && k.op === 'build' && k.total >= of.total / 2).sort((a, b) => a.id - b.id)) next = lay(k, next, lo, hi, b, false, true);
     for (const k of joinedOf(s, under)) if (!inside(k, of)) next = lay(k, next, lo, hi, b, true);
     return next;
   };
@@ -439,7 +442,7 @@ function overCell() {
 }
 const nameOf = t => t.op === 'rebuildable' ? verbs[t.op] + (t.front ? ', ' + t.front.toLocaleString() + ' recipes' : '') : (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
-const labelOf = b => b.joined ? b.s.name + (b.s.op === 'join' && b.s.state === 1 ? ', joining' : ', joined') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+const labelOf = b => b.whole ? nameOf(b.s) + ', ' + bytes(b.s.total) : b.joined ? b.s.name + (b.s.op === 'join' && b.s.state === 1 ? ', joining' : ', joined') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
 // asked for once the pointer rests there.
 const packed = new Map();

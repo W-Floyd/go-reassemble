@@ -66,7 +66,7 @@ const (
 	// ghostCells bounds the cells of the ghosts at one depth of a row, but for leastGhostCells each.
 	ghostCells      = 16384
 	leastGhostCells = 16
-	maxWholeGhosts  = 4 // over all of one parent, ended
+	maxWholeGhosts  = 4 // builds over all of one parent, ended: checks, of which there may be any number
 	maxToComeCells  = 4096
 	maxLaidParams   = 4 << 20 // bytes of a recipe's params read only to show what is to come
 )
@@ -162,6 +162,10 @@ func (t *Task) remember(p *Task, share float64) {
 		g.total = t.done
 	}
 	m := t.chunks.Load()
+	if m == nil && t.behind && g.total > 0 { // shown as one chunk, and so it stays
+		m = newChunkMap()
+		m.set(m.add(g.total), ChunkDone)
+	}
 	for _, k := range t.ghosts {
 		if k.state == ChunkWaiting {
 			var front int64
@@ -192,9 +196,9 @@ func (t *Task) remember(p *Task, share float64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := 0
+	n, check := 0, func(k *ghost) bool { return k.kind == "build" && k.at.len() == 0 && k.state != ChunkWaiting }
 	for _, k := range p.ghosts {
-		if k.at.len() == 0 && k.state != ChunkWaiting {
+		if check(k) {
 			n++
 		}
 	}
@@ -202,7 +206,7 @@ func (t *Task) remember(p *Task, share float64) {
 		if !whole {
 			return k.at == g.at
 		}
-		drop := k.at.len() == 0 && k.state != ChunkWaiting && n >= maxWholeGhosts
+		drop := g.kind == "build" && check(k) && n >= maxWholeGhosts
 		if drop {
 			n--
 		}

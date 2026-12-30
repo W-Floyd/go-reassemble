@@ -330,15 +330,33 @@ function shownFor(s, under, all) {
 // joinedIn is whether k, of kids, is of a file joined from a container's members, which is at no one
 // place in it: the joining, or the file, gone on with.
 const joinedIn = (kids, k) => !k.len && (k.op === 'join' || k.op === 'object' && kids.some(j => j.op === 'join' && !j.len && j.name === k.name));
-// joinedOf is the files joined from what is in s, each the task that says most of it now.
+// joinedOf is the joining of files from what is in s, and what was then done with each.
 function joinedOf(s, under) {
   const kids = kidsOf(s, under), out = [];
   for (const k of kids) {
     if (k.len) continue;
     if (!joinedIn(kids, k)) out.push(...joinedOf(k, under));
-    else if (k.op === 'object' || !kids.some(o => o.op === 'object' && !o.len && o.name === k.name)) out.push(k);
+    else out.push(k);
   }
-  return out;
+  return out.sort((a, b) => a.id - b.id);
+}
+// doneOf is how much of t is done, 0 to 1.
+function doneOf(t) {
+  if (t.state > 1) return 1;
+  let done = 0, at = 0;
+  t.ends.forEach((end, i) => { done += t.states[i] > 1 ? end - at : t.states[i] === 1 ? Math.max(0, Math.min(end, t.front) - at) : 0; at = end; });
+  return Math.min(1, (t.ends.length ? done : t.front) / (Math.max(t.total, at) || 1));
+}
+// stepsOf is what to show for s, a row each: what shownFor gives and, above it, what it gave before that
+// had more done, as a file read through before it is unpacked. What was shown as done stays so.
+function stepsOf(s, under) {
+  const now = shownFor(s, under), has = t => t === s || strips.get(t.id) === t;
+  const steps = (s.steps || []).filter(has), last = steps.at(-1);
+  if (!steps.includes(now)) {
+    if (last && doneOf(last) <= doneOf(now) + .02) steps.pop();
+    steps.push(now);
+  }
+  return s.steps = steps;
 }
 // blocksOf lays out s, all of a job, and what is under it: each block's task, whose chunks it shows,
 // its level, and where across the job it is. A build shows its own, and each build of an input that goes
@@ -354,8 +372,8 @@ function blocksOf(s, under, column) {
     last[level] = x1;
     return true;
   };
-  const lay = (s, level, lo, hi, up, joined, whole) => { // the first level below it
-    const of = s.op === 'build' ? s : shownFor(s, under), b = { s, of, level, lo, hi, up, joined, whole };
+  const lay = (s, level, lo, hi, up, joined, whole, step) => { // the first level below it
+    const [of, ...more] = step || s.op === 'build' ? [s] : stepsOf(s, under), b = { s, of, level, lo, hi, up, joined, whole };
     out.push(b);
     let next = level + (basesOf(b) ? 3 : 1);
     if (of.total && !basesOf(b)) {
@@ -363,7 +381,8 @@ function blocksOf(s, under, column) {
       for (const k of kidsOf(of, under)) if (k.len && (k.id > 0 || seen(level + 1, at(k.at), at(k.at + k.len)))) next = Math.max(next, lay(k, level + 1, at(k.at), at(k.at + k.len), b));
     }
     if (of.op === 'build') for (const k of kidsOf(of, under).filter(k => !k.len && k.op === 'build' && k.total >= of.total / 2).sort((a, b) => a.id - b.id)) next = lay(k, next, lo, hi, b, false, true);
-    for (const k of joinedOf(s, under)) if (!inside(k, of)) next = lay(k, next, lo, hi, b, true);
+    for (const k of more) next = lay(k, next, lo, hi, b, false, true, true);
+    if (!step) for (const k of joinedOf(s, under)) if (![of, ...more].some(t => inside(k, t))) next = lay(k, next, lo, hi, b, true);
     return next;
   };
   const inside = (k, of) => { // shown already, there being nothing else to
@@ -469,7 +488,7 @@ function overCell() {
 }
 const nameOf = t => t.op === 'rebuildable' ? verbs[t.op] + (t.front ? ', ' + t.front.toLocaleString() + ' recipes' : '') : (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
-const labelOf = b => b.whole ? nameOf(b.s) + ', ' + bytes(b.s.total) : b.joined ? b.s.name + (b.s.state !== 1 ? ', joined' : b.s.op === 'join' ? ', joining' : ', unpacking') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+const labelOf = b => b.whole ? nameOf(b.s) + ', ' + bytes(b.s.total) : b.joined ? b.s.name + (b.s.op === 'join' ? ', join' : ', unpack') + (b.s.state === 1 ? 'ing' : 'ed') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
 // asked for once the pointer rests there.
 const packed = new Map();
@@ -710,7 +729,7 @@ function onChunks(ev) {
     if (t.reset) {
       s.ends = []; s.states = []; s.kept = []; s.packed = []; s.windows = t.windows || null; s.baseSize = t.baseSize || 0;
     }
-    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, state: t.state, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0 });
+    Object.assign(s, { id: t.id, row: t.row, op: t.op, name: t.name, total: t.total, state: t.state, per: t.per, under: t.under || 0, at: t.at || 0, len: t.len || 0, below: t.below || 0 });
     s.ends.length = t.from;
     let at = t.from ? s.ends[t.from - 1] : 0;
     for (const n of t.lens) s.ends.push(at += n);

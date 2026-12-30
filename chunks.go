@@ -419,7 +419,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	type shown struct {
 		c    TaskChunks
 		m    *chunkMap
-		work bool    // it has no chunks, and reports work behind its reads (ReportBehind)
+		work bool    // it has no chunks, and reports work behind its reads (ReportBehind), if done by now
 		lost bool    // it, or one it is under, is somewhere unknown in its parent's object
 		of   float64 // how much of its row's object it is over
 		want bool
@@ -456,7 +456,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		if t.unit != "bytes" && x.m == nil {
 			x.c.Front = t.done
 		}
-		x.work = x.m == nil && t.behind && t.done < t.total
+		x.work = x.m == nil && t.behind
 		t.mu.Unlock()
 		if x.m != nil {
 			x.m.mu.Lock()

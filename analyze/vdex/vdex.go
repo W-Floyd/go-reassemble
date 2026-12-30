@@ -1,14 +1,17 @@
 // Package vdex decomposes VDEX files (version 027), which hold what is known of an app's
-// verified code, into the DEX files in them, as a splice@1 of those and the rest: the header, and
-// what the verifier and class lookup keep.
+// verified code, into the DEX files in them, the same as their package's: as a splice@1 of those
+// and the rest, the header and what the verifier and class lookup keep, or, of compact DEX files, as a
+// cdex@1 of them and the DEX files they were made from.
 //
 // The header says how many sections there are, and each one's kind, offset and size. One has a
 // CRC-32 for each DEX file, and one the files, each at a multiple of 4 bytes. They are the
-// package's own, to the byte, unless they are compact DEX, rewritten to share data. A VDEX file of
-// those stays whole, as does one that holds none, the package having them.
+// package's own, to the byte, unless they are compact DEX, rewritten to share data: those are turned
+// back, and the CRC-32s say if that gave the package's own. A VDEX file stays whole if it did not,
+// as does one that holds no DEX files, the package having them.
 package vdex
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -16,11 +19,14 @@ import (
 	"io"
 	"math"
 
+	"github.com/W-Floyd/go-dex"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/cdex"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "vdex", Version: 1}
+var ID = reassemble.OpID{Name: "vdex", Version: 2}
 
 const (
 	magic      = "vdex027\x00"
@@ -56,8 +62,13 @@ func (Analyzer) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
 	if l.off+8 > int64(len(head)) {
 		return true // for Analyze to see
 	}
-	return isDex(head[l.off:])
+	return isDex(head[l.off:]) || isCompact(head[l.off:])
 }
+
+// SniffVersion is raised with version 2, for what that sniffs as well.
+func (Analyzer) SniffVersion() int { return 2 }
+
+func isCompact(b []byte) bool { return bytes.HasPrefix(b, []byte("cdex001\x00")) }
 
 // isDex reports whether b starts a DEX file that is whole on its own.
 func isDex(b []byte) bool {
@@ -67,6 +78,7 @@ func isDex(b []byte) bool {
 // layout is where a VDEX file's n DEX files are.
 type layout struct {
 	n        int
+	sums     int64 // where their CRC-32s are
 	off, end int64
 }
 
@@ -99,7 +111,7 @@ func parse(h []byte) (layout, error) {
 			if size%4 != 0 || size/4 > maxFiles {
 				return l, fmt.Errorf("%d bytes of checksums", size)
 			}
-			l.n = int(size / 4)
+			l.n, l.sums = int(size/4), off
 		case files:
 			l.off, l.end = off, off+size
 		}
@@ -114,6 +126,11 @@ func parse(h []byte) (layout, error) {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	if l, err := compactAt(obj); err != nil {
+		return nil, err
+	} else if l != nil {
+		return compact(obj, *l, emit)
+	}
 	return splice.FromSpans(obj, emit, func(span func(reassemble.Span) error) error {
 		r := io.NewSectionReader(obj, 0, obj.Size())
 		return walk(ctx, r, func(n int64) (int64, error) {
@@ -131,6 +148,107 @@ func (Analyzer) Stream(ctx context.Context, r io.Reader, size int64, span func(r
 	return walk(ctx, r, func(n int64) (int64, error) {
 		return io.CopyBuffer(struct{ io.Writer }{io.Discard}, struct{ io.Reader }{io.LimitReader(r, n)}, buf)
 	}, size, span)
+}
+
+// dexName is what the package names its DEX file i.
+func dexName(i int) string {
+	if i == 0 {
+		return "classes.dex"
+	}
+	return fmt.Sprintf("classes%d.dex", i+1)
+}
+
+// compactAt is the layout of obj if its DEX files are compact, else nil.
+func compactAt(obj reassemble.Object) (*layout, error) {
+	h := make([]byte, headerLen+maxSections*sectionLen)
+	n, err := obj.ReadAt(h, 0)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	l, err := parse(h[:n])
+	if err != nil {
+		return nil, err
+	}
+	if l.end > obj.Size() || l.sums+4*int64(l.n) > obj.Size() {
+		return nil, errors.New("sections run past the end")
+	}
+	b := make([]byte, 8)
+	if l.end-l.off < int64(len(b)) {
+		return nil, nil
+	}
+	if _, err := obj.ReadAt(b, l.off); err != nil && err != io.EOF {
+		return nil, err
+	}
+	if !isCompact(b) {
+		return nil, nil
+	}
+	return &l, nil
+}
+
+// compact is obj, whose DEX files are compact, as made of those they were made from.
+func compact(obj reassemble.Object, l layout, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	size := obj.Size()
+	if size > cdex.MaxInputs/4 {
+		return nil, fmt.Errorf("%d bytes of compact DEX", size)
+	}
+	if loose := size - (l.end - l.off); loose > maxLiteral {
+		return nil, fmt.Errorf("%d bytes in no DEX file", loose)
+	}
+	b := make([]byte, size)
+	if _, err := obj.ReadAt(b, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	sums := make([]uint32, l.n)
+	for i := range sums {
+		sums[i] = binary.LittleEndian.Uint32(b[l.sums+4*int64(i):])
+	}
+	section := b[l.off:l.end]
+	files, err := dex.Expand(section, sums)
+	if err != nil {
+		return nil, err
+	}
+	if len(files) != l.n {
+		return nil, fmt.Errorf("%d DEX files, want %d", len(files), l.n)
+	}
+	dexes := make([][]byte, len(files))
+	for i, f := range files {
+		if !f.Exact {
+			return nil, fmt.Errorf("DEX file %d is not laid out in a way that is known", i)
+		}
+		dexes[i] = f.DEX
+	}
+	side, err := dex.Analyze(section, dexes)
+	if err != nil {
+		return nil, err
+	}
+	var waits []func() (reassemble.InputSpec, error)
+	var entries []reassemble.Entry
+	for i, d := range dexes {
+		name := dexName(i)
+		waits = append(waits, emit.ChildAsync(io.NewSectionReader(bytes.NewReader(d), 0, int64(len(d))), reassemble.Hint{Path: name}))
+		entries = append(entries, reassemble.Entry{Input: 2 + i, Path: name})
+	}
+	inputs := make([]reassemble.InputSpec, 2, 2+len(dexes))
+	if len(side) <= reassemble.MaxInline {
+		inputs[0], err = emit.Data(side)
+	} else {
+		inputs[0], err = emit.Raw(bytes.NewReader(side))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if inputs[1], err = emit.Raw(io.MultiReader(bytes.NewReader(b[:l.off]), bytes.NewReader(b[l.end:]))); err != nil {
+		return nil, err
+	}
+	for _, wait := range waits {
+		in, err := wait()
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, in)
+	}
+	// Verified: Analyze made the section of dexes and side, and compared it.
+	return &reassemble.Proposal{Op: cdex.ID, Params: cdex.Params{At: l.off}, Inputs: inputs, Entries: entries, Verified: true}, nil
 }
 
 // walk reports the spans of the file in r, of size bytes, or -1 if only its end will tell. skip
@@ -190,16 +308,12 @@ func walk(ctx context.Context, r io.Reader, skip func(n int64) (int64, error), s
 		if length < dexHeader || length > l.end-at {
 			return fmt.Errorf("DEX file %d is %d bytes, of %d left", i, length, l.end-at)
 		}
-		name := "classes.dex" // as the package names them
-		if i > 0 {
-			name = fmt.Sprintf("classes%d.dex", i+1)
-		}
 		if at > done {
 			if err := span(reassemble.Span{Off: done, Len: at - done}); err != nil {
 				return err
 			}
 		}
-		if err := span(reassemble.Span{Off: at, Len: length, Member: &reassemble.Entry{Path: name}, Final: true}); err != nil {
+		if err := span(reassemble.Span{Off: at, Len: length, Member: &reassemble.Entry{Path: dexName(i)}, Final: true}); err != nil {
 			return err
 		}
 		at += dexHeader

@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
@@ -15,6 +16,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/adler32"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -36,6 +38,7 @@ import (
 	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 
+	"github.com/W-Floyd/go-dex"
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
@@ -46,6 +49,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
+	"github.com/W-Floyd/go-reassemble/ops/cdex"
 	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
@@ -161,6 +165,107 @@ func makeDTB(source, names []byte, p dtb.Params, pad int) []byte {
 	return b
 }
 
+// makeDex is a DEX file of one class of n methods, the i-th of i instructions, with debug info that
+// starts at line line+i%3, laid out as D8 does.
+func makeDex(n, line int) []byte {
+	le := binary.LittleEndian
+	b := append([]byte("dex\n035\x00"), make([]byte, 0x68)...)
+	put := func(at, v int) { le.PutUint32(b[at:], uint32(v)) }
+	var items [][3]int
+	begin := func(kind, count, header int) int {
+		for kind != 0x2002 && kind != 0x2003 && len(b)%4 != 0 {
+			b = append(b, 0)
+		}
+		items = append(items, [3]int{kind, count, len(b)})
+		if header > 0 {
+			put(header, count)
+			put(header+4, len(b))
+		}
+		return len(b)
+	}
+	words := func(vs ...int) {
+		for _, v := range vs {
+			b = le.AppendUint32(b, uint32(v))
+		}
+	}
+	items = append(items, [3]int{0, 1, 0})
+	stringIDs := begin(1, 2+n, 0x38)
+	words(make([]int, 2+n)...)
+	begin(2, 2, 0x40)
+	words(0, 1)
+	begin(3, 1, 0x48)
+	words(1, 1, 0)
+	begin(5, n, 0x58)
+	for i := range n {
+		words(0, 2+i)
+	}
+	class := begin(6, 1, 0x60)
+	words(0, 1, -1, 0, -1, 0, 0, 0)
+	data := len(b)
+	codes := make([]int, n)
+	begin(0x2001, n, 0)
+	for i := range n {
+		for len(b)%4 != 0 {
+			b = append(b, 0)
+		}
+		codes[i] = len(b)
+		words(1|1<<16, 0, 0, i+1)
+		b = append(append(b, make([]byte, 2*i)...), 0x0e, 0)
+	}
+	begin(0x2003, min(n, 3), 0)
+	for i := range min(n, 3) {
+		for j := i; j < n; j += 3 {
+			put(codes[j]+8, len(b))
+		}
+		b = append(b, byte(line+i), 0, 0x0e, 0)
+	}
+	begin(0x2002, 2+n, 0)
+	for i := range 2 + n {
+		s := []string{"LA;", "V"}
+		if i >= 2 {
+			s = append(s, fmt.Sprintf("m%03d", i-2))
+		}
+		put(stringIDs+4*i, len(b))
+		name := s[min(i, 2)]
+		b = append(append(append(b, byte(len(name))), name...), 0)
+	}
+	put(class+24, len(b))
+	items = append(items, [3]int{0x2000, 1, len(b)})
+	b = append(binary.AppendUvarint(append(b, 0, 0), uint64(n)), 0)
+	for i := range n {
+		b = binary.AppendUvarint(append(b, byte(min(i, 1)), 9), uint64(codes[i]))
+	}
+	begin(0x1000, 1, 0)
+	put(0x34, len(b))
+	words(len(items))
+	for _, x := range items {
+		words(x[0], x[1], x[2])
+	}
+	for at, v := range map[int]int{0x20: len(b), 0x24: 0x70, 0x28: 0x12345678, 0x68: len(b) - data, 0x6c: data} {
+		put(at, v)
+	}
+	sum := sha1.Sum(b[32:])
+	copy(b[12:], sum[:])
+	put(8, int(adler32.Checksum(b[12:])))
+	return b
+}
+
+// Of the cdex@1 fixtures: DEX files that share data, and the order a profile gave the second's 32
+// strings, 1 class and 30 codes.
+var (
+	fixDex, fixDex2 = makeDex(200, 1), makeDex(30, 2)
+	fixCdexProfile  = []byte{1, 0, 1, 10, 0, 5, 3, 17, 1, 1, 0, 7, 4, 3, 0, 20, 2}
+)
+
+// cdexFile is what cdex@1 makes of fixDex and fixDex2.
+func cdexFile(side, rest []byte, at int) []byte {
+	section, err := dex.Rebuild([][]byte{fixDex, fixDex2}, side)
+	if err != nil {
+		panic(err)
+	}
+	return slices.Concat(rest[:at], section, rest[at:])
+}
+
 // verityBlocks are the images of the verity@1 fixtures, in blocks.
 var verityBlocks = []int{1, 130, 300, 3}
 
@@ -169,7 +274,7 @@ func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
 	nzFile, nzPlain, nzResidue := ndscFixture()
 	sqlFile, sqlBlobs, sqlSkel, _ := sqliteFixture()
-	gens := [][]byte{fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixLegacy, fixLong, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
+	gens := [][]byte{fixDex, fixDex2, fixTree, fixNames, fixA, fixB, {}, fixSrc0, fixSrc1, fixBase, fixText, fixLegacy, fixLong, fixFrames, fixZlib6(), blockmap.EncodeRuns(fixRuns), zvFile, zvPlain, zvResidue, nzFile, nzPlain, nzResidue, sqlFile, sqlBlobs, sqlSkel}
 	for level := 1; level <= 9; level++ {
 		_, inputs := lzoFixture(level)
 		gens = append(gens, inputs...)
@@ -514,6 +619,14 @@ func fixtures(t *testing.T) []fixture {
 		fixture{"dtb-source", recipe(dtb.ID, dtb.Params{}, ref(fixTree)), [][]byte{fixTree}, makeDTB(fixTree, nil, dtb.Params{}, 0), false},
 		fixture{"dtb-strings-padded", recipe(dtb.ID, dtb.Params{BootCPU: 2}, ref(fixTree), ref(fixNames)), [][]byte{fixTree, fixNames}, makeDTB(fixTree, fixNames, dtb.Params{BootCPU: 2}, 100), false},
 		fixture{"dtb-partition", recipe(dtb.ID, dtb.Params{TotalSize: 1000}, ref(fixTree)), [][]byte{fixTree}, append(makeDTB(fixTree, nil, dtb.Params{TotalSize: 1000}, 0), make([]byte, 4096)...), false})
+	for _, c := range []struct {
+		name string
+		side []byte
+		at   int
+	}{{"cdex-two", []byte{1, 0, 0}, 84}, {"cdex-profile", fixCdexProfile, 0}, {"cdex-at-end", []byte{1, 0, 0}, 100}} {
+		fs = append(fs, fixture{c.name, recipe(cdex.ID, cdex.Params{At: int64(c.at)}, reassemble.InputSpec{Data: c.side}, ref(fixA), ref(fixDex), ref(fixDex2)),
+			[][]byte{fixA, fixDex, fixDex2}, cdexFile(c.side, fixA, c.at), false})
+	}
 	lzmaCase := func(name string, header, prefix []byte, s lzma.Settings, plain []byte) fixture {
 		p, err := lzma.ParseProps(header)
 		if err != nil {

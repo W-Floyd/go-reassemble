@@ -16,6 +16,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
+	"github.com/W-Floyd/go-reassemble/ops/cdex"
 	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
@@ -35,7 +36,7 @@ import (
 
 // ops are builtin's but the keyed ones, which no parcel has.
 func ops() []reassemble.Op {
-	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflateOp{}, rankflate.Op{}, hdiffOp{}, zipvfs.Op{}, zipvfs.Op2{}, zlib.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}, lzoblocks.Op2{}, lz4.Op{}, lz4blocks.Op{}, zlibblocks.Op{}, lzma.Op{}, zlibseq.Op{}, dtb.Op{}}
+	return []reassemble.Op{splice.Op{}, blockmap.Op{}, inflate.Op{}, preflateOp{}, rankflate.Op{}, hdiffOp{}, zipvfs.Op{}, zipvfs.Op2{}, zlib.Op{}, sqliteblob.Op{}, partclone.Op{}, lzoblocks.Op{}, lzoblocks.Op2{}, lz4.Op{}, lz4blocks.Op{}, zlibblocks.Op{}, lzma.Op{}, zlibseq.Op{}, dtb.Op{}, cdex.Op{}}
 }
 
 // session is the parcels the page has given, and the object it wants of them.

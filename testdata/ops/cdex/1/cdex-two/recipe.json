@@ -1,0 +1,28 @@
+{
+  "inputs": [
+    {
+      "data": "AQAA"
+    },
+    {
+      "id": "a823b782f914dec8f5e97284b0821616afcf4416d432b86dd410741254aad6a5",
+      "size": 100
+    },
+    {
+      "id": "07b440f7caadb39351196422aa0ae4fa24098cbc9c72124d205c51a227726b1c",
+      "size": 48424
+    },
+    {
+      "id": "09927b245260a94b9859a7ae549f47ac713174736790b0aa390ba970952c4113",
+      "size": 2432
+    }
+  ],
+  "op": "cdex@1",
+  "params": {
+    "at": 84
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "3707610e6121bb5095da6507e129d8d1929c883b877e307d9f5b8530eb8bc336",
+    "size": 48460
+  }
+}

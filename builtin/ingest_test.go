@@ -38,6 +38,7 @@ import (
 	golzma "github.com/W-Floyd/go-lzma/lzma"
 	goxz "github.com/W-Floyd/go-lzma/xz"
 
+	"github.com/W-Floyd/go-dex"
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	deflateana "github.com/W-Floyd/go-reassemble/analyze/deflate"
@@ -412,6 +413,26 @@ func makeVdex(n int, version string, sizes ...int) []byte {
 	return slices.Concat(out, make([]byte, 4*n), dex, bytes.Repeat([]byte{7}, 80))
 }
 
+// makeCompactVdex is a VDEX file of dexes as compact DEX.
+func makeCompactVdex(t *testing.T, dexes ...[]byte) []byte {
+	section, err := dex.Compact(dexes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := binary.LittleEndian
+	out, at := append([]byte("vdex027\x00"), 4, 0, 0, 0), 60
+	for kind, size := range []int{4 * len(dexes), len(section), 50, 30} {
+		for _, v := range []int{kind, at, size} {
+			out = le.AppendUint32(out, uint32(v))
+		}
+		at += size
+	}
+	for _, d := range dexes {
+		out = le.AppendUint32(out, crc32.ChecksumIEEE(d))
+	}
+	return slices.Concat(out, section, bytes.Repeat([]byte{7}, 80))
+}
+
 // makeSigned is payload behind a boot image header that says it is size bytes, and a signature's.
 func makeSigned(payload []byte, size int) []byte {
 	h := make([]byte, 1024)
@@ -687,6 +708,7 @@ func TestIngestRebuild(t *testing.T) {
 		same = append(same, i+1)
 	}
 	nzOther, _, _ := makeZipvfs(zvLiterals, slices.Repeat(sqlPages[:1], len(same)), same, nil)
+	compactVdex := makeCompactVdex(t, fixDex, fixDex2)
 	zi := makeZImage(makeGzip(makeTar(files)))
 	single := slices.Concat(makeSingle(files), singleEnd)
 	legacy := makeLZ4(makeTar(files), golz4.V1_8_2, lz4frame.Program{Level: 12, Legacy: true})
@@ -803,7 +825,11 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "single image, a size past any", data: slices.Concat(single[:256+248], bytes.Repeat([]byte{0xff}, 8), single[512:])},
 		{name: "vdex", data: makeVdex(3, "039", 5001, 3000, 400_002), wantOp: "splice@1", streamed: true, passes: 1},
 		{name: "vdex.gz", data: makeGzip(makeVdex(2, "035", 5001, 3000)), wantOp: "splice@1", passes: 1},
-		{name: "vdex of compact files", data: bytes.Replace(makeVdex(1, "001", 5000), []byte("dex\n"), []byte("cdex"), 1)},
+		{name: "vdex of compact files", data: compactVdex, wantOp: "cdex@1"},
+		{name: "vdex of compact files, a checksum wrong", data: flip(file{data: compactVdex}, "", 60).data},
+		{name: "vdex of compact files, a byte of one wrong", data: flip(file{data: compactVdex}, "", len(compactVdex)-300).data},
+		{name: "vdex of compact files, cut short", data: compactVdex[:len(compactVdex)-100]},
+		{name: "vdex of compact files that are not", data: bytes.Replace(makeVdex(1, "001", 5000), []byte("dex\n"), []byte("cdex"), 1)},
 		{name: "vdex of files that share data", data: makeVdex(1, "041", 5000)},
 		{name: "vdex of nothing", data: makeVdex(0, "039")},
 		{name: "vdex, a file cut short", data: makeVdex(2, "039", 5000, 3000)[:6000]},
@@ -3791,7 +3817,7 @@ func TestFingerprintMigration(t *testing.T) {
 			switch id.Name {
 			case "ext4":
 				id.Version = ext4
-			case "bootimg", "lz4": // whose Sniff accepted less then
+			case "bootimg", "lz4", "vdex": // whose Sniff accepted less then
 				id.Version = 1
 			}
 			names = append(names, id.String())

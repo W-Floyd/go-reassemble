@@ -10,8 +10,8 @@ import (
 	reassemble "github.com/W-Floyd/go-reassemble"
 )
 
-// dex is a DEX file of size bytes whose header says it is says.
-func dex(size, says int) []byte {
+// dexFile is a DEX file of size bytes whose header says it is says.
+func dexFile(size, says int) []byte {
 	b := bytes.Repeat([]byte{9}, size)
 	copy(b, "dex\n039\x00")
 	binary.LittleEndian.PutUint32(b[0x20:], uint32(says))
@@ -32,7 +32,7 @@ func TestWalk(t *testing.T) {
 		return append(b, slices.Concat(body...)...)
 	}
 	sums, tail := make([]byte, 8), []byte("tail")
-	two := slices.Concat(dex(201, 201), make([]byte, 3), dex(300, 300))
+	two := slices.Concat(dexFile(201, 201), make([]byte, 3), dexFile(300, 300))
 	type member struct {
 		name     string
 		off, len int64
@@ -45,23 +45,23 @@ func TestWalk(t *testing.T) {
 	}{
 		{"two files", file(2, []section{{0, 36, 8}, {1, 44, 504}}, sums, two, tail), true,
 			[]member{{"classes.dex", 44, 201}, {"classes2.dex", 248, 300}}},
-		{"none between them, nor after", file(2, []section{{0, 36, 8}, {1, 44, 500}}, sums, dex(200, 200), dex(300, 300)), true,
+		{"none between them, nor after", file(2, []section{{0, 36, 8}, {1, 44, 500}}, sums, dexFile(200, 200), dexFile(300, 300)), true,
 			[]member{{"classes.dex", 44, 200}, {"classes2.dex", 244, 300}}},
-		{"fewer files than checksums", file(2, []section{{0, 36, 8}, {1, 44, 200}}, sums, dex(200, 200), tail), true, nil},
-		{"more files than checksums", file(2, []section{{0, 36, 4}, {1, 40, 500}}, sums[:4], dex(200, 200), dex(300, 300)), true, nil},
+		{"fewer files than checksums", file(2, []section{{0, 36, 8}, {1, 44, 200}}, sums, dexFile(200, 200), tail), true, nil},
+		{"more files than checksums", file(2, []section{{0, 36, 4}, {1, 40, 500}}, sums[:4], dexFile(200, 200), dexFile(300, 300)), true, nil},
 		{"checksums after", file(2, []section{{1, 36, 504}, {0, 540, 8}}, two, sums), true,
 			[]member{{"classes.dex", 36, 201}, {"classes2.dex", 240, 300}}},
-		{"a gap before the files", file(2, []section{{0, 36, 4}, {1, 48, 200}}, sums[:4], sums, dex(200, 200)), true,
+		{"a gap before the files", file(2, []section{{0, 36, 4}, {1, 48, 200}}, sums[:4], sums, dexFile(200, 200)), true,
 			[]member{{"classes.dex", 48, 200}}},
 		{"another version", bytes.Replace(file(2, []section{{0, 36, 8}, {1, 44, 504}}, sums, two), []byte("027"), []byte("021"), 1), false, nil},
 		{"no sections", file(0, nil), false, nil},
 		{"sections without end", file(1<<32-1, []section{{0, 36, 8}, {1, 44, 504}}, sums, two), false, nil},
 		{"checksums without end", file(2, []section{{0, 36, 1<<32 - 4}, {1, 44, 504}}, sums, two), false, nil},
-		{"files in the header", file(2, []section{{0, 36, 4}, {1, 8, 200}}, dex(200, 200)), false, nil},
-		{"files past the end", file(2, []section{{0, 36, 4}, {1, 40, 1<<32 - 1}}, sums[:4], dex(200, 200)), true, nil},
-		{"a file larger than its section", file(2, []section{{0, 36, 4}, {1, 40, 200}}, sums[:4], dex(200, 204), tail), true, nil},
-		{"a file of no size", file(2, []section{{0, 36, 4}, {1, 40, 200}}, sums[:4], dex(200, 0)), true, nil},
-		{"a section less than a file", file(2, []section{{0, 36, 4}, {1, 40, 100}}, sums[:4], dex(100, 100), make([]byte, 100)), true, nil},
+		{"files in the header", file(2, []section{{0, 36, 4}, {1, 8, 200}}, dexFile(200, 200)), false, nil},
+		{"files past the end", file(2, []section{{0, 36, 4}, {1, 40, 1<<32 - 1}}, sums[:4], dexFile(200, 200)), true, nil},
+		{"a file larger than its section", file(2, []section{{0, 36, 4}, {1, 40, 200}}, sums[:4], dexFile(200, 204), tail), true, nil},
+		{"a file of no size", file(2, []section{{0, 36, 4}, {1, 40, 200}}, sums[:4], dexFile(200, 0)), true, nil},
+		{"a section less than a file", file(2, []section{{0, 36, 4}, {1, 40, 100}}, sums[:4], dexFile(100, 100), make([]byte, 100)), true, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := (Analyzer{}).Sniff(tt.data, int64(len(tt.data)), reassemble.Hint{}); got != tt.sniff {

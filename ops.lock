@@ -230,3 +230,7 @@ c08836542bd235208048937b84217989f3a84b5ad861557805e3caa55e92493c  xz/1/xz-index/
 70dbc6034a11e3bbf803df13759bf61fcd1f5df60997d62d702d995436c3608b  xz/1/xz-index/recipe.json
 696919b7aed56fdbab9beea8e13a70285bf271f9fcddf656ba0e708d9c776af6  xz/1/xz-blocks/recipe.json
 ddf47f18ad6d34c982c93401cf7efa75f4b77cf70588ec29fef162b13986b73d  xz/1/xz-fast-hc4/recipe.json
+5ea4778fafa5ba3ada6c59babae25f879ac7fbe4574c7ef21fa86461697acc43  verity/1/no-fec/recipe.json
+d335431de8c1a6da34d024046a1fdc390fc1f916723b1d293f0065df1f99f7d2  verity/1/one-block/recipe.json
+0565cd30302547bb6429d4047e0b465cd2dc1bc1bf33981cd35f9878aa5d616d  verity/1/two-levels/recipe.json
+e929e305c9ca110a745481b79297cd4ab8eb57274e4752d9e704332485cc2bfc  verity/1/two-rounds/recipe.json

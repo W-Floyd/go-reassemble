@@ -1314,6 +1314,10 @@ hold their own ops to the same rules.
    them, give each of the 5,153 blocks of two real partitions, and all that mkfs.erofs 1.5 and
    1.8.6 make. They look past what they take: 95% of the blocks come out the same without
    that, and the rest with up to 256 bytes more, so each run says how many.
+   The hash tree and error correction (FEC) that dm-verity has after such an image do not
+   compress, and were most of what was left of one: 60 of 78 MB for a 3.8 GB partition.
+   `verity@1` computes both in one pass over the image, holding only them. Any range of the FEC
+   needs the whole image, so range reads keep both in the range cache.
    UBI images are built: a splice of the volumes. So is UBIFS (`lzoblocks@2`): each file's
    4 KiB blocks compressed again by LZO1X-999, level 8 in the three images seen first, to the
    same bytes for all 20,612. The files come from a scan for the latest nodes, not the index.

@@ -1,0 +1,21 @@
+{
+  "inputs": [
+    {
+      "id": "3c4420d3a2ddaa386198e258f43f80738760c814f74924942424c14c60391c22",
+      "size": 532480
+    },
+    {
+      "data": "dGFpbA=="
+    }
+  ],
+  "op": "verity@1",
+  "params": {
+    "fec_roots": 2,
+    "salt": "73616c74"
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "61b2651431e0d6f13abb3d8a1e74bafb20f8883b62f6fe00745c17b72545e266",
+    "size": 552964
+  }
+}

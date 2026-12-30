@@ -177,7 +177,7 @@ func TestSquashFS(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || l.Analyzer != "squashfs@1" {
+			if err != nil || l.Analyzer != "squashfs@2" {
 				t.Fatalf("lists %+v, %v", l, err)
 			}
 			rs, err := st.Recipes(d.ID)

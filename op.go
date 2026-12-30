@@ -305,6 +305,11 @@ type Relister interface {
 	Structure(kind string) bool
 }
 
+// Unread is an Object whose members are zeros where Analyze must not rely on them: what Relist
+// has a Relister read. One that would lay it out otherwise by its members fails, and Rescan
+// analyzes the object in full.
+type Unread interface{ Unread() }
+
 // RelistReads is the largest member Relist reads.
 const RelistReads = 64
 
@@ -435,7 +440,7 @@ func formerIDLists(ans []Analyzer) [][]string {
 	return lists
 }
 
-const maxFormerLists = 256
+const maxFormerLists = 1024
 
 // KindFingerprinter is an Analyzer whose results, for objects of some hint kinds, depend on
 // more than its version, such as a backend it calls: an object of such a kind it left opaque

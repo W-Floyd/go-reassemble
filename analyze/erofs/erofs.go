@@ -25,11 +25,12 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/verity"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
 	"github.com/W-Floyd/go-reassemble/ops/lz4blocks"
 )
 
-var ID = reassemble.OpID{Name: "erofs", Version: 1}
+var ID = reassemble.OpID{Name: "erofs", Version: 2} // 2 takes verity data off
 
 // KindMetadata marks the child holding what of an image is no file's, as ext4's does.
 const KindMetadata = "erofs-metadata"
@@ -307,6 +308,9 @@ func (img *image) reader(f *file, ps *plains) io.ReaderAt {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	if p, err := verity.Propose(ctx, obj, emit); p != nil || err != nil {
+		return p, err
+	}
 	img, err := read(ctx, obj, obj.Size())
 	if err != nil {
 		return nil, err

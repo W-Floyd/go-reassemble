@@ -20,10 +20,11 @@ import (
 	goext4 "github.com/W-Floyd/go-ext4"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/verity"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 )
 
-var ID = reassemble.OpID{Name: "ext4", Version: 4} // 3 lists empty files, and hard links' modes; 4 reads meta_bg
+var ID = reassemble.OpID{Name: "ext4", Version: 5} // 3 lists empty files, and hard links' modes; 4 reads meta_bg; 5 takes verity data off
 
 // KindMetadata marks the child holding an image's non-file blocks, so that rescan and
 // delta search treat it apart from the files.
@@ -50,9 +51,9 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "files analyzed at once (ChildAsync)" }
 
-// Relists: version 2 left out empty files and hard links' modes. 3's recipes lack nothing, but
-// one not relisted would be analyzed again in full.
-func (Analyzer) Relists() (from, to int) { return 2, 4 }
+// Relists: version 2 left out empty files and hard links' modes. 3's and 4's recipes lack nothing, but
+// one not relisted would be analyzed again in full, as one of an image with verity data must be.
+func (Analyzer) Relists() (from, to int) { return 2, 5 }
 
 func (Analyzer) Structure(kind string) bool { return kind == KindMetadata }
 
@@ -75,6 +76,9 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			p, err = nil, fmt.Errorf("ext4: %v", r)
 		}
 	}()
+	if p, err := verity.Propose(ctx, obj, emit); p != nil || err != nil {
+		return p, err
+	}
 	size := obj.Size()
 	rs := io.NewSectionReader(obj, 0, size)
 	if _, err := rs.Seek(goext4.Superblock0Offset, io.SeekStart); err != nil {

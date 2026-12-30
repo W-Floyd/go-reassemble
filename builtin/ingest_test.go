@@ -42,6 +42,9 @@ import (
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	deflateana "github.com/W-Floyd/go-reassemble/analyze/deflate"
 	"github.com/W-Floyd/go-reassemble/analyze/efd"
+	"github.com/W-Floyd/go-reassemble/analyze/erofs"
+	"github.com/W-Floyd/go-reassemble/analyze/ext4"
+	"github.com/W-Floyd/go-reassemble/analyze/squashfs"
 	tarana "github.com/W-Floyd/go-reassemble/analyze/tar"
 	zipcryptoana "github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
@@ -51,6 +54,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/internal/squashfstest"
 	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
+	"github.com/W-Floyd/go-reassemble/internal/veritytest"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
@@ -823,6 +827,7 @@ func TestIngestRebuild(t *testing.T) {
 	tests = append(tests, ingestCase{name: "UBIFS", data: makeUBIFS(files), wantOp: "lzoblocks@2", members: 3})
 	sq, tr, f3 := makeSquashFS(files), makeTagrec(files), makeF3S(files)
 	er, erInode := makeEROFS(files)
+	ev := veritytest.Image(er, []byte("salt"), true)
 	ef := makeEFD(lzma.Settings{Finder: "bt4", Nice: 64}, makeTar(files), corpus(9)[1].data)
 	tests = append(tests,
 		ingestCase{name: "efd, a tar in it", data: ef, wantOp: "splice@1", members: 3, passes: 1},
@@ -832,10 +837,15 @@ func TestIngestRebuild(t *testing.T) {
 		ingestCase{name: "efd of no images", data: makeEFD(lzma.Settings{})},
 		ingestCase{name: "squashfs", data: sq, wantOp: "zlibblocks@1", members: 3},
 		ingestCase{name: "squashfs, a byte of its inodes wrong", data: flip(file{data: sq}, "", int(binary.LittleEndian.Uint64(sq[64:]))+9).data},
+		ingestCase{name: "squashfs with verity", data: veritytest.Image(padded(slices.Clone(sq)), []byte("salt"), true), wantOp: "verity@1", members: 3},
 		ingestCase{name: "squashfs, cut short", data: sq[:len(sq)-4096]},
 		ingestCase{name: "erofs", data: er, wantOp: "lz4blocks@1", members: 3},
 		ingestCase{name: "erofs, an inode's format wrong", data: flip(file{data: er}, "", erInode+1).data},
 		ingestCase{name: "erofs, cut short", data: er[:len(er)-4096]},
+		ingestCase{name: "erofs with verity", data: ev, wantOp: "verity@1", members: 3},
+		ingestCase{name: "erofs with verity, no FEC", data: veritytest.Image(er, nil, false), wantOp: "verity@1", members: 3},
+		ingestCase{name: "erofs with verity, a hash wrong", data: flip(file{data: ev}, "", len(er)).data, wantOp: "lz4blocks@1", members: 3},
+		ingestCase{name: "erofs with verity, a parity byte wrong", data: flip(file{data: ev}, "", len(ev)-4*4096-1).data, wantOp: "lz4blocks@1", members: 3},
 		ingestCase{name: "tagged records", data: tr, wantOp: "splice@1", members: 3},
 		ingestCase{name: "tagged records, a length wrong", data: flip(file{data: tr}, "", 13).data},
 		ingestCase{name: "tagged records, cut short", data: tr[:len(tr)-1]},
@@ -853,6 +863,7 @@ func TestIngestRebuild(t *testing.T) {
 			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3, passes: 1},
 			ingestCase{name: "partclone image of ext4", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096"), 4096), wantOp: "partclone@1", members: 3},
 			ingestCase{name: "sparse image of ext4", data: makeSparse(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096")), wantOp: "splice@1", members: 3},
+			ingestCase{name: "ext4 with verity", data: veritytest.Image(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096"), []byte("salt"), true), wantOp: "verity@1", members: 3},
 			// Over 1024 blocks stored: a checkpoint.
 			ingestCase{name: "partclone image of ext4, 1 KiB blocks", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), 1024), wantOp: "partclone@1", members: 3},
 		)
@@ -1874,6 +1885,109 @@ func rescanOne(t *testing.T, packed bool, chosen int) {
 		}
 	}
 }
+
+// beforeVerity is an analyzer at its last version that knew nothing of verity data: it is not
+// shown the footer that data is found by.
+type beforeVerity struct{ reassemble.Analyzer }
+
+func (b beforeVerity) ID() reassemble.OpID {
+	id := b.Analyzer.ID()
+	id.Version--
+	return id
+}
+
+func (b beforeVerity) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	return b.Analyzer.Analyze(ctx, footless{obj}, emit)
+}
+
+type footless struct{ reassemble.Object }
+
+func (o footless) ReadAt(p []byte, off int64) (int, error) {
+	n, err := o.Object.ReadAt(p, off)
+	if len(p) == 64 && off == o.Size()-64 {
+		clear(p)
+	}
+	return n, err
+}
+
+// TestRescanVerity: an image decomposed before its analyzer knew verity data is by Rescan taken
+// apart without it, and GC then drops what the old recipe kept of it.
+func TestRescanVerity(t *testing.T) {
+	files := corpus(1)
+	er, _ := makeEROFS(files)
+	for _, tt := range []struct {
+		name string
+		an   reassemble.Analyzer
+		data []byte
+		op   string // after
+		// revised: analyzed again, not only relisted.
+		revised int
+	}{
+		{"erofs", erofs.Analyzer{}, veritytest.Image(er, []byte("salt"), true), "verity@1", 1},
+		{"erofs without verity", erofs.Analyzer{}, er, "lz4blocks@1", 1},
+		{"squashfs", squashfs.Analyzer{}, veritytest.Image(padded(makeSquashFS(files)), []byte("salt"), true), "verity@1", 1},
+		{"ext4", ext4.Analyzer{}, nil, "verity@1", 1},
+		{"ext4 without verity", ext4.Analyzer{}, nil, "blockmap@1", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.data == nil {
+				if mke2fs() == "" {
+					t.Skip("no mke2fs")
+				}
+				if tt.data = makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096"); tt.revised > 0 {
+					tt.data = veritytest.Image(tt.data, []byte("salt"), true)
+				}
+			}
+			old := reassemble.NewRegistry()
+			for _, op := range Ops() {
+				old.RegisterOp(op)
+			}
+			old.RegisterAnalyzer(beforeVerity{tt.an}, 1)
+			ctx := context.Background()
+			st := memstore.New()
+			first := newArchive(t, st, old)
+			d, err := first.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "part.img"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(st.SetRef("part.img", d.ID), first.ReleasePins()); err != nil {
+				t.Fatal(err)
+			}
+			was, err := st.Recipes(d.ID)
+			if err != nil || len(was) != 1 || was[0].Op == "verity@1" {
+				t.Fatalf("before: %+v, %v", was, err)
+			}
+			meta := was[0].Inputs[0].Ref.ID
+			a := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf))
+			if rep, err := a.Rescan(ctx); err != nil || rep.Revised != tt.revised {
+				t.Fatalf("rescan: %+v, %v", rep, err)
+			}
+			if err := a.ReleasePins(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.GC(ctx, reassemble.GCOptions{PruneSuperseded: true}); err != nil {
+				t.Fatal(err)
+			}
+			now, err := st.Recipes(d.ID)
+			if err != nil || len(now) != 1 || now[0].Op != tt.op {
+				t.Fatalf("after: %+v, %v", now, err)
+			}
+			if _, err := st.BlobSize(meta); (err == nil) != (tt.op != "verity@1") {
+				t.Errorf("the metadata the first recipe kept: %v", err)
+			}
+			var got bytes.Buffer
+			if err := a.Build(ctx, d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), tt.data) {
+				t.Errorf("rebuilt otherwise: %v", err)
+			}
+			if rep, err := a.Rescan(ctx); err != nil || rep.Revised != 0 || rep.Decomposed != 0 {
+				t.Errorf("rescan again: %+v, %v", rep, err)
+			}
+		})
+	}
+}
+
+// padded is b with zeros to a whole block.
+func padded(b []byte) []byte { return append(b, make([]byte, -len(b)&4095)...) }
 
 // TestRescanOfTasks: RescanOf decomposes a file a container stored untried, as a top task
 // named by the path the container recorded, and nothing else.

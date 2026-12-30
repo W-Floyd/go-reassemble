@@ -71,7 +71,7 @@ func check(t *testing.T, data []byte, files want) (packed, copied int) {
 		}
 		return
 	}
-	if err != nil || l.Analyzer != "erofs@1" {
+	if err != nil || l.Analyzer != "erofs@2" {
 		t.Fatalf("lists %+v, %v", l, err)
 	}
 	rs, err := st.Recipes(d.ID)

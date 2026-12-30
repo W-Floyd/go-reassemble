@@ -41,6 +41,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/internal/listtest"
 	"github.com/W-Floyd/go-reassemble/internal/ndsc"
+	"github.com/W-Floyd/go-reassemble/internal/veritytest"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
@@ -53,6 +54,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/lzoblocks"
 	"github.com/W-Floyd/go-reassemble/ops/partclone"
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
+	"github.com/W-Floyd/go-reassemble/ops/verity"
 	"github.com/W-Floyd/go-reassemble/ops/xz"
 	"github.com/W-Floyd/go-reassemble/ops/zipcrypto"
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
@@ -159,6 +161,9 @@ func makeDTB(source, names []byte, p dtb.Params, pad int) []byte {
 	return b
 }
 
+// verityBlocks are the images of the verity@1 fixtures, in blocks.
+var verityBlocks = []int{1, 130, 300, 3}
+
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
@@ -182,6 +187,9 @@ func synthetic() optest.Source {
 	for _, p := range zlibSeqParams {
 		_, inputs := zlibSeqFixture(p)
 		gens = append(gens, inputs...)
+	}
+	for _, blocks := range verityBlocks {
+		gens = append(gens, rnd(36, 4096*blocks))
 	}
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
@@ -684,6 +692,22 @@ func fixtures(t *testing.T) []fixture {
 		pcCase("pc-whole", 512, 12, 0, rnd(34, 512*12)),
 		pcCase("pc-checkpoints", 64, 31, 4, rnd(35, 64*31)),
 		pcCase("pc-no-blocks", 4096, 0, 0, nil),
+	)
+	// verity: want from veritytest, an independent encoder.
+	verityCase := func(name string, blocks int, salt string, roots int) fixture {
+		img, tail := rnd(36, 4096*blocks), []byte("tail")
+		want := slices.Concat(img, veritytest.Tree(img, []byte(salt)))
+		if roots > 0 {
+			want = append(want, veritytest.FEC(want)...)
+		}
+		p := verity.Params{Salt: hex.EncodeToString([]byte(salt)), FECRoots: roots}
+		return fixture{name, recipe(verity.ID, p, ref(img), reassemble.InputSpec{Data: tail}), [][]byte{img}, append(want, tail...), false}
+	}
+	fs = append(fs,
+		verityCase("one-block", verityBlocks[0], "salt", 2),
+		verityCase("two-levels", verityBlocks[1], "salt", 2),
+		verityCase("two-rounds", verityBlocks[2], "", 2),
+		verityCase("no-fec", verityBlocks[3], "salt", 0),
 	)
 	// zipcrypto: want from encryptZip, as an independent check.
 	zhdr := []byte("0123456789a\xc3")

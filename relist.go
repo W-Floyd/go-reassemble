@@ -426,6 +426,7 @@ type skeleton struct {
 func (s *skeleton) Size() int64      { return s.target.Size }
 func (s *skeleton) Digests() Digests { return s.target.Digests() }
 func (s *skeleton) Hint() Hint       { return Hint{} }
+func (s *skeleton) Unread()          {}
 
 func (s *skeleton) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {

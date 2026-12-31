@@ -392,6 +392,7 @@ type webTask struct {
 	Elsewhere bool                  `json:"elsewhere,omitempty"` // waiting for what another does
 	Step      *webTask              `json:"step,omitempty"`
 	Finishing *reassemble.Finishing `json:"finishing,omitempty"`
+	Checks    *reassemble.Checks    `json:"checks,omitempty"`
 	Parts     []webTask             `json:"parts,omitempty"`
 	More      webRest               `json:"more"` // parts not in Parts
 	Idle      webRest               `json:"idle"` // and those with nothing to show for themselves yet
@@ -449,7 +450,7 @@ func webTasks(ops []reassemble.OpStatus, top bool) (ts []webTask, more, idle web
 			continue
 		}
 		t := webTask{ID: o.ID, Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
-			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Waiting: o.Waiting, Elsewhere: o.Elsewhere, Finishing: o.Finishing, Packed: (*webPackTotals)(o.Packed)}
+			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Waiting: o.Waiting, Elsewhere: o.Elsewhere, Finishing: o.Finishing, Checks: o.Checks, Packed: (*webPackTotals)(o.Packed)}
 		if s := o.Step; s != nil {
 			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}
 		}

@@ -49,7 +49,9 @@ type Task struct {
 	laid   bool
 	stages bool   // of Stages
 	toCome toCome // of a row
-	small  bool   // too small to report, there to be shown by Chunks alone
+	// checked of toCheck recipes were proven under it (checks).
+	checked, toCheck int
+	small            bool // too small to report, there to be shown by Chunks alone
 
 	// gateWaits is how much of what is under it waits for idle cores (idleGate), gateHolds how much
 	// has some, and gateAt when that last changed but by one more waiting.
@@ -82,6 +84,7 @@ type TaskStatus struct {
 
 	stages, small, behind bool
 	gateWaits, gateHolds  int
+	checked, toCheck      int
 	gateFor               time.Duration // since gateAt
 	elsewhere             time.Duration // since elsewhereAt; 0 if it does not wait so
 }
@@ -498,7 +501,7 @@ func (t *Task) status(now time.Time) TaskStatus {
 	t.mu.Lock()
 	s := TaskStatus{ID: t.id, Parent: t.parent, Kind: t.kind, Name: t.name, Unit: t.unit, Done: t.done, Total: t.total,
 		Started: t.start, Elapsed: now.Sub(t.start), Expected: t.expected, Children: t.children, Finished: t.finished, stages: t.stages, small: t.small, behind: t.behind,
-		gateWaits: t.gateWaits, gateHolds: t.gateHolds, gateFor: now.Sub(t.gateAt), Packed: t.packed.Load().sum()}
+		gateWaits: t.gateWaits, gateHolds: t.gateHolds, checked: t.checked, toCheck: t.toCheck, gateFor: now.Sub(t.gateAt), Packed: t.packed.Load().sum()}
 	s.Rate, s.RateOver = t.rate.rate(now, t.done-t.from)
 	if !t.elsewhereAt.IsZero() {
 		s.elsewhere = now.Sub(t.elsewhereAt)

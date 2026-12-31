@@ -189,3 +189,103 @@ func until(t *testing.T, ok func() bool) {
 		}
 	}
 }
+
+// TestVerifyIngestedShown: what is proven is shown at its place in the file, as a check, and the rest as
+// proven before; the file is not done until all are.
+func TestVerifyIngestedShown(t *testing.T) {
+	const size = 1 << 20
+	st, op := memstore.New(), &negateOp{}
+	reg := reassemble.NewRegistry()
+	if err := errors.Join(reg.RegisterOp(op), reg.RegisterOp(splice.Op{})); err != nil {
+		t.Fatal(err)
+	}
+	digests := st.Identity().Digests
+	put := func(d reassemble.Digests, op, params string, in ...reassemble.Digests) string {
+		rec := &reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(d), Op: op, Params: json.RawMessage(params)}
+		for _, d := range in {
+			rec.Inputs = append(rec.Inputs, reassemble.RefTo(d.ID, d.Size))
+		}
+		if _, err := st.PutRecipe(rec); err != nil {
+			t.Fatal(err)
+		}
+		id, err := rec.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id.String()
+	}
+	gap := bytes.Repeat([]byte("-"), size)
+	whole, in := slices.Clone(gap), []reassemble.Digests{st.PutBlob(gap)}
+	for _, c := range []string{"a", "b"} {
+		b := bytes.Repeat([]byte(c), size)
+		d := st.PutBlob(b)
+		if err := st.AddNote("provisional", []string{d.ID.String() + " " + put(d, "negate@1", "{}", st.PutBlob(flipped(b)))}); err != nil {
+			t.Fatal(err)
+		}
+		whole, in = append(whole, b...), append(in, d)
+	}
+	dw := digests(whole)
+	put(dw, "splice@1", `{"segments":[[0,0,1048576],[1,0,1048576],[2,0,1048576]]}`, in...)
+
+	var a *reassemble.Archive
+	var mu sync.Mutex
+	var kinds []string
+	var last []reassemble.TaskChunks
+	var before *reassemble.Checks
+	a = reassemble.New(st, reg, reassemble.WithProgressMin(1), reassemble.WithObserver(func(e reassemble.Event) {
+		switch e := e.(type) {
+		case reassemble.TaskStarted:
+			mu.Lock()
+			defer mu.Unlock()
+			if k := e.Status.Kind; k == "check" || k == "alias" {
+				kinds = append(kinds, k+" "+e.Status.Name)
+			}
+			if e.Status.Kind == "check" && before == nil {
+				for _, o := range a.Ops() {
+					for _, p := range o.Parts {
+						if p.Checks != nil {
+							before = p.Checks
+						}
+					}
+				}
+			}
+		case reassemble.TaskEnded:
+			if e.Status.Kind == "verifying" {
+				return
+			}
+			if e.Status.Kind == "proving" {
+				mu.Lock()
+				defer mu.Unlock()
+				last = a.Chunks(nil)
+			}
+		}
+	}))
+	defer a.Close()
+	job := a.StartStages(t.Context(), "verifying", "x", dw.Size)
+	_, err := a.VerifyIngested(job.In(0), dw.ID)
+	job.End(err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(kinds, []string{"check negate@1", "check negate@1"}) {
+		t.Errorf("shown as %q", kinds)
+	}
+	if before == nil || before.Total != 2 {
+		t.Errorf("checks %+v, want 2 in all", before)
+	}
+	var at []int64
+	for _, c := range last {
+		if c.Kind == "check" {
+			at = append(at, c.At, c.Len)
+		}
+		if c.Kind == "proving" && !slices.Equal(c.States, []reassemble.ChunkState{reassemble.ChunkReused, reassemble.ChunkDone, reassemble.ChunkDone}) {
+			t.Errorf("chunks %v at the end", c.States)
+		}
+	}
+	if len(at) == 4 && at[0] > at[2] {
+		at = []int64{at[2], at[3], at[0], at[1]}
+	}
+	if !slices.Equal(at, []int64{size, size, 2 * size, size}) {
+		t.Errorf("checks shown at %v", at)
+	}
+}

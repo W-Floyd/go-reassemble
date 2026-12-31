@@ -171,6 +171,7 @@ function savedBy(p) {
 function about(t) {
   const at = stageOf(t), st = at.step, out = [], stage = at === t ? '' : at.op + ' ';
   if (at.finishing) out.push(stage + finishing(at.finishing));
+  else if (at.checks) out.push(at.checks.Done.toLocaleString() + ' of ' + at.checks.Total.toLocaleString() + (at.checks.Total === 1 ? ' recipe' : ' recipes') + ' checked by a rebuild');
   else if (at.done) out.push(stage + amount(at));
   else if (at.total && at.unit === 'bytes') out.push(stage + bytes(at.total));
   if (st && !(at.finishing && at.finishing.Total)) {
@@ -415,10 +416,13 @@ function blocksOf(s, under, column) {
     if (of.total && !basesOf(b)) {
       const at = v => lo + (hi - lo) * Math.min(1, v / of.total);
       const below = new Map(); // by where it starts, the level after what is there: what was done there next goes under it
+      const checks = []; // one of what another is made of goes under that, wherever in it it is
       for (const k of kidsOf(of, under)) {
-        const to = below.get(k.at) || level + 1;
+        const over = k.op === 'check' ? checks.filter(c => c.at < k.at + k.len && k.at < c.at + c.len).map(c => c.after) : [];
+        const to = Math.max(below.get(k.at) || level + 1, ...over);
         if (!k.len || k.id < 0 && !seen(to, at(k.at), at(k.at + k.len))) continue;
         const after = lay(k, to, at(k.at), at(k.at + k.len), b);
+        if (k.op === 'check') checks.push({ at: k.at, len: k.len, after });
         below.set(k.at, after); next = Math.max(next, after);
       }
     }

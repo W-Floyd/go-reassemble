@@ -34,16 +34,29 @@ func (a *Archive) VerifyIngested(ctx context.Context, h Hash) (Digests, error) {
 	if err != nil {
 		return Digests{}, err
 	}
+	levels := provisionalUnder(n)
+	if len(levels) == 0 {
+		return Digests{ID: h, Size: n.size}, nil
+	}
+	cctx, checks := a.startChecks(ctx, n, levels)
+	defer checks.t.End()
 	// Outermost first: building one builds, and so settles, those it reads whole.
-	for _, ns := range provisionalUnder(n) {
-		g, gctx := errgroup.WithContext(ctx)
+	for _, ns := range levels {
+		g, gctx := errgroup.WithContext(cctx)
 		g.SetLimit(provenAtOnce)
 		for _, n := range ns {
-			g.Go(func() error { return a.aliasOne(gctx, n.hash, n.size, nil, nil, gate, nil, nil).err })
+			g.Go(func() error {
+				err := a.aliasOne(checks.start(gctx, n), n.hash, n.size, nil, nil, gate, nil, nil).err
+				if err == nil {
+					checks.done(n)
+				}
+				return err
+			})
 		}
 		if err := g.Wait(); ctx.Err() != nil {
 			return Digests{}, ctx.Err()
 		} else if err != nil {
+			checks.t.End()
 			a.logf("%s: a provisional recipe under it does not build, so all of it is built: %v", h, err)
 			return a.verify(ctx, h, false, nil, gate) // says what is wrong, and moves it to trash
 		}

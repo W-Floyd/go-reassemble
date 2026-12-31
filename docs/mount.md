@@ -95,7 +95,8 @@ the containers not looked at before, and is not done where there are none; an in
 it is opened; under a file found stored already, the check that it can still be rebuilt, once that takes over a second, with how many recipes it has read. An image of logical partitions shows them all from the start. Other containers read at random, not as a stream, show only the files under way: where the others
 are is known only once they are done. A file joined from a container's members, as a split image is, is at
 no one place in it: its joining is a strip below all of them, as wide as the container, and its unpacking
-another below that. Before it, the check of whether the container's parts of an image go together has a strip, a chunk for
+another below that. A file being verified shows the recipes in it still to be proven, each check at its place in the
+file, and how many are done; the rest is as stored already. Before a file is joined, the check of whether the container's parts of an image go together has a strip, a chunk for
 each part, and what is built to read it. What a strip has shown as done stays so, and stays there: what is done next at the same place, as a file checked,
 then read, has a strip below it.
 

@@ -45,6 +45,8 @@ type OpStatus struct {
 	// Finishing is set once an object is read to its end, or as good as: Done stands still
 	// there while what is left goes on.
 	Finishing *Finishing `json:",omitempty"`
+	// Checks is set while the recipes an object needs that are not proven yet are.
+	Checks *Checks `json:",omitempty"`
 	// Parts are what a pass over many objects (a pack, a rescan) has in hand, oldest first, or the
 	// stage one object is at (Stages).
 	Parts []OpStatus `json:",omitempty"`
@@ -67,6 +69,9 @@ type Finishing struct {
 	Objects, Checks, Indexes int
 	Done, Total              int64
 }
+
+// Checks are the recipes to be proven, by building them, and those of them that were.
+type Checks struct{ Done, Total int }
 
 // Status reports what the archive is doing now. Safe to call at any time, from any
 // goroutine.
@@ -112,6 +117,9 @@ func (kids subtasks) op(t TaskStatus) OpStatus {
 		Elapsed: t.Elapsed, Expected: t.Expected, ETA: t.ETA, Rate: t.Rate, RateOver: t.RateOver, Step: kids.step(t), Finishing: kids.finishing(t), Packed: t.Packed}
 	if op.Finishing != nil {
 		op.ETA = 0 // the reading's
+	}
+	if t.toCheck > 0 {
+		op.Checks = &Checks{t.checked, t.toCheck}
 	}
 	op.Waiting = kids.waiting(t)
 	op.Elsewhere = !op.Waiting && kids.elsewhere(t)

@@ -1,14 +1,14 @@
 // Package carve carves self-delimiting files embedded in an opaque blob out by
-// their magic and own structure -- JPEG, PNG, and certificates and keys in DER
-// or PEM -- as a splice@1 of the carved files and the bytes around them. It runs only on a file no
+// their magic and own structure -- JPEG, PNG, ELF, and certificates and keys in
+// DER or PEM -- as a splice@1 of the carved files and the bytes around them. It runs only on a file no
 // structured analyzer claimed and whose head is not random (encrypted or
 // densely compressed), where an embedded file would not be found anyway. The
 // win is dedup: the same image or certificate embedded in many blobs (splash
 // screens across models) is stored once, and is browsable.
 //
 // Carving stays byte-exact because each carved file's end is found from its own
-// structure (JPEG to its EOI marker, PNG to its IEND chunk, DER by its length, PEM to
-// its END line), not guessed: the
+// structure (JPEG to its EOI marker, PNG to its IEND chunk, ELF to the last thing its
+// headers place, DER by its length, PEM to its END line), not guessed: the
 // bytes around the carved files remain literal residue, so the splice rebuilds
 // the blob exactly. A candidate that does not parse to a clean end is left in
 // the residue.
@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"debug/elf"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -38,8 +39,8 @@ const (
 	// is left alone rather than buffered. Embedded assets live in small images
 	// (a splash partition, a resource blob), not multi-hundred-MB dumps.
 	maxScan = 128 << 20
-	// minFile is the smallest blob worth scanning, and the smallest image worth
-	// a member of its own; below it the splice index costs more than carving
+	// minFile is the smallest blob worth scanning, and the smallest image or
+	// ELF worth a member of its own; below it the splice index costs more than carving
 	// saves. Certificates and keys are carved at any size, to be browsable.
 	minFile = 1 << 10
 
@@ -137,13 +138,17 @@ type format struct {
 	min   int64 // the smallest worth carving
 	// extent is the length and extension of the file b begins, or false.
 	extent func(b []byte) (n int64, ext string, ok bool)
+	// holds is whether a blob that is one such file is searched for files in it,
+	// as a program is for its certificates, and not left whole, as an image is.
+	holds bool
 }
 
 var formats = []format{
-	{[]byte{0xff, 0xd8, 0xff}, minFile, jpegExtent},
-	{[]byte("\x89PNG\r\n\x1a\n"), minFile, pngExtent},
-	{[]byte(pemBegin), 0, pemExtent},
-	{[]byte{derSequence}, 0, derExtent},
+	{[]byte{0xff, 0xd8, 0xff}, minFile, jpegExtent, false},
+	{[]byte("\x89PNG\r\n\x1a\n"), minFile, pngExtent, false},
+	{[]byte(elf.ELFMAG), minFile, elfExtent, true},
+	{[]byte(pemBegin), 0, pemExtent, false},
+	{[]byte{derSequence}, 0, derExtent, false},
 }
 
 // strongMagic is the length from which a magic is itself evidence of a file:
@@ -176,7 +181,7 @@ func find(ctx context.Context, data []byte) ([]file, error) {
 		}
 		j, f := next[best], formats[best]
 		i := j + 1 // a false candidate: look past its first byte
-		if n, ext, ok := f.extent(data[j:]); ok && n >= f.min {
+		if n, ext, ok := f.extent(data[j:]); ok && n >= f.min && !(f.holds && n == int64(len(data))) {
 			out = append(out, file{int64(j), int64(j) + n, ext})
 			i = j + int(n) // do not scan a carved file's own bytes
 		}

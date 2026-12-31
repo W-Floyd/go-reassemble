@@ -10,7 +10,9 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"debug/elf"
 	"encoding/asn1"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
 	"image"
@@ -112,6 +114,73 @@ var keys = sync.OnceValue(func() (k keyFiles) {
 	return k
 })
 
+type elfFile struct {
+	order          binary.ByteOrder
+	wide           bool
+	segments       bool // program headers
+	sections       bool
+	extendedCounts bool // of the headers, in the first section's
+}
+
+// head is the ELF header and tables of a file whose last n bytes follow them.
+func (f elfFile) head(n int) []byte {
+	ident := [elf.EI_NIDENT]byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS32), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT)}
+	head, prog, sect := 52, 32, 40
+	if f.wide {
+		ident[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+		head, prog, sect = 64, 56, 64
+	}
+	if f.order == binary.BigEndian {
+		ident[elf.EI_DATA] = byte(elf.ELFDATA2MSB)
+	}
+	h := elf.Header64{Ident: ident, Type: uint16(elf.ET_DYN), Version: 1, Ehsize: uint16(head)}
+	at := head
+	if f.segments {
+		h.Phoff, h.Phentsize, h.Phnum = uint64(at), uint16(prog), 1
+		at += prog
+	}
+	if f.sections {
+		h.Shoff, h.Shentsize, h.Shnum = uint64(at), uint16(sect), 3
+		at += 3 * sect
+	}
+	var first elf.Section64
+	if f.extendedCounts {
+		first.Size, first.Info = uint64(h.Shnum), uint32(h.Phnum)
+		h.Shnum, h.Phnum = 0, 0xffff
+	}
+	// The segment ends short of the sections' data, if there is any.
+	segment := elf.Prog64{Type: uint32(elf.PT_LOAD), Off: uint64(at), Filesz: uint64(n), Memsz: 1 << 30}
+	if f.sections {
+		segment.Filesz /= 2
+	}
+	data := elf.Section64{Type: uint32(elf.SHT_PROGBITS), Off: uint64(at), Size: uint64(n)}
+	bss := elf.Section64{Type: uint32(elf.SHT_NOBITS), Off: uint64(at + n), Size: 1 << 30}
+
+	var b bytes.Buffer
+	put := func(wide, narrow any) {
+		v := narrow
+		if f.wide {
+			v = wide
+		}
+		if err := binary.Write(&b, f.order, v); err != nil {
+			panic(err)
+		}
+	}
+	put(h, elf.Header32{Ident: h.Ident, Type: h.Type, Version: h.Version, Phoff: uint32(h.Phoff), Shoff: uint32(h.Shoff),
+		Ehsize: h.Ehsize, Phentsize: h.Phentsize, Phnum: h.Phnum, Shentsize: h.Shentsize, Shnum: h.Shnum})
+	if f.segments {
+		put(segment, elf.Prog32{Type: segment.Type, Off: uint32(segment.Off), Filesz: uint32(segment.Filesz), Memsz: uint32(segment.Memsz)})
+	}
+	if f.sections {
+		for _, s := range []elf.Section64{first, data, bss} {
+			put(s, elf.Section32{Type: s.Type, Off: uint32(s.Off), Size: uint32(s.Size), Info: s.Info})
+		}
+	}
+	return b.Bytes()
+}
+
+func (f elfFile) file(body []byte) []byte { return append(f.head(len(body)), body...) }
+
 // TestCarve: files with a header, gaps and a trailer around them are carved into
 // exactly those files -- each stored as its own exact bytes, proving the extent
 // parsers end them in the right place -- and the blob rebuilds byte-exact.
@@ -126,6 +195,9 @@ func TestCarve(t *testing.T) {
 	inner := must(x509.ParseCertificate(k.cert)).RawSubjectPublicKeyInfo
 	innerAt := bytes.Index(bad, inner)
 	gap := strings.Repeat("\xa5", 40)
+	le, be := binary.ByteOrder(binary.LittleEndian), binary.ByteOrder(binary.BigEndian)
+	body := random[:4<<10]
+	const trailer = 7 * 150
 	type part struct {
 		ext  string
 		data []byte
@@ -149,6 +221,14 @@ func TestCarve(t *testing.T) {
 			{"key.pem", bytes.TrimSuffix(pemOf("EC PRIVATE KEY", k.ecKey), []byte("\n"))},
 		}},
 		{"among random bytes", string(random[:32<<10]), gap, []part{{"crt.der", k.cert}, {"", random[32<<10:]}}},
+		// The certificate in the first is its own member's to carve.
+		{"elf", "\x7fELF\x02\x01\x01", gap, []part{
+			{"elf", elfFile{le, true, true, true, false}.file(slices.Concat(body, k.cert, body))},
+			{"elf", elfFile{le, false, true, true, false}.file(body)},
+			{"elf", elfFile{be, true, false, true, false}.file(body)}, {"elf", elfFile{be, false, true, false, false}.file(body)},
+			{"elf", elfFile{le, true, true, true, true}.file(body)}, {"elf", elfFile{be, false, true, true, true}.file(body)},
+		}},
+		{"in a whole-file elf", string(elfFile{le, true, true, true, false}.head(len(k.cert) + len(gap) + trailer)), gap, []part{{"crt.der", k.cert}}},
 		{"key of a bad certificate", string(bad[:innerAt]), "", []part{{"pub.der", inner}, {"", bad[innerAt+len(inner):]}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,7 +242,7 @@ func TestCarve(t *testing.T) {
 				blob.Write(p.data)
 				blob.WriteString(tc.gap)
 			}
-			blob.WriteString(strings.Repeat("TRAILER", 150))
+			blob.WriteString(strings.Repeat("TRAILER", trailer/7))
 			data := blob.Bytes()
 
 			a := reassemble.New(memstore.New(), builtin.Registry(), reassemble.WithLog(t.Logf))
@@ -214,10 +294,32 @@ func TestCarveLeavesOthers(t *testing.T) {
 		Alg algorithm
 		Sum []byte
 	}{algorithm{asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}, asn1.NullRawValue}, make([]byte, 32)}))
+	le := binary.LittleEndian
+	whole := elfFile{le, true, true, true, false}.file(make([]byte, 4<<10))
+	broken := func(at int, b ...byte) []byte {
+		out := pad(whole)
+		copy(out[at:], b)
+		return out
+	}
 	for _, tc := range []struct {
 		name string
 		data []byte
 	}{
+		{"whole-file elf", whole},
+		{"elf cut short", elfFile{le, true, true, true, false}.file(make([]byte, 4<<10))[:4<<10]},
+		{"small elf", pad(elfFile{le, true, true, true, false}.file(make([]byte, 16)))},
+		{"elf header alone", pad(elfFile{le, true, false, false, false}.file(nil))},
+		{"elf of no class", broken(4, 3)},
+		{"elf of no byte order", broken(5, 0)},
+		{"elf of no type", broken(16, 0)},
+		{"elf of another version", broken(20, 2)},
+		{"elf of another header size", broken(52, 52)},
+		{"elf of another segment size", broken(54, 32)},
+		{"elf of another section size", broken(58, 40)},
+		{"elf segments that wrap", broken(32, bytes.Repeat([]byte{0xff}, 8)...)},
+		{"elf sections that wrap", broken(40, bytes.Repeat([]byte{0xff}, 8)...)},
+		{"elf segment that wraps", broken(64+8, bytes.Repeat([]byte{0xff}, 8)...)},
+		{"elf section that wraps", broken(64+56+64+24, bytes.Repeat([]byte{0xff}, 8)...)},
 		{"random", func() []byte {
 			b := make([]byte, 8192)
 			rand.New(rand.NewSource(2)).Read(b)

@@ -118,7 +118,7 @@ order ingest tries them.
 | `zipcrypto@1` | Lets the archive store a password-protected zip member in decomposed form and rebuild it byte-for-byte, when the member's own password is available. | Expose |  |  | refreshed | password search on every core |
 | `cpio-scan@1` | Decomposes files that carry cpio archives in the newc format partway in, such as a bare-metal image with a RAM disk after its code, into the archives, which the cpio analyzer decomposes in turn, and the bytes around them, as a splice@1 of the two. | Expose |  |  |  | archives analyzed at once (ChildAsync) |
 | `zlibseq-scan@1` | Decomposes files of zlib streams one after another among other bytes into the streams' plain text and the rest (ops/zlibseq), which compresses each again: HAFZ files, one file compressed a block at a time behind an index of the blocks, into that file, and ones a scan finds the streams of. | Compact |  |  |  | streams found, decompressed and compared on every core |
-| `carve@1` | Carves self-delimiting files embedded in an opaque blob out by their magic and own structure -- JPEG, PNG, and certificates and keys in DER or PEM -- as a splice@1 of the carved files and the bytes around them. | Expose |  |  |  | files analyzed at once (ChildAsync) |
+| `carve@1` | Carves self-delimiting files embedded in an opaque blob out by their magic and own structure -- JPEG, PNG, ELF, and certificates and keys in DER or PEM -- as a splice@1 of the carved files and the bytes around them. | Expose |  |  |  | files analyzed at once (ChildAsync) |
 
 ## Differ
 

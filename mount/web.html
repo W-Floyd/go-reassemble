@@ -29,6 +29,8 @@ button:hover { border-color: var(--dim); } button:disabled { opacity: .5; cursor
 #stack { padding: 0 14px 6px; } #stack canvas { display: block; width: 100%; border-radius: 3px; cursor: pointer; touch-action: pan-y; }
 #grip { height: 10px; margin-bottom: 2px; cursor: ns-resize; touch-action: none; display: flex; align-items: center; justify-content: center; } #grip::before { content: ""; width: 40px; height: 3px; border-radius: 2px; background: var(--line); } #grip:hover::before, #grip:focus-visible::before { background: var(--dim); }
 #hover { height: 42px; overflow: hidden; overflow-wrap: anywhere; }
+#tip { position: fixed; z-index: 1; pointer-events: none; max-width: min(34rem, calc(100vw - 16px)); padding: 8px 12px; background: var(--card); border: 1px solid var(--dim); border-radius: 8px; box-shadow: 0 4px 16px #0004; overflow-wrap: anywhere; }
+#tip dl { display: grid; grid-template-columns: auto 1fr; gap: 0 12px; margin: 4px 0 0; } #tip dt { color: var(--dim); white-space: nowrap; } #tip dd { margin: 0; font-variant-numeric: tabular-nums; }
 /* A job's line is of one height whatever it is at, so nothing below it moves. */
 .job { display: flex; gap: 12px; height: 32px; line-height: 21px; border-top: 1px solid var(--line); padding: 5px 14px; cursor: pointer; } .job.ended { opacity: .45; }
 .job > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -75,6 +77,7 @@ dialog { max-width: 32rem; border: 1px solid var(--line); border-radius: 8px; ba
     <table><tbody id="history"></tbody></table>
   </section>
 </main>
+<div id="tip" role="tooltip" hidden></div>
 <iframe id="browse" title="The store" hidden></iframe>
 <script>
 const $ = id => document.getElementById(id);
@@ -490,8 +493,14 @@ const stack = $('stack').firstChild;
   const all = () => { if (view) { view = null; drawStack(); } };
   addEventListener('keydown', e => { if (e.key === 'Escape') all(); });
   $('whole').onclick = all;
-  stack.addEventListener('pointermove', e => { over = { x: e.offsetX / stack.clientWidth, y: e.offsetY }; drawSoon(); });
-  stack.addEventListener('pointerleave', () => { over = null; drawSoon(); });
+  stack.addEventListener('pointermove', e => {
+    over = { x: e.offsetX / stack.clientWidth, y: e.offsetY, left: e.clientX, top: e.clientY };
+    if (e.buttons || e.pointerType === 'touch') hideTip(); else restTip();
+    drawSoon();
+  });
+  stack.addEventListener('pointerleave', () => { over = null; hideTip(); drawSoon(); });
+  for (const what of ['pointerdown', 'wheel']) stack.addEventListener(what, hideTip, { passive: true });
+  addEventListener('scroll', hideTip, { capture: true, passive: true });
 }
 const highNow = () => tall || whole;
 // setTall makes the view high pixels, whatever is in it; 0: as high as that is with usual strips.
@@ -603,6 +612,92 @@ function diffedAgainst(s, i, size) {
   return (kept >= 0 ? ', ' + bytes(kept) + ' of it new (' + (100 * kept / size).toFixed(1) + '%)' : '') + '; against ' + bytes(len) + ' at ' + bytes(off) + ' of the base, ' +
     (anchors ? 'where ' + anchors.toLocaleString() + (anchors === 1 ? ' anchor matches' : ' anchors match') : 'a guess: no anchor matches');
 }
+// The tip tells of the block the pointer has rested on for tipAfter. It stays while the pointer moves
+// within that, and is kept up to date.
+const tipAfter = 600;
+let resting = 0, tipOn = '';
+const keyOf = hit => hit ? [hit.j.id, hit.b.s.id, hit.b.of.id, hit.i].join() : '';
+function hideTip() {
+  clearTimeout(resting); tipOn = ''; $('tip').hidden = true;
+}
+function restTip() {
+  const key = keyOf(overCell());
+  if (key && key === tipOn) return;
+  hideTip();
+  if (key) resting = setTimeout(() => { const hit = overCell(); tipOn = keyOf(hit); drawTip(hit); }, tipAfter);
+}
+function drawTip(hit) {
+  if (!tipOn) return;
+  if (!hit) return hideTip();
+  tipOn = keyOf(hit); // the pointer may be still, and what is under it not
+  const tip = $('tip'), [title, rows] = tipOf(hit);
+  tip.replaceChildren(el('b', {}, title), el('dl', {}, ...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])));
+  tip.hidden = false;
+  const wide = tip.offsetWidth, high = tip.offsetHeight, below = over.top + 14;
+  tip.style.left = Math.max(8, Math.min(over.left + 14, innerWidth - wide - 8)) + 'px';
+  tip.style.top = Math.max(8, below + high + 8 <= innerHeight ? below : over.top - 14 - high) + 'px';
+}
+const share = (n, of) => bytes(n) + (of ? ' (' + (n && n < of / 1000 ? 'under 0.1' : (100 * n / of).toFixed(1)) + '%)' : '');
+const kinds = { build: 'built from its recipe', object: 'being stored', analyze: 'being taken apart', pack: 'being tried as a delta', verify: 'being read back and checked', check: 'being rebuilt, to check its recipe', join: 'being joined from its parts', read: 'being read' };
+// tipOf is the title and lines of the tip, by what the block is: a file or several of a pack, a window
+// of a delta, one of what a task counts, or a part of what is stored, built or read.
+function tipOf(hit) {
+  const { j, b, i, at } = hit, t = b.of, n = t.ends.length, rows = [], add = (k, v) => { if (v) rows.push([k, v]); };
+  const from = i > 0 ? t.ends[i - 1] : 0, size = n && i >= 0 ? t.ends[i] - from : 0, p = packedAt(hit);
+  let title = nameOf(t);
+  const outcome = state => {
+    add('Outcome', p.base ? 'now a delta' : outcomes[p.outcome] || stateNames[state]);
+    if (!p.base) return;
+    add('Takes', share(p.kept, p.size));
+    add('Saves', bytes(p.size - p.kept));
+    add('Against', foundName(p.base));
+  };
+  if (t.op === 'packing' && size) {
+    title = p ? p.name || p.file || p.id.slice(0, 12) : t.per > 1 ? 'Files to pack' : 'A file to pack';
+    if (p) {
+      if (p.name) add('In', p.file);
+      add('Size', bytes(p.size));
+      outcome(t.states[i]);
+      add('Object', p.id.slice(0, 12));
+    } else add('State', stateNames[t.states[i]]);
+    if (t.per > 1) {
+      const [was, kept, alone, whole, tried] = t.packed[i] || [0, 0, 0, 0, 0];
+      add('Drawn with', 'its neighbours: up to ' + t.per.toLocaleString() + ' files, ' + bytes(size));
+      if (was) add('Of those', bytes(was) + ' now deltas of ' + bytes(kept));
+      add(was ? '' : 'Of those', [[alone, 'like nothing else'], [whole, 'no smaller as a delta'], [tried, 'tried before']].filter(([v]) => v).map(([v, what]) => bytes(v) + ' ' + what).join(', '));
+    }
+  } else {
+    if (p) { title = foundName(p); add('File size', bytes(p.size)); if (p.outcome !== 'pending') outcome(); }
+    if (t.state === ACTIVE && kinds[t.op]) add('Now', kinds[t.op]);
+    if (p) add('Step', nameOf(t));
+    if (b.s !== t) add('For', nameOf(b.s));
+    if (t.bare || t.id === j.t.id) add('So far', about(j.t));
+    else if (t.total) {
+      const all = t.windows ? bytes(t.total) : amountOf(t); // it counts windows, but is as long as they are
+      add('So far', t.state === ACTIVE ? Math.floor(100 * doneOf(t)) + '% of ' + all : all + ', ' + stateNames[t.state]);
+    }
+    if (n && i >= 0) {
+      const nth = (i + 1).toLocaleString() + ' of ' + n.toLocaleString() + ', ' + stateNames[t.states[i]];
+      if (t.unit && !t.windows) add(t.per > 1 ? 'Here' : 'Number', nth);
+      else {
+        add(t.windows ? 'Window' : t.per > 1 ? 'Cell' : 'Chunk', nth);
+        add('Where', bytes(size) + ' at ' + bytes(from) + (t.per > 1 ? ', up to ' + t.per.toLocaleString() + ' chunks' : ''));
+      }
+      if (t.windows && t.windows[i]) {
+        const [off, len, anchors] = t.windows[i];
+        if (t.kept[i] >= 0) add('New bytes', share(t.kept[i], size));
+        add('Against', bytes(len) + ' at ' + bytes(off) + ' of the base, of ' + bytes(t.baseSize));
+        add('Placed by', anchors ? anchors.toLocaleString() + (anchors === 1 ? ' anchor' : ' anchors') : 'a guess: no anchor matches');
+      }
+    }
+    const inside = at === undefined ? [] : [...strips.values()].filter(k => k.under === t.id && k.len && k.name && k.at <= at && at < k.at + k.len);
+    add('Holds', [...new Set(inside.map(k => k.name))].slice(0, 3).join(', '));
+  }
+  if (b.up && t.op !== 'packing') add('Part of', nameOf(b.up.of));
+  const known = new Map([j.t, ...j.t.parts || []].map(t => [t.id, t])).get(b.s.id);
+  if (known && !j.ended && t.op !== 'packing') { add('Running for', left(known.seconds)); add('Time left', leftOf(known)); }
+  return [title, rows];
+}
 // drawBase shows under block k, its chunks from byte a to b at pixels X0 to X1, its base, each chunk tied
 // to its window there: all of the base, or if k is not seen whole what those chunks are against.
 function drawBase(g, k, chunk, X0, X1, a, b, dpr, color) {
@@ -678,6 +773,7 @@ function drawStack() {
   $('work').classList.toggle('zoomed', !!view);
   const hit = overCell();
   say(hit);
+  drawTip(hit);
   const dpr = devicePixelRatio || 1, W = Math.round(stack.clientWidth * dpr), H = Math.round(high * dpr);
   if (!W) return; // not in the page
   if (stack.width !== W) stack.width = W;

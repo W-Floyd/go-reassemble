@@ -722,6 +722,8 @@ func TestIngestRebuild(t *testing.T) {
 	}
 	nzOther, _, _ := makeZipvfs(zvLiterals, slices.Repeat(sqlPages[:1], len(same)), same, nil)
 	compactVdex := makeCompactVdex(t, fixDex, fixDex2)
+	pieVdex, _ := oldVdex("019", cdexFile([]byte{1, 0, 0}, nil, 0), fixDex, fixDex2)
+	tenVdex, _ := oldVdex("021", cdexFile([]byte{1, 0, 0}, nil, 0), fixDex, fixDex2)
 	zi := makeZImage(makeGzip(makeTar(files)))
 	single := slices.Concat(makeSingle(files), singleEnd)
 	legacy := makeLZ4(makeTar(files), golz4.V1_8_2, lz4frame.Program{Level: 12, Legacy: true})
@@ -843,6 +845,12 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "vdex of compact files, a byte of one wrong", data: flip(file{data: compactVdex}, "", len(compactVdex)-300).data},
 		{name: "vdex of compact files, cut short", data: compactVdex[:len(compactVdex)-100]},
 		{name: "vdex of compact files that are not", data: bytes.Replace(makeVdex(1, "001", 5000), []byte("dex\n"), []byte("cdex"), 1)},
+		{name: "vdex of Android 9", data: pieVdex, wantOp: "cdex@2"},
+		{name: "vdex of Android 10", data: tenVdex, wantOp: "cdex@2"},
+		{name: "vdex of Android 9, a checksum wrong", data: flip(file{data: pieVdex}, "", 20).data},
+		{name: "vdex of Android 9, a byte of a file wrong", data: flip(file{data: pieVdex}, "", len(pieVdex)-300).data},
+		{name: "vdex of Android 9, cut short", data: pieVdex[:len(pieVdex)-100]},
+		{name: "vdex of Android 9, more files than there are", data: slices.Concat(pieVdex[:12], []byte{255, 255, 255, 255}, pieVdex[16:])},
 		{name: "vdex of files that share data", data: makeVdex(1, "041", 5000)},
 		{name: "vdex of nothing", data: makeVdex(0, "039")},
 		{name: "vdex, a file cut short", data: makeVdex(2, "039", 5000, 3000)[:6000]},

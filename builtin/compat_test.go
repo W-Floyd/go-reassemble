@@ -266,6 +266,43 @@ func cdexFile(side, rest []byte, at int) []byte {
 	return slices.Concat(rest[:at], section, rest[at:])
 }
 
+// oldVdex is a VDEX file of Android 9 to 11, by version, of dexes whose section this is, and rest,
+// it without that.
+func oldVdex(version string, section []byte, dexes ...[]byte) (file, rest []byte) {
+	le := binary.LittleEndian
+	n := len(dexes)
+	h := append([]byte("vdex"+version+"\x00002\x00"), byte(n), 0, 0, 0, 5, 0, 0, 0)
+	if version == "021" {
+		h = append(h, make([]byte, 8)...)
+	}
+	for _, d := range dexes {
+		h = le.AppendUint32(h, crc32.ChecksumIEEE(d))
+	}
+	var files []byte
+	at, data := 0, int(le.Uint32(section[0x6c:]))
+	h = le.AppendUint32(h, uint32(data+4*n))
+	h = le.AppendUint32(h, uint32(len(section)-data))
+	h = le.AppendUint32(h, 0)
+	rest = h
+	for i := range n {
+		word := []byte{byte(i), 1, 2, 3}
+		size := (int(le.Uint32(section[at+0x20:])) + 3) &^ 3
+		c := bytes.Clone(section[at : at+size])
+		le.PutUint32(c[0x6c:], le.Uint32(c[0x6c:])+uint32(4*(n-1-i)))
+		files = append(append(files, word...), c...)
+		rest = append(rest[:len(rest):len(rest)], word...)
+		at += size
+	}
+	tail := []byte{5, 6, 7, 8, 9}
+	return slices.Concat(h, files, section[data:], tail), append(rest, tail...)
+}
+
+// oldVdexes are the cdex@2 fixtures.
+var oldVdexes = []struct {
+	name, version string
+	side          []byte
+}{{"cdex-019", "019", []byte{1, 0, 0}}, {"cdex-021-profile", "021", fixCdexProfile}}
+
 // verityBlocks are the images of the verity@1 fixtures, in blocks.
 var verityBlocks = []int{1, 130, 300, 3}
 
@@ -292,6 +329,10 @@ func synthetic() optest.Source {
 	for _, p := range zlibSeqParams {
 		_, inputs := zlibSeqFixture(p)
 		gens = append(gens, inputs...)
+	}
+	for _, c := range oldVdexes {
+		_, rest := oldVdex(c.version, cdexFile(c.side, nil, 0), fixDex, fixDex2)
+		gens = append(gens, rest)
 	}
 	for _, blocks := range verityBlocks {
 		gens = append(gens, rnd(36, 4096*blocks))
@@ -626,6 +667,11 @@ func fixtures(t *testing.T) []fixture {
 	}{{"cdex-two", []byte{1, 0, 0}, 84}, {"cdex-profile", fixCdexProfile, 0}, {"cdex-at-end", []byte{1, 0, 0}, 100}} {
 		fs = append(fs, fixture{c.name, recipe(cdex.ID, cdex.Params{At: int64(c.at)}, reassemble.InputSpec{Data: c.side}, ref(fixA), ref(fixDex), ref(fixDex2)),
 			[][]byte{fixA, fixDex, fixDex2}, cdexFile(c.side, fixA, c.at), false})
+	}
+	for _, c := range oldVdexes {
+		file, rest := oldVdex(c.version, cdexFile(c.side, nil, 0), fixDex, fixDex2)
+		fs = append(fs, fixture{c.name, recipe(cdex.ID2, cdex.Params2{}, reassemble.InputSpec{Data: c.side}, ref(rest), ref(fixDex), ref(fixDex2)),
+			[][]byte{rest, fixDex, fixDex2}, file, false})
 	}
 	lzmaCase := func(name string, header, prefix []byte, s lzma.Settings, plain []byte) fixture {
 		p, err := lzma.ParseProps(header)

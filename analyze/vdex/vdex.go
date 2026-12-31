@@ -1,10 +1,11 @@
-// Package vdex decomposes VDEX files (version 027), which hold what is known of an app's
-// verified code, into the DEX files in them, the same as their package's: as a splice@1 of those
-// and the rest, the header and what the verifier and class lookup keep, or, of compact DEX files, as a
-// cdex@1 of them and the DEX files they were made from.
+// Package vdex decomposes VDEX files (versions 019, 021 and 027: Android 9 to 14), which hold what
+// is known of an app's verified code, into the DEX files in them, the same as their package's: as a
+// splice@1 of those and the rest, the header and what the verifier and class lookup keep, or, of
+// compact DEX files, as a cdex of them and the DEX files they were made from: cdex@1, or cdex@2 of
+// 019 and 021, which are opened only if compact.
 //
-// The header says how many sections there are, and each one's kind, offset and size. One has a
-// CRC-32 for each DEX file, and one the files, each at a multiple of 4 bytes. They are the
+// The header of 027 says how many sections there are, and each one's kind, offset and size. One has
+// a CRC-32 for each DEX file, and one the files, each at a multiple of 4 bytes. They are the
 // package's own, to the byte, unless they are compact DEX, rewritten to share data: those are turned
 // back, and the CRC-32s say if that gave the package's own. A VDEX file stays whole if it did not,
 // as does one that holds no DEX files, the package having them.
@@ -26,7 +27,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "vdex", Version: 2}
+var ID = reassemble.OpID{Name: "vdex", Version: 3}
 
 const (
 	magic      = "vdex027\x00"
@@ -55,6 +56,9 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 func (Analyzer) Parallel() string { return "members analyzed at once (ChildAsync)" }
 
 func (Analyzer) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
+	if isOld(head) {
+		return true
+	}
 	l, err := parse(head)
 	if err != nil {
 		return false
@@ -65,8 +69,14 @@ func (Analyzer) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
 	return isDex(head[l.off:]) || isCompact(head[l.off:])
 }
 
-// SniffVersion is raised with version 2, for what that sniffs as well.
-func (Analyzer) SniffVersion() int { return 2 }
+// SniffVersion is raised with versions 2 and 3, for what those sniff as well.
+func (Analyzer) SniffVersion() int { return 3 }
+
+// isOld reports whether b starts a VDEX file of Android 9 to 11 with DEX files in it.
+func isOld(b []byte) bool {
+	return len(b) >= 16 && (string(b[:8]) == "vdex019\x00" || string(b[:8]) == "vdex021\x00") &&
+		string(b[8:12]) == "002\x00" && binary.LittleEndian.Uint32(b[12:]) > 0
+}
 
 func isCompact(b []byte) bool { return bytes.HasPrefix(b, []byte("cdex001\x00")) }
 
@@ -126,10 +136,17 @@ func parse(h []byte) (layout, error) {
 }
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	h := make([]byte, 16)
+	if _, err := obj.ReadAt(h, 0); err != nil && err != io.EOF {
+		return nil, err
+	}
+	if isOld(h) {
+		return compact(obj, cdex.ID2, cdex.Params2{}, emit)
+	}
 	if l, err := compactAt(obj); err != nil {
 		return nil, err
 	} else if l != nil {
-		return compact(obj, *l, emit)
+		return compact(obj, cdex.ID, cdex.Params{At: l.off}, emit)
 	}
 	return splice.FromSpans(obj, emit, func(span func(reassemble.Span) error) error {
 		r := io.NewSectionReader(obj, 0, obj.Size())
@@ -185,30 +202,32 @@ func compactAt(obj reassemble.Object) (*layout, error) {
 	return &l, nil
 }
 
-// compact is obj, whose DEX files are compact, as made of those they were made from.
-func compact(obj reassemble.Object, l layout, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+// compact is obj, whose DEX files are compact, as made by op of those they were made from.
+func compact(obj reassemble.Object, op reassemble.OpID, params any, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	size := obj.Size()
 	if size > cdex.MaxInputs/4 {
 		return nil, fmt.Errorf("%d bytes of compact DEX", size)
-	}
-	if loose := size - (l.end - l.off); loose > maxLiteral {
-		return nil, fmt.Errorf("%d bytes in no DEX file", loose)
 	}
 	b := make([]byte, size)
 	if _, err := obj.ReadAt(b, 0); err != nil && err != io.EOF {
 		return nil, err
 	}
-	sums := make([]uint32, l.n)
-	for i := range sums {
-		sums[i] = binary.LittleEndian.Uint32(b[l.sums+4*int64(i):])
-	}
-	section := b[l.off:l.end]
-	files, err := dex.Expand(section, sums)
+	v, err := dex.SplitVDEX(b)
 	if err != nil {
 		return nil, err
 	}
-	if len(files) != l.n {
-		return nil, fmt.Errorf("%d DEX files, want %d", len(files), l.n)
+	if v.Section == nil {
+		return nil, errors.New("DEX files are not compact")
+	}
+	if len(v.Rest) > maxLiteral {
+		return nil, fmt.Errorf("%d bytes in no DEX file", len(v.Rest))
+	}
+	files, err := dex.Expand(v.Section, v.Sums)
+	if err != nil {
+		return nil, err
+	}
+	if len(files) != len(v.Sums) {
+		return nil, fmt.Errorf("%d DEX files, want %d", len(files), len(v.Sums))
 	}
 	dexes := make([][]byte, len(files))
 	for i, f := range files {
@@ -217,7 +236,7 @@ func compact(obj reassemble.Object, l layout, emit reassemble.Emitter) (*reassem
 		}
 		dexes[i] = f.DEX
 	}
-	side, err := dex.Analyze(section, dexes)
+	side, err := dex.Analyze(v.Section, dexes)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +256,7 @@ func compact(obj reassemble.Object, l layout, emit reassemble.Emitter) (*reassem
 	if err != nil {
 		return nil, err
 	}
-	if inputs[1], err = emit.Raw(io.MultiReader(bytes.NewReader(b[:l.off]), bytes.NewReader(b[l.end:]))); err != nil {
+	if inputs[1], err = emit.Raw(bytes.NewReader(v.Rest)); err != nil {
 		return nil, err
 	}
 	for _, wait := range waits {
@@ -247,8 +266,9 @@ func compact(obj reassemble.Object, l layout, emit reassemble.Emitter) (*reassem
 		}
 		inputs = append(inputs, in)
 	}
-	// Verified: Analyze made the section of dexes and side, and compared it.
-	return &reassemble.Proposal{Op: cdex.ID, Params: cdex.Params{At: l.off}, Inputs: inputs, Entries: entries, Verified: true}, nil
+	// Verified: Analyze made the section of dexes and side, and SplitVDEX the file of its parts, and
+	// both compared them.
+	return &reassemble.Proposal{Op: op, Params: params, Inputs: inputs, Entries: entries, Verified: true}, nil
 }
 
 // walk reports the spans of the file in r, of size bytes, or -1 if only its end will tell. skip

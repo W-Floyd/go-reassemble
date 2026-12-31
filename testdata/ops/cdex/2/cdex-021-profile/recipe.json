@@ -1,0 +1,26 @@
+{
+  "inputs": [
+    {
+      "data": "AQABCgAFAxEBAQAHBAMAFAI="
+    },
+    {
+      "id": "778f4d0a0e3bc13af3ac561e2e8340f83b352f7fd9efffa26d3f0be90d729d40",
+      "size": 61
+    },
+    {
+      "id": "07b440f7caadb39351196422aa0ae4fa24098cbc9c72124d205c51a227726b1c",
+      "size": 48424
+    },
+    {
+      "id": "09927b245260a94b9859a7ae549f47ac713174736790b0aa390ba970952c4113",
+      "size": 2432
+    }
+  ],
+  "op": "cdex@2",
+  "params": {},
+  "reassemble": 1,
+  "target": {
+    "id": "418118e0c2e8fc3d2113aa11bb1703ab3a89e255f4dbd8e506edd632220d9eca",
+    "size": 48421
+  }
+}

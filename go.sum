@@ -1,5 +1,5 @@
-github.com/W-Floyd/go-dex v0.0.0-20261230192538-1aa003ed4448 h1:UtfEJxOZ4pAOq6iLKuQ9cAbiN+0DIvWX/12sPv+ewF0=
-github.com/W-Floyd/go-dex v0.0.0-20261230192538-1aa003ed4448/go.mod h1:CgQoXCPOUe9tdN4PnBBz0jG75GysA6zrj0OgQ1kcxEM=
+github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f h1:k9OSrnQ6z20HM11Q+ihW9Jlx+rTpGNxiJL9j6ZtG2tQ=
+github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f/go.mod h1:CgQoXCPOUe9tdN4PnBBz0jG75GysA6zrj0OgQ1kcxEM=
 github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de h1:54Qa1IMQGqWxIT10h0d9HQ9BLNAKJbMKlOW/ucYg5Wc=
 github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de/go.mod h1:WXcGU+lr0bsbTKwhoq6czOsU+0DVGGSLiw5Rto+Lwyc=
 github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874 h1:asszWa1yZp0/QpkAc3mMblWvplkrxHyixAIfJl4Ystg=

@@ -42,6 +42,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 | `dtb@1` | A flattened device tree (version 17) compiled from its source text, laid out as dtc does. | from the start |  |  |  |  |  |  |  |  | 100 |  |
 | `hdiffpatch@1` | Inputs [base, patch]; the output is the patch applied to base by HDiffPatch's patch_single_stream, as `hpatchz base patch out` does. | from the start |  |  |  |  |  |  |  | holds a stored base | 400 |  |
 | `inflate@1` | The unpack direction: the raw deflate stream at a range of its input, decompressed. | from the index point before it (4 MiB apart, ~10 ms), segments cached; without an index, from the start |  | ✓ |  |  |  |  |  |  | 300 | Decode: go-rapidgzip workers |
+| `lguxor@1` | An LGU0/ULC2 update container rebuilt from the plain archive inside it. | from the start |  |  |  |  |  | ✓ | ✓ |  | 2000 |  |
 | `lz4@1` | An LZ4 frame of independent blocks, or a legacy frame, each block compressed as a release of the LZ4 library does. | from the start |  |  |  |  |  | ✓ |  |  | 60 | Build: blocks compressed on every core |
 | `lz4blocks@1` | A file of LZ4 blocks each made to fill a given size, as mkfs.erofs writes, from what they hold and everything else. | the blocks in it, compressed from just what they hold; runs cached |  |  |  |  |  |  |  |  | 60 | Build: blocks compressed on every core |
 | `lzma@1` | A raw LZMA stream, ended by its marker, as liblzma 5.8.5 compresses its plain text (go-lzma does here). | the stretches owning it (two dictionaries of plain text, at least 16 MiB, 5-40 s each), stretches cached; without an index, from the start |  |  |  |  |  | ✓ |  |  | 1 |  |
@@ -79,6 +80,7 @@ order ingest tries them.
 
 | Analyzer | Does | Role | Streams | Views | Fingerprint | Parallel |
 | --- | --- | --- | --- | --- | --- | --- |
+| `lgu@1` | Decomposes an LGU0/ULC2 update container into its 1024-byte header and the plain archive inside it, rebuilt byte-for-byte by the lguxor@1 op. | Expose |  |  |  |  |
 | `zip@2` | Decomposes zip archives into their members' data as stored: a stored member is its file; a deflated one is its raw deflate stream, which a deflate analyzer can decompose in turn, and which two zips that compressed a file the same way share as is. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |
 | `gzip@1` | Decomposes gzip files (RFC 1952), every member, into a splice@1 of their headers and trailers and each member's raw deflate stream, which the deflate analyzer decomposes in turn. | Expose |  |  |  | members analyzed at once (ChildAsync) |
 | `tar@2` | Decomposes tar archives into their regular files, as a splice@1 of the files and the archive's own headers and padding. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |

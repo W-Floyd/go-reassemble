@@ -459,6 +459,9 @@ type SoonPinner interface {
 type Yielder interface {
 	Checkpointer
 	Wanted() <-chan struct{}
+	// Turn is how long the open batch has held up others' writes, and how long since it last
+	// wrote; both 0 if it holds up none.
+	Turn() (held, idle time.Duration)
 }
 
 // Checkpointer is a Batcher that can commit an open batch's writes so far, keeping it open.

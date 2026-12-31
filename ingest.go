@@ -53,10 +53,34 @@ func (a *Archive) Ingest(ctx context.Context, r io.Reader, hint Hint) (Digests, 
 // commits the store's write lock is free for other processes' writes.
 var checkpointEvery = time.Second
 
-// yieldAfter is how long a batch goes on after a commit before one more for another writer
-// that waits for it (Yielder). Left to checkpointEvery, one slow object that writes takes
-// nearly all the time of every other batch. At 5 ms it still took two thirds, at 1 ms little.
-const yieldAfter = time.Millisecond
+// A batch another writer waits for (Yielder) commits, letting it in, once it has not written
+// for yieldAfter, or has had the lock for yieldWithin. Left to checkpointEvery, one slow object
+// that writes takes nearly all the time of every other batch; let in for less, a batch that
+// writes one row after another waits for all the others, and commits, at each. Where a commit
+// takes longer than yieldWithin a batch has the lock for as long as its last took, and
+// yieldAfter grows alike: or commits would be most of what is done.
+const (
+	yieldAfter  = time.Millisecond
+	yieldWithin = 10 * time.Millisecond
+)
+
+// yield waits until y's batch, whose last commit took commit, should commit for another writer.
+func yield(y Yielder, commit time.Duration, done <-chan struct{}) {
+	within := max(yieldWithin, min(commit, checkpointEvery))
+	after := max(yieldAfter, within/10)
+	for {
+		held, idle := y.Turn()
+		wait := min(within-held, after-idle)
+		if held == 0 || wait <= 0 {
+			return
+		}
+		select {
+		case <-done:
+			return
+		case <-time.After(wait):
+		}
+	}
+}
 
 // checkpoints commits the open batch every checkpointEvery until stop, which returns the
 // first failure; failed, if not nil, is told of it at once.
@@ -68,20 +92,21 @@ func (a *Archive) checkpoints(failed func(error)) (stop func() error) {
 	done := make(chan struct{})
 	errc := make(chan error, 1)
 	var wanted <-chan struct{}
-	if y, ok := a.store.(Yielder); ok {
+	y, ok := a.store.(Yielder)
+	if ok {
 		wanted = y.Wanted()
 	}
 	go func() {
 		t := time.NewTicker(checkpointEvery)
 		defer t.Stop()
-		last := time.Now()
+		var took time.Duration // the last commit
 		for {
 			select {
 			case <-done:
 				errc <- nil
 				return
 			case <-wanted:
-				time.Sleep(yieldAfter - time.Since(last))
+				yield(y, took, done)
 			case <-t.C:
 			}
 			var cl []func()
@@ -89,9 +114,10 @@ func (a *Archive) checkpoints(failed func(error)) (stop func() error) {
 				cl = a.work.takeClaims() // before the commit: their writes are in it
 			}
 			unlock := a.lockFrees()
+			began := time.Now()
 			err := c.Checkpoint()
+			took = time.Since(began)
 			unlock()
-			last = time.Now()
 			releaseClaims(cl)
 			if err != nil {
 				if failed != nil {

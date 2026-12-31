@@ -365,6 +365,9 @@ type batch struct {
 	tx     atomic.Pointer[sql.Tx]
 	wanted chan struct{} // sent to while its transaction holds up another writer
 	done   atomic.Bool   // ended: later writes through its handle are the store's own
+	// began is when its transaction took wlock, and lastWrite when a write last ended, both since
+	// epoch; writing are those under way.
+	began, lastWrite, writing atomic.Int64
 	// dirty are the objects whose blob or recipe rows the batch has written: their reads
 	// stay on its transaction, to see its writes; every other object's rows read the same on
 	// rd, so builds within an ingest read on rd too.
@@ -437,6 +440,15 @@ func (l *fairLock) Unlock() {
 }
 
 var batchSeq atomic.Uint64
+
+// epoch is what batches' times are since: a Duration can be loaded and stored at once.
+var epoch = time.Now()
+
+// wroteNow ends a write counted in writing.
+func (b *batch) wroteNow() {
+	b.lastWrite.Store(int64(time.Since(epoch)))
+	b.writing.Add(-1)
+}
 
 func newBatch() *batch { return &batch{id: batchSeq.Add(1), wanted: make(chan struct{}, 1)} }
 
@@ -1031,8 +1043,10 @@ func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q strin
 			b.stmtMu.RUnlock()
 			continue
 		}
+		b.writing.Add(1)
 		if prep != nil {
 			if err := prep(b); err != nil {
+				b.wroteNow()
 				b.stmtMu.RUnlock()
 				return nil, err
 			}
@@ -1046,6 +1060,7 @@ func (d *db) writeAfter(of []reassemble.Hash, prep func(b *batch) error, q strin
 		if len(of) > 0 {
 			d.dataWrites.Add(1)
 		}
+		b.wroteNow()
 		b.stmtMu.RUnlock()
 		return res, err
 	}
@@ -1100,6 +1115,8 @@ func (d *db) begin(b *batch) error {
 		return err
 	}
 	b.stmtMu.Lock()
+	b.began.Store(int64(time.Since(epoch)))
+	b.lastWrite.Store(b.began.Load())
 	b.tx.Store(tx)
 	b.stmtMu.Unlock()
 	d.wlock.tellOn(b.wanted)
@@ -1268,6 +1285,19 @@ func (s *Store) Wanted() <-chan struct{} {
 		return b.wanted
 	}
 	return nil
+}
+
+// Turn is how long the open batch has had the write lock, and how long since it wrote.
+func (s *Store) Turn() (held, idle time.Duration) {
+	b := s.db.cur()
+	if b == nil || b.tx.Load() == nil {
+		return 0, 0
+	}
+	now := time.Since(epoch)
+	if b.writing.Load() == 0 {
+		idle = now - time.Duration(b.lastWrite.Load())
+	}
+	return max(now-time.Duration(b.began.Load()), 1), idle
 }
 
 func (s *Store) exec(q string, args ...any) error { return s.db.exec(q, args...) }

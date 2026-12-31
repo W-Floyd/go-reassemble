@@ -259,6 +259,8 @@ func (d *db) writeAll(of []reassemble.Hash, fn func(on querier, b *batch) (int64
 			continue
 		}
 		defer b.stmtMu.RUnlock()
+		b.writing.Add(1)
+		defer b.wroteNow()
 		b.allMu.Lock()
 		defer b.allMu.Unlock()
 		n, err := fn(tx, b)

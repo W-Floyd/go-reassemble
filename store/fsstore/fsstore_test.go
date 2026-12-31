@@ -1892,9 +1892,15 @@ func TestWanted(t *testing.T) {
 	}
 	if err := s.BatchScope(func(v reassemble.Store) error {
 		b := v.(*Store)
+		if held, _ := b.Turn(); held != 0 {
+			t.Errorf("held for %v before it wrote", held)
+		}
 		add(b, "a")
-		if told(b) {
+		if told(b) { // 100 ms on
 			t.Error("told with no one waiting")
+		}
+		if held, idle := b.Turn(); idle < 100*time.Millisecond || held < idle {
+			t.Errorf("held for %v, idle for %v", held, idle)
 		}
 		done := make(chan struct{})
 		go func() { add(s, "b"); close(done) }()
@@ -1904,8 +1910,14 @@ func TestWanted(t *testing.T) {
 		if err := b.Checkpoint(); err != nil {
 			return err
 		}
+		if held, _ := b.Turn(); held != 0 {
+			t.Errorf("held for %v once committed", held)
+		}
 		<-done
 		add(b, "c")
+		if held, _ := b.Turn(); held == 0 || held >= 100*time.Millisecond {
+			t.Errorf("held for %v since it wrote again", held)
+		}
 		if told(b) {
 			t.Error("told of a writer that is done")
 		}

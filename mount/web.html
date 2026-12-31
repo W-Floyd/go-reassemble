@@ -351,7 +351,7 @@ function shownFor(s, under, all) {
     const live = w.state === ACTIVE ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
-    for (const k of kids) if (!k.len && (all || !joinedIn(kids, k))) walk(k, depth + 1);
+    for (const k of kids) if (!k.len && k.op !== 'check' && (all || !joinedIn(kids, k))) walk(k, depth + 1);
   };
   walk(s, 0);
   if (!all && !rank[0]) return shownFor(s, under, true);
@@ -370,6 +370,11 @@ function joinedOf(s, under) {
     else out.push(k);
   }
   return out.sort((a, b) => a.id - b.id);
+}
+// checksOf is the checks under way of what is made of all of s: rebuilds, once the rest of it is done.
+function checksOf(s, under) {
+  const kids = kidsOf(s, under);
+  return kids.filter(k => !k.len && !joinedIn(kids, k)).flatMap(k => k.op !== 'check' ? checksOf(k, under) : k.state === ACTIVE ? [k] : []);
 }
 // doneOf is how much of t is done, 0 to 1.
 function doneOf(t) {
@@ -393,7 +398,7 @@ function stepsOf(s, under) {
 // its level, and where across the job it is. A build shows its own, and each build of an input that goes
 // to no one place in it has a row under it, as wide: of a whole image, say, to make a part of it. One
 // of less than half its size is not all of it, and not shown. A file joined from its members goes below
-// all of them, as wide as what holds them. Of builds to come it is only those in view, and one to a pixel:
+// all of them, as wide as what holds them; so does a check of what is made of all of it. Of builds to come it is only those in view, and one to a pixel:
 // column is that of a place across the job, none if out of view.
 function blocksOf(s, under, column) {
   const out = [], last = [];
@@ -419,6 +424,7 @@ function blocksOf(s, under, column) {
     }
     if (of.op === 'build') for (const k of kidsOf(of, under).filter(k => !k.len && k.op === 'build' && k.total >= of.total / 2).sort((a, b) => a.id - b.id)) next = lay(k, next, lo, hi, b, false, true);
     for (const k of more) next = lay(k, next, lo, hi, b, false, true, true);
+    if (!step && s.op !== 'build') for (const k of checksOf(s, under)) next = lay(k, next, lo, hi, b, false, true, true);
     if (!step) for (const k of joinedOf(s, under)) if (![of, ...more].some(t => inside(k, t))) next = lay(k, next, lo, hi, b, true);
     return next;
   };

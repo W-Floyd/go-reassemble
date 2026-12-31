@@ -413,7 +413,7 @@ func (a *Archive) shownMin() int64 { return min(a.progressMin, maxShownMin) }
 const leastShown = 1. / 4096
 
 // Chunks are the tasks in flight whose chunks are known, or that lie at a known place in
-// another's object, and those they are under, oldest first; and under them those to come and those
+// another's object, or check a recipe, and those they are under, oldest first; and under them those to come and those
 // ended (TaskChunks.State). One whose Version is that in have,
 // by task, comes with no Ends or States, nor what it says of a delta. Safe to call at any time,
 // from any goroutine.
@@ -508,7 +508,8 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		gs := t.ghosts
 		t.mu.Unlock()
-		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 && !x.work || t.tooSmall(x.of)) {
+		check := t.kind == "check" && x.of >= leastShown // over all of its object, and long after the rest of it
+		if x.lost || !show(gs, x) && x.m == nil && (x.c.Len == 0 && !x.work && !check || t.tooSmall(x.of)) {
 			continue
 		}
 		for ; x != nil && !x.want; x = all[x.c.Under] {

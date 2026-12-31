@@ -1,13 +1,14 @@
 // Package carve carves self-delimiting files embedded in an opaque blob out by
-// their magic and own structure -- currently JPEG and PNG -- as a splice@1 of
-// the carved files and the bytes around them. It runs only on a file no
+// their magic and own structure -- JPEG, PNG, and certificates and keys in DER
+// or PEM -- as a splice@1 of the carved files and the bytes around them. It runs only on a file no
 // structured analyzer claimed and whose head is not random (encrypted or
 // densely compressed), where an embedded file would not be found anyway. The
-// win is dedup: the same image embedded in many blobs (splash screens across
-// models) is stored once, and is browsable.
+// win is dedup: the same image or certificate embedded in many blobs (splash
+// screens across models) is stored once, and is browsable.
 //
 // Carving stays byte-exact because each carved file's end is found from its own
-// structure (JPEG to its EOI marker, PNG to its IEND chunk), not guessed: the
+// structure (JPEG to its EOI marker, PNG to its IEND chunk, DER by its length, PEM to
+// its END line), not guessed: the
 // bytes around the carved files remain literal residue, so the splice rebuilds
 // the blob exactly. A candidate that does not parse to a clean end is left in
 // the residue.
@@ -27,7 +28,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "carve", Version: 1}
+var ID = reassemble.OpID{Name: "carve", Version: 2} // 2 carves certificates and keys
 
 const (
 	// KindRest is the kind of the bytes around the carved files.
@@ -37,8 +38,9 @@ const (
 	// is left alone rather than buffered. Embedded assets live in small images
 	// (a splash partition, a resource blob), not multi-hundred-MB dumps.
 	maxScan = 128 << 20
-	// minFile is the smallest carved file worth a member of its own; below it
-	// the splice index costs more than carving saves.
+	// minFile is the smallest blob worth scanning, and the smallest image worth
+	// a member of its own; below it the splice index costs more than carving
+	// saves. Certificates and keys are carved at any size, to be browsable.
 	minFile = 1 << 10
 
 	// random()'s gate, as cpioscan's: past a possible plain header the head's
@@ -131,50 +133,59 @@ type file struct {
 // exact length from its own structure. Adding a type is one entry in formats --
 // the scan, the splice and the residue handling below do not change.
 type format struct {
-	ext    string
-	magic  []byte
-	extent func(b []byte) (int64, bool) // length of the file b begins, or false
+	magic []byte
+	min   int64 // the smallest worth carving
+	// extent is the length and extension of the file b begins, or false.
+	extent func(b []byte) (n int64, ext string, ok bool)
 }
 
 var formats = []format{
-	{"jpg", []byte{0xff, 0xd8, 0xff}, jpegExtent},
-	{"png", []byte("\x89PNG\r\n\x1a\n"), pngExtent},
+	{[]byte{0xff, 0xd8, 0xff}, minFile, jpegExtent},
+	{[]byte("\x89PNG\r\n\x1a\n"), minFile, pngExtent},
+	{[]byte(pemBegin), 0, pemExtent},
+	{[]byte{derSequence}, 0, derExtent},
 }
+
+// strongMagic is the length from which a magic is itself evidence of a file:
+// a shorter one turns up in any random head.
+const strongMagic = 3
 
 // find returns the embedded files in data, in order and apart -- one inside
 // another's bytes is skipped, since the outer is carved whole. It jumps from
 // one magic to the next rather than reading every offset.
 func find(ctx context.Context, data []byte) ([]file, error) {
 	var out []file
-	for i := 0; i < len(data); {
+	// Each format's next magic, kept until passed: searched for afresh at every
+	// candidate, a rare magic would be a scan to the end for each common one.
+	next := make([]int, len(formats))
+	for k, f := range formats {
+		next[k] = indexFrom(data, 0, f.magic)
+	}
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		j, f := nextMagic(data, i)
-		if j < 0 {
-			break
+		best := -1
+		for k, at := range next {
+			if at >= 0 && (best < 0 || at < next[best]) {
+				best = k
+			}
 		}
-		if n, ok := f.extent(data[j:]); ok && n >= minFile {
-			out = append(out, file{int64(j), int64(j) + n, f.ext})
+		if best < 0 {
+			return out, nil
+		}
+		j, f := next[best], formats[best]
+		i := j + 1 // a false candidate: look past its first byte
+		if n, ext, ok := f.extent(data[j:]); ok && n >= f.min {
+			out = append(out, file{int64(j), int64(j) + n, ext})
 			i = j + int(n) // do not scan a carved file's own bytes
-			continue
 		}
-		i = j + 1 // a false candidate: look past its first byte
-	}
-	return out, nil
-}
-
-// nextMagic is the offset at or after i of the nearest format's magic, and that
-// format; i, {} with no match left.
-func nextMagic(data []byte, i int) (int, format) {
-	best := -1
-	var bf format
-	for _, f := range formats {
-		if k := indexFrom(data, i, f.magic); k >= 0 && (best < 0 || k < best) {
-			best, bf = k, f
+		for k, at := range next {
+			if at >= 0 && at < i {
+				next[k] = indexFrom(data, i, formats[k].magic)
+			}
 		}
 	}
-	return best, bf
 }
 
 func indexFrom(data []byte, i int, sep []byte) int {
@@ -192,24 +203,24 @@ func indexFrom(data []byte, i int, sep []byte) int {
 // IEND and checking each chunk's CRC-32 so a stray signature in noise is not
 // taken for one. ok is false if any chunk is malformed or IEND is never
 // reached.
-func pngExtent(b []byte) (int64, bool) {
+func pngExtent(b []byte) (int64, string, bool) {
 	p := 8 // past the signature
 	for {
 		if p+8 > len(b) {
-			return 0, false
+			return 0, "", false
 		}
 		clen := int(binary.BigEndian.Uint32(b[p:]))
 		if clen < 0 || p+12+clen > len(b) || clen > len(b) {
-			return 0, false
+			return 0, "", false
 		}
 		typ := b[p+4 : p+8]
 		crcOff := p + 8 + clen
 		if binary.BigEndian.Uint32(b[crcOff:]) != crc32.ChecksumIEEE(b[p+4:crcOff]) {
-			return 0, false
+			return 0, "", false
 		}
 		p = crcOff + 4
 		if string(typ) == "IEND" {
-			return int64(p), true
+			return int64(p), "png", true
 		}
 	}
 }
@@ -217,18 +228,18 @@ func pngExtent(b []byte) (int64, bool) {
 // jpegExtent is the length of the JPEG that b starts with, walking its markers
 // to the EOI, as a decoder reads them. ok is false if a marker is malformed, or
 // the stream never ends, or what is carved does not parse as a JPEG.
-func jpegExtent(b []byte) (int64, bool) {
+func jpegExtent(b []byte) (int64, string, bool) {
 	p := 2 // past SOI
 	for {
 		// A marker is 0xFF then a code; fill 0xFF bytes may precede the code.
 		if p+1 >= len(b) || b[p] != 0xff {
-			return 0, false
+			return 0, "", false
 		}
 		m := b[p+1]
 		for m == 0xff {
 			p++
 			if p+1 >= len(b) {
-				return 0, false
+				return 0, "", false
 			}
 			m = b[p+1]
 		}
@@ -236,19 +247,19 @@ func jpegExtent(b []byte) (int64, bool) {
 		case m == 0xd9: // EOI
 			end := p + 2
 			if _, err := jpeg.DecodeConfig(bytes.NewReader(b[:end])); err != nil {
-				return 0, false
+				return 0, "", false
 			}
-			return int64(end), true
+			return int64(end), "jpg", true
 		case m == 0x01 || m >= 0xd0 && m <= 0xd7: // TEM, RSTn: no payload
 			p += 2
 			continue
 		}
 		if p+4 > len(b) {
-			return 0, false
+			return 0, "", false
 		}
 		seg := p + 2 + int(binary.BigEndian.Uint16(b[p+2:]))
 		if seg > len(b) || seg <= p+2 {
-			return 0, false
+			return 0, "", false
 		}
 		if m != 0xda { // not start of scan: skip the segment
 			p = seg
@@ -260,7 +271,7 @@ func jpegExtent(b []byte) (int64, bool) {
 		for {
 			j := bytes.IndexByte(b[i:], 0xff)
 			if j < 0 || i+j+1 >= len(b) {
-				return 0, false
+				return 0, "", false
 			}
 			i += j
 			n := b[i+1]
@@ -282,9 +293,12 @@ func random(head []byte) bool {
 		return false
 	}
 	for _, f := range formats {
-		if bytes.Contains(head, f.magic) {
+		if len(f.magic) >= strongMagic && bytes.Contains(head, f.magic) {
 			return false // a magic is right here; scan it, however dense the rest
 		}
+	}
+	if found, _ := find(context.Background(), head); len(found) > 0 {
+		return false // a weak magic, but a whole file after it
 	}
 	var counts [256]int
 	for _, c := range head[skipped:] {

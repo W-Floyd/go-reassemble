@@ -294,6 +294,49 @@ func (c contents) ReadAt(p []byte, off int64) (int, error) {
 	return done, nil
 }
 
+// Placed implements reassemble.Placed.
+func (c contents) Placed() (io.ReaderAt, []reassemble.Piece) { return c.img.obj, c.f.places() }
+
+// places is where f lies in the image, compressed or not, adjacent extents as one.
+func (f *file) places() []reassemble.Piece {
+	var out []reassemble.Piece
+	for _, e := range f.extents {
+		p := reassemble.Piece{Off: e.at, Len: e.n}
+		if e.packed != 0 {
+			p.Len = int64(e.packed)
+		}
+		if k := len(out) - 1; e.at < 0 || p.Len <= 0 {
+			continue
+		} else if k >= 0 && out[k].Off+out[k].Len == p.Off {
+			out[k].Len += p.Len
+		} else {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// show shows where the files lie in the image, and gives how many bytes of it they have.
+func (img *image) show(ctx context.Context, size int64) (shown func(from, to int64), takes int64) {
+	var at []reassemble.Piece
+	for _, f := range img.files {
+		for _, p := range f.places() {
+			at = append(at, p)
+			takes += p.Len
+		}
+	}
+	slices.SortFunc(at, func(a, b reassemble.Piece) int { return cmp.Compare(a.Off, b.Off) })
+	end := int64(0)
+	at = slices.DeleteFunc(at, func(p reassemble.Piece) bool { // blocks that two files have
+		if p.Off < end {
+			return true
+		}
+		end = p.Off + p.Len
+		return false
+	})
+	return reassemble.ShowFiles(ctx, size, at), takes
+}
+
 // reader is f's bytes: read where they lie if it is not compressed, so that the archive knows
 // them for the image's (Pieces).
 func (img *image) reader(f *file, ps *plains) io.ReaderAt {
@@ -337,7 +380,9 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil, errors.New("blocks at the start of their clusters")
 	}
 	lib := libraries()[0]
+	compared := int64(0) // how much of the work that is, in bytes of the image: the files are the rest
 	if len(packed) > 0 {
+		compared = obj.Size() / 2
 		reassemble.ReportBehind(ctx, 0, obj.Size()) // read or not, no block is compared
 		if lib, err = img.library(ctx, packed); err != nil {
 			return nil, err
@@ -351,11 +396,11 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			if b.check(e, want, plain) {
 				same.Add(1)
 			}
-			reassemble.ReportBehind(ctx, int64(float64(obj.Size())*float64(done.Add(1))/float64(len(packed))), 0)
+			reassemble.ReportBehind(ctx, int64(float64(compared)*float64(done.Add(1))/float64(len(packed))), 0)
 		}); err != nil {
 			return nil, err
 		}
-		reassemble.ReportBehind(ctx, obj.Size(), 0) // the last two may have reported out of turn
+		reassemble.ReportBehind(ctx, compared, 0) // the last two may have reported out of turn
 		reassemble.LogOf(ctx).Info("erofs: blocks compressed again", "same", same.Load(), "of", len(packed), "release", lib.Release, "level", lib.Level)
 	}
 
@@ -363,6 +408,8 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	inputs := make([]reassemble.InputSpec, 2, 2+len(img.files))
 	var entries []reassemble.Entry
 	ps := &plains{kept: map[int64]*plain{}}
+	shown, takes := img.show(ctx, obj.Size())
+	reassemble.ReportFiles(ctx, compared, obj.Size(), takes)
 	waits := make([]func() (reassemble.InputSpec, error), len(img.files))
 	for i, f := range img.files {
 		waits[i] = emit.ChildAsync(io.NewSectionReader(img.reader(f, ps), 0, f.size), reassemble.Hint{Path: f.names[0].path})
@@ -409,5 +456,6 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if inputs[1], err = emit.Raw(bytes.NewReader(lz4blocks.EncodeRuns(runs))); err != nil {
 		return nil, err
 	}
+	shown(0, obj.Size())
 	return &reassemble.Proposal{Op: lz4blocks.ID, Params: lib, Inputs: inputs, Entries: entries, Empty: img.empty}, nil
 }

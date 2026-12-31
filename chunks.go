@@ -372,13 +372,35 @@ func (t *Task) showChild(r io.Reader, obj Object, st ChunkState) {
 	if m == nil || !m.files {
 		return
 	}
-	if o, ok := originOf(r); ok && o.params == nil && same(o.from, obj) {
-		for _, p := range o.pieces {
-			if p.Off >= 0 {
-				m.setIn(span{p.Off, p.Off + p.Len}, st)
-			}
+	for _, p := range liesAt(r, obj) {
+		if p.Off >= 0 {
+			m.setIn(span{p.Off, p.Off + p.Len}, st)
 		}
 	}
+}
+
+// Placed is what a child is read from that says where its bytes lie encoded, in pieces of its object:
+// for it to be shown there, and for nothing else.
+type Placed interface {
+	io.ReaderAt
+	Placed() (of io.ReaderAt, at []Piece)
+}
+
+// liesAt is where in obj what r reads lies, as it is or encoded; nil if r does not say.
+func liesAt(r io.Reader, obj Object) []Piece {
+	if s, ok := r.(*io.SectionReader); ok {
+		ra, _, _ := s.Outer()
+		if p, ok := ra.(Placed); ok {
+			if of, at := p.Placed(); same(of, obj) {
+				return at
+			}
+			return nil
+		}
+	}
+	if o, ok := originOf(r); ok && o.params == nil && same(o.from, obj) {
+		return o.pieces
+	}
+	return nil
 }
 
 // countSteps shows each of the n things the task ctx carries counts as a chunk. next is the context

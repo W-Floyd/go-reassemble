@@ -33,7 +33,8 @@ type Task struct {
 	eta      func() (time.Duration, bool) // set by passes with an estimator of their own
 	refresh  func()                       // brings done up to date, for a pass that sums others'
 	ended    bool
-	behind   bool  // done counts work its reads ran ahead of (ReportBehind)
+	behind   bool // done counts work its reads ran ahead of (ReportBehind)
+	files    *filesLeft
 	cost     int64 // ReportCost's
 	children int   // subtasks started: what is known so far of its shape
 	finished int   // of them, ended
@@ -166,6 +167,40 @@ func ReportBehind(ctx context.Context, done, total int64) {
 		t.total = total
 	}
 	t.mu.Unlock()
+}
+
+// ReportFiles is ReportBehind for an analyzer whose files are left to store: done of total bytes are
+// worked through, and the rest are as the files are stored, which lie in size bytes of its object
+// (Pieces, Placed). In whichever order that is: ChildAsync's waits return in another.
+func ReportFiles(ctx context.Context, done, total, size int64) {
+	ReportBehind(ctx, done, total)
+	if t := TaskOf(ctx); t != nil {
+		t.mu.Lock()
+		t.files = &filesLeft{from: done, to: total, size: size}
+		t.mu.Unlock()
+	}
+}
+
+// filesLeft is ReportFiles', and how many of size bytes are stored.
+type filesLeft struct{ from, to, size, stored int64 }
+
+// countChild says that the child r reads, of obj, is stored.
+func (t *Task) countChild(r io.Reader, obj Object) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f := t.files
+	if f == nil || f.size <= 0 {
+		return
+	}
+	for _, p := range liesAt(r, obj) {
+		if p.Off >= 0 {
+			f.stored += p.Len
+		}
+	}
+	t.done = f.from + int64(float64(f.to-f.from)*min(1, float64(f.stored)/float64(f.size)))
 }
 
 // ReportCost says that what the task ctx carries does takes as long as decomposing cost bytes

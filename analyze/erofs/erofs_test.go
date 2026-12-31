@@ -238,6 +238,59 @@ func TestEROFS(t *testing.T) {
 	}
 }
 
+// TestShown: each file is shown where it lies in the image, under way and then done, compressed or
+// not, and the image is worked through only once its files are stored.
+func TestShown(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		stored bool
+		want   []string
+	}{
+		{"compressed", false, []string{"a: 1 under way, 0 done, at 50", "b: 1 under way, 1 done, at 71", "c: 1 under way, 2 done, at 86"}},
+		// Of two places: its blocks, and its end behind its inode.
+		{"stored", true, []string{"a: 2 under way, 0 done, at 0", "b: 2 under way, 2 done, at 44", "c: 2 under way, 4 done, at 75"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := Image{Stored: tt.stored}
+			m.File("a", prose(1, 90_000))
+			m.File("b", prose(2, 60_000))
+			m.File("c", noise(3, 50_000))
+			data := m.Bytes()
+			var ar *reassemble.Archive
+			var got []string
+			ar = reassemble.New(memstore.New(), builtin.Registry(), reassemble.WithProgressMin(1), reassemble.WithConcurrency(1), reassemble.WithObserver(func(e reassemble.Event) {
+				s, ok := e.(reassemble.Stored)
+				if !ok || len(s.Path) != 1 {
+					return
+				}
+				at := int64(-1)
+				for _, k := range ar.Tasks() {
+					if k.Name == "erofs@2" {
+						at = k.Done * 100 / k.Total
+					}
+				}
+				for _, c := range ar.Chunks(nil) {
+					if c.Name != "erofs@2" {
+						continue
+					}
+					n := map[reassemble.ChunkState]int{}
+					for _, x := range c.States {
+						n[x]++
+					}
+					got = append(got, fmt.Sprintf("%s: %d under way, %d done, at %d", s.Path, n[reassemble.ChunkActive], n[reassemble.ChunkDone], at))
+				}
+			}))
+			defer ar.Close()
+			if _, err := ar.Ingest(t.Context(), bytes.NewReader(data), reassemble.Hint{Path: "system.img"}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("%q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestMkfs reads what mkfs.erofs writes, each way it can, and has every block made again.
 func TestMkfs(t *testing.T) {
 	mkfs, err := exec.LookPath("mkfs.erofs")

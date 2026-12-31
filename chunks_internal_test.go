@@ -568,6 +568,15 @@ func TestCoarse(t *testing.T) {
 	}
 }
 
+// encoded is a child's bytes, which lie at in of.
+type encoded struct {
+	io.ReaderAt
+	of io.ReaderAt
+	at []Piece
+}
+
+func (e encoded) Placed() (io.ReaderAt, []Piece) { return e.of, e.at }
+
 // TestShowFiles: a file is as its child is, whole or in pieces, and what is between by what is said of it.
 func TestShowFiles(t *testing.T) {
 	const w, x, d = ChunkWaiting, ChunkActive, ChunkDone
@@ -593,6 +602,10 @@ func TestShowFiles(t *testing.T) {
 			k.showChild(section(obj, 0, 9), obj, d)
 			k.showChild(section(bytes.NewReader(make([]byte, 100)), 50, 10), obj, d)
 		}, []ChunkState{w, w, w, w, w, w, w}},
+		{"compressed, where it says", "analyze", 0, func(k *Task, _ func(from, to int64)) {
+			k.showChild(section(encoded{bytes.NewReader(nil), obj, []Piece{{10, 20}, {60, 10}}}, 0, 900), obj, x)
+			k.showChild(section(encoded{bytes.NewReader(nil), bytes.NewReader(nil), []Piece{{30, 5}}}, 0, 900), obj, x)
+		}, []ChunkState{w, x, w, w, w, x, w}},
 		{"what is between", "analyze", 0, func(_ *Task, between func(from, to int64)) {
 			between(0, 10)
 			between(30, 30)

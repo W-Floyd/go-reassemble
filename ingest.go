@@ -1366,6 +1366,7 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 	d, src, err := e.a.ingest(e.placed(r), r, hint, e.depth, e.s, anc)
 	if err == nil {
 		t.showChild(r, e.obj, ChunkDone)
+		t.countChild(r, e.obj)
 		e.recordOrigin(d.ID, r)
 	}
 	return e.settle(d, src, err)
@@ -1374,18 +1375,20 @@ func (e *emitter) Child(r io.Reader, hint Hint) (InputSpec, error) {
 // placed is e.ctx for the ingest of a child read from r, which is shown where it lies in e.obj:
 // in pieces, at the longest.
 func (e *emitter) placed(r io.Reader) context.Context {
-	o, ok := originOf(r)
-	if !ok || e.obj == nil || !same(o.from, e.obj) {
+	if e.obj == nil {
 		return e.ctx
 	}
-	if o.params != nil { // decoded from all of it
+	if o, ok := originOf(r); ok && o.params != nil && same(o.from, e.obj) { // decoded from all of it
 		return placeIn(e.ctx, 0, e.obj.Size())
 	}
 	var at Piece
-	for _, p := range o.pieces {
+	for _, p := range liesAt(r, e.obj) {
 		if p.Off >= 0 && p.Len > at.Len {
 			at = p
 		}
+	}
+	if at.Len == 0 {
+		return e.ctx
 	}
 	return placeIn(e.ctx, at.Off, at.Len)
 }

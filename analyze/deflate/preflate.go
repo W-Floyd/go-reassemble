@@ -32,13 +32,10 @@ func fingerprint(from int64) string {
 		f += "+" + o
 	}
 	if takesRefused(from) {
-		f += fmt.Sprintf("+refused-%d", rankflateRefused)
+		f += fmt.Sprintf("+any-refused-%d", rankflateRefused)
 	}
 	return f
 }
-
-// tooCorrected reports whether byPreflate failed as it does not know the stream's encoder.
-func tooCorrected(err error) bool { return errors.Is(err, preflate.ErrCorrections) }
 
 // preflates reports whether byPreflate may take obj: not in a redo moving preflate's recipes.
 func preflates(ctx context.Context, obj reassemble.Object) bool {
@@ -163,7 +160,7 @@ func stream(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter,
 		return p, nil, x, err
 	}
 	if n != obj.Size() {
-		return p, nil, x, fmt.Errorf("the stream ends at %d of %d bytes", n, obj.Size())
+		return p, nil, x, fmt.Errorf("%w: at %d of %d bytes", errEndsEarly, n, obj.Size())
 	}
 	return p, corr, x, nil
 }
@@ -279,7 +276,7 @@ func split(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter, 
 	case err != nil:
 		return p, nil, x, err
 	case n != size:
-		return p, nil, x, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+		return p, nil, x, fmt.Errorf("%w: at %d of %d bytes", errEndsEarly, n, size)
 	case !bytes.Equal(ph.Sum(nil), inflated):
 		return p, nil, x, errors.New("deflate: preflate's plain text differs from compress/flate's")
 	}

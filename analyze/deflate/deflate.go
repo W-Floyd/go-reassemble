@@ -9,6 +9,7 @@ package deflate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -76,7 +77,7 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 		return byPreflate(ctx, obj, emit)
 	}
 	p, err := byPreflate(ctx, obj, emit)
-	if !tooCorrected(err) || !takesRefused(a.rankflateFrom()) || obj.Size() < rankflateRefused {
+	if err == nil || ctx.Err() != nil || errors.Is(err, errEndsEarly) || !preflates(ctx, obj) || !takesRefused(a.rankflateFrom()) || obj.Size() < rankflateRefused {
 		return p, err
 	}
 	reassemble.LogOf(ctx).Info("deflate: preflate refused, analyzing with rankflate", "object", obj.Hint().Path, "size", obj.Size(), "err", err)
@@ -86,6 +87,10 @@ func (a Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reass
 	}
 	return p, nil
 }
+
+// errEndsEarly is an object with more after its stream, which no analysis takes: its container
+// is told where it ends, and emits just that.
+var errEndsEarly = errors.New("the stream ends early")
 
 // reportEnd tells obj's container, if it asked (Hint.End), that its stream ends at n.
 func reportEnd(obj reassemble.Object, n int64) {

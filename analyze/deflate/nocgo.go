@@ -16,8 +16,6 @@ func fingerprint(from int64) string { return cmp.Or(rankflateOffer(from), "none"
 
 func preflates(context.Context, reassemble.Object) bool { return false }
 
-func tooCorrected(error) bool { return false }
-
 // SetZlibUpTo does nothing in a build without cgo, which has no zlib.
 func SetZlibUpTo(int64) (old int64) { return 0 }
 

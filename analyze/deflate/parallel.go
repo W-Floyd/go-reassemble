@@ -268,7 +268,7 @@ func parallel(ctx context.Context, obj reassemble.Object, emit reassemble.Emitte
 	case !ended:
 		return child, nil, preflate.Index{}, matched, errors.New("deflate: the stream's last group was not analyzed")
 	case n != size:
-		return child, nil, preflate.Index{}, matched, fmt.Errorf("the stream ends at %d of %d bytes", n, size)
+		return child, nil, preflate.Index{}, matched, fmt.Errorf("%w: at %d of %d bytes", errEndsEarly, n, size)
 	}
 	x, err := preflate.IndexOf(size, starts, frames.Bytes())
 	if err != nil {

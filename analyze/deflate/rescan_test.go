@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -98,22 +99,32 @@ func TestRescanRankflateFrom(t *testing.T) {
 	for range 200000 {
 		fmt.Fprintf(&words, "w%d ", int(r.ExpFloat64()*200))
 	}
+	// Numbers of four bytes, most of them small: preflate finds no chain length for what is made of them.
+	var numbers bytes.Buffer
+	for i := range 200000 {
+		binary.Write(&numbers, binary.LittleEndian, uint32(r.ExpFloat64()*20)<<(8*(i%3)))
+		if i%50 == 0 {
+			numbers.Write(make([]byte, r.IntN(600)))
+		}
+	}
 	const large = 64 << 20
 	type taken struct{ from, refused int64 } // rankflate-from, and rankflateRefused
 	for _, tt := range []struct {
 		name          string
+		text          []byte
 		level         int
 		was, now      taken
 		before, after []string // the stream's ops
 		tried         int      // by the rescan
 	}{
-		{"preflate refuses, from lowered", 1, taken{large, large}, taken{1, large}, nil, []string{"rankflate@1"}, 1},
-		{"preflate takes, from lowered", 6, taken{large, large}, taken{1, large}, []string{"preflate@1"}, []string{"preflate@1"}, 0},
-		{"preflate refuses, then rankflate takes those", 1, taken{large, large}, taken{large, 1}, nil, []string{"rankflate@1"}, 1},
-		{"preflate takes, then rankflate those it refuses", 6, taken{large, large}, taken{large, 1}, []string{"preflate@1"}, []string{"preflate@1"}, 0},
-		{"rankflate takes what preflate refuses", 1, taken{large, 1}, taken{large, 1}, []string{"rankflate@1"}, []string{"rankflate@1"}, 0},
-		{"too small for rankflate", 1, taken{large, 32 << 20}, taken{large, 32 << 20}, nil, nil, 0},
-		{"rankflate off", 1, taken{0, 1}, taken{0, 1}, nil, nil, 0},
+		{"preflate refuses, from lowered", words.Bytes(), 1, taken{large, large}, taken{1, large}, nil, []string{"rankflate@1"}, 1},
+		{"preflate takes, from lowered", words.Bytes(), 6, taken{large, large}, taken{1, large}, []string{"preflate@1"}, []string{"preflate@1"}, 0},
+		{"preflate refuses, then rankflate takes those", words.Bytes(), 1, taken{large, large}, taken{large, 1}, nil, []string{"rankflate@1"}, 1},
+		{"preflate takes, then rankflate those it refuses", words.Bytes(), 6, taken{large, large}, taken{large, 1}, []string{"preflate@1"}, []string{"preflate@1"}, 0},
+		{"rankflate takes what preflate refuses", words.Bytes(), 1, taken{large, 1}, taken{large, 1}, []string{"rankflate@1"}, []string{"rankflate@1"}, 0},
+		{"too small for rankflate", words.Bytes(), 1, taken{large, 32 << 20}, taken{large, 32 << 20}, nil, nil, 0},
+		{"preflate finds no chain length", numbers.Bytes(), 6, taken{large, large}, taken{large, 1}, nil, []string{"rankflate@1"}, 1},
+		{"rankflate off", words.Bytes(), 1, taken{0, 1}, taken{0, 1}, nil, nil, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			set := func(s taken) {
@@ -124,7 +135,7 @@ func TestRescanRankflateFrom(t *testing.T) {
 			set(tt.was)
 			var gz bytes.Buffer
 			w, _ := gzip.NewWriterLevel(&gz, tt.level)
-			w.Write(words.Bytes())
+			w.Write(tt.text)
 			w.Close()
 			ctx := context.Background()
 			st := memstore.New()

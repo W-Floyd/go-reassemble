@@ -144,7 +144,7 @@ func rankflateWith(ctx context.Context, obj reassemble.Object, emit reassemble.E
 	rankflateResumed.Add(int64(jr.resumed()))
 	reportEnd(obj, res.Index.End)
 	if res.Index.End != size {
-		return nil, fmt.Errorf("the stream ends at %d of %d bytes", res.Index.End, size)
+		return nil, fmt.Errorf("%w: at %d of %d bytes", errEndsEarly, res.Index.End, size)
 	}
 	var s reassemble.InputSpec
 	if side.Len() <= reassemble.MaxInline {

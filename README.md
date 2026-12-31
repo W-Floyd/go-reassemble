@@ -181,8 +181,8 @@ each copy against its hash before it stores it, and takes an earlier one if it i
 What it brings back that no ref reaches it lists: name it with `ref`, or the next gc deletes
 it again. Aliases of a collected object are not kept: take them again with `aliases`.
 
-`purge` destroys what has been in trash for longer than the retention (30 days). Every object a
-ref reaches, or did within the retention, must first build without it by the store's index: by
+`purge` destroys what has been in trash for longer than the retention (30 days). Every object with
+something to purge that a ref reaches, or did within the retention, must first build without it by the store's index: by
 recipes proven before, from files that are there and of the size they were. If one does not, purge
 stops, keeps the rest, and says which refs reach that object and how to restore it. It trusts the disk
 to keep bytes as written, as RAID with scrubbing does; `--rebuild` does not, and rebuilds each object with

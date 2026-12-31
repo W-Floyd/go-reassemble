@@ -264,6 +264,21 @@ func TestPurge(t *testing.T) {
 			w.age()
 			w.check(w.st.DeleteRef("whole"))
 		}, false, "0 0 0 0 1 []", 1, 1, sum(whole)},
+		// Nothing goes, not even what is found unneeded.
+		{"decomposed, and another deleted", func(w *purgeWorld) {
+			decomposed(w)
+			w.large("other", unlike(2, 100<<10))
+			w.check(w.st.TrashBlob(sum(unlike(2, 100<<10)), "test"))
+			w.expire()
+		}, false, "0 0 0 0 0 [other]", 2, 2, sum(unlike(2, 100<<10))},
+		// What whole lacks is in trash, though nothing of whole's own is.
+		{"what builds it deleted", func(w *purgeWorld) {
+			decomposed(w)
+			w.expire()
+			_, err := w.archive().Purge(ctx, reassemble.PurgeOptions{})
+			w.check(err, w.st.TrashBlob(sum(rest), "test"))
+		}, false, "0 0 0 0 0 [whole]", 1, 1, sum(whole)},
+		// Nothing in trash would mend whole: that is for verify to say.
 		{"all asked for, its ref just deleted, and its file lost", func(w *purgeWorld) {
 			w.large("whole", whole)
 			p, _, err := w.fs.BlobFile(sum(whole))
@@ -271,7 +286,7 @@ func TestPurge(t *testing.T) {
 			putBlob(w.t, w.st, rest)
 			w.check(w.st.TrashBlob(sum(rest), "test"))
 			w.older = new(time.Duration)
-		}, false, "0 0 0 0 0 [whole]", 1, 1, reassemble.Hash{}},
+		}, false, "0 1 0 0 0 []", 0, 0, reassemble.Hash{}},
 		{"decomposed", func(w *purgeWorld) { decomposed(w); w.expire() }, false, "1 1 0 0 0 []", 0, 0, reassemble.Hash{}},
 		{"decomposed, dry run", func(w *purgeWorld) { decomposed(w); w.expire() }, true, "1 1 0 0 0 []", 1, 1, reassemble.Hash{}},
 		{"stored again", func(w *purgeWorld) {
@@ -287,7 +302,7 @@ func TestPurge(t *testing.T) {
 			p, _, err := w.fs.BlobFile(sum(rest))
 			w.check(err, os.Remove(p))
 			w.expire()
-		}, false, "0 0 0 0 0 [whole whole]", 1, 1, sum(whole)},
+		}, false, "0 0 0 0 0 [whole]", 1, 1, sum(whole)},
 		// Read, and so decoded and cached, before it was damaged.
 		{"a byte flipped since it was read", func(w *purgeWorld) {
 			zeros := make([]byte, 200<<10)

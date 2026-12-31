@@ -22,6 +22,8 @@ type buildCheck struct {
 	dropped map[Hash]bool // recipes, by ID, taken as deleted
 	proven  bool          // gone's provisional recipes count: they are about to be settled
 	count   func(n int)   // told of recipes read; may be nil
+	// looked is told how many objects are looked up, of those known to need it; may be nil.
+	looked func(done, of int)
 	// base is those of hs that build whatever else c is told, with no need to look under them; may
 	// be nil.
 	base func(ctx context.Context, hs []Hash) (map[Hash]bool, error)
@@ -69,8 +71,27 @@ func (c *buildCheck) builds(a *Archive, h Hash) (bool, error) {
 		if err := c.read(a, ask); err != nil {
 			return false, err
 		}
+		if c.looked != nil {
+			c.looked(len(c.seen)-len(c.todo), len(c.seen))
+		}
 	}
 	return c.ok[h] > 0, nil
+}
+
+// unbuilt is those of hs that do not build.
+func (c *buildCheck) unbuilt(a *Archive, hs []Hash) (bad []Hash, err error) {
+	c.start()
+	for _, h := range hs {
+		c.want(h) // together, for the store to look them up so
+	}
+	for _, h := range hs {
+		if ok, err := c.builds(a, h); err != nil {
+			return nil, err
+		} else if !ok {
+			bad = append(bad, h)
+		}
+	}
+	return bad, nil
 }
 
 func (c *buildCheck) start() {

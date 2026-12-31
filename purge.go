@@ -1,7 +1,6 @@
 package reassemble
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -100,9 +99,10 @@ type PurgeOptions struct {
 // never was in trash, an ingest's bytes kept for a proof and a joined file's parts that its
 // caller brought, the archive may destroy itself, once proven: see JoinOptions.)
 //
-// First everything a ref reaches, or reached within the retention if it is still stored, must build by the store's
-// index, its files there, by no unproven recipe; if anything does not, nothing is destroyed. Then
-// what of each reached object is in trash is destroyed, if that is still so, or with opts.Rebuild
+// First each object with something to purge that a ref reaches, or reached within the retention if
+// it is still stored, must build by the store's index, its files there, by no unproven recipe; if
+// any does not, nothing is destroyed. Others are Verify's to check. Then
+// what of each of them is in trash is destroyed, if that is still so, or with opts.Rebuild
 // once it is rebuilt and all the rebuild read is still there. Last goes what nothing reaches: no ref,
 // no work in progress, and nothing in trash that can still be restored.
 //
@@ -133,10 +133,15 @@ func (a *Archive) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, er
 	if err != nil {
 		return rep, err
 	}
-	if err := p.checkIndex(ctx, reached); err != nil {
+	hs, of, total, err := p.dueReached(reached)
+	if err != nil {
 		return rep, err
 	}
-	err = p.purgeReached(ctx, reached)
+	x, err := p.checkIndex(ctx, hs)
+	if err != nil {
+		return rep, err
+	}
+	err = p.purgeReached(ctx, x, hs, of, total)
 	if err == nil {
 		err = p.purgeUnreached(ctx)
 	}
@@ -217,42 +222,54 @@ func (p *purger) old(t Trashed) bool {
 	return t.Expired
 }
 
-// checkIndex checks that all of reached builds, as far as the index and files' sizes say.
-func (p *purger) checkIndex(ctx context.Context, reached map[Hash]bool) error {
-	_, t := p.a.countTask(ctx, "purge", "checking the index", "objects", int64(len(reached)))
-	defer t.End()
-	hs := make([]Hash, 0, len(reached))
-	for h := range reached {
-		hs = append(hs, h)
+// dueReached is the objects of reached with something to purge, what that is, and their sizes in
+// all.
+func (p *purger) dueReached(reached map[Hash]bool) (hs []Hash, of map[Hash][]Trashed, total int64, err error) {
+	of = map[Hash][]Trashed{}
+	for _, t := range p.expired {
+		if !reached[t.Object] {
+			continue
+		}
+		if of[t.Object] == nil {
+			n, err := p.a.Size(t.Object)
+			if errors.Is(err, ErrNotFound) {
+				if t.Object == p.a.id.Sum(nil) {
+					continue // the empty file, listed but not stored
+				} // else checkIndex says that it does not build
+			} else if err != nil {
+				return nil, nil, 0, p.fail([]Hash{t.Object}, err)
+			}
+			total += n
+			hs = append(hs, t.Object)
+		}
+		of[t.Object] = append(of[t.Object], t)
 	}
-	slices.SortFunc(hs, func(x, y Hash) int { return bytes.Compare(x[:], y[:]) })
-	empty := p.a.id.Sum(nil)
+	return hs, of, total, nil
+}
+
+// checkIndex checks that all of hs build, as far as the index and files' sizes say. Of what is
+// reached, only what has something to purge need be: another that does not build either takes one
+// of those, or nothing to purge would mend it.
+func (p *purger) checkIndex(ctx context.Context, hs []Hash) (*aheadCheck, error) {
+	_, t := p.a.countTask(ctx, "purge", "checking the index", "objects", int64(len(hs)))
+	defer t.End()
+	var bad []Hash
 	for range proofTries {
-		at, _ := p.a.committed()
-		c := &buildCheck{ctx: ctx}
-		c.start()
-		for _, h := range hs {
-			c.want(h) // together, for the store to look them up so
+		// Not by objects of hs found to build: the first may wait for most of what is read.
+		x := &aheadCheck{c: &buildCheck{ctx: ctx, looked: func(done, of int) { t.Set(int64(done), int64(of)) }}}
+		x.at, x.logged = p.a.committed()
+		var err error
+		if bad, err = x.c.unbuilt(p.a, hs); err != nil {
+			return nil, err
 		}
-		var bad []Hash
-		for _, h := range hs {
-			ok, err := c.builds(p.a, h)
-			if err != nil {
-				return err
-			}
-			if t.Add(1); !ok && h != empty {
-				bad = append(bad, h)
-			}
+		if len(bad) == 0 {
+			return x, nil
 		}
-		if hs = bad; len(bad) == 0 {
-			return nil
-		}
-		t.Add(int64(-len(bad)))
-		if now, _ := p.a.committed(); now == at {
+		if now, _ := p.a.committed(); now == x.at {
 			break
 		} // else what it read was of more than one moment
 	}
-	return p.fail(hs, errors.New("nothing stored builds it"))
+	return nil, p.fail(bad, errors.New("nothing stored builds it"))
 }
 
 // fail reports hs as what stopped the purge, with the refs that reach them.
@@ -307,27 +324,8 @@ func (p *purger) fail(hs []Hash, why error) error {
 // flushAt is how many deletions wait for one FlushTrash, which waits for the disk.
 const flushAt = 256
 
-// purgeReached proves each object of reached with something to purge, and purges that.
-func (p *purger) purgeReached(ctx context.Context, reached map[Hash]bool) error {
-	of := map[Hash][]Trashed{}
-	var hs []Hash
-	var total int64
-	for _, t := range p.expired {
-		if !reached[t.Object] {
-			continue
-		}
-		if of[t.Object] == nil {
-			n, err := p.a.Size(t.Object)
-			if errors.Is(err, ErrNotFound) && t.Object == p.a.id.Sum(nil) {
-				continue // the empty file, listed but not stored
-			} else if err != nil {
-				return p.fail([]Hash{t.Object}, err)
-			}
-			total += n
-			hs = append(hs, t.Object)
-		}
-		of[t.Object] = append(of[t.Object], t)
-	}
+// purgeReached purges what is of each of hs, of total bytes, x having found that they build.
+func (p *purger) purgeReached(ctx context.Context, x *aheadCheck, hs []Hash, of map[Hash][]Trashed, total int64) error {
 	if p.dry {
 		p.rep.Proven, p.rep.ProvenBytes = len(hs), total
 		for _, h := range hs {
@@ -336,7 +334,7 @@ func (p *purger) purgeReached(ctx context.Context, reached map[Hash]bool) error 
 		return nil
 	}
 	if !p.rebuild {
-		return p.purgeBuilt(ctx, hs, of, total)
+		return p.purgeBuilt(ctx, x, hs, of, total)
 	}
 	_, t := p.a.countTask(ctx, "purge", "proving", "bytes", total)
 	defer t.End()
@@ -362,29 +360,8 @@ func (p *purger) purgeReached(ctx context.Context, reached map[Hash]bool) error 
 	return nil
 }
 
-// purgeBuilt purges what is of each of hs, of total bytes, if by the index it builds.
-func (p *purger) purgeBuilt(ctx context.Context, hs []Hash, of map[Hash][]Trashed, total int64) error {
-	// builds is those of hs that do not.
-	builds := func(a *Archive, c *buildCheck, hs []Hash) (bad []Hash, err error) {
-		c.start()
-		for _, h := range hs {
-			c.want(h)
-		}
-		for _, h := range hs {
-			if ok, err := c.builds(a, h); err != nil {
-				return nil, err
-			} else if !ok {
-				bad = append(bad, h)
-			}
-		}
-		return bad, nil
-	}
-	x := &aheadCheck{c: &buildCheck{ctx: ctx}}
-	x.at, x.logged = p.a.committed()
-	stale, err := builds(p.a, x.c, hs)
-	if err != nil {
-		return err
-	}
+// purgeBuilt is purgeReached by the index alone.
+func (p *purger) purgeBuilt(ctx context.Context, x *aheadCheck, hs []Hash, of map[Hash][]Trashed, total int64) error {
 	_, t := p.a.countTask(ctx, "purge", "destroying what is not needed", "objects", int64(len(hs)))
 	defer t.End()
 	for len(hs) > 0 {
@@ -406,16 +383,10 @@ func (p *purger) purgeBuilt(ctx context.Context, hs []Hash, of map[Hash][]Trashe
 			if err := a.store.DropPins(a.now()); err != nil {
 				return err
 			}
-			ok := len(stale) == 0
-			if ok {
-				var err error
-				if ok, err = x.holds(a); err != nil {
-					return err
-				}
-			}
-			if !ok {
-				var err error
-				if bad, err = builds(a, &buildCheck{ctx: ctx}, hs[:n]); err != nil || len(bad) > 0 {
+			if ok, err := x.holds(a); err != nil {
+				return err
+			} else if !ok {
+				if bad, err = (&buildCheck{ctx: ctx}).unbuilt(a, hs[:n]); err != nil || len(bad) > 0 {
 					return err
 				}
 			}

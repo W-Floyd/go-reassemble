@@ -213,9 +213,9 @@ func (c *command) purge() *cobra.Command {
 		Use:   "purge [--older-than DURATION] [--rebuild] [--dry-run] [-v]",
 		Short: "destroy what has been in trash past the retention, once found unneeded",
 		Long: `Destroy what has been in trash for longer than the store's retention (see trash). This is final,
-and the only command that destroys what a store has record of. First all that a ref reaches is checked to
-build without it, by the index: by recipes proven before, from files that are there. With --rebuild,
-each such object with something in trash is also rebuilt from the disk first, and its hash checked,
+and the only command that destroys what a store has record of. First all it has something of that a ref
+reaches is checked to build without it, by the index: by recipes proven before, from files that are there. With --rebuild,
+each such object is also rebuilt from the disk first, and its hash checked,
 which finds bytes the disk has changed, and takes as long as reading them all. The first that does not
 build stops the purge, with what is left in trash kept, and is named with the refs that reach it. Interrupted, it can be
 run again. --older-than takes what has been in trash for so long instead, for this once: 0s is all of it.

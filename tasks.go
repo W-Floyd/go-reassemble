@@ -458,7 +458,7 @@ func (t *Task) End() {
 			share = float64(t.at.n) / float64(max(findTotal(p), t.at.n))
 			shown = share >= leastShown
 		}
-	} else if t.at.n > 0 || !t.a.tasks.isRow(p) && (t.kind != "object" || p.only()) {
+	} else if t.at.n > 0 || t.kind != "object" || p.only() {
 		share = t.a.tasks.within(t)
 		shown = !t.tooSmall(share)
 	}

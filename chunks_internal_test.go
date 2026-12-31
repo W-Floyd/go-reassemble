@@ -89,8 +89,6 @@ func TestChunks(t *testing.T) {
 	pass, pt := a.withTask(context.Background(), "packing", "", 100)
 	blob, bt := a.withTask(pass, "pack", "blob", 10)
 	build, ct := a.withTask(blob, "build", "splice@1", 10)
-	defer pt.End()
-	defer bt.End()
 	segs := []Segment{{Input: -1, Len: 4}, {Input: -1, Len: 6}}
 	// A nested build of too few bytes for a task of its own is not the task's.
 	if err := CopySegments(build, a, nil, segs[:1], io.Discard); err != nil {
@@ -121,9 +119,11 @@ func TestChunks(t *testing.T) {
 	if again := a.Chunks(map[uint64]uint64{ct.id: got[0].Version}); len(again) != 3 || again[2].Ends != nil {
 		t.Errorf("unchanged: %+v", again)
 	}
-	if ct.End(); len(a.Chunks(nil)) != 0 {
-		t.Error("an ended task's chunks are shown")
+	if ct.End(); len(a.Chunks(nil)) != 3 || a.Chunks(nil)[2].State != ChunkDone {
+		t.Errorf("once ended: %+v", a.Chunks(nil))
 	}
+	bt.End()
+	pt.End()
 	for _, tt := range []struct {
 		kind     string
 		anyOrder bool
@@ -203,6 +203,10 @@ func TestChunksPlaced(t *testing.T) {
 			[]string{"  0+0", "x pass 10+2", "b x 0+1", "y pass 12+2"}},
 		{"of a pass, ended", []task{{"", "packing", "", 100, 0, 0, true}, {"", "pack", "x", 50, 10, 50, false}, {"x", "build", "b", 50, 0, 25, true}, {kind: "end", name: "b"}, {kind: "end", name: "x"}},
 			[]string{"  0+0", "x pass 10+50 done", "b x 0+25 done"}},
+		{"of a pass, unpacked, then ended", []task{{"", "revising", "", 1 << 20, 0, 0, true}, {"", "object", "x", 2000, 10, 2000, false}, {"x", "analyze", "an", 2000, 0, 0, true}, {"an", "object", "m", 9, 20, 9, true}, {"m", "build", "b", 9, 0, 0, true}, {kind: "end", name: "b"}, {kind: "end", name: "m"}, {kind: "end", name: "an"}, {kind: "end", name: "x"}},
+			[]string{"  0+0", "x pass 10+2000 done", "an x 0+0 done", "m an 20+9 done", "b m 0+0 done"}},
+		{"all of a row, ended", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "analyze", "an", 100, 0, 0, true}, {"an", "object", "m", 50, 20, 50, false}, {kind: "end", name: "m"}, {kind: "end", name: "an"}},
+			[]string{"row  0+0", "an row 0+0 done", "m an 20+50 done"}},
 		{"ended, its place unknown", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "x", 9, 0, 0, true}, {"row", "object", "y", 9, 0, 0, true}, {kind: "end", name: "x"}, {kind: "end", name: "y"}},
 			[]string{"row  0+0"}},
 		{"ended, decoded, all there is", []task{{"", "object", "row", 100, 0, 0, true}, {"row", "object", "m", 50, 20, 50, false}, {"m", "analyze", "an", 50, 0, 0, false}, {"an", "object", "plain", 90, 0, 0, false},
@@ -274,6 +278,49 @@ func TestChunksPlaced(t *testing.T) {
 		}
 		if !slices.Equal(got, tt.want) {
 			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestPassKeepsLayers: what was under a pass's ended objects stays, but for what does not show in
+// the pass, of those longest ended, once there is too much.
+func TestPassKeepsLayers(t *testing.T) {
+	a := &Archive{archive: &archive{progressMin: 1 << 40}}
+	const parts, members, size = 40, 400, 1000
+	pass, pt := a.withTask(context.Background(), "revising", "", parts*size)
+	defer pt.End()
+	for i := range int64(parts) {
+		ctx, o := a.withTask(placeIn(pass, i*size, size), "object", fmt.Sprint(i), size)
+		actx, an := a.withTask(ctx, "analyze", "an", size)
+		for m := range int64(members) {
+			_, k := a.withTask(placeIn(actx, 2*m, 2), "build", "b", 2)
+			k.End()
+		}
+		_, k := a.withTask(placeIn(actx, 900, 100), "build", "big", 100)
+		k.End()
+		an.End()
+		o.End()
+	}
+	parent, name := map[uint64]uint64{}, map[uint64]string{}
+	under := map[string]int{}
+	for _, c := range a.Chunks(nil) {
+		parent[c.ID], name[c.ID] = c.Under, c.Name
+	}
+	for id := range parent {
+		for up := parent[id]; up != 0; up = parent[up] {
+			if parent[up] == pt.id {
+				under[name[up]]++
+			}
+		}
+	}
+	// 403 each with itself: 20 whole are 8060, and 20 of 3 are 60 more.
+	for i := range parts {
+		want := 402
+		if i < 20 {
+			want = 2 // the analysis, and the one large enough
+		}
+		if got := under[fmt.Sprint(i)]; got != want {
+			t.Errorf("under object %d: %d, want %d", i, got, want)
 		}
 	}
 }

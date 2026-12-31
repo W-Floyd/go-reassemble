@@ -21,6 +21,16 @@ type ghost struct {
 	m          *chunkMap
 	kids       []*ghost
 	below      *ToCome // of one to come, what it is
+	bare       bool    // of a pass's: only what shows in the pass is kept
+}
+
+// count is how many ghosts g is, with those under it.
+func (g *ghost) count() int {
+	n := 1
+	for _, k := range g.kids {
+		n += k.count()
+	}
+	return n
 }
 
 // ToCome is a build not begun, as the recipes say, and what it builds: the same one wherever it is needed,
@@ -68,8 +78,9 @@ const (
 	// ghostCells bounds the cells of the ghosts at one depth of a row, but for leastGhostCells each.
 	ghostCells      = 16384
 	leastGhostCells = 16
-	maxWholeGhosts  = 4 // builds over all of one parent, ended: checks, of which there may be any number
-	maxPlacedGhosts = 4 // of one kind at one place, ended
+	maxWholeGhosts  = 4    // builds over all of one parent, ended: checks, of which there may be any number
+	maxPlacedGhosts = 4    // of one kind at one place, ended
+	maxPassGhosts   = 8192 // under a pass's ended objects: past it, those longest ended keep only what shows in the pass
 	maxToComeCells  = 4096
 	maxLaidParams   = 4 << 20 // bytes of a recipe's params read only to show what is to come
 )
@@ -224,11 +235,10 @@ func (t *Task) counts() string {
 // remember keeps t, ended, for as long as p, its parent, goes on. share is t's of its row's object.
 func (t *Task) remember(p *Task, share float64, outlive []outliver) {
 	g := t.asGhost(share, outlive)
+	of := int64(0) // the pass's size, if p is one
 	if t.a.tasks.passPart(t, p) {
-		g.kids = slices.Clone(g.kids)
-		for i, k := range g.kids {
-			g.kids[i] = k.shrunk(share)
-		}
+		of = findTotal(p)
+		g = g.shrunk(share, 0)
 	}
 	whole := g.at.len() == 0
 	if whole && g.m == nil && len(g.kids) == 0 {
@@ -259,10 +269,35 @@ func (t *Task) remember(p *Task, share float64, outlive []outliver) {
 		}
 		return drop
 	}), g)
+	if of > 0 {
+		trimPass(p.ghosts, of)
+	}
 }
 
-// shrunk is g, share of its row's object, with no more of it than that is to have.
-func (g *ghost) shrunk(share float64) *ghost {
+// trimPass takes from gs, the ended objects of a pass of size of, longest ended first, what is under them
+// and too little to show in the pass, until no more than maxPassGhosts are.
+func trimPass(gs []*ghost, of int64) {
+	n := 0
+	for _, g := range gs {
+		n += g.count()
+	}
+	for i, g := range gs {
+		if n <= maxPassGhosts {
+			return
+		}
+		if g.bare {
+			continue
+		}
+		b := g.shrunk(float64(g.at.len())/float64(max(of, g.at.len())), leastShown)
+		b.bare = true
+		n -= g.count() - b.count()
+		gs[i] = b
+	}
+}
+
+// shrunk is g, share of its row's object, with no more cells than that is to have, and nothing under
+// it that is less than least of that object.
+func (g *ghost) shrunk(share, least float64) *ghost {
 	c := *g
 	if c.m != nil {
 		c.m = c.m.coarse(cellsFor(share))
@@ -273,8 +308,8 @@ func (g *ghost) shrunk(share float64) *ghost {
 		if k.at.len() > 0 {
 			of *= float64(k.at.len()) / float64(max(g.total, k.at.len()))
 		}
-		if of >= leastShown {
-			c.kids = append(c.kids, k.shrunk(of))
+		if of >= least {
+			c.kids = append(c.kids, k.shrunk(of, least))
 		}
 	}
 	return &c

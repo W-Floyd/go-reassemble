@@ -87,7 +87,8 @@ Each strip shows its chunks: waiting, read and to be unpacked, under way, done, 
 files comes at its end, as a zip's does, is read through before any file new in it is unpacked. They are the objects of a pass, a
 delta's windows, the files of a container read as a stream and what is between them, a joined file's parts
 as they are hashed, and a build's segments, of objects of 8 MB or more (deltas of any size), however little of the job each is: zoom in on what is too narrow to tell apart. What is done
-stays until its job ends, and a build (a verify's, say) shows all it is to do from the start, as its recipes
+stays until its job ends (under a pass's objects long done, once there are thousands of blocks, only what is
+wide enough to show in the pass), and a build (a verify's, say) shows all it is to do from the start, as its recipes
 say, and as stored already what it then need not build, another having just built it, and in a row each what it builds of inputs that go to no one place in it, a whole image read to make a part's hash tree, say; looking for split files shows each name it is to look at, and under it the last part read and what is built for that, with no time
 left, as one name may take as long as all the others; looking for split images shows each part it is to read, of
 the containers not looked at before, and is not done where there are none; an ingest shows where a zip's files are from the start, by its directory, but not what is in one until

@@ -176,7 +176,7 @@ func TestCarve(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(rs) == 0 || rs[0].Meta == nil || rs[0].Meta.Analyzer != "carve@2" {
+			if len(rs) == 0 || rs[0].Meta == nil || rs[0].Meta.Analyzer != "carve@1" {
 				t.Fatalf("not carved: %+v", rs)
 			}
 			var paths []string
@@ -250,7 +250,7 @@ func TestCarveLeavesOthers(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, r := range rs {
-				if r.Meta != nil && r.Meta.Analyzer == "carve@2" {
+				if r.Meta != nil && r.Meta.Analyzer == "carve@1" {
 					t.Errorf("carve claimed %s", tc.name)
 				}
 			}

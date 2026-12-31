@@ -28,7 +28,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "carve", Version: 2} // 2 carves certificates and keys
+var ID = reassemble.OpID{Name: "carve", Version: 1}
 
 const (
 	// KindRest is the kind of the bytes around the carved files.

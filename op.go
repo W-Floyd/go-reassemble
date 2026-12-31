@@ -161,8 +161,8 @@ type Emitter interface {
 	// Child ingests r as an object, analyzing it in turn, and returns the input that refers
 	// to it. Pass an *io.SectionReader of the object where possible.
 	Child(r io.Reader, hint Hint) (InputSpec, error)
-	// ChildAsync is Child, run alongside the analyzer and its other children when the archive
-	// has a slot free (WithConcurrency), and otherwise at once. It returns a function that
+	// ChildAsync is Child, run alongside the analyzer and its other children once the archive
+	// has a slot free (WithConcurrency), or by whoever waits for it before then. It returns a function that
 	// waits for the child and gives its input; r must stay readable until then, as an
 	// *io.SectionReader of the object does. Children an analyzer leaves unwaited are cancelled
 	// when it returns an error, and waited for either way.

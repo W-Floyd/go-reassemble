@@ -1338,6 +1338,8 @@ type emitter struct {
 	held    []heldChild       // children whose bytes it holds
 	origins map[Hash][]origin // where children were read from, to prove the proposal
 	pending sync.WaitGroup    // ChildAsync children not yet done
+	queue   []*asyncChild     // of them, those not begun
+	drained chan struct{}     // closed once queue is empty; nil while it is
 }
 
 // HoldForProof grants a hold only to an object ingest reads, which it can keep as a blob.
@@ -1417,10 +1419,101 @@ func (e *emitter) settle(d Digests, src *source, err error) (InputSpec, error) {
 }
 
 func (e *emitter) ChildAsync(r io.Reader, hint Hint) func() (InputSpec, error) {
-	return e.async(func() (InputSpec, error) { return e.Child(r, hint) })
+	run := func() (InputSpec, error) { return e.Child(r, hint) }
+	if cap(e.a.slots) == 0 {
+		return e.async(run)
+	}
+	c := &asyncChild{run: run, done: make(chan struct{})}
+	e.pending.Add(1)
+	e.mu.Lock()
+	e.queue = append(e.queue, c)
+	if e.drained == nil {
+		e.drained = make(chan struct{})
+		go e.dispatch(e.drained)
+	}
+	e.mu.Unlock()
+	return func() (InputSpec, error) {
+		for !c.isDone() { // no core idles while another child could run
+			next := e.claim(c)
+			if next == nil {
+				break
+			}
+			e.runChild(next)
+		}
+		<-c.done
+		return c.in, c.err
+	}
 }
 
-// async runs child as ChildAsync runs Child.
+// asyncChild is a ChildAsync child, in its emitter's queue until a slot or a waiter takes it.
+type asyncChild struct {
+	run  func() (InputSpec, error)
+	done chan struct{}
+	in   InputSpec
+	err  error
+}
+
+func (c *asyncChild) isDone() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// claim takes c off the queue, or the oldest child there if c is not in it; nil if none is.
+func (e *emitter) claim(c *asyncChild) *asyncChild {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.queue) == 0 {
+		return nil
+	}
+	if i := slices.Index(e.queue, c); i > 0 {
+		e.queue = slices.Delete(e.queue, i, i+1)
+	} else {
+		c, e.queue[0] = e.queue[0], nil
+		e.queue = e.queue[1:]
+	}
+	if len(e.queue) == 0 {
+		close(e.drained)
+		e.drained = nil
+	}
+	return c
+}
+
+// dispatch runs queued children in slots as they come free, until drained. One waits per
+// emitter, so that a partition's thousands of files do not hold up the next partition.
+func (e *emitter) dispatch(drained <-chan struct{}) {
+	for {
+		select {
+		case <-drained: // by waiters: every slot may be held by what waits for this emitter
+			return
+		case e.a.slots <- struct{}{}:
+		}
+		c := e.claim(nil)
+		if c == nil {
+			<-e.a.slots
+			return
+		}
+		go func() {
+			defer func() { <-e.a.slots }()
+			e.runChild(c)
+		}()
+	}
+}
+
+// runChild runs c, unless its proposal is cancelled.
+func (e *emitter) runChild(c *asyncChild) {
+	defer e.pending.Done()
+	defer close(c.done)
+	if c.err = e.ctx.Err(); c.err == nil {
+		c.in, c.err = c.run()
+	}
+}
+
+// async runs child in a slot if one is free, and otherwise at once: for children whose bytes
+// take scratch space until they have run, which a queue of them would fill.
 func (e *emitter) async(child func() (InputSpec, error)) func() (InputSpec, error) {
 	select {
 	case e.a.slots <- struct{}{}:
@@ -1444,8 +1537,13 @@ func (e *emitter) async(child func() (InputSpec, error)) func() (InputSpec, erro
 	}
 }
 
-// wait returns once every ChildAsync child has finished.
-func (e *emitter) wait() { e.pending.Wait() }
+// wait returns once every ChildAsync child has finished, running those still queued.
+func (e *emitter) wait() {
+	for c := e.claim(nil); c != nil; c = e.claim(nil) {
+		e.runChild(c)
+	}
+	e.pending.Wait()
+}
 
 // release lets go of the children's bytes once the parent's proposals are settled.
 func (e *emitter) release() {

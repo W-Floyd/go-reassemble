@@ -19,6 +19,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/anchors"
+	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
@@ -1158,6 +1159,97 @@ func TestSyntheticBesideBatch(t *testing.T) {
 			}
 			if err := st.Close(); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestChildAsyncQueued has a parent of three children and one slot, which the first takes: the
+// second runs on the parent's own goroutine, and the third in the slot once the first is done,
+// though the second is not.
+func TestChildAsyncQueued(t *testing.T) {
+	errStop := errors.New("the parent gave up")
+	for _, tt := range []struct {
+		name  string
+		fails bool // the parent, before it waits for any
+		want  []string
+	}{
+		{"waited for", false, []string{"0", "1", "2"}},
+		{"given up", true, []string{"0"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			started := [3]chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+			gaveUp := make(chan struct{})
+			await := func(what string, c <-chan struct{}) {
+				select {
+				case <-c:
+				case <-time.After(10 * time.Second):
+					t.Errorf("%s never came", what)
+				}
+			}
+			var mu sync.Mutex
+			var ran []string
+			child := namedAna{proposeAna{func(o reassemble.Object, _ reassemble.Emitter) (*reassemble.Proposal, error) {
+				i := int(o.Hint().Path[0] - '0')
+				mu.Lock()
+				ran = append(ran, o.Hint().Path)
+				mu.Unlock()
+				close(started[i])
+				switch {
+				case tt.fails:
+					await("the parent's end", gaveUp)
+				case i == 0:
+					await("the second child", started[1])
+				case i == 1:
+					await("the third child, beside the second", started[2])
+				}
+				return nil, errors.New("not decomposed")
+			}}, "child", "CHD"}
+			parent := namedAna{proposeAna{func(o reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+				segs := []splice.Segment{{0, 0, 3}}
+				h, err := emit.Data([]byte("PAR"))
+				if err != nil {
+					return nil, err
+				}
+				ins := []reassemble.InputSpec{h}
+				var waits []func() (reassemble.InputSpec, error)
+				for i := range 3 {
+					waits = append(waits, emit.ChildAsync(io.NewSectionReader(o, int64(3+1000*i), 1000), reassemble.Hint{Path: fmt.Sprint(i)}))
+				}
+				if tt.fails {
+					await("the first child", started[0])
+					time.AfterFunc(50*time.Millisecond, func() { close(gaveUp) }) // once it is cancelled
+					return nil, errStop
+				}
+				for i, w := range waits {
+					in, err := w()
+					if err != nil {
+						return nil, err
+					}
+					ins, segs = append(ins, in), append(segs, splice.Segment{int64(i + 1), 0, 1000})
+				}
+				return &reassemble.Proposal{Op: splice.ID, Params: splice.Params{Segments: segs}, Inputs: ins}, nil
+			}}, "parent", "PAR"}
+			reg := reassemble.NewRegistry()
+			if err := errors.Join(reg.RegisterOp(splice.Op{}), reg.RegisterAnalyzer(child, 0), reg.RegisterAnalyzer(parent, 0)); err != nil {
+				t.Fatal(err)
+			}
+			obj := []byte("PAR")
+			for i := range 3 {
+				obj = append(append(obj, "CHD"...), noise(uint64(i), 997)...)
+			}
+			a := newArchive(t, memstore.New(), reg, reassemble.WithConcurrency(2))
+			d, err := a.Ingest(context.Background(), bytes.NewReader(obj), reassemble.Hint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got bytes.Buffer
+			if err := a.Build(context.Background(), d.ID, &got); err != nil || !bytes.Equal(got.Bytes(), obj) {
+				t.Errorf("build: %d bytes, %v", got.Len(), err)
+			}
+			slices.Sort(ran)
+			if !slices.Equal(ran, tt.want) {
+				t.Errorf("ran %v, want %v", ran, tt.want)
 			}
 		})
 	}

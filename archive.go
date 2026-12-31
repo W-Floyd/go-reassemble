@@ -91,8 +91,9 @@ type archive struct {
 	held      map[Hash]*holding
 	heldGen   atomic.Uint64 // changes with held: plans made with held bytes are cached under it
 
-	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); a
-	// child with no slot free is ingested by its caller instead, so nesting never deadlocks.
+	// slots bounds the children ingested on goroutines of their own (Emitter.ChildAsync); one
+	// still without a slot when it is waited for is ingested by the waiter, so nesting never
+	// deadlocks.
 	slots chan struct{}
 	jobs  int // WithConcurrency's
 

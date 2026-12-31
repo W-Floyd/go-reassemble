@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
@@ -375,6 +376,91 @@ func TestOverlayPacked(t *testing.T) {
 			}
 			if rep, err := b.JoinParts(ctx); err != nil || rep.Joined != 0 || rep.Trashed != 0 {
 				t.Errorf("and again: %+v, %v; want nothing done", rep, err)
+			}
+		})
+	}
+}
+
+// TestOverlayNewAnalyzer: an analyzer new since the parts were joined is offered the files found in
+// what they make, not the parts, whether or not they had been tried as files of their own before.
+func TestOverlayNewAnalyzer(t *testing.T) {
+	const mib = 1 << 20
+	if mke2fs() == "" {
+		t.Skip("no mke2fs")
+	}
+	large := make([]byte, 6*mib)
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range large {
+		large[i] = 'a' + byte(r.IntN(16))
+	}
+	key := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: large[:300]})
+	for at := mib / 2; at < len(large); at += mib { // for carve to find, in every part
+		copy(large[at:], key)
+	}
+	raw := makeExt4(t, []file{{"large", large}}, "8M", "-t", "ext4", "-O", "^has_journal", "-b", "4096")
+	var parts []file
+	for i := range 4 {
+		parts = append(parts, file{fmt.Sprintf("system.img_sparsechunk.%d", i), overlayPart(raw, 2*i*mib, 2*(i+1)*mib)})
+	}
+	z := makeZip(parts, zip.Store)
+	before := reassemble.NewRegistry()
+	for _, op := range Registry().Ops() {
+		if err := before.RegisterOp(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, an := range Registry().Analyzers() {
+		if an.ID().Name != "carve" {
+			if err := before.RegisterAnalyzer(an, -i); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		alone bool // the parts ingested first by themselves
+	}{{"joined as ingested", false}, {"tried before", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := memstore.New()
+			a := newArchive(t, st, before)
+			if tt.alone {
+				for _, p := range parts {
+					if _, err := a.Ingest(ctx, bytes.NewReader(p.data), reassemble.Hint{Path: p.name}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := a.Ingest(ctx, bytes.NewReader(z), reassemble.Hint{Path: "1.zip"}); err != nil {
+				t.Fatal(err)
+			}
+			a = newArchive(t, st, Registry())
+			if _, err := a.Rescan(ctx); err != nil {
+				t.Fatal(err)
+			}
+			joined := 0
+			carved := map[reassemble.Hash]bool{}
+			if err := st.AllRecipes(func(r *reassemble.Recipe) error {
+				switch {
+				case r.Meta != nil && r.Meta.Analyzer == "join-part":
+					joined++
+				case r.Meta != nil && r.Meta.Analyzer == "carve@1":
+					carved[r.Target.ID] = true
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if joined != 4 {
+				t.Errorf("%d parts joined, want 4", joined)
+			}
+			if len(carved) != 1 || !carved[reassemble.DefaultHash.Sum(large)] {
+				t.Errorf("%d objects carved, want the file in the image alone", len(carved))
+			}
+			for _, want := range [][]byte{raw, large, z} {
+				if _, err := a.Verify(ctx, reassemble.DefaultHash.Sum(want), false); err != nil {
+					t.Errorf("%d bytes do not build: %v", len(want), err)
+				}
 			}
 		})
 	}

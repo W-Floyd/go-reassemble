@@ -415,3 +415,21 @@ func TestPlanCancelled(t *testing.T) {
 		})
 	}
 }
+
+// The head of an object whose rest has been read is read from the same build: one planned by then
+// may be from children held for the object, which are read through it.
+func TestHeadAfterRest(t *testing.T) {
+	st := memstore.New()
+	a := reassemble.New(st, planRegistry(t))
+	defer a.Close()
+	whole := planNoise(1, 1<<20)
+	if _, err := a.Ingest(context.Background(), bytes.NewReader(whole), reassemble.Hint{}); err != nil {
+		t.Fatal(err)
+	}
+	const off, n = 1000, 300 << 10
+	head := make([]byte, 100)
+	apart, err := reassemble.ReadBuiltBack(context.Background(), a, cutFrom(t, st, whole, off, n), n, head)
+	if err != nil || apart || !bytes.Equal(head, whole[off:off+100]) {
+		t.Errorf("built apart %v, exact %v, %v", apart, bytes.Equal(head, whole[off:off+100]), err)
+	}
+}

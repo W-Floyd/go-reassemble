@@ -683,6 +683,15 @@ func (a *Archive) builtJobs(ans analyzers, prov map[Hash]map[string]int, tgt map
 				job.tries = append(job.tries, rescanTry{hint, sub})
 			}
 		}
+		if len(job.tries) > 0 && have == nil {
+			part, err := a.isPart(c.h)
+			if err != nil {
+				return nil, 0, err
+			}
+			if part {
+				job.tries = nil
+			}
+		}
 		if len(job.tries) > 0 {
 			todo = append(todo, job)
 		} else if have == nil {
@@ -690,6 +699,14 @@ func (a *Archive) builtJobs(ans analyzers, prov map[Hash]map[string]int, tgt map
 		}
 	}
 	return todo, skipped, nil
+}
+
+// isPart is whether h is built as a part of a joined file. What is in it was found in that file:
+// an analyzer new since would store it again, cut as the parts are. One tried before it was joined
+// is not marked TriedRaw.
+func (a *Archive) isPart(h Hash) (bool, error) {
+	rs, err := a.store.Recipes(h)
+	return slices.ContainsFunc(rs, func(r *Recipe) bool { return r.Meta != nil && r.Meta.Analyzer == metaPart }), err
 }
 
 // rescanBuilt re-analyzes each decomposed object with the analyzers whose version now
@@ -1005,9 +1022,10 @@ type builtObject struct {
 	hint Hint
 	prog *progress
 
-	mu   sync.Mutex
-	head []byte // nil until read
-	err  error
+	mu    sync.Mutex
+	head  []byte // nil until read
+	err   error
+	begun bool // the rest is, or is being, built: the head is read from it too
 
 	once    sync.Once // the rest, read at random
 	in      *nodeInput
@@ -1036,10 +1054,13 @@ func (o *builtObject) ReadAt(p []byte, off int64) (int, error) {
 
 func (o *builtObject) readAt(p []byte, off int64) (int, error) {
 	o.mu.Lock()
-	if o.head == nil && o.err == nil && off+int64(len(p)) <= min(o.d.Size, headSize) {
+	// Not once an analyzer has read the rest: planned then, the head may be built from children
+	// held for it, which read through o.
+	if o.head == nil && o.err == nil && !o.begun && off+int64(len(p)) <= min(o.d.Size, headSize) {
 		o.head, o.err = o.buildHead()
 	}
 	head, err := o.head, o.err
+	o.begun = o.begun || err == nil && (head == nil || off+int64(len(p)) > int64(len(head)))
 	o.mu.Unlock()
 	if err != nil {
 		return 0, err

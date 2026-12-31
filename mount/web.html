@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>reassemble</title>
 <style>
-:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); --active: light-dark(#d97706, #fbbf24); --done: light-dark(#2563eb, #60a5fa); --reused: light-dark(#0d9488, #2dd4bf); --new: light-dark(#db2777, #f472b6); --alone: light-dark(#94a3b8, #64748b); --whole: light-dark(#475569, #cbd5e1); }
+:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); --active: light-dark(#d97706, #fbbf24); --done: light-dark(#2563eb, #60a5fa); --queued: light-dark(#a5b4fc, #4c5a9e); --reused: light-dark(#0d9488, #2dd4bf); --new: light-dark(#db2777, #f472b6); --alone: light-dark(#94a3b8, #64748b); --whole: light-dark(#475569, #cbd5e1); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); font: 14px/1.5 system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
 header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 10px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
@@ -65,7 +65,7 @@ dialog { max-width: 32rem; border: 1px solid var(--line); border-radius: 8px; ba
       <div class="head"><h2 id="state">Loading…</h2><span><button id="pause"></button> <button id="pack"></button> <button id="rescan" title="Offer what is stored to analyzers added or changed since it was"></button> <button id="gc" title="Move to trash what no file or other ref reaches"></button> <button id="sweep" title="Destroy files in the store's directory that its index has no record of"></button> <button id="purge" title="Destroy what has been in trash for longer than it is kept"></button></span></div>
       <div class="stats" id="stats"></div>
     </section>
-    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. A file joined from parts in it is below them, as wide as all of it. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess. A pack's blocks are files, in about the order it gets to them: one that became a delta is pink by what of it is still kept"><i style="background:var(--line)"></i>waiting<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored or tried already<i style="background:var(--new)"></i>new bytes in a delta<i style="background:var(--alone)"></i>kept whole, nothing like it<i style="background:var(--whole)"></i>kept whole, no gain <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div id="grip" role="separator" aria-orientation="horizontal" aria-label="Height of the view" tabindex="0" title="Drag to make the view higher or lower; double-click for its usual height"></div><div class="dim" id="hover"></div><button id="whole" title="Or Esc">Zoomed in: see all</button></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
+    <section id="work" class="admin"><div class="head"><h2>Working on</h2><span class="dim key" id="key" title="The top strip is all in hand, each job as wide as its size; under each is what it is made of, and so on down, each part where it goes: to come, under way and done. A file joined from parts in it is below them, as wide as all of it. Click one to fill the width with it, again to go back up; scroll to zoom, drag to move, Esc to see all. Under a delta is its base, tied to the chunks diffed against each part of it; a faint tie is a guess. A pack's blocks are files, in about the order it gets to them: one that became a delta is pink by what of it is still kept"><i style="background:var(--line)"></i>waiting<i style="background:var(--queued)"></i>read, to be unpacked<i style="background:var(--active)"></i>under way<i style="background:var(--done)"></i>done<i style="background:var(--reused)"></i>stored or tried already<i style="background:var(--new)"></i>new bytes in a delta<i style="background:var(--alone)"></i>kept whole, nothing like it<i style="background:var(--whole)"></i>kept whole, no gain <label style="margin-left:12px"><input type="checkbox" id="bases"> Show bases</label></span></div><div id="stack" hidden><canvas aria-hidden="true"></canvas><div id="grip" role="separator" aria-orientation="horizontal" aria-label="Height of the view" tabindex="0" title="Drag to make the view higher or lower; double-click for its usual height"></div><div class="dim" id="hover"></div><button id="whole" title="Or Esc">Zoomed in: see all</button></div><div id="tasks"></div><div class="foot dim" id="rest"></div></section>
     <section class="admin"><div class="head"><h2 id="waiting"></h2></div><table><tbody id="files"></tbody></table></section>
     <section class="admin"><div class="head"><h2>Log</h2></div><table><tbody id="log"></tbody></table></section>
     <section><div class="head"><h2>What is made again when read</h2><span class="dim">not kept as it is, but built from what is</span></div><table><thead><tr><th>How</th><th class="num">Objects</th><th class="num">Size once built</th></tr></thead><tbody id="ops"></tbody></table><div class="foot dim">A file in an archive in an image counts at each layer, so sizes come to more than was stored. They are not space on disk.</div></section>
@@ -223,7 +223,7 @@ function endJob(j, t) {
   put(j.time, [left(t.seconds)]);
   j.t = { ...t, parts: [] };
   if (!whole) return;
-  for (const { s, of } of j.blocks) { of.states = of.states.map(s => s === 3 ? 3 : 2); for (const x of [s, of]) if (x.state !== 3) x.state = 2; of.front = of.total; }
+  for (const { s, of } of j.blocks) { of.states = of.states.map(s => s === REUSED ? REUSED : DONE); for (const x of [s, of]) if (x.state !== REUSED) x.state = DONE; of.front = of.total; }
 }
 let filled = 0; // when last
 function fillJobs(tasks, ended) {
@@ -279,7 +279,7 @@ function render(s) {
   $('where').textContent = s.dir + ' · store ' + s.store + (s.prefix ? ' · only ' + s.prefix + '/' : '');
   const failed = s.files.filter(f => f.state === 'failed').length;
   $('state').textContent = s.paused ? 'Paused: new files wait, and can be read' : s.packing ? 'Packing' : s.joining ? 'Joining split files' : s.rescan === 'running' ? 'Rescanning' : s.gc === 'running' ? 'Collecting garbage' : s.sweep === 'running' ? 'Sweeping' : s.purge === 'running' ? 'Purging' :
-    s.files.some(f => f.state === 'storing') ? 'Storing files' : failed ? failed + ' failed, to be tried again' : s.files.some(f => f.state === 'waiting') ? 'Waiting for files to settle' : s.waiting ? 'Files are being written' : s.rescan ? 'Rescan due' : 'Idle';
+    s.files.some(f => f.state === 'storing') ? 'Storing files' : failed ? failed + ' failed, to be tried again' : s.files.some(f => f.state === 'waiting') ? 'Waiting for files to settle' : s.files.some(f => f.state !== 'ignored') ? 'Files are being written' : s.rescan ? 'Rescan due' : 'Idle';
   $('pause').textContent = s.paused ? 'Resume' : 'Pause';
   $('pause').onclick = e => act(e.target, s.paused ? '/resume' : '/pause');
   $('pack').textContent = s.packing ? 'Stop packing' : 'Pack now';
@@ -301,8 +301,8 @@ function render(s) {
   drawStack();
   $('waiting').textContent = s.waiting ? s.waiting.toLocaleString() + (s.waiting === 1 ? ' file' : ' files') + ' not stored yet' + (s.waiting > s.files.length ? ', the first ' + s.files.length : '') : 'Files not stored yet';
   rows('files', s.files.map(f => {
-    const why = { open: 'open for writing', storing: 'being stored', checking: 'stored, to be checked', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next' }[f.state];
-    const now = (f.state === 'waiting' || f.state === 'failed') && !s.paused && f.due > 1;
+    const why = { open: 'open for writing', storing: 'being stored', checking: 'stored, to be checked', failed: 'tried again in ' + secs(f.due), waiting: f.due > 0 ? 'in ' + secs(f.due) : 'next', ignored: 'left alone, by its name' }[f.state];
+    const now = (f.state === 'waiting' || f.state === 'failed') && !s.paused && f.due > 1 || f.state === 'ignored' && !s.paused;
     return el('tr', {}, el('td', { className: 'name' }, f.name, f.error ? el('div', { className: 'bad' }, f.error) : ''), el('td', { className: 'num' }, bytes(f.size)), el('td', { className: 'num dim' }, why),
       el('td', { className: 'act' }, now ? el('button', { onclick: e => act(e.target, '/store', { name: f.name }) }, f.state === 'failed' ? 'Try now' : 'Store now') : ''));
   }), 'None: everything is in the store.');
@@ -312,7 +312,9 @@ function render(s) {
 // by the events of watchChunks.
 const strips = new Map();
 const toCome = new Map(); // what builds to come are, each once for all the places it is needed
-const stateNames = ['waiting', 'under way', 'done', 'stored already'];
+// What a chunk is, as a reassemble.ChunkState, and then what is only drawn: also where each has its colour.
+const [WAITING, QUEUED, ACTIVE, DONE, REUSED, NEW, ALONE, WHOLE] = [0, 1, 2, 3, 4, 5, 6, 7];
+const stateNames = ['waiting', 'read, to be unpacked', 'under way', 'done', 'stored already'];
 const usualHigh = 18, leastHigh = 16, stripGap = 6, leastDeep = 3;
 let stripHigh = usualHigh, levelHigh = usualHigh + stripGap; // strips fill the view, but are never too low for a name
 let tall = 0, down = 0, whole = 0; // how high the view of the stack is, 0: as the usual strips; how far down it that is; and how high the stack is
@@ -330,11 +332,11 @@ function firstAfter(ends, at) {
 // thousands of places, each with as many under it.
 let nextToCome = -1;
 function kidsOf(s, under) {
-  const c = s.below && s.state === 0 && toCome.get(s.below);
+  const c = s.below && s.state === WAITING && toCome.get(s.below);
   if (!c) return under.get(s.id) || [];
   return s.kids ||= c.kids.flatMap(([at, len, id]) => {
     const k = toCome.get(id);
-    return k ? [{ id: nextToCome--, row: s.row, op: 'build', name: k.op, total: k.total, state: 0, per: 1, under: s.id, at, len, below: id, ends: k.ends, states: k.states, kept: [], packed: [], windows: null, front: 0, shown: 0 }] : [];
+    return k ? [{ id: nextToCome--, row: s.row, op: 'build', name: k.op, total: k.total, state: WAITING, per: 1, under: s.id, at, len, below: id, ends: k.ends, states: k.states, kept: [], packed: [], windows: null, front: 0, shown: 0 }] : [];
   });
 }
 // shownFor is the task whose chunks to show for s: its own, or those of one over the whole of it: a
@@ -346,7 +348,7 @@ function shownFor(s, under, all) {
   let best = null, rank = null;
   const walk = (w, depth) => {
     const kids = kidsOf(w, under);
-    const live = w.state === 1 ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
+    const live = w.state === ACTIVE ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
     for (const k of kids) if (!k.len && (all || !joinedIn(kids, k))) walk(k, depth + 1);
@@ -371,9 +373,9 @@ function joinedOf(s, under) {
 }
 // doneOf is how much of t is done, 0 to 1.
 function doneOf(t) {
-  if (t.state > 1) return 1;
+  if (t.state >= DONE) return 1;
   let done = 0, at = 0;
-  t.ends.forEach((end, i) => { done += t.states[i] > 1 ? end - at : t.states[i] === 1 ? Math.max(0, Math.min(end, t.front) - at) : 0; at = end; });
+  t.ends.forEach((end, i) => { done += t.states[i] >= DONE ? end - at : t.states[i] === ACTIVE ? Math.max(0, Math.min(end, t.front) - at) : 0; at = end; });
   return Math.min(1, (t.ends.length ? done : t.front) / (Math.max(t.total, at) || 1));
 }
 // stepsOf is what to show for s, a row each: what shownFor gives and, above it, what it gave before that
@@ -431,7 +433,7 @@ const basesOf = b => b.of.windows && showBases();
 // stripOf is a job with no chunks known, its bar as one.
 function stripOf(t) {
   const bar = barOf(stageOf(t)) || [0, 1];
-  return { id: t.id, op: t.op, name: t.object, state: 1, ends: [], states: [], kept: [], per: 1, windows: null, total: bar[1], front: bar[0], bare: true };
+  return { id: t.id, op: t.op, name: t.object, state: ACTIVE, ends: [], states: [], kept: [], per: 1, windows: null, total: bar[1], front: bar[0], bare: true };
 }
 const across = ([j, f]) => j.x + j.wide * f;
 const viewed = () => view ? view.map(across) : [0, 1];
@@ -524,7 +526,7 @@ function overCell() {
 const nameOf = t => t.op === 'rebuildable' ? verbs[t.op] + (t.front ? ', ' + amountOf(t, t.front) : '') : (verbs[t.op] || t.op) + (t.name ? ' ' + (/^[0-9a-f]{64}$/.test(t.name) ? t.name.slice(0, 12) : t.name) : '');
 // labelOf is b's name, less what it shares with the one above it.
 const amountOf = (t, n = t.total) => t.unit ? n.toLocaleString() + ' ' + (n === 1 ? t.unit.replace(/s$/, '') : t.unit) : bytes(n);
-const labelOf = b => b.whole ? nameOf(b.s) + ', ' + amountOf(b.s) : b.joined ? b.s.name + (b.s.op === 'join' ? ', join' : ', unpack') + (b.s.state === 1 ? 'ing' : 'ed') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
+const labelOf = b => b.whole ? nameOf(b.s) + ', ' + amountOf(b.s) : b.joined ? b.s.name + (b.s.op === 'join' ? ', join' : ', unpack') + (b.s.state === ACTIVE ? 'ing' : 'ed') : b.up && b.up.s.name === b.s.name ? verbs[b.s.op] || b.s.op : nameOf(b.s);
 // packedAt is what the block of a pack the pointer is at, or in, was found to be: null until it is known,
 // asked for once the pointer rests there.
 const packed = new Map();
@@ -574,10 +576,10 @@ function say(hit) {
   else if (t.bare) text += ': ' + about(j.t);
   else if (t.id === j.t.id && j.t.unit !== 'bytes') text += ': ' + about(j.t) + (i < 0 ? '' : '; number ' + (i + 1).toLocaleString() + ': ' + stateNames[t.states[i]]);
   else if (t.unit && n && t.per === 1) text += i < 0 ? '' : ': ' + t.unit.replace(/s$/, '') + ' ' + (i + 1).toLocaleString() + ' of ' + n.toLocaleString() + ', ' + stateNames[t.states[i]];
-  else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === 1 ? amountOf(t, Math.min(t.front, t.total)) + ' of ' + amountOf(t) : amountOf(t) + ', ' + stateNames[t.state]);
+  else if (!n || i < 0) text += !t.total ? '' : ': ' + (t.state === ACTIVE ? amountOf(t, Math.min(t.front, t.total)) + ' of ' + amountOf(t) : amountOf(t) + ', ' + stateNames[t.state]);
   else {
     let done = 0;
-    for (const s of t.states) if (s > 1) done++;
+    for (const s of t.states) if (s >= DONE) done++;
     text += ': ' + done.toLocaleString() + ' of ' + n.toLocaleString() + (t.per > 1 ? ' cells (' + t.per + ' chunks each)' : n === 1 ? ' chunk' : ' chunks') + ' done, of ' + bytes(t.total) + '; ' + (t.per > 1 ? 'cell ' : 'chunk ') + (i + 1).toLocaleString() + ': ' +
       bytes(t.ends[i] - from) + ' at ' + bytes(from) + ', ' + stateNames[t.states[i]] + (t.windows ? diffedAgainst(t, i, t.ends[i] - from) : '');
   }
@@ -606,7 +608,7 @@ function drawBase(g, k, chunk, X0, X1, a, b, dpr, color) {
   g.fillStyle = color[0]; g.fillRect(X0, foot, W, high);
   const tie = (j, alpha) => {
     const [off, len, anchors] = s.windows[j], x0 = Math.max(X0, x(j ? s.ends[j - 1] : 0)), x1 = Math.min(X1, x(s.ends[j])), u0 = u(off), u1 = u(off + len);
-    g.globalAlpha = alpha; g.fillStyle = color[s.states[j] || (anchors ? 2 : 0)];
+    g.globalAlpha = alpha; g.fillStyle = color[s.states[j] || (anchors ? DONE : WAITING)];
     g.fillRect(u0, foot, Math.max(1, u1 - u0), high);
     if (!anchors) g.globalAlpha = alpha / 2; // only a guess
     g.beginPath(); g.moveTo(x0, top); g.lineTo(x1, top); g.lineTo(u1, foot); g.lineTo(u0, foot); g.fill();
@@ -672,7 +674,7 @@ function drawStack() {
   if (stack.height !== H) stack.height = H;
   const g = stack.getContext('2d');
   const probe = el('i'); document.body.append(probe); // resolves light-dark(), which a canvas cannot
-  const [card, text, ...color] = ['--card', '--dim', '--line', '--active', '--done', '--reused', '--new', '--alone', '--whole'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
+  const [card, text, ...color] = ['--card', '--dim', '--line', '--queued', '--active', '--done', '--reused', '--new', '--alone', '--whole'].map(v => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
   probe.remove();
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, W, H);
@@ -682,7 +684,7 @@ function drawStack() {
   for (const j of jobs) {
     const past = [], alpha = j.ended ? .35 : 1, end = px(j.x + j.wide) - (j === jobs.at(-1) ? 0 : 3 * dpr); // the last pixel drawn of each level
     if (end <= 0 || px(j.x) >= W) continue;
-    const tint = j.t.elsewhere && !j.ended ? color.with(1, color[0]) : color; // what is under way of it waits
+    const tint = j.t.elsewhere && !j.ended ? color.with(ACTIVE, color[WAITING]) : color; // what is under way of it waits
     for (const k of j.blocks) {
       const lo = px(j.x + j.wide * k.lo), hi = Math.min(end, px(j.x + j.wide * k.hi)), x0 = Math.max(0, lo), x1 = Math.min(W, hi);
       if (x1 <= 0 || x0 >= W || x1 <= x0) continue;
@@ -722,26 +724,26 @@ function drawCells(g, s, front, color, dpr, X0, X1, top, first, each) {
   g.fillStyle = color[0]; g.fillRect(X0, top, X1 - X0, H);
   let i = firstAfter(s.ends, first);
   for (let x = X0; x < X1; x++) {
-    const from = first + (x - X0) * each, to = from + each, share = [0, 0, 0, 0, 0, 0, 0];
+    const from = first + (x - X0) * each, to = from + each, share = [0, 0, 0, 0, 0, 0, 0, 0];
     while (i < s.ends.length && s.ends[i] <= from) i++;
     for (let j = i; j < s.ends.length; j++) {
       const start = j ? s.ends[j - 1] : 0;
       if (start >= to) break;
       const n = Math.min(to, s.ends[j]) - Math.max(from, start), fresh = s.kept[j] > 0 ? n * Math.min(1, s.kept[j] / (s.ends[j] - start)) : 0;
-      const past = s.states[j] === 1 ? Math.max(0, Math.min(n, front - Math.max(from, start))) : 0; // of one under way, what is written
+      const past = s.states[j] === ACTIVE ? Math.max(0, Math.min(n, front - Math.max(from, start))) : 0; // of one under way, what is written
       let rest = n - fresh - past;
       const p = s.packed && s.packed[j];
       if (p) { // what became of a pack's blobs there, whatever became of the others
         const part = n / (s.ends[j] - start), kept = Math.min(p[0], p[1]);
-        for (const [k, size] of [[2, p[0] - kept], [4, kept], [5, p[2]], [6, p[3]], [3, p[4]]]) { share[k] += size * part; rest -= size * part; }
+        for (const [k, size] of [[DONE, p[0] - kept], [NEW, kept], [ALONE, p[2]], [WHOLE, p[3]], [REUSED, p[4]]]) { share[k] += size * part; rest -= size * part; }
       }
-      share[s.states[j]] += Math.max(0, rest); share[4] += fresh; share[2] += past;
+      share[s.states[j]] += Math.max(0, rest); share[NEW] += fresh; share[DONE] += past;
       i = j;
     }
     let y = H;
-    for (const k of [4, 2, 3, 5, 6, 1]) if (share[k] > 0) {
-      let h = Math.max(k === 4 ? 0 : 1, Math.round(H * share[k] / each)); // nearly every delta has a few
-      if (share[0] > 0 || k !== 1 && share[1] > 0 || k === 4 && share[2] > 0) h = Math.min(h, y - 1);
+    for (const k of [NEW, DONE, REUSED, ALONE, WHOLE, ACTIVE, QUEUED]) if (share[k] > 0) {
+      let h = Math.max(k === NEW ? 0 : 1, Math.round(H * share[k] / each)); // nearly every delta has a few
+      if (share[WAITING] > 0 || k !== QUEUED && share[QUEUED] > 0 || k !== QUEUED && k !== ACTIVE && share[ACTIVE] > 0 || k === NEW && share[DONE] > 0) h = Math.min(h, y - 1);
       g.fillStyle = color[k]; g.fillRect(x, top + y - h, 1, h); y -= h;
     }
   }

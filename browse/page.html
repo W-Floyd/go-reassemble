@@ -99,7 +99,7 @@
           <tr class="border-b border-slate-100 hover:bg-slate-50 text-slate-500">
             <td class="p-2 break-all"><a :href="partialHash([f.name])" class="text-blue-700 hover:underline" x-text="f.name.slice(prefix.length)"></a> <a :href="'/api/pending?name=' + encodeURIComponent(f.name)" class="hover:underline" title="Download it as it is now">↓ download</a></td>
             <td class="p-2 text-right tabular-nums" x-text="bytes(f.size)"></td>
-            <td class="p-2" x-text="{open: 'being written: part of it', storing: 'being stored', checking: 'stored, to be checked', waiting: 'to be stored', failed: 'not stored: see Status'}[f.state]"></td>
+            <td class="p-2" x-text="{open: 'being written: part of it', storing: 'being stored', checking: 'stored, to be checked', waiting: 'to be stored', failed: 'not stored: see Status', ignored: 'left alone, by its name'}[f.state]"></td>
           </tr>
         </template>
         <tr x-show="!refs.dirs.length && !refs.refs.length && !refs.pending"><td colspan="3" class="p-2 text-slate-500">No refs.</td></tr>

@@ -4,7 +4,7 @@
 dropped in is readable at once, and is decomposed in the background.
 
 ```
-reassemble --store STORE mount [--prefix REFS] [--settle 5s] [--ingests 4] [--pack 1m] [--rescan=false] [--http 127.0.0.1:8080] [--http-readonly ADDR] DIR
+reassemble --store STORE mount [--prefix REFS] [--settle 5s] [--ingests 4] [--ignore PATTERNS] [--pack 1m] [--rescan=false] [--http 127.0.0.1:8080] [--http-readonly ADDR] DIR
 getfattr -n user.reassemble.id FILE              # its hash once stored; none while waiting
 ```
 
@@ -29,6 +29,11 @@ It runs in the foreground, for systemd or the like to keep. Linux needs `/dev/fu
   stored file first copies it back out, whole.
 - Commits are not synced (`synchronous=NORMAL`), so the write-ahead log is synced before a copy is
   deleted: it is the only other one.
+- A file whose name matches a pattern of `--ignore` is left alone: kept and readable under `STORE/mount/files`, never
+  ingested, and writing it stops no rescan or pack and puts none off. The patterns are of the name without its directory,
+  with `*`, `?` and `[a-z]`, commas between them; by default what downloads under way are called: `*.aria2`, `*.aria2__temp`,
+  `*.part`, `*.crdownload`. `--ignore ''` ignores none. Renamed to a name that matches none, it is stored as any
+  other is; the admin page's **Store now** stores it as it is.
 - Deleting a file deletes its ref; gc and the retention apply as ever.
 - Once files were stored and nothing has happened for `--pack`, the whole store is packed, not only
   the refs mounted. An ingest stops it, keeping the deltas made, and it goes on from them later;
@@ -78,7 +83,8 @@ waits for, and the time left, or that it waits for cores the files being stored 
 saying how far it had got, until another takes its place, and goes a minute after if none does. A pass over
 one object is one job with it.
 
-Each strip shows its chunks: waiting, under way, done, or stored already. They are the objects of a pass, a
+Each strip shows its chunks: waiting, read and to be unpacked, under way, done, or stored already. A container whose list of
+files comes at its end, as a zip's does, is read through before any file new in it is unpacked. They are the objects of a pass, a
 delta's windows, the files of a container read as a stream and what is between them, a joined file's parts
 as they are hashed, and a build's segments, of objects of 8 MB or more (deltas of any size), however little of the job each is: zoom in on what is too narrow to tell apart. What is done
 stays until its job ends, and a build (a verify's, say) shows all it is to do from the start, as its recipes

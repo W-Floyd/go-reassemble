@@ -13,7 +13,7 @@ import (
 )
 
 func TestChunkMap(t *testing.T) {
-	const w, a, d, r = ChunkWaiting, ChunkActive, ChunkDone, ChunkReused
+	const w, q, a, d, r = ChunkWaiting, ChunkQueued, ChunkActive, ChunkDone, ChunkReused
 	type set struct {
 		i int
 		s ChunkState
@@ -21,7 +21,7 @@ func TestChunkMap(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		merges int
-		sets   []set // waiting is requeue's; of 8 chunks, of 1 to 8 bytes, merged after before of them are set
+		sets   []set // queued is queue's; of 8 chunks, of 1 to 8 bytes, merged after before of them are set
 		before int
 		ends   []int64
 		states []ChunkState
@@ -30,8 +30,10 @@ func TestChunkMap(t *testing.T) {
 		{"merged, then set", 1, []set{{0, a}, {2, d}, {3, r}, {4, r}, {5, r}, {6, d}}, 0, []int64{3, 10, 21, 36}, []ChunkState{a, d, r, a}},
 		{"set, then merged", 1, []set{{0, a}, {2, d}, {3, r}, {4, r}, {5, r}, {6, d}}, 6, []int64{3, 10, 21, 36}, []ChunkState{a, d, r, a}},
 		{"merged between", 1, []set{{0, d}, {2, r}, {1, d}, {3, r}, {4, a}}, 2, []int64{3, 10, 21, 36}, []ChunkState{d, r, a, w}},
-		{"queued again", 0, []set{{0, a}, {1, a}, {0, w}, {2, d}, {2, w}, {3, r}, {3, w}}, 0, []int64{1, 3, 6, 10, 15, 21, 28, 36}, []ChunkState{w, a, d, r, w, w, w, w}},
-		{"one of two queued again", 1, []set{{0, a}, {1, a}, {0, w}, {2, d}, {2, w}}, 0, []int64{3, 10, 21, 36}, []ChunkState{a, a, w, w}},
+		{"queued", 0, []set{{0, a}, {1, a}, {0, q}, {2, d}, {2, q}, {3, r}, {3, q}, {4, q}}, 0, []int64{1, 3, 6, 10, 15, 21, 28, 36}, []ChunkState{q, a, d, r, w, w, w, w}},
+		{"one of two queued", 1, []set{{0, a}, {1, a}, {0, q}, {2, d}, {2, q}}, 0, []int64{3, 10, 21, 36}, []ChunkState{a, a, w, w}},
+		{"queued, then merged", 1, []set{{0, a}, {0, q}, {1, a}, {1, q}, {2, a}, {2, q}, {4, d}, {5, a}, {5, q}}, 9, []int64{3, 10, 21, 36}, []ChunkState{q, a, a, w}},
+		{"queued, merged, then done", 1, []set{{0, a}, {0, q}, {1, a}, {1, q}, {0, d}, {1, d}}, 4, []int64{3, 10, 21, 36}, []ChunkState{d, w, w, w}},
 		{"merged twice", 2, []set{{0, d}, {1, d}, {2, d}, {3, r}, {7, d}}, 3, []int64{10, 36}, []ChunkState{d, a}},
 	} {
 		m := newChunkMap()
@@ -39,8 +41,8 @@ func TestChunkMap(t *testing.T) {
 			m.add(int64(i + 1))
 		}
 		set := func(s set) {
-			if s.s == w {
-				m.requeue(s.i)
+			if s.s == q {
+				m.queue(s.i)
 			} else {
 				m.set(s.i, s.s)
 			}
@@ -165,9 +167,9 @@ func TestChunksPlaced(t *testing.T) {
 		{"decoded, all there is", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "object", "plain", 900, 0, 0, true}},
 			[]string{"row  0+0", "plain row 0+0"}},
 		{"behind its reads", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "behind", "an", 100, 0, 0, false}},
-			[]string{"row  0+0", "an row 0+0 [100] 1 to 50"}},
+			[]string{"row  0+0", "an row 0+0 [100] 2 to 50"}},
 		{"behind its reads, however little", []task{{"", "object", "row", 1 << 20, 0, 0, true}, {"row", "object", "m", 255, 0, 255, false}, {"m", "behind", "an", 255, 0, 0, false}},
-			[]string{"row  0+0", "m row 0+255", "an m 0+0 [255] 1 to 127"}},
+			[]string{"row  0+0", "m row 0+255", "an m 0+0 [255] 2 to 127"}},
 		{"behind its reads no more", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "caught up", "an", 100, 0, 0, false}},
 			[]string{"row  0+0", "an row 0+0"}},
 		{"behind its reads no more, and ended", []task{{"", "object", "row", 100, 0, 0, false}, {"row", "object", "m", 50, 20, 50, false}, {"m", "caught up", "an", 50, 0, 0, false}, {kind: "end", name: "an"}},
@@ -316,11 +318,11 @@ func TestCountSteps(t *testing.T) {
 		builds []string // each at+len, and state
 	}{
 		{"not begun", func() {}, []ChunkState{w, w, w}, nil},
-		{"the first, its build under way", func() { b = read(next()) }, []ChunkState{x, w, w}, []string{"0+1 1"}},
-		{"its build ended", func() { b.End() }, []ChunkState{x, w, w}, []string{"0+1 2"}},
-		{"the second, reading nothing", func() { next() }, []ChunkState{d, x, w}, []string{"0+1 2"}},
-		{"the last", func() { b = read(next()) }, []ChunkState{d, d, x}, []string{"0+1 2", "2+1 1"}},
-		{"all done", func() { b.End(); next() }, []ChunkState{d, d, d}, []string{"0+1 2", "2+1 2"}},
+		{"the first, its build under way", func() { b = read(next()) }, []ChunkState{x, w, w}, []string{"0+1 2"}},
+		{"its build ended", func() { b.End() }, []ChunkState{x, w, w}, []string{"0+1 3"}},
+		{"the second, reading nothing", func() { next() }, []ChunkState{d, x, w}, []string{"0+1 3"}},
+		{"the last", func() { b = read(next()) }, []ChunkState{d, d, x}, []string{"0+1 3", "2+1 2"}},
+		{"all done", func() { b.End(); next() }, []ChunkState{d, d, d}, []string{"0+1 3", "2+1 3"}},
 	} {
 		tt.do()
 		var builds []string
@@ -445,7 +447,7 @@ func TestToCome(t *testing.T) {
 			under = append(under, fmt.Sprint(c.Name, " ", c.At, " ", c.State, " ", c.States))
 		}
 	}
-	if want := []string{"halves@38 0 3 []", "halves@38 549755813888 0 [0 0]"}; !slices.Equal(under, want) {
+	if want := []string{"halves@38 0 4 []", "halves@38 549755813888 0 [0 0]"}; !slices.Equal(under, want) {
 		t.Errorf("under it %q, want %q", under, want)
 	}
 }

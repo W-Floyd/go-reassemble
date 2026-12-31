@@ -30,6 +30,9 @@ last whole rescan, the store is rescanned, as rescan does, while it is mounted, 
 put in it; what that does not finish, the next mount does. Deleting a file deletes its ref: ref --history
 and restore bring it back.
 
+A file whose name matches a pattern of --ignore, as downloads under way do, is kept as it is and not
+ingested; renamed to another name, it is.
+
 --http serves an admin page: it shows what the mount is doing, browses the store, pauses, packs,
 rescans, and brings back files deleted or replaced. --http-readonly serves another, at an address of its
 own, that only browses the store and shows its totals; keys and passwords in recipes are left
@@ -43,6 +46,7 @@ It needs FUSE: /dev/fuse, and fusermount3 unless root, on Linux; macFUSE on macO
 	f.StringVar(&o.Prefix, "prefix", "", "mount only the refs under REFS/")
 	f.DurationVar(&o.Settle, "settle", 5*time.Second, "how long a file must go unwritten before it is ingested")
 	f.IntVar(&o.Ingests, "ingests", 4, "files to work on at once, at most: another is begun only while cores are idle")
+	f.StringSliceVar(&o.Ignore, "ignore", mount.DefaultIgnore, "patterns of the names of files to leave alone, neither stored nor waited for; '': none")
 	verify := f.Bool("verify", true, "check that each file rebuilds from the store before deleting its copy")
 	f.DurationVar(&o.Pack, "pack", time.Minute, "how long nothing must happen before what was stored is packed; 0: never")
 	f.BoolVar(&o.Rescan, "rescan", true, "rescan the store at the start, if the analyzers or secrets changed since the last rescan")

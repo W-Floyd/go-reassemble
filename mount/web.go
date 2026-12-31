@@ -196,7 +196,7 @@ func (d *drops) stats(ctx context.Context) (webStats, error) {
 	}
 	s.Saved = reassemble.Stats{RefBytes: s.FileBytes, Stored: s.Stored}.Saved()
 	d.mu.RLock()
-	s.Waiting = len(d.waiting)
+	s.Waiting = d.coming()
 	d.mu.RUnlock()
 	return s, nil
 }
@@ -373,7 +373,7 @@ type webStatus struct {
 type waitingFile struct {
 	Name  string  `json:"name"`
 	Size  int64   `json:"size"`
-	State string  `json:"state"` // open, storing, failed or waiting
+	State string  `json:"state"` // open, storing, checking, failed, waiting or ignored
 	Due   float64 `json:"due"`   // seconds from now
 	Error string  `json:"error,omitempty"`
 }
@@ -522,9 +522,17 @@ func (d *drops) status(dir string) (webStatus, error) {
 	for _, w := range d.waiting {
 		all = append(all, w)
 	}
-	slices.SortFunc(all, func(a, b *drop) int { return cmp.Or(a.due.Compare(b.due), cmp.Compare(a.name, b.name)) })
+	last := func(w *drop) int { // those ignored are no news
+		if d.state(w) == "ignored" {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(all, func(a, b *drop) int {
+		return cmp.Or(last(a)-last(b), a.due.Compare(b.due), cmp.Compare(a.name, b.name))
+	})
 	for _, w := range all[:min(len(all), maxListed)] {
-		f := waitingFile{Name: w.name, State: w.state(), Due: max(0, time.Until(w.due).Seconds())}
+		f := waitingFile{Name: w.name, State: d.state(w), Due: max(0, time.Until(w.due).Seconds())}
 		if fi, err := os.Lstat(d.file(w.name)); err == nil {
 			f.Size = fi.Size()
 		}
@@ -537,9 +545,9 @@ func (d *drops) status(dir string) (webStatus, error) {
 }
 
 // state is w's, as waitingFile and browse.PendingFile have it. d.mu is held.
-func (w *drop) state() string {
+func (d *drops) state(w *drop) string {
 	switch {
-	case w.writers > 0:
+	case w.writers > 0 && (w.asked || !d.ignores(w.name)):
 		return "open"
 	case w.checking:
 		return "checking"
@@ -547,6 +555,8 @@ func (w *drop) state() string {
 		return "storing"
 	case w.err != nil:
 		return "failed"
+	case !w.asked && d.ignores(w.name):
+		return "ignored"
 	}
 	return "waiting"
 }
@@ -567,7 +577,7 @@ func (d *drops) PendingChildren(prefix string) (dirs []string, files []browse.Pe
 			}
 			continue
 		}
-		f := browse.PendingFile{Name: name, State: w.state()}
+		f := browse.PendingFile{Name: name, State: d.state(w)}
 		if fi, err := os.Lstat(d.file(name)); err == nil {
 			f.Size = fi.Size()
 		}
@@ -688,7 +698,7 @@ func (d *drops) storeNow(name string) error {
 	case w.writers > 0:
 		return fmt.Errorf("%w: %s is open for writing", errRefused, name)
 	}
-	w.due = time.Now()
+	w.due, w.asked = time.Now(), true
 	d.wake()
 	return nil
 }

@@ -4212,7 +4212,7 @@ func (l lateTar) Stream(ctx context.Context, r io.Reader, size int64, span func(
 	})
 }
 
-// TestStreamQueued: a member read but not being ingested yet is shown waiting, not under way.
+// TestStreamQueued: a member read but not being ingested yet is shown as queued, not under way.
 func TestStreamQueued(t *testing.T) {
 	files := []file{{"a", bytes.Repeat([]byte("a1"), 700)}, {"b", bytes.Repeat([]byte("b2"), 700)}}
 	reg := Registry()
@@ -4239,7 +4239,7 @@ func TestStreamQueued(t *testing.T) {
 		t.Fatal(err)
 	}
 	for path, want := range map[string][]reassemble.ChunkState{
-		"a": {reassemble.ChunkActive, reassemble.ChunkWaiting},
+		"a": {reassemble.ChunkActive, reassemble.ChunkQueued},
 		"b": {reassemble.ChunkDone, reassemble.ChunkActive},
 	} {
 		if !slices.Equal(got[path], want) {

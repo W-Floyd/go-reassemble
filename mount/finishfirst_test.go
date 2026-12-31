@@ -91,7 +91,7 @@ func TestFinishFirst(t *testing.T) {
 				}
 			}
 			d.mu.RLock()
-			s := d.waiting["a"].state()
+			s := d.state(d.waiting["a"])
 			d.mu.RUnlock()
 			if s != "checking" {
 				t.Errorf("a is %s, want checking", s)

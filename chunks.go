@@ -9,11 +9,12 @@ import (
 	"sync/atomic"
 )
 
-// ChunkState is how far a chunk of a task's object has got.
+// ChunkState is how far a chunk of a task's object has got: from ChunkDone on, it is finished.
 type ChunkState uint8
 
 const (
 	ChunkWaiting ChunkState = iota
+	ChunkQueued             // read, and new: to be ingested
 	ChunkActive             // or, of several shown as one, some are done
 	ChunkDone
 	ChunkReused // stored already
@@ -206,7 +207,7 @@ func (m *chunkMap) merge() {
 			switch s {
 			case ChunkDone:
 				m.left[i] = chunkMade
-			case ChunkWaiting, ChunkActive:
+			case ChunkWaiting, ChunkQueued, ChunkActive:
 				m.left[i] = 1
 			}
 		}
@@ -224,8 +225,8 @@ func (m *chunkMap) merge() {
 		switch {
 		case m.left[i]&^chunkMade == 0:
 			m.states[i] = m.finished(i)
-		case m.states[x] == ChunkWaiting && m.states[y] == ChunkWaiting:
-			m.states[i] = ChunkWaiting
+		case m.states[x] == m.states[y]:
+			m.states[i] = m.states[x]
 		default:
 			m.states[i] = ChunkActive
 		}
@@ -269,16 +270,16 @@ func (m *chunkMap) set(i int, s ChunkState) {
 	}
 }
 
-// requeue says chunk i, under way, is waiting again. One of several shown as one stays: others may
-// be under way.
-func (m *chunkMap) requeue(i int) {
+// queue says chunk i, under way, is read and to be ingested. One of several shown as one stays: others
+// may be under way.
+func (m *chunkMap) queue(i int) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.per == 1 && m.states[i] == ChunkActive {
-		m.states[i] = ChunkWaiting
+		m.states[i] = ChunkQueued
 		m.version++
 	}
 }
@@ -523,9 +524,9 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 	var out []TaskChunks
 	for _, x := range shows {
 		c := &x.c
-		c.Version = uint64(c.Total)<<3 | uint64(c.State)
+		c.Version = uint64(c.Total)<<4 | uint64(c.State)
 		if x.work { // its object is read, which says nothing of how far it is
-			c.Version |= 1 << 2
+			c.Version |= 1 << 3
 			c.Ends, c.States = []int64{c.Total}, []ChunkState{ChunkActive}
 		}
 		if x.m != nil {

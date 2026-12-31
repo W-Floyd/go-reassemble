@@ -21,7 +21,7 @@ import (
 type PendingFile struct {
 	Name  string `json:"name"`
 	Size  int64  `json:"size" doc:"so far, if it is being written"`
-	State string `json:"state" enum:"open,waiting,storing,checking,failed"`
+	State string `json:"state" enum:"open,waiting,storing,checking,failed,ignored"`
 }
 
 // Pending is where files wait to be stored, by the names their refs will have.

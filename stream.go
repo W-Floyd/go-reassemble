@@ -541,7 +541,7 @@ func (p *pass) finish() error {
 		_, end := partialChild(p.em.ctx, m.entry.Path, m.len)
 		end(Digests{m.h, m.len}, nil)
 	} else {
-		p.chunks.requeue(m.chunk) // until ingest gets to it
+		p.chunks.queue(m.chunk)
 	}
 	if !ok && m.final && m.tmp != nil {
 		p.scratch--

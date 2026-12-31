@@ -32,6 +32,9 @@ type Options struct {
 	// SkipVerify deletes a file's copy, the only one, without first checking that it rebuilds from the store.
 	SkipVerify bool
 	Pack       time.Duration // how long nothing must happen before what was stored is packed; 0: never
+	// Ignore are path.Match patterns of names, without their directories, of files left alone: kept as they
+	// are and never ingested unless asked for by name, nor is writing one a reason to put off or stop anything.
+	Ignore []string
 	// Rescan has the store rescanned at the start, as the admin page can ask, if it is owed one
 	// (Archive.RescanOwed): the analyzers or their secrets changed.
 	Rescan     bool
@@ -42,6 +45,19 @@ type Options struct {
 	Logf         func(format string, args ...any) // may be nil; called from several goroutines
 
 	spare func() (bool, time.Duration) // set in tests: drops.spare
+}
+
+// DefaultIgnore are what downloads under way are named, and what is kept beside them.
+var DefaultIgnore = []string{"*.aria2", "*.aria2__temp", "*.part", "*.crdownload"}
+
+// checkIgnore is why ps are no Options.Ignore.
+func checkIgnore(ps []string) error {
+	for _, p := range ps {
+		if _, err := path.Match(p, ""); err != nil || p == "" || strings.Contains(p, "/") {
+			return fmt.Errorf("mount: %q is not a pattern of a file's name", p)
+		}
+	}
+	return nil
 }
 
 // Serve mounts st, which a is of, at dir, an empty directory, until ctx is done or it is
@@ -57,6 +73,9 @@ func Serve(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir st
 		if err := reassemble.ValidRefName(o.Prefix); err != nil {
 			return err
 		}
+	}
+	if err := checkIgnore(o.Ignore); err != nil {
+		return err
 	}
 	if err := mountable(st.Dir(), dir); err != nil {
 		return err
@@ -111,7 +130,7 @@ func Serve(ctx context.Context, st *fsstore.Store, a *reassemble.Archive, dir st
 	if err != nil {
 		return err
 	}
-	o.Logf("%s mounted at %s, %d files waiting (Ctrl-C stops)", st.Dir(), dir, len(d.waiting))
+	o.Logf("%s mounted at %s, %d files waiting (Ctrl-C stops)", st.Dir(), dir, d.coming())
 	if owed {
 		d.logf("the analyzers or their secrets are not those of the last rescan: rescanning")
 	}

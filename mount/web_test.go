@@ -433,6 +433,97 @@ func TestRescanAsked(t *testing.T) {
 	}
 }
 
+// TestIgnored: a file whose name is ignored is not ingested and puts nothing off, until it is renamed or
+// asked for; one with a name like it is as any other.
+func TestIgnored(t *testing.T) {
+	const alone, comes = "ignored", "waiting"
+	for _, tt := range []struct {
+		name, to string // to: renamed, once written
+		ask      bool   // to have it stored now
+		ignore   []string
+		state    string // then
+	}{
+		{"x.zip", "", false, DefaultIgnore, comes},
+		{"x.zip.aria2", "", false, DefaultIgnore, alone},
+		{"x.zip.aria2__temp", "", false, DefaultIgnore, alone},
+		{"x.zip.aria2__temp", "x.zip.aria2", false, DefaultIgnore, alone},
+		{"in/it/x.crdownload", "", false, DefaultIgnore, alone},
+		{".part", "", false, DefaultIgnore, alone},
+		{"x.zip.part", "x.zip", false, DefaultIgnore, comes},
+		{"x.zip", "x.zip.part", false, DefaultIgnore, alone},
+		{"x.zip.part", "", true, DefaultIgnore, comes},
+		{"x.part.zip", "", false, DefaultIgnore, comes},
+		{"x.part1", "", false, DefaultIgnore, comes},
+		{"xpart", "", false, DefaultIgnore, comes},
+		{"in.part/x", "", false, DefaultIgnore, comes},
+		{"x.zip.part", "", false, nil, comes},
+		{"x1.tmp", "", false, []string{"y", "x?.tmp"}, alone},
+		{"x.part", "", false, []string{"y", "x?.tmp"}, comes},
+	} {
+		t.Run(fmt.Sprint(tt.name, " ", tt.to, " ", tt.ask, " ", len(tt.ignore)), func(t *testing.T) {
+			st, err := fsstore.Open(newStore(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			a := reassemble.New(st, builtin.Registry())
+			defer a.Close()
+			d, err := openDrops(st, a, Options{Logf: t.Logf, Ignore: tt.ignore})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.lock.Close()
+			long := time.Now().Add(-time.Hour)
+			d.changed = long
+			h, err := d.create(tt.name, true, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.f.WriteString("some text"); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.close(); err != nil {
+				t.Fatal(err)
+			}
+			now := tt.name
+			if tt.to != "" {
+				if err := d.rename(tt.name, tt.to, false); err != nil {
+					t.Fatal(err)
+				}
+				now = tt.to
+			}
+			if tt.ask {
+				if err := d.storeNow(now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := d.status("")
+			if err != nil || len(s.Files) != 1 || s.Files[0].Name != now || s.Files[0].State != tt.state {
+				t.Fatalf("listed as %+v, want %s: %v", s.Files, tt.state, err)
+			}
+			if tt.name == now && !tt.ask && d.changed.Equal(long) != (tt.state == alone) {
+				t.Errorf("put off what waits for quiet: %v", !d.changed.Equal(long))
+			}
+			stopped := false
+			d.rescanning = func() { stopped = true }
+			run, _ := d.next(t.Context())
+			if want := tt.state == comes; (run != nil) != want || stopped != want || d.coming() != map[bool]int{true: 1}[want] {
+				t.Fatalf("ingested: %v, stopping a rescan: %v, %d to come; want %v", run != nil, stopped, d.coming(), want)
+			}
+			if run == nil {
+				if b, err := os.ReadFile(d.file(now)); err != nil || string(b) != "some text" {
+					t.Errorf("kept as %q, %v", b, err)
+				}
+				return
+			}
+			run()
+			if _, err := st.Ref(now); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
 // TestChoresAsked asks for a gc, a sweep and a purge: a pause holds any, an ingest stops it until all is
 // quiet, and then it takes what it should and nothing else.
 func TestChoresAsked(t *testing.T) {

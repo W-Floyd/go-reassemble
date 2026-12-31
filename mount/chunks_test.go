@@ -22,7 +22,7 @@ import (
 )
 
 func TestChangedChunks(t *testing.T) {
-	const w, a, d, r = reassemble.ChunkWaiting, reassemble.ChunkActive, reassemble.ChunkDone, reassemble.ChunkReused
+	const w, q, a, d, r = reassemble.ChunkWaiting, reassemble.ChunkQueued, reassemble.ChunkActive, reassemble.ChunkDone, reassemble.ChunkReused
 	type chunks struct {
 		per    int
 		ends   []int64
@@ -34,17 +34,17 @@ func TestChangedChunks(t *testing.T) {
 		want     webChunks
 	}{
 		{"new", chunks{}, chunks{1, []int64{4, 6, 9}, []reassemble.ChunkState{d, d, w}},
-			webChunks{Per: 1, Reset: true, Lens: []int64{4, 2, 3}, Runs: [][3]int{{0, 2, 2}}}},
+			webChunks{Per: 1, Reset: true, Lens: []int64{4, 2, 3}, Runs: [][3]int{{0, 2, 3}}}},
 		{"one state", chunks{1, []int64{4, 6, 9}, []reassemble.ChunkState{d, a, w}}, chunks{1, []int64{4, 6, 9}, []reassemble.ChunkState{d, r, w}},
-			webChunks{Per: 1, From: 3, Lens: []int64{}, Runs: [][3]int{{1, 1, 3}}}},
+			webChunks{Per: 1, From: 3, Lens: []int64{}, Runs: [][3]int{{1, 1, 4}}}},
 		{"more, the last grown", chunks{2, []int64{4, 6}, []reassemble.ChunkState{d, d}}, chunks{2, []int64{4, 8, 9}, []reassemble.ChunkState{d, a, a}},
-			webChunks{Per: 2, From: 1, Lens: []int64{4, 1}, Runs: [][3]int{{1, 2, 1}}}},
-		{"back to waiting", chunks{1, []int64{4}, []reassemble.ChunkState{a}}, chunks{1, []int64{4}, []reassemble.ChunkState{w}},
-			webChunks{Per: 1, From: 1, Lens: []int64{}, Runs: [][3]int{{0, 1, 0}}}},
+			webChunks{Per: 2, From: 1, Lens: []int64{4, 1}, Runs: [][3]int{{1, 2, 2}}}},
+		{"queued", chunks{1, []int64{4}, []reassemble.ChunkState{a}}, chunks{1, []int64{4}, []reassemble.ChunkState{q}},
+			webChunks{Per: 1, From: 1, Lens: []int64{}, Runs: [][3]int{{0, 1, 1}}}},
 		{"others, fewer", chunks{1, []int64{4, 6}, []reassemble.ChunkState{d, d}}, chunks{1, []int64{4}, []reassemble.ChunkState{a}},
-			webChunks{Per: 1, Reset: true, Lens: []int64{4}, Runs: [][3]int{{0, 1, 1}}}},
+			webChunks{Per: 1, Reset: true, Lens: []int64{4}, Runs: [][3]int{{0, 1, 2}}}},
 		{"merged", chunks{1, []int64{4, 6}, []reassemble.ChunkState{d, w}}, chunks{2, []int64{6}, []reassemble.ChunkState{a}},
-			webChunks{Per: 2, Reset: true, Lens: []int64{6}, Runs: [][3]int{{0, 1, 1}}}},
+			webChunks{Per: 2, Reset: true, Lens: []int64{6}, Runs: [][3]int{{0, 1, 2}}}},
 	} {
 		of := func(c chunks) reassemble.TaskChunks {
 			return reassemble.TaskChunks{Per: c.per, Ends: c.ends, States: c.states}

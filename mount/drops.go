@@ -125,6 +125,7 @@ type drop struct {
 	cancel   context.CancelFunc  // of the ingest under way, else nil
 	partial  *reassemble.Partial // what that ingest has so far
 	checking bool                // ingested, not yet checked
+	asked    bool                // to be stored even if ignored
 }
 
 // attr is what a ref does not keep of a file. It is a note in the store, and holds only while
@@ -203,12 +204,30 @@ func kick(c chan struct{}) {
 
 func (d *drops) wake() { kick(d.kick) }
 
+// ignores is whether a file so named is left alone.
+func (d *drops) ignores(name string) bool {
+	return slices.ContainsFunc(d.o.Ignore, func(p string) bool { ok, _ := path.Match(p, path.Base(name)); return ok })
+}
+
+// coming is how many files are to be stored. d.mu is held.
+func (d *drops) coming() (n int) {
+	for _, w := range d.waiting {
+		if d.state(w) != "ignored" {
+			n++
+		}
+	}
+	return n
+}
+
 // touch says w's bytes may have changed: an ingest of them stops. d.mu is held.
 func (d *drops) touch(w *drop) {
 	w.gen++
-	w.fails, w.err = 0, nil
-	d.changed = time.Now()
-	w.due = d.changed.Add(d.o.Settle)
+	w.fails, w.err, w.asked = 0, nil, false
+	now := time.Now()
+	if !d.ignores(w.name) {
+		d.changed = now
+	}
+	w.due = now.Add(d.o.Settle)
 	if w.cancel != nil {
 		w.cancel()
 	}
@@ -650,6 +669,9 @@ func (d *drops) rename(from, to string, noReplace bool) error {
 	delete(d.waiting, from)
 	w.name = to
 	d.waiting[to] = w
+	if d.ignores(from) != d.ignores(to) { // a download done, say
+		d.touch(w)
+	}
 	return nil
 }
 
@@ -755,7 +777,7 @@ func (d *drops) next(ctx context.Context) (run func(), wait time.Duration) {
 	}
 	var w *drop
 	for _, x := range d.waiting {
-		if x.writers == 0 && x.cancel == nil && (w == nil || x.due.Before(w.due)) {
+		if x.writers == 0 && x.cancel == nil && (x.asked || !d.ignores(x.name)) && (w == nil || x.due.Before(w.due)) {
 			w = x
 		}
 	}

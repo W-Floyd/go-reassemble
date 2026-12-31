@@ -174,6 +174,8 @@ func TestCLI(t *testing.T) {
 		{args: []string{}, wantErr: "usage"},
 		{args: []string{"--store", store, "mount"}, wantErr: "one directory"},
 		{args: []string{"--store", store, "mount", "--ingests", "0", dir}, wantErr: "1 or more"},
+		{args: []string{"--store", store, "mount", "--ignore", "*.part,[", dir}, wantErr: `"[" is not a pattern`},
+		{args: []string{"--store", store, "mount", "--ignore", "a/*", dir}, wantErr: `"a/*" is not a pattern`},
 		{args: []string{"--store", store, "--read-only", "mount", dir}, wantErr: "--read-only"},
 		{args: []string{"--store", store, "mount", store}, wantErr: "is not empty"},
 		{args: []string{"--store", store, "ingest", "--nope"}, wantErr: "ingest: unknown flag"},

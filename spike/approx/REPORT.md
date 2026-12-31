@@ -56,8 +56,9 @@ And a range of the file is built from its start, as with any `hdiffpatch@1`.
 preflate refuses these with `NoCompressionCandidates`, and rankflate was only tried when corrections
 passed the limit. Of 30 drawn by size, rankflate takes all 30, with side information of 0.4% of the
 stream. It is now tried whatever preflate's reason (`analyze/deflate`): the analyzer opens the 28 of
-1 MiB and up, and each rebuilds exactly; the other two are under `rankflateRefused`. 1.16 GB of the
-1.32 is in streams that size.
+1 MiB and up, and each rebuilds exactly. 1.16 GB of the 1.32 is in streams that size. Of those of
+4 KiB to 1 MiB, 777 in 31 archives, rankflate takes all 60 drawn at random; `rankflateRefused` is now
+4 KiB, not 1 MiB. Nearly all share one encoder, and 56 took parameters fitted on an earlier one.
 
 Opened, they take 7% more alone (89.6 MB of streams, 95.9 of plain text at zstd 3). The gain is in
 what is alike: of two versions of one library, 32.8 MB each as streams, the second is a 32.1 MB

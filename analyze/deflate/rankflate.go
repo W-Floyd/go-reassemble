@@ -26,9 +26,9 @@ var rankflateFrom atomic.Int64
 func init() { rankflateFrom.Store(64 << 20) }
 
 // rankflateRefused is the smallest stream rankflate analyzes after preflate refuses it, unless
-// it takes none (rankflateFrom): it knows encoders preflate does not, but its Detect costs more
-// than leaving a small stream whole does.
-var rankflateRefused int64 = 1 << 20
+// it takes none (rankflateFrom): it knows encoders preflate does not. Most of an archive's take the
+// parameters fitted on its first (priors): 60 of 4 KiB to 1 MiB took 77 ms each, 174 fitting their own.
+var rankflateRefused int64 = 4 << 10
 
 // takesRefused reports whether, taking first streams of from bytes and up, rankflate is left any
 // that preflate refuses.

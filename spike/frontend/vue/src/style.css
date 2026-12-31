@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; --bg: light-dark(#f8fafc, #0f172a); --card: light-dark(#fff, #1e293b); --line: light-dark(#e2e8f0, #334155); --dim: light-dark(#64748b, #94a3b8); --link: light-dark(#1d4ed8, #93c5fd); --bad: light-dark(#b91c1c, #fca5a5); --active: light-dark(#d97706, #fbbf24); --done: light-dark(#2563eb, #60a5fa); --queued: light-dark(#a5b4fc, #4c5a9e); --reused: light-dark(#0d9488, #2dd4bf); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); font: 14px/1.5 system-ui, sans-serif; }
+header { display: flex; gap: 16px; align-items: center; padding: 10px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
+h1 { font-size: 16px; margin: 0; } h2 { font-size: 14px; margin: 0; }
+nav a { padding: 4px 10px; border-radius: 6px; color: inherit; text-decoration: none; } nav a[aria-current] { background: var(--line); font-weight: 600; }
+main { padding: 20px 24px; max-width: 72rem; margin: 0 auto; display: grid; gap: 16px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; min-width: 0; }
+.head { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 14px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 12px; padding: 14px; } .stats b { display: block; font-size: 18px; } .stats span, .num, dt { color: var(--dim); }
+table { width: 100%; border-collapse: collapse; } td { padding: 6px 14px; border-top: 1px solid var(--line); } .num { text-align: right; font-variant-numeric: tabular-nums; }
+a { color: var(--link); } .error { color: var(--bad); padding: 10px 14px; }
+button, input { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: inherit; }
+.map { position: relative; padding: 0 14px 10px; } .map canvas { display: block; width: 100%; cursor: pointer; } .map.zoomed canvas { outline: 2px solid var(--active); outline-offset: 2px; } .map button { margin-top: 10px; }
+.job { display: flex; gap: 12px; padding: 5px 14px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; } .job > :last-child { margin-left: auto; }
+.tip { position: fixed; pointer-events: none; max-width: min(34rem, calc(100vw - 16px)); padding: 8px 12px; background: var(--card); border: 1px solid var(--dim); border-radius: 8px; box-shadow: 0 4px 16px #0004; overflow-wrap: anywhere; } .tip dl { display: grid; grid-template-columns: auto 1fr; gap: 0 12px; margin: 4px 0 0; } .tip dd { margin: 0; }

@@ -1165,7 +1165,7 @@ func (d *drops) joinRun(ctx context.Context) func() {
 		stopped := ctx.Err() != nil
 		d.joining()
 		d.joining = nil
-		if rep.Joined > 0 {
+		if rep.Joined > 0 || rep.Trashed > 0 {
 			if err := d.owePack(); err != nil {
 				d.logf("%v", err)
 			}

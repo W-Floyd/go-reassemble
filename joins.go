@@ -639,7 +639,71 @@ func (a *Archive) joinParts(ctx context.Context, ans analyzers, rep *RescanRepor
 			return lost, err
 		}
 	}
-	return lost, nil
+	return lost, a.freeJoined(ctx, rep)
+}
+
+// freeJoined lets go of the parts still stored of files joined before, trying each file once in an archive's life.
+func (a *Archive) freeJoined(ctx context.Context, rep *RescanReport) error {
+	if a.keepBlobs {
+		return nil
+	}
+	var vs []View
+	if err := a.store.ViewRows(func(v View) error {
+		if v.By == joinedBy {
+			vs = append(vs, v)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, v := range vs {
+		if _, asked := a.partsAsked.Load(v.ID); asked {
+			continue
+		}
+		rs, err := a.store.Recipes(v.ID)
+		if err != nil {
+			return err
+		}
+		if ListedRecipe(rs) == nil {
+			continue
+		}
+		for _, r := range rs {
+			parts := laidOut(r)
+			if len(parts) == 0 || parts[0].ID != v.Of {
+				continue
+			}
+			stored := false
+			for _, p := range parts {
+				if isGap(p) {
+					continue
+				}
+				if _, err := a.store.BlobSize(p.ID); err == nil {
+					stored = true
+					break
+				} else if !errors.Is(err, ErrNotFound) {
+					return err
+				}
+			}
+			if !stored {
+				continue
+			}
+			id, err := r.ID()
+			if err != nil {
+				return err
+			}
+			a.partsAsked.Store(v.ID, true)
+			freed, err := a.freeParts(ctx, parts, v.Name, r.Target.Digests(), id, nil)
+			rep.Trashed += freed
+			var u *UnbuildableError
+			if errors.As(err, &u) || errors.Is(err, ErrNotFound) {
+				a.logf("%s %s: its parts are kept: %v", v.ID, v.Name, err)
+			} else if err != nil {
+				a.partsAsked.Delete(v.ID)
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // UnjoinableError is Join's of parts that are not one file by its format: they are as they
@@ -825,6 +889,15 @@ func (a *Archive) joinedOf(ctx context.Context, parts []Digests) (d Digests, id 
 
 // joinedParts are the parts r joins, nil if it is no recipe of a joined file's.
 func joinedParts(r *Recipe) []Digests {
+	parts := laidOut(r)
+	if slices.ContainsFunc(parts, isGap) { // members' zeros: not parts
+		return nil
+	}
+	return parts
+}
+
+// laidOut is joinedParts, with the gaps between them.
+func laidOut(r *Recipe) []Digests {
 	if r.Meta == nil || r.Meta.Analyzer != metaJoin {
 		return nil
 	}
@@ -836,7 +909,11 @@ func joinedParts(r *Recipe) []Digests {
 	}
 	out := make([]Digests, len(p.Segments))
 	for i, s := range p.Segments {
-		if s[0] < 0 || s[0] >= int64(len(r.Inputs)) { // members' zeros: not parts
+		if s[0] < 0 {
+			out[i] = gapPart(s[2])
+			continue
+		}
+		if s[0] >= int64(len(r.Inputs)) {
 			return nil
 		}
 		in := r.Inputs[s[0]].Ref
@@ -1049,8 +1126,9 @@ func (a *Archive) decomposeParts(ctx context.Context, ans analyzers, j joinSet, 
 
 // freeParts gives each of parts, which end to end are d, a recipe as a range of it, and deletes
 // its blob, or the recipe pack gave it for one: only if d builds without any of them, and
-// without recipe id, which joins them. One decomposed itself is left. It returns the bytes of
-// the blobs moved to trash.
+// without recipe id, which joins them. One decomposed itself is left. What in d builds only as a
+// delta of a part is first stored whole (inTheWay). It returns the bytes of the blobs moved to
+// trash.
 //
 // With pp, the blobs of pp.own are destroyed: but first every part is rebuilt with all their
 // blobs hidden (proveWithout), and each batch that deletes some checks that what that read is
@@ -1089,7 +1167,7 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 			return 0, err
 		}
 		for _, r := range rs {
-			if r.Meta != nil && (r.Meta.Analyzer == metaDelta || r.Meta.Analyzer == metaChunks) {
+			if isPacked(r) {
 				rid, err := r.ID()
 				if err != nil {
 					return 0, err
@@ -1109,6 +1187,8 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 	if len(todo) == 0 {
 		return 0, nil
 	}
+	type undone struct{ target, recipe Hash }
+	var deltas []undone // of what is stored whole instead
 	var x *aheadCheck
 	// Reads every recipe under d: without the write lock, unless a is in a batch already.
 	builds := func(a *Archive) (ok bool, err error) {
@@ -1118,8 +1198,42 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 		return ok, err
 	}
 	inBatch := a.work != nil || a.uncommitted() // others' writes in it are in no commit yet
-	if ok, err := builds(a); err != nil || !ok {
+	ok, err := builds(a)
+	if err != nil {
 		return 0, err
+	}
+	if !ok {
+		room := int64(0)
+		for _, p := range todo {
+			if p.blob {
+				room += p.Size
+			}
+		}
+		whole, err := a.inTheWay(x.c, d.ID, room)
+		if err != nil {
+			return 0, err
+		}
+		if len(whole) == 0 {
+			a.logf("%s %s: keeping its parts: it does not build without them", d.ID, path)
+			return 0, nil
+		}
+		for _, w := range whole {
+			a.logf("%s: stored whole, not as a delta: %s needs its parts for it", w.ID, path)
+			if err := a.keepAsBlob(ctx, w.ID, TargetOf(w)); err != nil {
+				return 0, err
+			}
+			ids, err := a.recipesWhere(w.ID, isPacked)
+			if err != nil {
+				return 0, err
+			}
+			for rid := range ids {
+				dropped[rid] = true
+				deltas = append(deltas, undone{w.ID, rid})
+			}
+		}
+		if ok, err = builds(a); err != nil || !ok {
+			return 0, err
+		}
 	}
 	if err := a.batch(func(a *Archive) error {
 		for _, p := range todo {
@@ -1205,6 +1319,11 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 					return err
 				}
 			}
+			for _, u := range deltas {
+				if err := a.trashRecipe(u.target, u.recipe, ReasonRedone); err != nil {
+					return err
+				}
+			}
 			for _, p := range group {
 				for _, rid := range p.packed {
 					if err := a.trashRecipe(p.ID, rid, ReasonDecomposed); err != nil {
@@ -1226,6 +1345,9 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 			return nil
 		})
 		done := err == nil && ok && stands && held
+		if done {
+			deltas = nil
+		}
 		for i, p := range group {
 			if done && p.blob {
 				own := pp != nil && pp.own[p.ID]
@@ -1264,6 +1386,51 @@ func (a *Archive) freeParts(ctx context.Context, parts []Digests, path string, d
 		todo = todo[len(group):]
 	}
 	return freed, nil
+}
+
+// isPacked is whether r is what pack made its object, a delta.
+func isPacked(r *Recipe) bool {
+	return r.Meta != nil && (r.Meta.Analyzer == metaDelta || r.Meta.Analyzer == metaChunks)
+}
+
+// inTheWay is what d, which c found not to build, builds with once stored whole: deltas whose bases
+// do not build. None if nothing does it, or not in room bytes. c is of no use after.
+func (a *Archive) inTheWay(c *buildCheck, d Hash, room int64) ([]Digests, error) {
+	var out []Digests
+	for {
+		stuck := map[Hash]Digests{}
+		for _, ws := range c.waits {
+			for _, w := range ws {
+				if t := w.r.Target; w.left > 0 && c.ok[t.ID] == 0 && t.ID != d && isPacked(w.r) {
+					stuck[t.ID] = t.Digests()
+				}
+			}
+		}
+		found := false
+		for h, w := range stuck {
+			if c.ok[h] > 0 { // by one just found
+				continue
+			}
+			b, isDelta, err := a.deltaBase(h)
+			if err != nil {
+				return nil, err
+			}
+			if _, later := stuck[b]; isDelta && later { // it may build once its base does
+				continue
+			}
+			if room -= w.Size; room < 0 {
+				return nil, nil
+			}
+			out, found = append(out, w), true
+			c.found(h, nil)
+		}
+		if c.ok[d] > 0 {
+			return out, nil
+		}
+		if !found {
+			return nil, nil
+		}
+	}
 }
 
 func (a *Archive) joinRecipe(d Digests, segs [][3]int64, ins []InputSpec, by string) (*Recipe, error) {

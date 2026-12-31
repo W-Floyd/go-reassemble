@@ -71,6 +71,8 @@ type archive struct {
 	builds   builds // built for random reads (WithBuildCache)
 	copies   copies // WithCopies
 	settled  rescanSettled
+	// partsAsked are the joined files whose parts freeJoined tried to let go of.
+	partsAsked sync.Map
 	// planSlots bounds the plans looking up in the store at once (planLookups).
 	planSlots chan struct{}
 

@@ -308,3 +308,74 @@ func TestOverlay(t *testing.T) {
 		})
 	}
 }
+
+// TestOverlayPacked: a file of the image that pack made a delta of a span holds no span back: it is
+// stored whole, if that is less than what goes, as the image is joined or, joined before, after.
+func TestOverlayPacked(t *testing.T) {
+	const mib = 1 << 20
+	if mke2fs() == "" {
+		t.Skip("no mke2fs")
+	}
+	large := make([]byte, 3*mib)
+	rand.NewChaCha8([32]byte{5}).Read(large)
+	rest := make([]byte, 3*mib)
+	rand.NewChaCha8([32]byte{6}).Read(rest)
+	raw := makeExt4(t, []file{{"large", large}, {"rest", rest}}, "8M", "-t", "ext4", "-O", "^has_journal", "-b", "4096")
+	var fs []file
+	for i, ats := 0, []int{0, 4 * mib, 6 * mib, 8 * mib}; i < len(ats)-1; i++ {
+		fs = append(fs, file{fmt.Sprintf("system.img_sparsechunk.%d", i), overlayPart(raw, ats[i], ats[i+1])})
+	}
+	z := makeZip(fs, zip.Store)
+	id := reassemble.DefaultHash.Sum
+	for _, tt := range []struct {
+		name   string
+		before bool // joined by an archive that let go of nothing
+	}{{"as it is joined", false}, {"joined before", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := memstore.New()
+			a := newArchive(t, st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithEffort(reassemble.EffortStore))
+			for _, b := range [][]byte{large, raw[:4*mib]} { // the first span, last: packed against, not packed
+				if _, err := a.Ingest(ctx, bytes.NewReader(b), reassemble.Hint{Path: "large"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if rep, err := a.Pack(ctx); err != nil || rep.Deltas != 1 {
+				t.Fatalf("%d deltas, %v", rep.Deltas, err)
+			}
+			if _, err := st.BlobSize(id(large)); err == nil {
+				t.Fatal("the file was not made a delta of the span")
+			}
+			a = newArchive(t, st, Registry(), reassemble.WithLog(t.Logf), reassemble.WithKeepBlobs(tt.before))
+			if _, err := a.Ingest(ctx, bytes.NewReader(z), reassemble.Hint{Path: "1.zip"}); err != nil {
+				t.Fatal(err)
+			}
+			if tt.before {
+				a = newArchive(t, st, Registry(), reassemble.WithLog(t.Logf))
+				if rep, err := a.JoinParts(ctx); err != nil || rep.Joined != 0 || rep.Trashed == 0 {
+					t.Errorf("join again: %+v, %v", rep, err)
+				}
+			}
+			for i, span := range [][]byte{raw[:4*mib], raw[4*mib : 6*mib], raw[6*mib:]} {
+				if _, err := st.BlobSize(id(span)); err == nil {
+					t.Errorf("span %d is still a blob", i)
+				}
+			}
+			if _, err := st.BlobSize(id(large)); err != nil {
+				t.Errorf("the file is not stored whole: %v", err)
+			}
+			b := newArchive(t, st, Registry())
+			if _, err := b.Pack(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range [][]byte{raw, large, raw[:4*mib], z} {
+				if _, err := b.Verify(ctx, id(want), false); err != nil {
+					t.Errorf("%d bytes do not build: %v", len(want), err)
+				}
+			}
+			if rep, err := b.JoinParts(ctx); err != nil || rep.Joined != 0 || rep.Trashed != 0 {
+				t.Errorf("and again: %+v, %v; want nothing done", rep, err)
+			}
+		})
+	}
+}

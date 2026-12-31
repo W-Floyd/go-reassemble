@@ -553,12 +553,13 @@ function browse() {
     },
     dirHash(trail, dir) { return this.hashOf(trail) + (dir ? '&dir=' + encodeURIComponent(dir) : ''); },
     keepFolders() { try { localStorage.setItem('folders', this.folders ? 'yes' : 'no'); } catch { /* not kept */ } },
-    // crumbs are the objects gone through, and with folders on, the folders each was in.
+    // crumbs are the ref's folders and the objects gone through, and with folders on, the folders each was in.
     crumbs() {
       const out = [], folders = (trail, els) => els.forEach((name, i) => out.push({ name, hash: this.dirHash(trail, els.slice(0, i + 1).join('/')) }));
       this.trail.forEach((t, i) => {
-        const els = i && this.folders ? split(t.name) : [t.name];
-        folders(this.trail.slice(0, i), els.slice(0, -1));
+        const els = !i || this.folders ? split(t.name || '') : [t.name];
+        if (i) folders(this.trail.slice(0, i), els.slice(0, -1));
+        else els.slice(0, -1).forEach((name, k) => out.push({ name, hash: this.listHash({ prefix: els.slice(0, k + 1).join('/') + '/' }) }));
         out.push({ name: els.pop() || this.short(t.id), hash: this.hashOf(this.trail.slice(0, i + 1)) });
       });
       if (this.folders) folders(this.trail, split(this.dir));

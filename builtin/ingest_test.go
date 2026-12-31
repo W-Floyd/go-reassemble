@@ -426,6 +426,22 @@ func makeVdex(n int, version string, sizes ...int) []byte {
 	return slices.Concat(out, make([]byte, 4*n), dex, bytes.Repeat([]byte{7}, 80))
 }
 
+// makeContainerVdex is a VDEX file of one DEX container of DEX files of these sizes.
+func makeContainerVdex(n int, sizes ...int) []byte {
+	b := makeVdex(n, "041", sizes...)
+	total, at := 0, 0
+	for _, size := range sizes {
+		total += size
+	}
+	for _, size := range sizes {
+		h := b[60+4*n+at:]
+		binary.LittleEndian.PutUint32(h[0x70:], uint32(total))
+		binary.LittleEndian.PutUint32(h[0x74:], uint32(at))
+		at += size
+	}
+	return b
+}
+
 // makeCompactVdex is a VDEX file of dexes as compact DEX.
 func makeCompactVdex(t *testing.T, dexes ...[]byte) []byte {
 	section, err := dex.Compact(dexes)
@@ -851,7 +867,9 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "vdex of Android 9, a byte of a file wrong", data: flip(file{data: pieVdex}, "", len(pieVdex)-300).data},
 		{name: "vdex of Android 9, cut short", data: pieVdex[:len(pieVdex)-100]},
 		{name: "vdex of Android 9, more files than there are", data: slices.Concat(pieVdex[:12], []byte{255, 255, 255, 255}, pieVdex[16:])},
-		{name: "vdex of files that share data", data: makeVdex(1, "041", 5000)},
+		{name: "vdex of a DEX container", data: makeContainerVdex(3, 5000, 3000, 400_001), wantOp: "splice@1", streamed: true, passes: 1},
+		{name: "vdex of a DEX container, a checksum short", data: makeContainerVdex(2, 5000, 3000, 400_001)},
+		{name: "vdex of a DEX container of a wrong size", data: makeVdex(1, "041", 5000)},
 		{name: "vdex of nothing", data: makeVdex(0, "039")},
 		{name: "vdex, a file cut short", data: makeVdex(2, "039", 5000, 3000)[:6000]},
 		{name: "signed image of lz4", data: append(makeSigned(lz, len(lz)), make([]byte, 11)...), wantOp: "splice@1", members: 3, passes: 1},

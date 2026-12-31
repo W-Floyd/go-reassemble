@@ -18,6 +18,26 @@ func dexFile(size, says int) []byte {
 	return b
 }
 
+// container is a DEX container of files of sizes, whose headers say what set makes them.
+func container(set func(i int, h []byte), sizes ...int) []byte {
+	total := 0
+	for _, n := range sizes {
+		total += n
+	}
+	var out []byte
+	for i, n := range sizes {
+		b := dexFile(n, n)
+		copy(b, "dex\n041\x00")
+		binary.LittleEndian.PutUint32(b[0x70:], uint32(total))
+		binary.LittleEndian.PutUint32(b[0x74:], uint32(len(out)))
+		if set != nil {
+			set(i, b)
+		}
+		out = append(out, b...)
+	}
+	return out
+}
+
 // TestWalk: the files are where the sections say, whatever their order, and the spans cover all;
 // a header that lies is refused.
 func TestWalk(t *testing.T) {
@@ -30,6 +50,18 @@ func TestWalk(t *testing.T) {
 			}
 		}
 		return append(b, slices.Concat(body...)...)
+	}
+	// of is a file of n checksums and DEX files.
+	of := func(n int, dex ...[]byte) []byte {
+		b := slices.Concat(dex...)
+		return file(2, []section{{0, 36, uint32(4 * n)}, {1, uint32(36 + 4*n), uint32(len(b))}}, make([]byte, 4*n), b)
+	}
+	set := func(which, at int, v uint32) func(int, []byte) {
+		return func(i int, h []byte) {
+			if i == which {
+				binary.LittleEndian.PutUint32(h[at:], v)
+			}
+		}
 	}
 	sums, tail := make([]byte, 8), []byte("tail")
 	two := slices.Concat(dexFile(201, 201), make([]byte, 3), dexFile(300, 300))
@@ -59,6 +91,24 @@ func TestWalk(t *testing.T) {
 		{"Android 10's, of no files", []byte("vdex021\x00002\x00\x00\x00\x00\x00"), false, nil},
 		{"Android 10's, without its DEX files", []byte("vdex021\x00000\x00\x01\x00\x00\x00"), false, nil},
 		{"version 020", []byte("vdex020\x00002\x00\x01\x00\x00\x00"), false, nil},
+		{"a container of one", of(1, container(nil, 201)), true, []member{{"classes.dex", 40, 201}}},
+		{"a container of three", of(3, container(nil, 200, 120, 301)), true, []member{{"classes.dex", 48, 621}}},
+		{"a container, a file and a container", of(4, container(nil, 200, 121), make([]byte, 3), dexFile(300, 300), container(nil, 120)), true,
+			[]member{{"classes.dex", 52, 321}, {"classes2.dex", 376, 300}, {"classes3.dex", 676, 120}}},
+		{"a container of more files than checksums", of(1, container(nil, 200, 120)), true, nil},
+		{"a container of fewer files than checksums", of(3, container(nil, 200, 120)), true, nil},
+		{"a container of files not aligned", of(2, container(nil, 201, 120)), true, nil},
+		{"a container past the end", of(1, container(set(0, 0x70, 1<<32-1), 200)), true, nil},
+		{"a container of no size", of(1, container(set(0, 0x70, 0), 200)), true, nil},
+		{"a container less than its file", of(1, container(set(0, 0x70, 196), 200)), true, nil},
+		{"a container that ends in its second file", of(2, container(func(_ int, h []byte) { binary.LittleEndian.PutUint32(h[0x70:], 260) }, 200, 120)), true, nil},
+		{"a container that starts elsewhere", of(1, container(set(0, 0x74, 200), 200)), true, nil},
+		{"a container whose second file is elsewhere", of(2, container(set(1, 0x74, 0), 200, 120)), true, nil},
+		{"a container whose second file is of another", of(2, container(set(1, 0x70, 120), 200, 120)), true, nil},
+		{"a container whose second file is of no size", of(2, container(set(1, 0x20, 0), 200, 120)), true, nil},
+		{"a container whose second file is not one", of(2, container(func(i int, h []byte) { copy(h, []string{"dex\n041", "dex\n039"}[i]) }, 200, 120)), true, nil},
+		{"a container's header cut short", of(1, container(nil, 200)[:0x74]), true, nil},
+		{"a newer version", of(1, bytes.Replace(container(nil, 200), []byte("041"), []byte("042"), 1)), false, nil},
 		{"no sections", file(0, nil), false, nil},
 		{"sections without end", file(1<<32-1, []section{{0, 36, 8}, {1, 44, 504}}, sums, two), false, nil},
 		{"checksums without end", file(2, []section{{0, 36, 1<<32 - 4}, {1, 44, 504}}, sums, two), false, nil},

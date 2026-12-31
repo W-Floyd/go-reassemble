@@ -1,8 +1,10 @@
-// Package vdex decomposes VDEX files (versions 019, 021 and 027: Android 9 to 14), which hold what
+// Package vdex decomposes VDEX files (versions 019, 021 and 027: Android 9 and later), which hold what
 // is known of an app's verified code, into the DEX files in them, the same as their package's: as a
 // splice@1 of those and the rest, the header and what the verifier and class lookup keep, or, of
 // compact DEX files, as a cdex of them and the DEX files they were made from: cdex@1, or cdex@2 of
 // 019 and 021, which are opened only if compact.
+//
+// A DEX container (DEX 041) is one file, of one DEX file or more, each with a CRC-32 of its own here.
 //
 // The header of 027 says how many sections there are, and each one's kind, offset and size. One has
 // a CRC-32 for each DEX file, and one the files, each at a multiple of 4 bytes. They are the
@@ -27,7 +29,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "vdex", Version: 3}
+var ID = reassemble.OpID{Name: "vdex", Version: 4}
 
 const (
 	magic      = "vdex027\x00"
@@ -45,8 +47,13 @@ const (
 
 	dexHeader = 0x70
 	dexSizeAt = 0x20
-	// dexNewest is the last version of DEX whose files are each whole: from 041, several share data.
-	dexNewest = "040"
+	dexNewest = "041"
+	// dexContainer is the version from which a file is a container of one DEX file or more, that share
+	// data, one after another. Each has a longer header, with the container's size and its place there.
+	dexContainer    = "041"
+	containerHeader = 0x78
+	containerSizeAt = 0x70
+	headerOffsetAt  = 0x74
 )
 
 type Analyzer struct{}
@@ -69,8 +76,8 @@ func (Analyzer) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
 	return isDex(head[l.off:]) || isCompact(head[l.off:])
 }
 
-// SniffVersion is raised with versions 2 and 3, for what those sniff as well.
-func (Analyzer) SniffVersion() int { return 3 }
+// SniffVersion is raised with versions 2 to 4, for what those sniff as well.
+func (Analyzer) SniffVersion() int { return 4 }
 
 // isOld reports whether b starts a VDEX file of Android 9 to 11 with DEX files in it.
 func isOld(b []byte) bool {
@@ -80,7 +87,7 @@ func isOld(b []byte) bool {
 
 func isCompact(b []byte) bool { return bytes.HasPrefix(b, []byte("cdex001\x00")) }
 
-// isDex reports whether b starts a DEX file that is whole on its own.
+// isDex reports whether b starts a DEX file of a version that is known.
 func isDex(b []byte) bool {
 	return len(b) >= 8 && string(b[:4]) == "dex\n" && b[7] == 0 && string(b[4:7]) >= "035" && string(b[4:7]) <= dexNewest
 }
@@ -148,7 +155,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	} else if l != nil {
 		return compact(obj, cdex.ID, cdex.Params{At: l.off}, emit)
 	}
-	return splice.FromSpans(obj, emit, func(span func(reassemble.Span) error) error {
+	spans := func(span func(reassemble.Span) error) error {
 		r := io.NewSectionReader(obj, 0, obj.Size())
 		return walk(ctx, r, func(n int64) (int64, error) {
 			at, _ := r.Seek(0, io.SeekCurrent)
@@ -156,7 +163,12 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			_, err := r.Seek(n, io.SeekCurrent)
 			return n, err
 		}, obj.Size(), span)
-	})
+	}
+	// Refused before a member is stored: it reads headers only.
+	if err := spans(func(reassemble.Span) error { return nil }); err != nil {
+		return nil, err
+	}
+	return splice.FromSpans(obj, emit, spans)
 }
 
 // Stream reports the members Analyze would emit, reading the file once.
@@ -307,38 +319,92 @@ func walk(ctx context.Context, r io.Reader, skip func(n int64) (int64, error), s
 	if err := pass(l.off - at); err != nil {
 		return err
 	}
-	fh := make([]byte, dexHeader)
-	for i := range l.n {
+	fh := make([]byte, containerHeader)
+	// header reads a DEX file's header, and returns how long that is, and its container, 0 if in none.
+	header := func(i int) (length, container int64, err error) {
+		if i >= l.n {
+			return 0, 0, fmt.Errorf("more DEX files than %d", l.n)
+		}
+		if at+dexHeader > l.end {
+			return 0, 0, fmt.Errorf("%d DEX files, want %d", i, l.n)
+		}
+		if _, err := io.ReadFull(r, fh[:dexHeader]); err != nil {
+			return 0, 0, err
+		}
+		if !isDex(fh) {
+			return 0, 0, fmt.Errorf("DEX file %d is %q", i, fh[:8])
+		}
+		n, left := int64(dexHeader), l.end-at
+		if string(fh[4:7]) >= dexContainer {
+			if n = containerHeader; n > left {
+				return 0, 0, fmt.Errorf("DEX file %d is cut short", i)
+			}
+			if _, err := io.ReadFull(r, fh[dexHeader:]); err != nil {
+				return 0, 0, err
+			}
+			container = int64(binary.LittleEndian.Uint32(fh[containerSizeAt:]))
+		}
+		length = int64(binary.LittleEndian.Uint32(fh[dexSizeAt:]))
+		if length < n || length > left {
+			return 0, 0, fmt.Errorf("DEX file %d is %d bytes, of %d left", i, length, left)
+		}
+		if n == containerHeader && container < length {
+			return 0, 0, fmt.Errorf("DEX file %d is %d bytes, of a container of %d", i, length, container)
+		}
+		at += n
+		return length, container, nil
+	}
+	for i, file := 0, 0; i < l.n; file++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := pass(-(at - l.off) & 3); err != nil {
 			return err
 		}
-		if at+dexHeader > l.end {
-			return fmt.Errorf("%d DEX files, want %d", i, l.n)
-		}
-		if _, err := io.ReadFull(r, fh); err != nil {
+		start := at
+		length, container, err := header(i)
+		if err != nil {
 			return err
 		}
-		if !isDex(fh) {
-			return fmt.Errorf("DEX file %d is %q", i, fh[:8])
+		whole := length
+		if container > 0 {
+			whole = container
 		}
-		length := int64(binary.LittleEndian.Uint32(fh[dexSizeAt:]))
-		if length < dexHeader || length > l.end-at {
-			return fmt.Errorf("DEX file %d is %d bytes, of %d left", i, length, l.end-at)
+		if whole > l.end-start {
+			return fmt.Errorf("a container of %d bytes, of %d left", whole, l.end-start)
 		}
-		if at > done {
-			if err := span(reassemble.Span{Off: done, Len: at - done}); err != nil {
+		if start > done {
+			if err := span(reassemble.Span{Off: done, Len: start - done}); err != nil {
 				return err
 			}
 		}
-		if err := span(reassemble.Span{Off: at, Len: length, Member: &reassemble.Entry{Path: dexName(i)}, Final: true}); err != nil {
+		// Not final if the rest of a container is yet to be checked.
+		if err := span(reassemble.Span{Off: start, Len: whole, Member: &reassemble.Entry{Path: dexName(file)}, Final: whole == length}); err != nil {
 			return err
 		}
-		at += dexHeader
-		if err := pass(length - dexHeader); err != nil {
-			return err
+		// The DEX files of a container fill it, and each says where it is.
+		for off := int64(0); ; {
+			if in := int64(binary.LittleEndian.Uint32(fh[headerOffsetAt:])); container > 0 && in != off {
+				return fmt.Errorf("DEX file %d is at %d of its container, says %d", i, off, in)
+			}
+			i++
+			off += length
+			if err := pass(start + off - at); err != nil {
+				return err
+			}
+			if off == whole {
+				break
+			}
+			if off > whole || off&3 != 0 { // which Android would have padded
+				return fmt.Errorf("DEX files to %d of a container of %d", off, whole)
+			}
+			var c int64
+			if length, c, err = header(i); err != nil {
+				return err
+			}
+			if c != container {
+				return fmt.Errorf("DEX file %d is of a container of %d, not %d", i, c, container)
+			}
 		}
 		done = at
 	}

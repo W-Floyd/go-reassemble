@@ -58,8 +58,18 @@ func (s *Store) Pinned(now time.Time) ([]reassemble.Hash, error) {
 	return hs, nil
 }
 
+// dropPinsEvery is how often DropPins looks for expired rows: it reads them all, and a rescan
+// holding a million pins calls it for each blob it frees.
+const dropPinsEvery = time.Minute
+
+// DropPins between looks only takes the write lock, as callers rely on: Pinned passes over
+// expired rows.
 func (s *Store) DropPins(now time.Time) error {
-	return s.exec(`DELETE FROM pins WHERE until <= ?`, now.UnixNano())
+	n, last := now.UnixNano(), s.db.pinsDropped.Load()
+	if last != 0 && n >= last && n-last < int64(dropPinsEvery) || !s.db.pinsDropped.CompareAndSwap(last, n) {
+		return s.exec(`DELETE FROM pins WHERE 0`)
+	}
+	return s.exec(`DELETE FROM pins WHERE until <= ?`, n)
 }
 
 type pinKey struct {

@@ -191,7 +191,7 @@ type Store interface {
 	RenewPins(owner string, until time.Time) error
 	// Pinned returns every object pinned beyond now, by any owner.
 	Pinned(now time.Time) ([]Hash, error)
-	// DropPins removes the pins expired by now.
+	// DropPins takes the write lock and removes pins expired by now, if not at once.
 	DropPins(now time.Time) error
 }
 

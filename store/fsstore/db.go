@@ -336,7 +336,8 @@ type base struct {
 	ambient atomic.Pointer[batch]
 	batchMu sync.Mutex // one ambient batch at a time
 
-	soon soonPins
+	soon        soonPins
+	pinsDropped atomic.Int64 // when DropPins last looked, Unix ns
 	// ckMu is held by a checkpoint: settleFiles's must not find another's under way.
 	ckMu sync.Mutex
 	stop chan struct{} // closed to stop the goroutines below

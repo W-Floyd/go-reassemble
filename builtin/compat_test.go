@@ -52,6 +52,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/cdex"
 	"github.com/W-Floyd/go-reassemble/ops/dtb"
 	"github.com/W-Floyd/go-reassemble/ops/inflate"
+	"github.com/W-Floyd/go-reassemble/ops/lguxor"
 	"github.com/W-Floyd/go-reassemble/ops/lz4"
 	"github.com/W-Floyd/go-reassemble/ops/lz4blocks"
 	"github.com/W-Floyd/go-reassemble/ops/lzma"
@@ -875,6 +876,19 @@ func fixtures(t *testing.T) []fixture {
 		return fixture{name, recipe(zipcrypto.ID, p, ref(plain)), [][]byte{plain}, encryptZip(pw, zhdr, plain), false}
 	}
 	fs = append(fs, zipCase("date", "260107", fixText), zipCase("empty-input", "x", empty), zipCase("empty-password", "", fixText))
+	// lguxor: want is the header then the payload XOR'd with the pad, written here
+	// independently of the op.
+	lguCase := func(name string, payload []byte) fixture {
+		hdr := append([]byte("LGU0"), rnd(1, lguxor.HeaderLen-4)...)
+		pad := rnd(2, lguxor.PadLen)
+		want := append(append([]byte(nil), hdr...), payload...)
+		for i := lguxor.HeaderLen; i < len(want); i++ {
+			want[i] ^= pad[(i-lguxor.HeaderLen)%lguxor.PadLen]
+		}
+		p := lguxor.Params{Header: hex.EncodeToString(hdr), Pad: hex.EncodeToString(pad)}
+		return fixture{name, recipe(lguxor.ID, p, ref(payload)), [][]byte{payload}, want, false}
+	}
+	fs = append(fs, lguCase("lgu0", fixText), lguCase("empty-input", empty))
 	// Info-ZIP, whose header is random: decrypted here to make the params.
 	if _, err := exec.LookPath("zip"); err == nil {
 		data := infoZipMember(t, "pw", fixText)

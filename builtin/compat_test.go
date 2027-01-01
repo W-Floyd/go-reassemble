@@ -46,6 +46,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/ndsc"
 	"github.com/W-Floyd/go-reassemble/internal/veritytest"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
+	"github.com/W-Floyd/go-reassemble/ops/aerithwrap"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
@@ -889,6 +890,14 @@ func fixtures(t *testing.T) []fixture {
 		return fixture{name, recipe(lguxor.ID, p, ref(payload)), [][]byte{payload}, want, false}
 	}
 	fs = append(fs, lguCase("lgu0", fixText), lguCase("empty-input", empty))
+	// aerithwrap: want is the header then the image, written here independently of the op.
+	aerithCase := func(name string, image []byte) fixture {
+		hdr := append([]byte{0xAA, 0x78, 0x31, 0x18}, rnd(3, aerithwrap.HeaderLen-4)...)
+		want := append(bytes.Clone(hdr), image...)
+		p := aerithwrap.Params{Header: hex.EncodeToString(hdr)}
+		return fixture{name, recipe(aerithwrap.ID, p, ref(image)), [][]byte{image}, want, false}
+	}
+	fs = append(fs, aerithCase("image", fixText), aerithCase("empty-input", empty))
 	// Info-ZIP, whose header is random: decrypted here to make the params.
 	if _, err := exec.LookPath("zip"); err == nil {
 		data := infoZipMember(t, "pw", fixText)

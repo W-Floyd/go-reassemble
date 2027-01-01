@@ -963,6 +963,8 @@ func TestIngestRebuild(t *testing.T) {
 			ingestCase{name: "ext4", data: makeExt4(t, files, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3},
 			ingestCase{name: "ext4, 1 KiB blocks", data: makeExt4(t, files, "8M", "-t", "ext4", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			// As Android images are built: each group's inode table in its own group.
+			ingestCase{name: "ext3", data: makeExt4(t, files, "8M", "-t", "ext3"), wantOp: "blockmap@1", members: 3},
+			ingestCase{name: "ext2, 1 KiB blocks", data: makeExt4(t, files, "8M", "-t", "ext2", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			ingestCase{name: "ext4 without flex_bg", data: makeExt4(t, files, "8M", "-t", "ext4", "-O", "^flex_bg", "-b", "1024"), wantOp: "blockmap@1", members: 3},
 			ingestCase{name: "tar in ext4", data: makeExt4(t, []file{{"payload.tar", makeTar(files)}}, "8M", "-t", "ext4"), wantOp: "blockmap@1", members: 3, passes: 1},
 			ingestCase{name: "partclone image of ext4", data: makePartclone(makeExt4(t, files, "8M", "-t", "ext4", "-b", "4096"), 4096), wantOp: "partclone@1", members: 3},

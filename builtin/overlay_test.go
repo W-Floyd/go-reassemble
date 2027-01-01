@@ -276,7 +276,7 @@ func TestOverlay(t *testing.T) {
 					if joined[id(w)] != "system.img" {
 						t.Errorf("joined %v, not system.img of %s", joined, id(w))
 					}
-					if l, err := st.(reassemble.MemberLister).MembersIn(ctx, id(w), ""); err != nil || l.Analyzer != "ext4@5" {
+					if l, err := st.(reassemble.MemberLister).MembersIn(ctx, id(w), ""); err != nil || l.Analyzer != "ext4@6" {
 						t.Errorf("lists %+v, %v", l, err)
 					}
 					all[id(w)] = w

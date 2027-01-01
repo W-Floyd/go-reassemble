@@ -1312,8 +1312,6 @@ hold their own ops to the same rules.
      kind `ext4-metadata`, path `<image>#ext4-metadata`, so same-path deltas find the
      previous release's), mapped by runs like the files. A file's last block whose slack
      is not zero stays metadata, since `blockmap@1` zero-pads.
-   - go-ext4 refuses images without extents, so ext2/3 are not read yet. It read only
-     flex_bg images until 3eb0cf4; Android's are built without.
    FAT and exFAT are built the same way, in blocks of a sector, read by
    [go-fat](https://github.com/W-Floyd/go-fat) and [go-exfat](https://github.com/W-Floyd/go-exfat).
    Free clusters are not zeros on volumes that were used, so their metadata may be most of it.

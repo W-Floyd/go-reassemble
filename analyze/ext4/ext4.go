@@ -1,5 +1,4 @@
-// Package ext4 decomposes ext4 images (go-ext4 reads only those with extents, not ext2/3)
-// into their regular files, as a
+// Package ext4 decomposes ext2, ext3 and ext4 images into their regular files, as a
 // blockmap@1 of the files' blocks and the rest of the image: every non-zero block no file
 // claims (superblocks, inode tables, directories, the journal) goes into one metadata
 // child, so the recipe rebuilds the image exactly with no delta. A file held in its inode
@@ -24,7 +23,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
 )
 
-var ID = reassemble.OpID{Name: "ext4", Version: 5} // 3 lists empty files, and hard links' modes; 4 reads meta_bg; 5 takes verity data off
+var ID = reassemble.OpID{Name: "ext4", Version: 6} // 3 lists empty files, and hard links' modes; 4 reads meta_bg; 5 takes verity data off; 6 reads ext2/3 and lost+found
 
 // KindMetadata marks the child holding an image's non-file blocks, so that rescan and
 // delta search treat it apart from the files.
@@ -41,7 +40,6 @@ const (
 	ext4Magic = 0xEF53
 	maxLogBS  = 6 // 64 KiB blocks
 	maxRev    = 1
-	inodeRoot = 2
 	sModeMask = 0o7777
 )
 
@@ -51,9 +49,10 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Parallel() string { return "files analyzed at once (ChildAsync)" }
 
-// Relists: version 2 left out empty files and hard links' modes. 3's and 4's recipes lack nothing, but
-// one not relisted would be analyzed again in full, as one of an image with verity data must be.
-func (Analyzer) Relists() (from, to int) { return 2, 5 }
+// Relists: version 2 left out empty files and hard links' modes. 3's to 5's recipes lack nothing, but
+// one not relisted would be analyzed again in full, as one of an image with verity data, or with files
+// in lost+found, must be.
+func (Analyzer) Relists() (from, to int) { return 2, 6 }
 
 func (Analyzer) Structure(kind string) bool { return kind == KindMetadata }
 
@@ -69,26 +68,16 @@ func (Analyzer) Sniff(head []byte, size int64, hint reassemble.Hint) bool {
 // fileRun maps Count blocks of the image, from Block, to input Input from InputBlock.
 type fileRun = blockmap.Run
 
-func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (p *reassemble.Proposal, err error) {
-	// go-ext4 reports malformed images by panicking, and images are untrusted.
-	defer func() {
-		if r := recover(); r != nil {
-			p, err = nil, fmt.Errorf("ext4: %v", r)
-		}
-	}()
+func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	if p, err := verity.Propose(ctx, obj, emit); p != nil || err != nil {
 		return p, err
 	}
 	size := obj.Size()
-	rs := io.NewSectionReader(obj, 0, size)
-	if _, err := rs.Seek(goext4.Superblock0Offset, io.SeekStart); err != nil {
-		return nil, err
-	}
-	sb, err := goext4.NewSuperblockWithReader(rs)
+	fs, err := goext4.Open(obj, size)
 	if err != nil {
 		return nil, err
 	}
-	bs := int64(sb.BlockSize())
+	bs := fs.BlockSize()
 	nBlocks := size / bs
 	if tail := size % bs; tail != 0 {
 		// blockmap@1 maps whole blocks; a partial last block can only be zeros.
@@ -96,26 +85,6 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 			return nil, errors.Join(err, errors.New("ext4: image ends in a non-zero partial block"))
 		}
 	}
-	bgdl, err := goext4.NewBlockGroupDescriptorListWithReadSeeker(rs, sb)
-	if err != nil {
-		return nil, err
-	}
-	openInode := func(n int) (*goext4.Inode, error) {
-		bgd, err := bgdl.GetWithAbsoluteInode(n)
-		if err != nil {
-			return nil, err
-		}
-		return goext4.NewInodeWithReadSeeker(bgd, rs, n)
-	}
-	root, err := openInode(inodeRoot)
-	if err != nil {
-		return nil, err
-	}
-	dw, err := goext4.NewDirectoryWalk(rs, root.BlockGroupDescriptor(), inodeRoot)
-	if err != nil {
-		return nil, err
-	}
-
 	// Input 0 is the metadata child, emitted last, once the files' blocks are known.
 	inputs := []reassemble.InputSpec{{}}
 	var entries []reassemble.Entry
@@ -131,79 +100,64 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		entries = append(entries, byInode[ino])
 		return i
 	}
-	for {
+	err = fs.Walk(func(f *goext4.File) error {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		name, de, err := dw.Next()
-		if err == io.EOF {
-			break
+		if !f.FileMode().IsRegular() {
+			return nil
 		}
-		if err != nil {
-			return nil, err
-		}
-		if !de.IsRegular() {
-			continue
-		}
-		ino := de.Data().Inode
-		if e, ok := byInode[ino]; ok {
-			e.Path = name
+		if e, ok := byInode[f.Inode]; ok {
+			e.Path = f.Path
 			entries = append(entries, e)
-			continue
+			return nil
 		}
-		inode, err := openInode(int(ino))
+		mode := strconv.FormatInt(int64(f.Mode&sModeMask), 8)
+		if f.Size == 0 {
+			empty = append(empty, reassemble.EmptyFile{Path: f.Path, Mode: mode})
+			return nil
+		}
+		extents, err := f.Extents()
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return fmt.Errorf("%s: %w", f.Path, err)
 		}
-		fsize := int64(inode.Size())
-		mode := strconv.FormatInt(int64(inode.Data().IMode&sModeMask), 8)
-		if fsize == 0 {
-			empty = append(empty, reassemble.EmptyFile{Path: name, Mode: mode})
-			continue
+		// Read in place, ingest hashes a file and copies it only when it is new: across
+		// releases of an image, most files already are stored.
+		pieces := make([]reassemble.Piece, len(extents))
+		for i, e := range extents {
+			pieces[i] = reassemble.Piece(e)
 		}
-		if inode.Flag(goext4.InodeFlagInlineData) {
-			// Its bytes are in its inode, so in the metadata: an input that no run maps, for
-			// the listing.
-			data, err := inode.InlineData()
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
+		i := add(f.Inode, f.Path, mode, io.NewSectionReader(reassemble.NewPieces(obj, pieces), 0, f.Size))
+		if f.Inline {
+			return nil // its bytes stay in the metadata: an input that no run maps, for the listing
+		}
+		var pos int64 // file offset
+		for _, e := range extents {
+			at := pos
+			pos += e.Len
+			if e.Off < 0 {
+				continue
 			}
-			add(ino, name, mode, io.NewSectionReader(bytes.NewReader(data), 0, fsize))
-			continue
-		}
-		frs, err := goext4.NewExtentNavigatorWithReadSeeker(rs, inode).BlockRuns()
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
-		fileBlocks := (fsize + bs - 1) / bs
-		for _, r := range frs {
-			if int64(r.Physical+r.Count) > nBlocks || int64(r.Logical+r.Count) > fileBlocks {
-				return nil, fmt.Errorf("%s: blocks %d+%d lie outside the image", name, r.Physical, r.Count)
+			r := fileRun{Block: e.Off / bs, Input: i, InputBlock: at / bs, Count: (e.Len + bs - 1) / bs}
+			if r.Block+r.Count > nBlocks {
+				return fmt.Errorf("%s: blocks %d+%d lie outside the image", f.Path, r.Block, r.Count)
 			}
-		}
-		// Its own copy of the runs: the slack check below trims frs, and an object read in place
-		// is read again when the image's recipe is verified.
-		fa := reassemble.NewPieces(obj, filePieces(frs, bs, fsize))
-		i := add(ino, name, mode, io.NewSectionReader(fa, 0, fsize))
-
-		if len(frs) == 0 {
-			continue // all holes
-		}
-		// blockmap@1 zero-pads a file's last block; slack that is not zero stays metadata.
-		last := frs[len(frs)-1]
-		if int64(last.Logical+last.Count) == fileBlocks && fsize%bs != 0 {
-			off := int64(last.Physical+last.Count-1)*bs + fsize%bs
-			if nz, err := nonZero(obj, off, bs-fsize%bs); err != nil {
-				return nil, err
-			} else if nz {
-				frs[len(frs)-1].Count--
+			// blockmap@1 zero-pads a file's last block; slack that is not zero stays metadata.
+			if part := e.Len % bs; part != 0 {
+				if nz, err := nonZero(obj, e.Off+e.Len, bs-part); err != nil {
+					return err
+				} else if nz {
+					r.Count--
+				}
 			}
-		}
-		for _, r := range frs {
 			if r.Count > 0 {
-				runs = append(runs, fileRun{Block: int64(r.Physical), Input: i, InputBlock: int64(r.Logical), Count: int64(r.Count)})
+				runs = append(runs, r)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if len(entries) == 0 && len(empty) == 0 {
 		return nil, errors.New("ext4: no regular files")
@@ -295,29 +249,6 @@ type pendingFile struct {
 	input int64
 	name  string
 	wait  func() (reassemble.InputSpec, error)
-}
-
-// filePieces are where a file's bytes lie in the image: its block runs, holes as zeros.
-// Read in place through them, ingest hashes a file and copies it only when it is new: across
-// releases of an image, most files already are stored.
-func filePieces(runs []goext4.BlockRun, bs, size int64) []reassemble.Piece {
-	var out []reassemble.Piece
-	var pos int64 // file offset
-	for _, r := range runs {
-		start := min(int64(r.Logical)*bs, size)
-		if start > pos {
-			out = append(out, reassemble.Piece{Off: -1, Len: start - pos})
-		}
-		n := min(int64(r.Count)*bs, size-start)
-		if n > 0 {
-			out = append(out, reassemble.Piece{Off: int64(r.Physical) * bs, Len: n})
-		}
-		pos = start + n
-	}
-	if pos < size {
-		out = append(out, reassemble.Piece{Off: -1, Len: size - pos})
-	}
-	return out
 }
 
 // scanMeta finds the image's metadata: every non-zero block no file claims, as runs of input

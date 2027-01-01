@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -253,6 +254,56 @@ func TestProve(t *testing.T) {
 			}
 			if got := len(rs) > 0; got != tt.ok {
 				t.Errorf("recipe stored: %v, want %v", got, tt.ok)
+			}
+		})
+	}
+}
+
+// TestPiecesReadAt reads at every offset, in several lengths.
+func TestPiecesReadAt(t *testing.T) {
+	image := make([]byte, 1024)
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for i := range image {
+		image[i] = byte(rnd.Uint32())
+	}
+	for _, tt := range []struct {
+		name   string
+		pieces []reassemble.Piece
+		size   int64
+	}{
+		{"one", []reassemble.Piece{{Off: 48, Len: 64}}, 64},
+		{"partial last block", []reassemble.Piece{{Off: 48, Len: 53}}, 53},
+		{"out of order", []reassemble.Piece{{Off: 640, Len: 32}, {Off: 112, Len: 48}}, 80},
+		{"leading hole", []reassemble.Piece{{Off: -1, Len: 80}, {Off: 160, Len: 32}}, 112},
+		{"middle hole", []reassemble.Piece{{Off: 16, Len: 16}, {Off: -1, Len: 80}, {Off: 320, Len: 29}}, 125},
+		{"trailing hole", []reassemble.Piece{{Off: 480, Len: 32}, {Off: -1, Len: 113}}, 145},
+		{"all hole", []reassemble.Piece{{Off: -1, Len: 48}}, 48},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var want []byte
+			for _, p := range tt.pieces {
+				if p.Off < 0 {
+					want = append(want, make([]byte, p.Len)...)
+				} else {
+					want = append(want, image[p.Off:p.Off+p.Len]...)
+				}
+			}
+			f := reassemble.NewPieces(bytes.NewReader(image), tt.pieces)
+			if f.Size() != tt.size {
+				t.Fatalf("size %d, want %d", f.Size(), tt.size)
+			}
+			for off := int64(0); off <= tt.size+1; off++ {
+				for _, n := range []int{1, 7, 16, 35, int(tt.size) + 4} {
+					p := make([]byte, n)
+					k, err := f.ReadAt(p, off)
+					end := min(off+int64(n), tt.size)
+					if k != int(max(end-off, 0)) || !bytes.Equal(p[:k], want[min(off, tt.size):end]) {
+						t.Fatalf("ReadAt(%d bytes, %d) = %d, %v", n, off, k, err)
+					}
+					if (err == io.EOF) != (k < n) || err != nil && err != io.EOF {
+						t.Fatalf("ReadAt(%d bytes, %d): %d bytes, err %v", n, off, k, err)
+					}
+				}
 			}
 		})
 	}

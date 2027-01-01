@@ -188,6 +188,10 @@ func TestContainersListEveryFile(t *testing.T) {
 		tests = append(tests,
 			test{"ext4", makeExt4(t, []file{{"d/empty", nil}, {"d/big", []byte(big)}, {"small", []byte("small")}}, "4M", args...),
 				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "small 644 5 smal"}},
+			test{"ext4, lost+found", makeExt4(t, []file{{"lost+found/#12", []byte(big)}, {"small", []byte("small")}}, "4M", args...),
+				[]string{"lost+found/#12 644 81000 big ", "small 644 5 smal"}},
+			test{"ext2", makeExt4(t, []file{{"d/empty", nil}, {"d/big", []byte(big)}, {"small", []byte("small")}}, "4M", "-t", "ext2", "-b", "1024"),
+				[]string{"d/big 644 81000 big ", "d/empty 644 empty", "small 644 5 smal"}},
 			test{"ext4, only empty", makeExt4(t, []file{{"d/empty", nil}}, "4M", args...), []string{"d/empty 644 empty"}},
 			test{"ext4, hard links", ext4WithLinks(t, big, args...), []string{"big 755 81000 big ", "e1 600 empty", "e2 600 empty", "link 755 81000 big "}},
 			// Its second block of group descriptors is in group 16.

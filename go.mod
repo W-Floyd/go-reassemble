@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f
 	github.com/W-Floyd/go-exfat v0.0.0-20261231224148-9f7cab082950
-	github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de
+	github.com/W-Floyd/go-ext4 v0.0.0-20270101030333-bb2e89f5ca5e
 	github.com/W-Floyd/go-fat v0.0.0-20261231224148-06155cd4fa32
 	github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874
 	github.com/W-Floyd/go-lzma v0.0.0-20261230072236-93cf099b2946
@@ -32,10 +32,8 @@ require (
 )
 
 require (
-	github.com/dsoprea/go-logging v0.0.0-20200710184922-b02d349568dd // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
-	github.com/go-errors/errors v1.0.2 // indirect
 	github.com/go-viper/mapstructure/v2 v2.4.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
@@ -50,7 +48,6 @@ require (
 	github.com/spf13/cast v1.10.0 // indirect
 	github.com/subosito/gotenv v1.6.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect

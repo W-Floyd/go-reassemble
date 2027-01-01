@@ -1315,9 +1315,9 @@ hold their own ops to the same rules.
    FAT and exFAT are built the same way, in blocks of a sector, read by
    [go-fat](https://github.com/W-Floyd/go-fat) and [go-exfat](https://github.com/W-Floyd/go-exfat).
    Free clusters are not zeros on volumes that were used, so their metadata may be most of it.
-   Update files that are a disk's partitions, apart, and the program that writes them are
-   built (`mbrpack@1`), their header not understood: 6 KiB, all but 7 bytes the same in the two
-   seen. Not yet: ISO 9660, GPT/MBR of a plain disk image, qcow2, JFFS2.
+   Images of whole disks with an MBR are built (`mbr@1`), and update files that are a disk's
+   partitions, apart, and the program that writes them (`mbrpack@1`), the header of these not
+   understood: 6 KiB, all but 7 bytes the same in the two seen. Not yet: ISO 9660, GPT, qcow2, JFFS2.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found until
    all are joined (Joins). Android super images are built (`super@1`): a splice of the

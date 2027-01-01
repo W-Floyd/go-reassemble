@@ -440,7 +440,7 @@ func formerIDLists(ans []Analyzer) [][]string {
 	return lists
 }
 
-const maxFormerLists = 2048
+const maxFormerLists = 4096
 
 // KindFingerprinter is an Analyzer whose results, for objects of some hint kinds, depend on
 // more than its version, such as a backend it calls: an object of such a kind it left opaque

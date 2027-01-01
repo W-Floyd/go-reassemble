@@ -44,12 +44,12 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	if !ok {
 		return false
 	}
-	within := false
+	within, typed := false, false
 	for i, e := range t {
 		if e == (mbr.Entry{}) {
 			continue
 		}
-		if e.Type == 0 || e.Type == protective || e.Start == 0 || e.Count == 0 {
+		if e.Type == protective || e.Start == 0 || e.Count == 0 {
 			return false
 		}
 		for _, o := range t[:i] {
@@ -57,9 +57,10 @@ func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 				return false
 			}
 		}
+		typed = typed || e.Type != 0 // one of none is a partition to Linux
 		within = within || int64(e.Start)*mbr.Sector < size
 	}
-	return within
+	return within && typed
 }
 
 // part is a partition, or what of it is in the image: n bytes at at.

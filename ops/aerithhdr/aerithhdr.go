@@ -1,16 +1,14 @@
-// Package aerithhdr is the aerithhdr@1 op: an aerith update container rebuilt
-// from its decrypted header slots and the plain disk image inside it. inputs:
-// [image, slot0 … slot11]; params:
+// Package aerithhdr is the aerithhdr@1 op: the header of an aerith update container
+// rebuilt from its decrypted slots. inputs: [slot0 … slot11]; params:
 //
 //	{"passwords": [twelve strings]}
 //
 // The 6144-byte header is twelve 512-byte slots, each an independent RC4 stream
 // keyed from a password. Build re-encrypts each decrypted slot under its
-// password and writes the twelve in order, then copies the image after them, to
-// reproduce the container byte-for-byte. The passwords are kept in the recipe
+// password and writes the twelve in order. The passwords are kept in the recipe
 // (Keyed, out of listings), so a rebuild needs no secrets directory; a rebuild
 // on its own cannot confirm them, since re-encrypting any decryption returns the
-// same bytes — the container's identity hash is what confirms the match.
+// same bytes.
 //
 // DeriveKey reproduces the device updater's key derivation: the MD5 of the first
 // len(password) BYTES of the UTF-16LE password. The updater passes the character
@@ -19,7 +17,6 @@
 package aerithhdr
 
 import (
-	"bufio"
 	"context"
 	"crypto/md5"
 	"crypto/rc4"
@@ -74,7 +71,7 @@ type Op struct{}
 func (Op) ID() reassemble.OpID { return ID }
 
 // Describe implements reassemble.Describer.
-func (Op) Describe() string { return "Wrapped again (aerith container, header decrypted)" }
+func (Op) Describe() string { return "Encrypted again (aerith header)" }
 
 func (Op) Encodes()                   {}
 func (Op) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 2e9} }
@@ -97,16 +94,16 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	if _, err := parse(params); err != nil {
 		return err
 	}
-	if len(inputs) != Slots+1 {
-		return fmt.Errorf("want %d inputs, got %d", Slots+1, len(inputs))
+	if len(inputs) != Slots {
+		return fmt.Errorf("want %d inputs, got %d", Slots, len(inputs))
 	}
-	for i := 1; i <= Slots; i++ {
-		if inputs[i] != SlotLen {
-			return fmt.Errorf("slot %d is %d bytes, not %d", i-1, inputs[i], SlotLen)
+	for i, n := range inputs {
+		if n != SlotLen {
+			return fmt.Errorf("slot %d is %d bytes, not %d", i, n, SlotLen)
 		}
 	}
-	if inputs[0]+HeaderLen != size {
-		return fmt.Errorf("%d image bytes wrap to %d, not %d", inputs[0], inputs[0]+HeaderLen, size)
+	if size != HeaderLen {
+		return fmt.Errorf("the header is %d bytes, not %d", HeaderLen, size)
 	}
 	return nil
 }
@@ -116,17 +113,12 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err != nil {
 		return err
 	}
-	image := inputs[0].Size()
-	if image+HeaderLen != size {
-		return fmt.Errorf("%d image bytes wrap to %d, not %d", image, image+HeaderLen, size)
-	}
-	bw := bufio.NewWriterSize(w, 1<<20)
 	slot := make([]byte, SlotLen)
-	for j := 0; j < Slots; j++ {
+	for j, in := range inputs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		r, err := inputs[j+1].Open()
+		r, err := in.Open()
 		if err != nil {
 			return err
 		}
@@ -138,28 +130,9 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 		if err := Crypt(p.Passwords[j], slot); err != nil {
 			return err
 		}
-		if _, err := bw.Write(slot); err != nil {
+		if _, err := w.Write(slot); err != nil {
 			return err
 		}
 	}
-	r, err := inputs[0].Open()
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	buf := make([]byte, 1<<20)
-	for done := int64(0); done < image; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		m, err := io.ReadFull(r, buf[:min(int64(len(buf)), image-done)])
-		if _, werr := bw.Write(buf[:m]); werr != nil {
-			return werr
-		}
-		done += int64(m)
-		if err != nil && done < image {
-			return io.ErrUnexpectedEOF
-		}
-	}
-	return bw.Flush()
+	return nil
 }

@@ -49,7 +49,6 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/veritytest"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/ops/aerithhdr"
-	"github.com/W-Floyd/go-reassemble/ops/aerithwrap"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
@@ -903,16 +902,8 @@ func fixtures(t *testing.T) []fixture {
 		return fixture{name, recipe(lguxor.ID, p, ref(payload)), [][]byte{payload}, want, false}
 	}
 	fs = append(fs, lguCase("lgu0", fixText), lguCase("empty-input", empty))
-	// aerithwrap: want is the header then the image, written here independently of the op.
-	aerithCase := func(name string, image []byte) fixture {
-		hdr := append([]byte{0xAA, 0x78, 0x31, 0x18}, rnd(3, aerithwrap.HeaderLen-4)...)
-		want := append(bytes.Clone(hdr), image...)
-		p := aerithwrap.Params{Header: hex.EncodeToString(hdr)}
-		return fixture{name, recipe(aerithwrap.ID, p, ref(image)), [][]byte{image}, want, false}
-	}
-	fs = append(fs, aerithCase("image", fixText), aerithCase("empty-input", empty))
-	// aerithhdr: want is each plaintext slot RC4-encrypted under its password, then the
-	// image, by crypto/rc4 here as an independent check.
+	// aerithhdr: want is each plaintext slot RC4-encrypted under its password, by
+	// crypto/rc4 here as an independent check.
 	aerithSlotEnc := func(pw string, pt []byte) []byte {
 		u := utf16.Encode([]rune(pw))
 		wide := make([]byte, 2*len(u))
@@ -928,19 +919,17 @@ func fixtures(t *testing.T) []fixture {
 		c.XORKeyStream(out, pt)
 		return out
 	}
-	aerithHdrCase := func(name string, image []byte) fixture {
-		slots, passwords := aerithSlots(), make([]string, aerithhdr.Slots)
-		specs, inputs := []reassemble.InputSpec{ref(image)}, [][]byte{image}
+	{
+		passwords := make([]string, aerithhdr.Slots)
+		var specs []reassemble.InputSpec
 		var want []byte
-		for j, s := range slots {
+		for j, s := range aerithSlots() {
 			passwords[j] = fmt.Sprintf("P%02dword", j)
 			want = append(want, aerithSlotEnc(passwords[j], s)...)
-			specs, inputs = append(specs, ref(s)), append(inputs, s)
+			specs = append(specs, ref(s))
 		}
-		want = append(want, image...)
-		return fixture{name, recipe(aerithhdr.ID, aerithhdr.Params{Passwords: passwords}, specs...), inputs, want, false}
+		fs = append(fs, fixture{"header", recipe(aerithhdr.ID, aerithhdr.Params{Passwords: passwords}, specs...), aerithSlots(), want, false})
 	}
-	fs = append(fs, aerithHdrCase("decoded", fixText), aerithHdrCase("empty-image", empty))
 	// Info-ZIP, whose header is random: decrypted here to make the params.
 	if _, err := exec.LookPath("zip"); err == nil {
 		data := infoZipMember(t, "pw", fixText)

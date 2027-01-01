@@ -3,15 +3,16 @@ package aerith_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/aerith"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	"github.com/W-Floyd/go-reassemble/ops/aerithhdr"
-	"github.com/W-Floyd/go-reassemble/ops/aerithwrap"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -63,23 +64,38 @@ func magicSlot0(t *testing.T) (pw string, pt, ct []byte) {
 	}
 }
 
-// encContainer builds a container whose twelve slots decrypt under passwords, the
-// first carrying the magic, then image in the clear. It returns the bytes and the
-// passwords in slot order.
-func encContainer(t *testing.T, image []byte) (data []byte, passwords []string) {
-	pw0, _, ct0 := magicSlot0(t)
-	passwords = append(passwords, pw0)
-	data = append(data, ct0...)
+// encHeader is a header whose slots decrypt under passwords, in slot order, to plains.
+func encHeader(t *testing.T) (data []byte, passwords []string, plains [][]byte) {
+	pw0, pt0, ct0 := magicSlot0(t)
+	data, passwords, plains = ct0, []string{pw0}, [][]byte{pt0}
 	for j := 1; j < aerithhdr.Slots; j++ {
-		pw := fmt.Sprintf("PLANET%02d", j)
-		passwords = append(passwords, pw)
-		ct := slot(fmt.Sprintf("SLOT%02d version=1", j), uint64(300+j))
+		pw := fmt.Sprintf("%02dPLANET", j) // only the first half is in the key
+		pt := slot(fmt.Sprintf("SLOT%02d version=1", j), uint64(300+j))
+		ct := bytes.Clone(pt)
 		if err := aerithhdr.Crypt(pw, ct); err != nil {
 			t.Fatal(err)
 		}
-		data = append(data, ct...)
+		data, passwords, plains = append(data, ct...), append(passwords, pw), append(plains, pt)
 	}
-	return append(data, image...), passwords
+	return data, passwords, plains
+}
+
+// container is header, a disk of one partition, and the program that writes it, as
+// analyze/mbrpack takes them.
+func container(header []byte) []byte {
+	le := binary.LittleEndian
+	table := make([]byte, 512)
+	table[446+4] = 0xb
+	le.PutUint32(table[446+8:], 1)
+	le.PutUint32(table[446+12:], 8)
+	table[510], table[511] = 0x55, 0xaa
+	exe := make([]byte, 128)
+	copy(exe, "MZ")
+	exe[60] = 64
+	copy(exe[64:], "PE\x00\x00\x64\x86\x01")
+	le.PutUint32(exe[88+16:], 1000)
+	le.PutUint32(exe[88+20:], 128)
+	return slices.Concat(header, table, randBytes(2, 8*512), randBytes(3, 544), exe, randBytes(4, 1000+32))
 }
 
 func registry(t *testing.T, passwords []string) *reassemble.Registry {
@@ -92,66 +108,96 @@ func registry(t *testing.T, passwords []string) *reassemble.Registry {
 	return reg
 }
 
-// TestDecryptRebuild: with the passwords the header decrypts into twelve slot
-// children rebuilt by aerithhdr@1; without them it stays opaque under
-// aerithwrap@1. Either way the container rebuilds byte-for-byte.
-func TestDecryptRebuild(t *testing.T) {
-	image := randBytes(2, 4096)
-	data, passwords := encContainer(t, image)
+// TestDecrypt: the header is decrypted by the ingest or the rescan that has all its passwords,
+// and left whole until then.
+func TestDecrypt(t *testing.T) {
+	header, passwords, plains := encHeader(t)
+	wrong := []string{"nope", "nada"}
 	for _, tt := range []struct {
-		name      string
-		passwords []string
-		op        reassemble.OpID
+		name           string
+		data           []byte
+		ingest, rescan []string
+		want           bool
 	}{
-		{"with passwords", passwords, aerithhdr.ID},
-		{"without passwords", nil, aerithwrap.ID},
-		{"wrong passwords", []string{"nope", "nada"}, aerithwrap.ID},
+		{"with passwords", header, passwords, nil, true},
+		{"without", header, nil, nil, false},
+		{"wrong ones", header, wrong, nil, false},
+		{"one missing", header, passwords[:11], nil, false},
+		{"later", header, nil, passwords, true},
+		{"later, after wrong ones", header, wrong, passwords, true},
+		{"later, the one missing", header, passwords[:11], passwords, true},
+		{"later, wrong ones", header, nil, wrong, false},
+		{"in a container", container(header), passwords, nil, true},
+		{"in a container, without", container(header), nil, nil, false},
+		{"in a container, later", container(header), nil, passwords, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := memstore.New()
-			ar := reassemble.New(st, registry(t, tt.passwords), reassemble.WithLog(t.Logf))
-			defer func() { ar.Close() }()
 			ctx := context.Background()
-			d, err := ar.Ingest(ctx, bytes.NewReader(data), reassemble.Hint{Path: "update.lgu"})
+			ar := reassemble.New(st, registry(t, tt.ingest), reassemble.WithLog(t.Logf))
+			defer func() { ar.Close() }()
+			d, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "update.lgu"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			rs, err := st.Recipes(d.ID)
+			if tt.rescan != nil {
+				ar.Close()
+				ar = reassemble.New(st, registry(t, tt.rescan), reassemble.WithLog(t.Logf))
+				if _, err := ar.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(tt.data) > len(header) {
+				rs, err := st.Recipes(d.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if l := reassemble.ListMembers(rs); l == nil || len(l.Members) != 3 || l.Members[0].Name != "header.bin" || l.Members[0].Member != reassemble.DefaultHash.Sum(header) {
+					t.Fatalf("container lists %+v", l)
+				}
+			}
+			rs, err := st.Recipes(reassemble.DefaultHash.Sum(header))
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := false
-			for _, r := range rs {
-				got = got || r.Op == tt.op.String()
-			}
-			if !got {
-				t.Fatalf("no %s recipe among %d", tt.op, len(rs))
-			}
-			// The image is the one listed member, decrypted or not.
-			l := reassemble.ListMembers(rs)
-			if l == nil || len(l.Members) != 1 || l.Members[0].Name != aerith.Image || l.Members[0].Member != reassemble.DefaultHash.Sum(image) {
-				t.Fatalf("lists %+v, want the image as %s", l, aerith.Image)
+			if !tt.want {
+				if len(rs) != 0 {
+					t.Errorf("header has recipes %+v", rs)
+				}
+			} else {
+				if len(rs) != 1 || rs[0].Op != "aerithhdr@1" {
+					t.Fatalf("header has recipes %+v", rs)
+				}
+				l := reassemble.ListMembers(rs)
+				if l == nil || len(l.Members) != 12 {
+					t.Fatalf("header lists %+v", l)
+				}
+				for j, m := range l.Members {
+					if m.Name != fmt.Sprintf("slot%02d", j) || m.Member != reassemble.DefaultHash.Sum(plains[j]) {
+						t.Errorf("slot %d is listed as %+v", j, m)
+					}
+				}
 			}
 			var buf bytes.Buffer
-			if err := ar.Build(ctx, d.ID, &buf); err != nil || !bytes.Equal(buf.Bytes(), data) {
-				t.Fatalf("rebuilt %d bytes, want %d (%v)", buf.Len(), len(data), err)
+			if err := ar.Build(ctx, d.ID, &buf); err != nil || !bytes.Equal(buf.Bytes(), tt.data) {
+				t.Fatalf("rebuilt %d bytes, want %d (%v)", buf.Len(), len(tt.data), err)
 			}
 		})
 	}
 }
 
 func TestSniff(t *testing.T) {
-	big := int64(aerithwrap.HeaderLen + 4096)
 	for _, tt := range []struct {
 		name string
 		head string
 		size int64
 		want bool
 	}{
-		{"magic", "\xAA\x78\x31\x18....", big, true},
-		{"wrong magic", "PK\x03\x04", big, false},
-		{"too small", "\xAA\x78\x31\x18....", aerithwrap.HeaderLen + 4, false},
-		{"short head", "\xAA\x78", big, false},
+		{"magic", "\xAA\x78\x31\x18....", 6144, true},
+		{"wrong magic", "PK\x03\x04", 6144, false},
+		{"a byte short", "\xAA\x78\x31\x18....", 6143, false},
+		{"a whole container", "\xAA\x78\x31\x18....", 6145, false},
+		{"short head", "\xAA\x78", 6144, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := (aerith.Analyzer{}).Sniff([]byte(tt.head), tt.size, reassemble.Hint{}); got != tt.want {

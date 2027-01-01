@@ -68,6 +68,10 @@ func TestLayout(t *testing.T) {
 		return slices.Concat(head, primaries, raw, gap, ex, gap,
 			table(entry{6, 1, f}, entry{5, 1 + f, o + 1}), fat, gap, table(entry{6, 1, o}), last, gap, exe, tail)
 	}
+	none := func(sectors uint32) []byte { return make([]byte, 512*sectors) }
+	logical := func(last []byte) []byte {
+		return slices.Concat(table(entry{6, 1, f}, entry{5, 1 + f, o + 1}), fat, table(entry{6, 1, o}), last)
+	}
 	type file struct {
 		path string
 		data []byte
@@ -75,24 +79,31 @@ func TestLayout(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		data []byte
-		want []file
+		disk []byte // nil if it is not taken for one
+		want []file // what the disk holds
 		err  string // logged; none if it is not taken for one
 	}{
-		{"one partition", slices.Concat(head, one, raw, gap, exe, tail), []file{{"p1.img", raw}, {"updater.exe", exe}}, ""},
-		{"a partition not there, and logical ones", full(other), []file{{"p1.img", raw}, {"p2.img", ex}, {"p5.img", fat}, {"p6.img", other}, {"updater.exe", exe}}, ""},
-		{"the last cut short", full(other[:3*512]), []file{{"p1.img", raw}, {"p2.img", ex}, {"p5.img", fat}, {"p6.img", other[:3*512]}, {"updater.exe", exe}}, ""},
+		{"one partition", slices.Concat(head, one, raw, gap, exe, tail), slices.Concat(one, raw), []file{{"p1.img", raw}}, ""},
+		{"a partition not there, and logical ones", full(other), slices.Concat(primaries, raw, ex, none(x), logical(other)),
+			[]file{{"p1.img", raw}, {"p2.img", ex}, {"p3.img", none(x)}, {"p5.img", fat}, {"p6.img", other}}, ""},
+		{"the last cut short", full(other[:3*512]), slices.Concat(primaries, raw, ex, none(x), logical(other[:3*512]), none(5)),
+			[]file{{"p1.img", raw}, {"p2.img", ex}, {"p3.img", none(x)}, {"p5.img", fat}, {"p6.img", slices.Concat(other[:3*512], none(5))}}, ""},
 		{"all primary ones there", slices.Concat(head, primaries, raw, gap, ex, gap, ex, gap, table(entry{6, 1, f}), fat, gap, exe, tail),
-			[]file{{"p1.img", raw}, {"p2.img", ex}, {"p3.img", ex}, {"p5.img", fat}, {"updater.exe", exe}}, ""},
+			slices.Concat(primaries, raw, ex, ex, table(entry{6, 1, f}), fat),
+			[]file{{"p1.img", raw}, {"p2.img", ex}, {"p3.img", ex}, {"p5.img", fat}}, ""},
 
-		{"no program", slices.Concat(head, one, raw, gap, noise(8, 4000), tail), nil, "no program"},
-		{"a program that ends elsewhere", slices.Concat(head, one, raw, gap, exe, tail, tail), nil, "no program"},
-		{"cut short", full(other)[:12000+len(raw)], nil, "ends before"},
-		{"a logical partition's table lost", slices.Concat(head, primaries, raw, gap, ex, gap, ex, gap, other, exe, tail), nil, "no table of partition 5"},
-		{"the longest partition there can be", slices.Concat(head, table(entry{0xb, 1, 1<<32 - 1}), raw, gap, exe, tail), nil, "no program"},
-		{"a count of 0", slices.Concat(head, table(entry{0xb, 1, 0}), raw, gap, exe, tail), nil, ""},
-		{"partitions apart", slices.Concat(head, table(entry{0xb, 1, r}, entry{0xb, 2 + r, r}), raw, gap, raw, gap, exe, tail), nil, ""},
-		{"an extended one first", slices.Concat(head, table(entry{5, 1, r}), one, raw, gap, exe, tail), nil, ""},
-		{"no partitions", slices.Concat(head, table(), raw, gap, exe, tail), nil, ""},
+		{"no program", slices.Concat(head, one, raw, gap, noise(8, 4000), tail), nil, nil, "no program"},
+		{"a program that ends elsewhere", slices.Concat(head, one, raw, gap, exe, tail, tail), nil, nil, "no program"},
+		{"cut short", full(other)[:12000+len(raw)], nil, nil, "ends before"},
+		{"a logical partition's table lost", slices.Concat(head, primaries, raw, gap, ex, gap, ex, gap, other, exe, tail), nil, nil, "no table of partition 5"},
+		{"logical partitions apart", slices.Concat(head, table(entry{0xb, 1, r}, entry{5, 1 + r, 1 << 20}), raw, gap,
+			table(entry{6, 1, f}, entry{5, 2 + f, o + 1}), fat, gap, table(entry{6, 1, o}), other, gap, exe, tail), nil, nil, "partition 6 is apart"},
+		{"the longest partition there can be", slices.Concat(head, table(entry{0xb, 1, 1<<32 - 1}), raw, gap, exe, tail), nil, nil, "a disk of 2199023255552 bytes"},
+		{"the longest there can be not there", slices.Concat(head, table(entry{0xb, 1, 1 << 31}, entry{5, 1 + 1<<31, 1 << 20}), table(entry{6, 1, f}), fat, gap, exe, tail), nil, nil, "a disk of 1099"},
+		{"a count of 0", slices.Concat(head, table(entry{0xb, 1, 0}), raw, gap, exe, tail), nil, nil, ""},
+		{"partitions apart", slices.Concat(head, table(entry{0xb, 1, r}, entry{0xb, 2 + r, r}), raw, gap, raw, gap, exe, tail), nil, nil, ""},
+		{"an extended one first", slices.Concat(head, table(entry{5, 1, r}), one, raw, gap, exe, tail), nil, nil, ""},
+		{"no partitions", slices.Concat(head, table(), raw, gap, exe, tail), nil, nil, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -123,9 +134,9 @@ func TestLayout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			by := func(r *reassemble.Recipe) bool { return r.Meta.Analyzer == "mbrpack@1" }
-			if tt.want == nil {
-				said := slices.IndexFunc(logged, func(s string) bool { return strings.Contains(s, "mbrpack@1") })
+			by := func(r *reassemble.Recipe) bool { return r.Meta.Analyzer == "mbrpack@2" }
+			if tt.disk == nil {
+				said := slices.IndexFunc(logged, func(s string) bool { return strings.Contains(s, "mbrpack@2") })
 				if slices.ContainsFunc(rs, by) || (said >= 0) != (tt.err != "") || said >= 0 && !strings.Contains(logged[said], tt.err) {
 					t.Errorf("recipes %+v, logged %.600q, want %q", rs, logged, tt.err)
 				}
@@ -135,20 +146,31 @@ func TestLayout(t *testing.T) {
 				t.Fatalf("recipes %+v, logged %.600q", rs, logged)
 			}
 			optest.RandomRanges(t, ar, d.ID, tt.data, 1, 32)
-			if len(rs[0].Meta.Entries) != len(tt.want) {
-				t.Fatalf("lists %+v", rs[0].Meta.Entries)
-			}
-			for i, e := range rs[0].Meta.Entries {
-				in := rs[0].Inputs[e.Input].Ref
-				if e.Path != tt.want[i].path || !bytes.Equal(build(in.ID), tt.want[i].data) {
-					t.Errorf("entry %d is %s, of %d bytes, want %s, of %d, or not its bytes", i, e.Path, in.Size, tt.want[i].path, len(tt.want[i].data))
+			// members are those of a recipe, which must be want.
+			members := func(r *reassemble.Recipe, want []file) (ids []reassemble.Hash) {
+				if len(r.Meta.Entries) != len(want) {
+					t.Fatalf("%s lists %+v", r.Meta.Analyzer, r.Meta.Entries)
 				}
-				inner, err := st.Recipes(in.ID)
+				for i, e := range r.Meta.Entries {
+					in := r.Inputs[e.Input].Ref
+					if e.Path != want[i].path || !bytes.Equal(build(in.ID), want[i].data) {
+						t.Errorf("entry %d is %s, of %d bytes, want %s, of %d, or not its bytes", i, e.Path, in.Size, want[i].path, len(want[i].data))
+					}
+					ids = append(ids, in.ID)
+				}
+				return ids
+			}
+			disk := members(rs[0], []file{{"header.bin", head}, {"disk.img", tt.disk}, {"updater.exe", exe}})[1]
+			if rs, err = st.Recipes(disk); err != nil || len(rs) != 1 || rs[0].Meta.Analyzer != "mbr@1" {
+				t.Fatalf("disk has recipes %+v (%v), logged %.600q", rs, err, logged)
+			}
+			for i, id := range members(rs[0], tt.want) {
+				inner, err := st.Recipes(id)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if volume := bytes.Equal(tt.want[i].data, fat) || bytes.Equal(tt.want[i].data, ex); volume != (len(inner) == 1) {
-					t.Errorf("%s has recipes %+v", e.Path, inner)
+					t.Errorf("%s has recipes %+v", tt.want[i].path, inner)
 				}
 			}
 		})

@@ -34,8 +34,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 
 | Op | Builds | Range read | Random | Decoder | Layout | Invertible | Unbuilds | Encodes | Keyed | Delta | Est. MB/s | Parallel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `aerithhdr@1` | An aerith update container rebuilt from its decrypted header slots and the plain disk image inside it. | from the start |  |  |  |  |  | ✓ | ✓ |  | 2000 |  |
-| `aerithwrap@1` | An aerith update container rebuilt from the plain disk image inside it. | from the start |  |  |  |  |  | ✓ | ✓ |  | 2000 |  |
+| `aerithhdr@1` | The header of an aerith update container rebuilt from its decrypted slots. | from the start |  |  |  |  |  | ✓ | ✓ |  | 2000 |  |
 | `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks |  |  |  | ✓ |  | ✓ | ✓ |  | 500 |  |
 | `aes-ctr@1` | Its input XORed with an AES counter-mode keystream, as an encrypted container's body was, framed by the container's head and tail. | its own bytes: the counter is computed for any offset |  |  |  | ✓ |  |  | ✓ |  | 1000 |  |
 | `blockmap@1` | An image as zeros overlaid with runs of its inputs' blocks. | the inputs' bytes in the range, reading only the runs that cover it |  |  | ✓ |  |  |  |  |  | 1000 |  |
@@ -82,7 +81,7 @@ order ingest tries them.
 
 | Analyzer | Does | Role | Streams | Views | Fingerprint | Parallel |
 | --- | --- | --- | --- | --- | --- | --- |
-| `aerith@1` | Decomposes an aerith update container into its metadata header and the plain disk image inside it, rebuilt byte-for-byte. | Expose |  |  | refreshed |  |
+| `aerith@1` | Decrypts the header of an aerith update container, which analyze/mbrpack splits off as an object of its own. | Expose |  |  | refreshed |  |
 | `lgu@2` | Decomposes an LGU0/ULC2 update container into its 1024-byte header and the plain archive inside it, rebuilt byte-for-byte by the lguxor@1 op. | Expose |  |  |  |  |
 | `zip@2` | Decomposes zip archives into their members' data as stored: a stored member is its file; a deflated one is its raw deflate stream, which a deflate analyzer can decompose in turn, and which two zips that compressed a file the same way share as is. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |
 | `gzip@1` | Decomposes gzip files (RFC 1952), every member, into a splice@1 of their headers and trailers and each member's raw deflate stream, which the deflate analyzer decomposes in turn. | Expose |  |  |  | members analyzed at once (ChildAsync) |
@@ -93,7 +92,7 @@ order ingest tries them.
 | `ubifs@2` | Decomposes UBIFS images (a UBI volume's, or what mkfs.ubifs writes) into their regular files, as an lzoblocks@2 of the files' blocks and the rest of the image: its nodes' headers, inodes, directories and index, blocks written again since, and every block no LZO compressor gives to the byte (zlib and zstd blocks, a few of kernels up to 3.8), go into one metadata child. | Expose |  |  |  | blocks compared, and files analyzed, at once (ChildAsync) |
 | `sparse@1` | Decomposes Android sparse images into the raw image they expand to, blocks they do not care about zeros, as a splice@1 of its ranges and the file's own headers; the raw image's analyzer decomposes it in turn. | Expose |  |  |  |  |
 | `super@1` | Decomposes images of an Android super partition into the logical partitions it holds, each its extents in order, as a splice@1 of them and the rest of the image: its metadata, and what no partition holds; a partition's analyzer decomposes it in turn. | Expose |  |  |  | partitions analyzed at once (ChildAsync) |
-| `mbrpack@1` | Decomposes update files that are a disk's partitions and the program that writes them, as a splice@1 of each and what is between them. | Expose |  |  |  | partitions analyzed at once (ChildAsync) |
+| `mbrpack@2` | Decomposes update files that are a disk's partitions and the program that writes them, as a splice@1 of the header, the disk, the program and what is between them. | Expose |  |  |  | the disk and the program analyzed at once (ChildAsync) |
 | `ubi@1` | Decomposes UBI images (what ubinize writes, or a dump of NAND flash without its spare areas) into their volumes, each its logical eraseblocks in order, as a splice@1 of their ranges and the image's own headers, layout volume and free blocks; a volume's analyzer decomposes it in turn. | Expose |  |  |  |  |
 | `partclone@1` | Decomposes partclone images, format 0001, into the filesystem image they hold, its unstored blocks zeros, as a partclone@1 of it and the image's head; the filesystem's analyzer decomposes it in turn. | Expose |  |  |  |  |
 | `f3s@1` | Decomposes QNX FFS3 (f3s) flash filesystem images, version 3.0 and big-endian, into their regular files, as a splice@1 of the files' extents and the rest of the image: its headers, directories and symlinks, and free space, go into one metadata child. | Expose |  |  |  | files analyzed at once (ChildAsync) |

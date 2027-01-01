@@ -1,11 +1,12 @@
 // Package mbrpack decomposes update files that are a disk's partitions and the program that
-// writes them, as a splice@1 of each and what is between them. The partitions are decomposed
-// in turn.
+// writes them, as a splice@1 of the header, the disk, the program and what is between them.
+// The disk is put back as its table has it, for analyze/mbr to decompose as any other, and the
+// header is decrypted by analyze/aerith, if it has the passwords.
 //
-// A file is a 6 KiB header, of unknown meaning, and the disk from its partition table on, but
-// not as the table has it: 544 bytes more of the disk come after each partition, one that is
-// to be left alone is not there at all, and the last may end sectors early. Then there is the
-// program, which its own headers give the end of, and 32 bytes.
+// A file is a 6 KiB encrypted header, and the disk from its partition table on, but not as the
+// table has it: 544 bytes more come after each partition, one that is to be left alone is not
+// there at all, and the last may end sectors early. Zeros stand for what is not there. Then
+// there is the program, which its own headers give the end of, and 32 bytes.
 package mbrpack
 
 import (
@@ -20,7 +21,16 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
-var ID = reassemble.OpID{Name: "mbrpack", Version: 1}
+var ID = reassemble.OpID{Name: "mbrpack", Version: 2} // 2: the header and the disk are objects
+
+// The names of what a file holds, which gives none.
+const (
+	Header  = "header.bin"
+	Disk    = "disk.img"
+	Program = "updater.exe"
+
+	KindHeader = "mbrpack-header"
+)
 
 const (
 	tableAt = 6 << 10
@@ -30,6 +40,8 @@ const (
 	maxParts = 64
 	// maxShort is the most sectors the last partition may lack. It is 5 in those seen.
 	maxShort = 128
+	// maxGrowth is how many times the file's size the disk may be: what is not there can be 2 TiB.
+	maxGrowth = 8
 
 	sectionLen  = 40
 	maxSections = 96 // that Windows loads
@@ -39,7 +51,7 @@ type Analyzer struct{}
 
 func (Analyzer) ID() reassemble.OpID { return ID }
 
-func (Analyzer) Parallel() string { return "partitions analyzed at once (ChildAsync)" }
+func (Analyzer) Parallel() string { return "the disk and the program analyzed at once (ChildAsync)" }
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
 	if len(head) < tableAt+mbr.Sector {
@@ -66,14 +78,13 @@ func contiguous(t [4]mbr.Entry) bool {
 	return used > 0
 }
 
-// part is a partition of n bytes, at at in the file.
+// part is n bytes of the disk, from disk on, at at in the file.
 type part struct {
-	name  string
-	at, n int64
+	at, disk, n int64
 }
 
-// layout finds the partitions, in order, and where the program is.
-func layout(r io.ReaderAt, size int64) (parts []part, program int64, err error) {
+// layout finds the disk's parts, in order, its size, and where the program is.
+func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err error) {
 	sector := make([]byte, mbr.Sector)
 	read := func(at int64) error {
 		if at > size-mbr.Sector {
@@ -81,50 +92,69 @@ func layout(r io.ReaderAt, size int64) (parts []part, program int64, err error) 
 		}
 		return readFull(r, sector, at)
 	}
+	fail := func(err error) ([]part, int64, int64, error) { return nil, 0, 0, err }
 	if err := read(tableAt); err != nil {
-		return nil, 0, err
+		return fail(err)
 	}
 	t, ok := mbr.Parse(sector)
 	if !ok || !contiguous(t) {
-		return nil, 0, errors.New("no partition table")
+		return fail(errors.New("no partition table"))
 	}
-	at := int64(tableAt + mbr.Sector)
-	add := func(number int, e mbr.Entry) {
-		p := part{fmt.Sprintf("p%d.img", number), at, int64(e.Count) * mbr.Sector}
-		parts = append(parts, p)
-		at += p.n + gap
+	at := int64(tableAt)
+	table := func() {
+		parts = append(parts, part{at, disk, mbr.Sector})
+		at += mbr.Sector
+		disk += mbr.Sector
 	}
-	for i, e := range t {
+	partition := func(e mbr.Entry) {
+		n := int64(e.Count) * mbr.Sector
+		parts = append(parts, part{at, disk, n})
+		at += n + gap
+		disk += n
+	}
+	table()
+	found := false
+	for _, e := range t {
 		if e.Count == 0 {
 			break
 		}
 		if err := read(at); err != nil {
-			return nil, 0, err
+			return fail(err)
 		}
 		l, next, logical := mbr.ParseLogical(sector)
 		if !e.Extended() {
-			if !logical { // or it is not there, and what follows it is
-				add(i+1, e)
+			if logical { // it is not there, and this is what follows it
+				disk += int64(e.Count) * mbr.Sector
+			} else {
+				partition(e)
+				found = true
 			}
 			continue
 		}
 		for number := 5; ; number++ {
 			if !logical || l.Start != 1 || number > maxParts {
-				return nil, 0, fmt.Errorf("no table of partition %d at %d", number, at)
+				return fail(fmt.Errorf("no table of partition %d at %d", number, at))
 			}
-			at += mbr.Sector
-			add(number, l)
+			table()
+			partition(l)
+			found = true
 			if next.Count == 0 {
 				break
 			}
+			if (int64(e.Start)+int64(next.Start))*mbr.Sector != disk {
+				return fail(fmt.Errorf("partition %d is apart from the one before", number+1))
+			}
 			if err := read(at); err != nil {
-				return nil, 0, err
+				return fail(err)
 			}
 			l, next, logical = mbr.ParseLogical(sector)
 		}
 	}
-	if len(parts) == 0 {
-		return nil, 0, errors.New("no partitions")
+	if !found {
+		return fail(errors.New("no partitions"))
+	}
+	if disk/maxGrowth > size {
+		return fail(fmt.Errorf("a disk of %d bytes", disk))
 	}
 
 	last := &parts[len(parts)-1]
@@ -134,15 +164,15 @@ func layout(r io.ReaderAt, size int64) (parts []part, program int64, err error) 
 		}
 		if program = last.at + last.n + gap; program < size-trailer {
 			if err := readFull(r, sector[:2], program); err != nil {
-				return nil, 0, err
+				return fail(err)
 			}
 			if string(sector[:2]) == "MZ" && programLen(r, program, size) == size-trailer-program {
-				return parts, program, nil
+				return parts, disk, program, nil
 			}
 		}
 		last.n -= mbr.Sector
 	}
-	return nil, 0, errors.New("no program after the last partition")
+	return fail(errors.New("no program after the last partition"))
 }
 
 // programLen is how long the program at at is by its section headers, or -1. debug/pe would read
@@ -171,21 +201,40 @@ func programLen(r io.ReaderAt, at, size int64) int64 {
 
 func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	size := obj.Size()
-	parts, program, err := layout(obj, size)
+	parts, diskSize, program, err := layout(obj, size)
 	if err != nil {
 		return nil, err
 	}
-	parts = append(parts, part{"updater.exe", program, size - trailer - program})
-	files := make([]reassemble.Piece, len(parts))
-	for i, p := range parts {
-		files[i] = reassemble.Piece{Off: p.at, Len: p.n}
+	var files, pieces []reassemble.Piece // in the file, and of the disk
+	end := int64(0)
+	for _, p := range parts {
+		pc := reassemble.Piece{Off: p.at, Len: p.n}
+		files = append(files, pc)
+		if p.disk > end {
+			pieces = append(pieces, reassemble.Piece{Off: -1, Len: p.disk - end})
+		}
+		pieces = append(pieces, pc)
+		end = p.disk + p.n
 	}
-	between := reassemble.ShowFiles(ctx, size, files)
+	if diskSize > end {
+		pieces = append(pieces, reassemble.Piece{Off: -1, Len: diskSize - end})
+	}
+	programLen := size - trailer - program
+	between := reassemble.ShowFiles(ctx, size, append(files, reassemble.Piece{Off: program, Len: programLen}))
+
+	child := func(r io.ReaderAt, n int64, h reassemble.Hint) func() (reassemble.InputSpec, error) {
+		return emit.ChildAsync(io.NewSectionReader(r, 0, n), h)
+	}
+	waitHeader := child(obj, tableAt, reassemble.Hint{Path: Header, Kind: KindHeader, Synthetic: true})
+	waitDisk := child(reassemble.NewPieces(obj, pieces), diskSize, reassemble.Hint{Path: Disk, Synthetic: true})
+	waitProgram := emit.ChildAsync(io.NewSectionReader(obj, program, programLen), reassemble.Hint{Path: Program})
 
 	var b splice.Builder
-	done := int64(0)
+	b.Entry(b.Pending(waitHeader, tableAt), reassemble.Entry{Path: Header, Kind: KindHeader})
+	between(0, tableAt)
+	done := int64(tableAt)
 	rest := func(to int64) error {
-		p := make([]byte, to-done) // at most the header and the table
+		p := make([]byte, to-done) // at most a gap
 		if err := readFull(obj, p, done); err != nil {
 			return err
 		}
@@ -193,14 +242,23 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		between(done, to)
 		return nil
 	}
+	disk, err := waitDisk()
+	if err != nil {
+		return nil, err
+	}
+	b.Entry(b.Input(disk, 0, 0), reassemble.Entry{Path: Disk})
 	for _, p := range parts {
 		if err := rest(p.at); err != nil {
 			return nil, err
 		}
-		wait := emit.ChildAsync(io.NewSectionReader(obj, p.at, p.n), reassemble.Hint{Path: p.name})
-		b.Entry(b.Pending(wait, p.n), reassemble.Entry{Path: p.name})
+		b.Input(disk, p.disk, p.n)
 		done = p.at + p.n
 	}
+	if err := rest(program); err != nil {
+		return nil, err
+	}
+	b.Entry(b.Pending(waitProgram, programLen), reassemble.Entry{Path: Program})
+	done = program + programLen
 	if err := rest(size); err != nil {
 		return nil, err
 	}

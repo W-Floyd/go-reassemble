@@ -1,48 +1,31 @@
-// Package aerith decomposes an aerith update container into its metadata header
-// and the plain disk image inside it, rebuilt byte-for-byte. Named for the
-// device updater that builds and reads it.
+// Package aerith decrypts the header of an aerith update container, which analyze/mbrpack
+// splits off as an object of its own. Named for the device updater that builds and reads it.
 //
-// A container begins with the magic AA 78 31 18, then a 6144-byte header, then a
-// partitioned (MBR) disk image stored in the clear, which the mbr, partition and
-// filesystem analyzers take over. The win is dedup: the image's files, shared
-// between releases, are stored once.
-//
-// The header is twelve 512-byte slots, each an independent RC4 stream keyed from
-// a password. Without a password the header is opaque and kept whole by the
-// aerithwrap@1 op. With the passwords — from a maintainer's secrets directory,
-// the ordinary password path — the analyzer decrypts the slots and emits each as
-// a child, rebuilt by the aerithhdr@1 op; the eleven-or-so slots a release leaves
-// unchanged then dedup between releases, and are browsable. Passwords are never
-// hardcoded here.
+// The header is twelve 512-byte slots, each an independent RC4 stream keyed from a password,
+// and begins with the magic AA 78 31 18. With the passwords, from a maintainer's secrets
+// directory, each slot is a child, rebuilt by aerithhdr@1, so those a release leaves unchanged
+// dedup. Without them the header is left whole, for a rescan that has them. Passwords are
+// never hardcoded here.
 package aerith
 
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"slices"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/ops/aerithhdr"
-	"github.com/W-Floyd/go-reassemble/ops/aerithwrap"
 )
 
 var ID = reassemble.OpID{Name: "aerith", Version: 1}
-
-// Image is the name the disk image is listed by: a container gives it none.
-const Image = "image.bin"
 
 // PasswordNote is the store-note namespace opened slot passwords are remembered
 // under and recalled from, so a password found on one container opens the next.
 const PasswordNote = "aerith.password"
 
-// magic begins every container.
 var magic = []byte{0xAA, 0x78, 0x31, 0x18}
-
-// minImage is the smallest disk image worth claiming: one 512-byte MBR sector.
-const minImage = 512
 
 type Analyzer struct {
 	// Passwords are tried, in order, to decrypt each header slot.
@@ -81,59 +64,30 @@ func hasMagic(head []byte) bool {
 	return len(head) >= len(magic) && string(head[:len(magic)]) == string(magic)
 }
 
-// Sniff takes a file that begins with the container magic and is long enough to
-// hold the header and a minimal disk image.
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	return size >= aerithwrap.HeaderLen+minImage && hasMagic(head)
+	return size == aerithhdr.HeaderLen && hasMagic(head)
 }
 
 func (a Analyzer) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
-	hdr := make([]byte, aerithwrap.HeaderLen)
-	if _, err := obj.ReadAt(hdr, 0); err != nil {
+	hdr := make([]byte, aerithhdr.HeaderLen)
+	if _, err := io.ReadFull(io.NewSectionReader(obj, 0, obj.Size()), hdr); err != nil {
 		return nil, err
 	}
-	if !hasMagic(hdr) {
-		return nil, nil
-	}
-	image := io.NewSectionReader(obj, aerithwrap.HeaderLen, obj.Size()-aerithwrap.HeaderLen)
-
 	plains, pws, ok, err := a.decryptSlots(hdr, emit)
-	if err != nil {
+	if err != nil || !ok {
 		return nil, err
 	}
-	if !ok {
-		// Opaque: no password opens every slot. Keep the header whole.
-		in, err := emit.Child(image, reassemble.Hint{Path: Image})
-		if err != nil {
-			return nil, err
-		}
-		return &reassemble.Proposal{
-			Op:      aerithwrap.ID,
-			Params:  aerithwrap.Params{Header: hex.EncodeToString(hdr)},
-			Inputs:  []reassemble.InputSpec{in},
-			Entries: []reassemble.Entry{{Input: 0, Path: Image}},
-		}, nil
-	}
-
-	// Decrypted: the image first (input 0), then the twelve plaintext slots.
-	imgIn, err := emit.Child(image, reassemble.Hint{Path: Image})
-	if err != nil {
-		return nil, err
-	}
-	inputs := []reassemble.InputSpec{imgIn}
+	p := &reassemble.Proposal{Op: aerithhdr.ID, Params: aerithhdr.Params{Passwords: pws}}
 	for j, pt := range plains {
-		in, err := emit.Child(bytes.NewReader(pt), reassemble.Hint{Path: fmt.Sprintf("header/slot%02d", j), Synthetic: true, Data: true})
+		name := fmt.Sprintf("slot%02d", j)
+		in, err := emit.Child(bytes.NewReader(pt), reassemble.Hint{Path: name, Synthetic: true, Data: true})
 		if err != nil {
 			return nil, err
 		}
-		inputs = append(inputs, in)
+		p.Inputs = append(p.Inputs, in)
+		p.Entries = append(p.Entries, reassemble.Entry{Input: j, Path: name})
 	}
-	return &reassemble.Proposal{
-		Op:      aerithhdr.ID,
-		Params:  aerithhdr.Params{Passwords: pws},
-		Inputs:  inputs,
-		Entries: []reassemble.Entry{{Input: 0, Path: Image}},
-	}, nil
+	return p, nil
 }
 
 // decryptSlots tries the recalled, then the listed, passwords against each of the

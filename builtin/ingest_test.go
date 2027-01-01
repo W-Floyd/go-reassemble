@@ -52,6 +52,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/chunktree"
 	"github.com/W-Floyd/go-reassemble/internal/erofstest"
 	"github.com/W-Floyd/go-reassemble/internal/f3stest"
+	"github.com/W-Floyd/go-reassemble/internal/fattest"
 	"github.com/W-Floyd/go-reassemble/internal/minhash"
 	"github.com/W-Floyd/go-reassemble/internal/squashfstest"
 	"github.com/W-Floyd/go-reassemble/internal/ubifstest"
@@ -634,6 +635,14 @@ func makeF3S(files []file) []byte {
 	return m.Bytes()
 }
 
+func makeFAT(exfat bool, files []file) []byte {
+	m := fattest.Image{ExFAT: exfat, Cluster: 4, Scatter: true}
+	for _, f := range files {
+		m.Files = append(m.Files, fattest.File{Name: f.name, Data: f.data})
+	}
+	return m.Bytes()
+}
+
 func makeUBIFS(files []file) []byte {
 	var m ubifstest.Image
 	m.Inode(1, 0o040755, 0)
@@ -944,6 +953,10 @@ func TestIngestRebuild(t *testing.T) {
 		ingestCase{name: "f3s, a tar in it", data: makeF3S([]file{{"payload.tar", makeTar(files)}}), wantOp: "splice@1", members: 3, passes: 1},
 		ingestCase{name: "f3s, a status wrong", data: flip(file{data: f3}, "", 32<<10-29).data},
 		ingestCase{name: "f3s, cut short", data: f3[:len(f3)-32<<10]},
+		ingestCase{name: "FAT", data: makeFAT(false, files), wantOp: "blockmap@1", members: 3},
+		ingestCase{name: "FAT, a tar in it", data: makeFAT(false, []file{{"payload.tar", makeTar(files)}}), wantOp: "blockmap@1", members: 3, passes: 1},
+		ingestCase{name: "exFAT", data: makeFAT(true, files), wantOp: "blockmap@1", members: 3},
+		ingestCase{name: "exFAT, a tar in it", data: makeFAT(true, []file{{"payload.tar", makeTar(files)}}), wantOp: "blockmap@1", members: 3, passes: 1},
 	)
 	if mke2fs() != "" {
 		tests = append(tests,

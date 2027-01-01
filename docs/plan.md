@@ -1314,7 +1314,10 @@ hold their own ops to the same rules.
      is not zero stays metadata, since `blockmap@1` zero-pads.
    - go-ext4 refuses images without extents, so ext2/3 are not read yet. It read only
      flex_bg images until 3eb0cf4; Android's are built without.
-   FAT, ISO 9660, GPT/MBR, qcow2, JFFS2.
+   FAT and exFAT are built the same way, in blocks of a sector, read by
+   [go-fat](https://github.com/W-Floyd/go-fat) and [go-exfat](https://github.com/W-Floyd/go-exfat).
+   Free clusters are not zeros on volumes that were used, so their metadata may be most of it.
+   Not yet: ISO 9660, GPT/MBR, qcow2, JFFS2.
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found until
    all are joined (Joins). Android super images are built (`super@1`): a splice of the

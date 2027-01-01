@@ -4,7 +4,9 @@ go 1.27.4
 
 require (
 	github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f
+	github.com/W-Floyd/go-exfat v0.0.0-20261231224148-9f7cab082950
 	github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de
+	github.com/W-Floyd/go-fat v0.0.0-20261231224148-06155cd4fa32
 	github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874
 	github.com/W-Floyd/go-lzma v0.0.0-20261230072236-93cf099b2946
 	github.com/W-Floyd/go-lzo v0.0.0-20261228211025-310fd398780c

@@ -1,7 +1,11 @@
 github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f h1:k9OSrnQ6z20HM11Q+ihW9Jlx+rTpGNxiJL9j6ZtG2tQ=
 github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f/go.mod h1:CgQoXCPOUe9tdN4PnBBz0jG75GysA6zrj0OgQ1kcxEM=
+github.com/W-Floyd/go-exfat v0.0.0-20261231224148-9f7cab082950 h1:LsRAA7PZrkJs4ewV9IuyujYLOGEhF2S0vaiBUHer/9c=
+github.com/W-Floyd/go-exfat v0.0.0-20261231224148-9f7cab082950/go.mod h1:bE7BIQmdXNajSgg/aNGHY4gZD8BHUMpI1XZtUWvHejk=
 github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de h1:54Qa1IMQGqWxIT10h0d9HQ9BLNAKJbMKlOW/ucYg5Wc=
 github.com/W-Floyd/go-ext4 v0.0.0-20261222182404-41fa325062de/go.mod h1:WXcGU+lr0bsbTKwhoq6czOsU+0DVGGSLiw5Rto+Lwyc=
+github.com/W-Floyd/go-fat v0.0.0-20261231224148-06155cd4fa32 h1:r0Rq/YyNHILTCQVUCJNu9GSAAL5FLlmyFDi+Ht02NTE=
+github.com/W-Floyd/go-fat v0.0.0-20261231224148-06155cd4fa32/go.mod h1:XyWhl3sPVF4txgQgoGZEb3UEMhrPegW4W6oh0la8pB0=
 github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874 h1:asszWa1yZp0/QpkAc3mMblWvplkrxHyixAIfJl4Ystg=
 github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874/go.mod h1:C92IJa39zPZvPZMqWitdzXCV4YL8gFJT+9CoXatZY8Y=
 github.com/W-Floyd/go-lzma v0.0.0-20261230072236-93cf099b2946 h1:bNKG9BQHXy6OiaWKYDhVe9o/2WQ0o1T+HtPsbbLDtpE=

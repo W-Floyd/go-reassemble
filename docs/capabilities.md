@@ -80,7 +80,7 @@ order ingest tries them.
 
 | Analyzer | Does | Role | Streams | Views | Fingerprint | Parallel |
 | --- | --- | --- | --- | --- | --- | --- |
-| `lgu@1` | Decomposes an LGU0/ULC2 update container into its 1024-byte header and the plain archive inside it, rebuilt byte-for-byte by the lguxor@1 op. | Expose |  |  |  |  |
+| `lgu@2` | Decomposes an LGU0/ULC2 update container into its 1024-byte header and the plain archive inside it, rebuilt byte-for-byte by the lguxor@1 op. | Expose |  |  |  |  |
 | `zip@2` | Decomposes zip archives into their members' data as stored: a stored member is its file; a deflated one is its raw deflate stream, which a deflate analyzer can decompose in turn, and which two zips that compressed a file the same way share as is. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |
 | `gzip@1` | Decomposes gzip files (RFC 1952), every member, into a splice@1 of their headers and trailers and each member's raw deflate stream, which the deflate analyzer decomposes in turn. | Expose |  |  |  | members analyzed at once (ChildAsync) |
 | `tar@2` | Decomposes tar archives into their regular files, as a splice@1 of the files and the archive's own headers and padding. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |

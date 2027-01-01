@@ -26,7 +26,10 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/lguxor"
 )
 
-var ID = reassemble.OpID{Name: "lgu", Version: 1}
+var ID = reassemble.OpID{Name: "lgu", Version: 2} // 2 lists the archive
+
+// Payload is the name the archive is listed by: a container gives it none.
+const Payload = "payload.zip"
 
 // minPayload is the smallest zip (an empty one: end-of-central-directory alone),
 // below which a 1024-byte header plus payload is not a container worth claiming.
@@ -89,14 +92,15 @@ func (Analyzer) Analyze(_ context.Context, obj reassemble.Object, emit reassembl
 	}
 	pad := pads[m]
 	payload := &xorReader{r: io.NewSectionReader(obj, lguxor.HeaderLen, obj.Size()-lguxor.HeaderLen), pad: pad}
-	in, err := emit.Child(payload, reassemble.Hint{Path: obj.Hint().Path})
+	in, err := emit.Child(payload, reassemble.Hint{Path: Payload})
 	if err != nil {
 		return nil, err
 	}
 	return &reassemble.Proposal{
-		Op:     lguxor.ID,
-		Params: lguxor.Params{Header: hex.EncodeToString(hdr), Pad: hex.EncodeToString(pad)},
-		Inputs: []reassemble.InputSpec{in},
+		Op:      lguxor.ID,
+		Params:  lguxor.Params{Header: hex.EncodeToString(hdr), Pad: hex.EncodeToString(pad)},
+		Inputs:  []reassemble.InputSpec{in},
+		Entries: []reassemble.Entry{{Input: 0, Path: Payload}},
 	}, nil
 }
 

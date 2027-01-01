@@ -82,29 +82,64 @@ func container(magic string, payload []byte) []byte {
 	return out
 }
 
+// unlisted is lgu@1, which did not list the archive.
+type unlisted struct{ lgu.Analyzer }
+
+func (unlisted) ID() reassemble.OpID { return reassemble.OpID{Name: "lgu", Version: 1} }
+
+func (u unlisted) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+	p, err := u.Analyzer.Analyze(ctx, obj, emit)
+	if p != nil {
+		p.Entries = nil
+	}
+	return p, err
+}
+
 func TestIngestRebuild(t *testing.T) {
 	payload := zipBytes(t)
 	for _, tt := range []struct {
 		name       string
 		data       []byte
 		decomposed bool // expect a lguxor@1 recipe over the inner zip
+		rescanned  bool // stored by lgu@1, then rescanned
 	}{
-		{"lgu0 out of the box", container("LGU0", payload), true},
-		{"ulc2 out of the box", container("ULC2", payload), true},
-		{"wrong magic", append(bytes.Repeat([]byte{0}, lguxor.HeaderLen), payload...), false},
-		{"only a header", container("LGU0", nil), false},
+		{"lgu0 out of the box", container("LGU0", payload), true, false},
+		{"ulc2 out of the box", container("ULC2", payload), true, false},
+		{"stored before the archive was listed", container("LGU0", payload), true, true},
+		{"wrong magic", append(bytes.Repeat([]byte{0}, lguxor.HeaderLen), payload...), false, false},
+		{"only a header", container("LGU0", nil), false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			st := memstore.New()
-			ar := reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
-			defer ar.Close()
+			reg := builtin.Registry()
+			if tt.rescanned {
+				reg = reassemble.NewRegistry()
+				for _, op := range builtin.Ops() {
+					if err := reg.RegisterOp(op); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := reg.RegisterAnalyzer(unlisted{}, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ar := reassemble.New(st, reg, reassemble.WithLog(t.Logf))
+			defer func() { ar.Close() }()
 			ctx := context.Background()
 			d, err := ar.Ingest(ctx, bytes.NewReader(tt.data), reassemble.Hint{Path: "update.bin"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			// lguxor is an Encoding op, so the container is not a member container;
-			// a decomposed one carries a lguxor@1 recipe over the inner zip.
+			if tt.rescanned {
+				if rs, err := st.Recipes(d.ID); err != nil || len(rs) != 1 || reassemble.ListMembers(rs) != nil {
+					t.Fatalf("%d recipes, %v; want one that lists nothing", len(rs), err)
+				}
+				ar.Close()
+				ar = reassemble.New(st, builtin.Registry(), reassemble.WithLog(t.Logf))
+				if _, err := ar.Rescan(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			rs, err := st.Recipes(d.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -115,6 +150,19 @@ func TestIngestRebuild(t *testing.T) {
 			}
 			if wrapped != tt.decomposed {
 				t.Fatalf("lguxor@1 recipe = %v, want %v", wrapped, tt.decomposed)
+			}
+			l := reassemble.ListMembers(rs)
+			if (l != nil) != tt.decomposed {
+				t.Fatalf("listed: %+v, want %v", l, tt.decomposed)
+			}
+			if l != nil {
+				if len(l.Members) != 1 || l.Members[0].Name != "payload.zip" || l.Members[0].Member != reassemble.DefaultHash.Sum(payload) {
+					t.Fatalf("lists %+v, want the zip as payload.zip", l.Members)
+				}
+				in, err := st.Recipes(l.Members[0].Member)
+				if z := reassemble.ListMembers(in); err != nil || z == nil || len(z.Members) != 2 || z.Members[0].Name != "stored.bin" {
+					t.Fatalf("the zip lists %+v, %v; want its two files", z, err)
+				}
 			}
 			// Either way, it rebuilds byte-for-byte.
 			var got bytes.Buffer

@@ -5,15 +5,14 @@ package mbr
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
 
+	"github.com/W-Floyd/go-parttable/mbr"
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/internal/mbr"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
@@ -23,10 +22,6 @@ var ID = reassemble.OpID{Name: "mbr", Version: 1}
 const KindUnpartitioned = "mbr-unpartitioned"
 
 const (
-	// protective is the type of the one partition a GPT disk's MBR has, which is no partition.
-	protective = 0xee
-	maxLogical = 256
-
 	window = 1 << 20
 	// maxLiteral is the most bytes between partitions kept in the residue, not as a child.
 	maxLiteral = 64 << 10
@@ -40,97 +35,24 @@ func (Analyzer) Parallel() string { return "partitions analyzed at once (ChildAs
 
 // Sniff wants a table that makes sense: a FAT volume's first sector has the same signature.
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	t, ok := mbr.Parse(head)
-	if !ok {
-		return false
-	}
-	within, typed := false, false
-	for i, e := range t {
-		if e == (mbr.Entry{}) {
-			continue
-		}
-		if e.Type == protective || e.Start == 0 || e.Count == 0 {
-			return false
-		}
-		for _, o := range t[:i] {
-			if uint64(e.Start) < uint64(o.Start)+uint64(o.Count) && uint64(o.Start) < uint64(e.Start)+uint64(e.Count) {
-				return false
-			}
-		}
-		typed = typed || e.Type != 0 // one of none is a partition to Linux
-		within = within || int64(e.Start)*mbr.Sector < size
-	}
-	return within && typed
+	t, err := mbr.Parse(head)
+	return err == nil && t.Check() == nil && slices.ContainsFunc(t[:], func(e mbr.Entry) bool {
+		return e.Count > 0 && int64(e.Start)*mbr.SectorSize < size
+	})
 }
 
-// part is a partition, or what of it is in the image: n bytes at at.
-type part struct {
-	number int
-	at, n  int64
-}
-
-// partitions are those that start within size bytes, in order of where.
-func partitions(r io.ReaderAt, size int64) ([]part, error) {
-	sector := make([]byte, mbr.Sector)
-	if err := readFull(r, sector, 0); err != nil {
+// partitions are those that start within size bytes, in order of where, and what of each is.
+func partitions(r io.ReaderAt, size int64) ([]mbr.Partition, error) {
+	parts, err := mbr.Partitions(r, size)
+	if err != nil {
 		return nil, err
 	}
-	t, ok := mbr.Parse(sector)
-	if !ok {
-		return nil, errors.New("no partition table")
-	}
-	var parts []part
-	add := func(number int, start int64, e mbr.Entry) {
-		if at := start * mbr.Sector; at < size {
-			parts = append(parts, part{number, at, min(int64(e.Count)*mbr.Sector, size-at)})
-		}
-	}
-	number := 5
-	for i, e := range t {
-		if e.Count == 0 {
-			continue
-		}
-		if !e.Extended() {
-			add(i+1, int64(e.Start), e)
-			continue
-		}
-		// Each table has one logical partition, from the table on, and where the next table is,
-		// from the first. One that cannot be read ends them, as it does for Linux.
-		base := int64(e.Start)
-		seen := map[int64]bool{}
-		for at, more := base, true; more && !seen[at] && len(seen) < maxLogical && (at+1)*mbr.Sector <= size; {
-			seen[at] = true
-			if err := readFull(r, sector, at*mbr.Sector); err != nil {
-				return nil, err
-			}
-			l, ok := mbr.Parse(sector)
-			if !ok {
-				break
-			}
-			table := at
-			more = false
-			for _, e := range l {
-				switch {
-				case e.Count == 0:
-				case !e.Extended():
-					add(number, table+int64(e.Start), e)
-					number++
-				case !more:
-					at, more = base+int64(e.Start), true
-				}
-			}
-		}
-	}
+	parts = slices.DeleteFunc(parts, func(p mbr.Partition) bool { return p.Off >= size })
 	if len(parts) == 0 {
 		return nil, errors.New("no partitions")
 	}
-	slices.SortFunc(parts, func(a, b part) int { return cmp.Compare(a.at, b.at) })
-	end := int64(mbr.Sector)
-	for _, p := range parts {
-		if p.at < end {
-			return nil, fmt.Errorf("partition %d is over another, or a table", p.number)
-		}
-		end = p.at + p.n
+	for i := range parts {
+		parts[i].Len = min(parts[i].Len, size-parts[i].Off)
 	}
 	return parts, nil
 }
@@ -143,7 +65,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	}
 	files := make([]reassemble.Piece, len(parts))
 	for i, p := range parts {
-		files[i] = reassemble.Piece{Off: p.at, Len: p.n}
+		files[i] = reassemble.Piece{Off: p.Off, Len: p.Len}
 	}
 	between := reassemble.ShowFiles(ctx, size, files)
 
@@ -159,7 +81,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		b.Zeros(start - from)
 		if n := end - start; n > maxLiteral {
-			child(start, n, reassemble.Hint{Path: fmt.Sprintf("sector-%d.img", start/mbr.Sector), Kind: KindUnpartitioned, Synthetic: true})
+			child(start, n, reassemble.Hint{Path: fmt.Sprintf("sector-%d.img", start/mbr.SectorSize), Kind: KindUnpartitioned, Synthetic: true})
 		} else if n > 0 {
 			p := make([]byte, n)
 			if err := readFull(obj, p, start); err != nil {
@@ -172,18 +94,18 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		return nil
 	}
 	// The table itself is apart, for what follows it to start where it does on other disks.
-	first := make([]byte, mbr.Sector)
+	first := make([]byte, mbr.SectorSize)
 	if err := readFull(obj, first, 0); err != nil {
 		return nil, err
 	}
 	b.Literal(first)
-	done := int64(mbr.Sector)
+	done := int64(mbr.SectorSize)
 	for _, p := range parts {
-		if err := rest(done, p.at); err != nil {
+		if err := rest(done, p.Off); err != nil {
 			return nil, err
 		}
-		child(p.at, p.n, reassemble.Hint{Path: fmt.Sprintf("p%d.img", p.number)})
-		done = p.at + p.n
+		child(p.Off, p.Len, reassemble.Hint{Path: fmt.Sprintf("p%d.img", p.Number)})
+		done = p.Off + p.Len
 	}
 	if err := rest(done, size); err != nil {
 		return nil, err
@@ -206,8 +128,8 @@ func used(ctx context.Context, r io.ReaderAt, from, to int64) (start, end int64,
 		if len(bytes.TrimLeft(b, "\x00")) == 0 {
 			continue
 		}
-		for i := 0; i < len(b); i += mbr.Sector {
-			s := b[i:min(i+mbr.Sector, len(b))]
+		for i := 0; i < len(b); i += mbr.SectorSize {
+			s := b[i:min(i+mbr.SectorSize, len(b))]
 			if len(bytes.TrimLeft(s, "\x00")) == 0 {
 				continue
 			}

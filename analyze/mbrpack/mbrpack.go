@@ -16,8 +16,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/W-Floyd/go-parttable/mbr"
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/internal/mbr"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 )
 
@@ -54,16 +54,16 @@ func (Analyzer) ID() reassemble.OpID { return ID }
 func (Analyzer) Parallel() string { return "the disk and the program analyzed at once (ChildAsync)" }
 
 func (Analyzer) Sniff(head []byte, size int64, _ reassemble.Hint) bool {
-	if len(head) < tableAt+mbr.Sector {
+	if len(head) < tableAt+mbr.SectorSize {
 		return false
 	}
-	t, ok := mbr.Parse(head[tableAt:])
-	return ok && contiguous(t) && size > tableAt+mbr.Sector+gap+trailer
+	t, err := mbr.Parse(head[tableAt:])
+	return err == nil && contiguous(t) && size > tableAt+mbr.SectorSize+gap+trailer
 }
 
 // contiguous reports whether t's partitions come one after another from the sector after it, an
 // extended one last.
-func contiguous(t [4]mbr.Entry) bool {
+func contiguous(t mbr.Table) bool {
 	used := 4
 	for used > 0 && t[used-1] == (mbr.Entry{}) {
 		used--
@@ -85,9 +85,9 @@ type part struct {
 
 // layout finds the disk's parts, in order, its size, and where the program is.
 func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err error) {
-	sector := make([]byte, mbr.Sector)
+	sector := make([]byte, mbr.SectorSize)
 	read := func(at int64) error {
-		if at > size-mbr.Sector {
+		if at > size-mbr.SectorSize {
 			return fmt.Errorf("it ends before %d", at)
 		}
 		return readFull(r, sector, at)
@@ -96,18 +96,18 @@ func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err e
 	if err := read(tableAt); err != nil {
 		return fail(err)
 	}
-	t, ok := mbr.Parse(sector)
-	if !ok || !contiguous(t) {
+	t, err := mbr.Parse(sector)
+	if err != nil || !contiguous(t) {
 		return fail(errors.New("no partition table"))
 	}
 	at := int64(tableAt)
 	table := func() {
-		parts = append(parts, part{at, disk, mbr.Sector})
-		at += mbr.Sector
-		disk += mbr.Sector
+		parts = append(parts, part{at, disk, mbr.SectorSize})
+		at += mbr.SectorSize
+		disk += mbr.SectorSize
 	}
 	partition := func(e mbr.Entry) {
-		n := int64(e.Count) * mbr.Sector
+		n := int64(e.Count) * mbr.SectorSize
 		parts = append(parts, part{at, disk, n})
 		at += n + gap
 		disk += n
@@ -121,10 +121,10 @@ func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err e
 		if err := read(at); err != nil {
 			return fail(err)
 		}
-		l, next, logical := mbr.ParseLogical(sector)
+		l, next, notLogical := mbr.ParseLogical(sector)
 		if !e.Extended() {
-			if logical { // it is not there, and this is what follows it
-				disk += int64(e.Count) * mbr.Sector
+			if notLogical == nil { // it is not there, and this is what follows it
+				disk += int64(e.Count) * mbr.SectorSize
 			} else {
 				partition(e)
 				found = true
@@ -132,7 +132,7 @@ func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err e
 			continue
 		}
 		for number := 5; ; number++ {
-			if !logical || l.Start != 1 || number > maxParts {
+			if notLogical != nil || l.Start != 1 || number > maxParts {
 				return fail(fmt.Errorf("no table of partition %d at %d", number, at))
 			}
 			table()
@@ -141,13 +141,13 @@ func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err e
 			if next.Count == 0 {
 				break
 			}
-			if (int64(e.Start)+int64(next.Start))*mbr.Sector != disk {
+			if (int64(e.Start)+int64(next.Start))*mbr.SectorSize != disk {
 				return fail(fmt.Errorf("partition %d is apart from the one before", number+1))
 			}
 			if err := read(at); err != nil {
 				return fail(err)
 			}
-			l, next, logical = mbr.ParseLogical(sector)
+			l, next, notLogical = mbr.ParseLogical(sector)
 		}
 	}
 	if !found {
@@ -170,7 +170,7 @@ func layout(r io.ReaderAt, size int64) (parts []part, disk, program int64, err e
 				return parts, disk, program, nil
 			}
 		}
-		last.n -= mbr.Sector
+		last.n -= mbr.SectorSize
 	}
 	return fail(errors.New("no program after the last partition"))
 }

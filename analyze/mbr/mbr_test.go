@@ -91,7 +91,7 @@ func TestPartitions(t *testing.T) {
 		{"the longest there can be", disk(40, at{0, table(entry{0x83, 20, 1<<32 - 1})}, at{20, a}), []file{{"p1.img", append(bytes.Clone(a), make([]byte, 12*512)...)}}, ""},
 
 		{"logical ones and tables past the end", disk(400, logical(table(entry{0x83, 1<<32 - 90, 8}, entry{5, 1<<32 - 90, 8}), second)...), []file{{"p1.img", a}}, ""},
-		{"logical ones over each other", disk(400, at{0, table(entry{5, 100, 200})}, at{100, table(entry{0x83, 10, 8}, entry{5, 5, 20})}, at{105, table(entry{0x83, 6, 8})}), nil, "is over another"},
+		{"logical ones over each other", disk(400, at{0, table(entry{5, 100, 200})}, at{100, table(entry{0x83, 10, 8}, entry{5, 5, 20})}, at{105, table(entry{0x83, 6, 8})}), nil, "partition 6 is over partition 5"},
 		{"primaries over each other", disk(100, at{0, table(entry{0x83, 20, 8}, entry{0x83, 27, 8})}, at{20, a}), nil, ""},
 		{"a GPT disk's", disk(100, at{0, table(entry{0xee, 1, 99})}, at{20, a}), nil, ""},
 		{"one of no type", disk(100, at{0, table(entry{0, 20, 8}, entry{0x83, 60, 8})}, at{20, a}, at{60, b}), []file{{"p1.img", a}, {"p2.img", b}}, ""},

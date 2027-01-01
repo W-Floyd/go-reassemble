@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/rc4"
 	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	rankflate "github.com/W-Floyd/go-rankflate"
 
@@ -46,6 +48,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/internal/ndsc"
 	"github.com/W-Floyd/go-reassemble/internal/veritytest"
 	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
+	"github.com/W-Floyd/go-reassemble/ops/aerithhdr"
 	"github.com/W-Floyd/go-reassemble/ops/aerithwrap"
 	"github.com/W-Floyd/go-reassemble/ops/aescbc"
 	"github.com/W-Floyd/go-reassemble/ops/aesctr"
@@ -308,6 +311,15 @@ var oldVdexes = []struct {
 // verityBlocks are the images of the verity@1 fixtures, in blocks.
 var verityBlocks = []int{1, 130, 300, 3}
 
+// aerithSlots are the twelve plaintext header slots of the aerithhdr@1 fixture.
+func aerithSlots() [][]byte {
+	s := make([][]byte, aerithhdr.Slots)
+	for j := range s {
+		s[j] = rnd(uint64(100+j), aerithhdr.SlotLen)
+	}
+	return s
+}
+
 // synthetic regenerates every input the fixtures and historical stores do not commit.
 func synthetic() optest.Source {
 	zvFile, zvPlain, zvResidue := zipvfsFixture()
@@ -339,6 +351,7 @@ func synthetic() optest.Source {
 	for _, blocks := range verityBlocks {
 		gens = append(gens, rnd(36, 4096*blocks))
 	}
+	gens = append(gens, aerithSlots()...)
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
@@ -898,6 +911,36 @@ func fixtures(t *testing.T) []fixture {
 		return fixture{name, recipe(aerithwrap.ID, p, ref(image)), [][]byte{image}, want, false}
 	}
 	fs = append(fs, aerithCase("image", fixText), aerithCase("empty-input", empty))
+	// aerithhdr: want is each plaintext slot RC4-encrypted under its password, then the
+	// image, by crypto/rc4 here as an independent check.
+	aerithSlotEnc := func(pw string, pt []byte) []byte {
+		u := utf16.Encode([]rune(pw))
+		wide := make([]byte, 2*len(u))
+		for i, c := range u {
+			binary.LittleEndian.PutUint16(wide[2*i:], c)
+		}
+		sum := md5.Sum(wide[:len(u)])
+		c, err := rc4.NewCipher(sum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]byte, len(pt))
+		c.XORKeyStream(out, pt)
+		return out
+	}
+	aerithHdrCase := func(name string, image []byte) fixture {
+		slots, passwords := aerithSlots(), make([]string, aerithhdr.Slots)
+		specs, inputs := []reassemble.InputSpec{ref(image)}, [][]byte{image}
+		var want []byte
+		for j, s := range slots {
+			passwords[j] = fmt.Sprintf("P%02dword", j)
+			want = append(want, aerithSlotEnc(passwords[j], s)...)
+			specs, inputs = append(specs, ref(s)), append(inputs, s)
+		}
+		want = append(want, image...)
+		return fixture{name, recipe(aerithhdr.ID, aerithhdr.Params{Passwords: passwords}, specs...), inputs, want, false}
+	}
+	fs = append(fs, aerithHdrCase("decoded", fixText), aerithHdrCase("empty-image", empty))
 	// Info-ZIP, whose header is random: decrypted here to make the params.
 	if _, err := exec.LookPath("zip"); err == nil {
 		data := infoZipMember(t, "pw", fixText)

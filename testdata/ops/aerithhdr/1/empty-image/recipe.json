@@ -1,0 +1,78 @@
+{
+  "inputs": [
+    {
+      "id": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "size": 0
+    },
+    {
+      "id": "39a3cfe82372bbac102b277ec34985476375c8f1ce6baa4dce4c0fc8faac670b",
+      "size": 512
+    },
+    {
+      "id": "86231ff6229f0a558f71ff2e9617210b61d630de6d14dc906a5a890953440ef9",
+      "size": 512
+    },
+    {
+      "id": "624e543daaeb73cc127355aef5263583459390f0ae93ce0242f70c23075841b7",
+      "size": 512
+    },
+    {
+      "id": "56bf31dac27a4302f74381c697b335627ab0b8e60af245e7a731e1a9405ba5e5",
+      "size": 512
+    },
+    {
+      "id": "7897730a13a540e2b2122e81114e6f767813faddcebd2b89ec5defbb46035bf5",
+      "size": 512
+    },
+    {
+      "id": "525c0c184472cfb086d47cbd4c4bf4a6699bbbdb7dee2ed94144fd8aadc5094d",
+      "size": 512
+    },
+    {
+      "id": "3b6d1362c925a0a79f5fbc866f7360b40d3072059784c6287e56a2adef44b2fc",
+      "size": 512
+    },
+    {
+      "id": "aa2d99097a12393237e01c78b30d3ba85a5e5ca9646ceaa89038680d270537d1",
+      "size": 512
+    },
+    {
+      "id": "961c48dd9ff2cc6f85806441030b5fac4beaa745ffed80d4090525ec524be273",
+      "size": 512
+    },
+    {
+      "id": "a23c0b014e87de5bb657a18dd7895a2b0ce6eed47c2992e9707c5da2c1711b2d",
+      "size": 512
+    },
+    {
+      "id": "6de2e0cbc3cfb707e7de2158cc5a8fa819a0484345cf5944adc69438eb4852cc",
+      "size": 512
+    },
+    {
+      "id": "0f1c99e6698d9025590708781ee0ab34638a1dec0e733ef72844536fa895d5ed",
+      "size": 512
+    }
+  ],
+  "op": "aerithhdr@1",
+  "params": {
+    "passwords": [
+      "P00word",
+      "P01word",
+      "P02word",
+      "P03word",
+      "P04word",
+      "P05word",
+      "P06word",
+      "P07word",
+      "P08word",
+      "P09word",
+      "P10word",
+      "P11word"
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "f6db0b917df7c548aa80fa56febffd702a983cc1a1a7d2d5e50224c9cb0f7cdb",
+    "size": 6144
+  }
+}

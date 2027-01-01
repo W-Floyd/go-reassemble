@@ -34,6 +34,7 @@ a new version. Analyzers (below) only propose recipes, verified by building them
 
 | Op | Builds | Range read | Random | Decoder | Layout | Invertible | Unbuilds | Encodes | Keyed | Delta | Est. MB/s | Parallel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `aerithhdr@1` | An aerith update container rebuilt from its decrypted header slots and the plain disk image inside it. | from the start |  |  |  |  |  | ✓ | ✓ |  | 2000 |  |
 | `aerithwrap@1` | An aerith update container rebuilt from the plain disk image inside it. | from the start |  |  |  |  |  | ✓ | ✓ |  | 2000 |  |
 | `aes-cbc@1` | Its input encrypted with AES, as an encrypted image or package member was. | cbc: from the checkpoint before it (4 MiB apart), without checkpoints from the start; ecb: its own blocks |  |  |  | ✓ |  | ✓ | ✓ |  | 500 |  |
 | `aes-ctr@1` | Its input XORed with an AES counter-mode keystream, as an encrypted container's body was, framed by the container's head and tail. | its own bytes: the counter is computed for any offset |  |  |  | ✓ |  |  | ✓ |  | 1000 |  |
@@ -81,7 +82,7 @@ order ingest tries them.
 
 | Analyzer | Does | Role | Streams | Views | Fingerprint | Parallel |
 | --- | --- | --- | --- | --- | --- | --- |
-| `aerith@1` | Decomposes an aerith update container into its 6144-byte metadata header and the plain disk image inside it, rebuilt byte-for-byte by the aerithwrap@1 op. | Expose |  |  |  |  |
+| `aerith@1` | Decomposes an aerith update container into its metadata header and the plain disk image inside it, rebuilt byte-for-byte. | Expose |  |  | refreshed |  |
 | `lgu@2` | Decomposes an LGU0/ULC2 update container into its 1024-byte header and the plain archive inside it, rebuilt byte-for-byte by the lguxor@1 op. | Expose |  |  |  |  |
 | `zip@2` | Decomposes zip archives into their members' data as stored: a stored member is its file; a deflated one is its raw deflate stream, which a deflate analyzer can decompose in turn, and which two zips that compressed a file the same way share as is. | Expose | ✓ |  |  | members analyzed at once (ChildAsync) |
 | `gzip@1` | Decomposes gzip files (RFC 1952), every member, into a splice@1 of their headers and trailers and each member's raw deflate stream, which the deflate analyzer decomposes in turn. | Expose |  |  |  | members analyzed at once (ChildAsync) |

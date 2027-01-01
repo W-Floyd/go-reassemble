@@ -35,6 +35,7 @@ import (
 	"github.com/spf13/viper"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/analyze/aerith"
 	"github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/analyze/zipcrypto"
 	"github.com/W-Floyd/go-reassemble/ops/blockmap"
@@ -310,6 +311,11 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 		za.Search = sr
 		if err := setAnalyzer(reg, za); err != nil {
 			return nil, err
+		}
+		if len(passwords) > 0 {
+			if err := setAnalyzer(reg, aerith.New(passwords)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	tuned, err := parseTune(env.GetString("tune"), *g.tune)

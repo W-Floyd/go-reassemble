@@ -1320,6 +1320,9 @@ hold their own ops to the same rules.
    update files that are a disk's partitions, apart, and the program that writes them
    (`mbrpack@2`): the disk is put back for `mbr@1`, and the header, if its passwords are given,
    decrypted (`aerithhdr@1`). Not yet: ISO 9660, qcow2, JFFS2.
+   Windows CE ROM images are built too (`cerom@1`; `cerom-scan@1` finds them in an image, and
+   `imxboot@1` the bootloader before them): `celzx@1` predicts all its encoder does but its
+   choice of matches, which takes 6% of the compressed bytes to record (`spike/cerom`).
    Android sparse images are built: a splice of the raw image and the chunk headers. A part
    of a split image gives its span alone, so the files in it are not found until
    all are joined (Joins). Android super images are built (`super@1`): a splice of the

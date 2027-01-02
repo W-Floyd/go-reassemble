@@ -13,6 +13,7 @@ import (
 	"github.com/W-Floyd/go-reassemble/ops/preflate"
 	"github.com/W-Floyd/go-reassemble/ops/xz"
 	"github.com/W-Floyd/go-reassemble/ops/zipvfs"
+	"github.com/W-Floyd/go-reassemble/ops/zstd"
 )
 
 // A tunable is a parameter whose best value depends on the machine or the data: set with
@@ -182,6 +183,14 @@ var tunables = []tunable{
 			n, err := parseSize(v)
 			if err == nil {
 				xz.SetMemory(n)
+			}
+			return nil, err
+		}},
+	{"zstd-memory", "memory searches for the encoder of .zst files may take, by estimate (some 2 GB for one of 30 MB), and rebuilds of them past one job each; past it searches wait, and a rebuild runs fewer jobs at once", "8G",
+		func(v string) (reassemble.Option, error) {
+			n, err := parseSize(v)
+			if err == nil {
+				zstd.SetMemory(n)
 			}
 			return nil, err
 		}},

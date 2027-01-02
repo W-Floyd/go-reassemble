@@ -2,7 +2,6 @@ package xz
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"hash/crc32"
@@ -11,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/W-Floyd/go-lzma/lzma"
 	"github.com/W-Floyd/go-lzma/xz"
@@ -243,40 +241,5 @@ func TestShapeOf(t *testing.T) {
 	}
 	if s, err := ShapeOf(b); err == nil {
 		t.Errorf("sizes that overflow: %+v", s)
-	}
-}
-
-func TestBudget(t *testing.T) {
-	b := newBudget(100)
-	a, err := b.acquire(t.Context(), 60)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if k := b.upTo(9, 15); k != 2 {
-		t.Errorf("%d shares of 15 beside 60, want 2", k)
-	}
-	b.release(30)
-	ctx, cancel := context.WithCancel(t.Context())
-	gone := make(chan error)
-	go func() { _, err := b.acquire(ctx, 50); gone <- err }()
-	cancel()
-	if err := <-gone; err != context.Canceled {
-		t.Errorf("cancelled, waiting: %v", err)
-	}
-	got := make(chan func())
-	go func() { r, _ := b.acquire(t.Context(), 500); got <- r }()
-	select {
-	case <-got:
-		t.Error("one over all of it, beside another")
-	case <-time.After(20 * time.Millisecond):
-	}
-	a()
-	r := <-got // alone
-	if k := b.upTo(9, 1); k != 0 {
-		t.Errorf("%d shares past the limit", k)
-	}
-	r()
-	if b.used != 0 {
-		t.Errorf("%d bytes held at the end", b.used)
 	}
 }

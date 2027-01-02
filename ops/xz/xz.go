@@ -284,11 +284,11 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 		}
 		// The first encoder is what a build takes at least.
 		n := EncoderMemory(dict, int64(len(plain)))
-		more := held.upTo(min(runtime.GOMAXPROCS(0), blocks+len(plain)/spacing)-1, n)
+		more := held.UpTo(min(runtime.GOMAXPROCS(0), blocks+len(plain)/spacing)-1, n)
 		if file, err = r.CompressSplit(ctx, nil, plain, splits, 1+more); err != nil {
 			splits = nil
 		}
-		held.release(int64(more) * n)
+		held.Release(int64(more) * n)
 	}
 	if err := ctx.Err(); err != nil {
 		return err

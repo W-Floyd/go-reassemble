@@ -1,0 +1,32 @@
+{
+  "inputs": [
+    {
+      "id": "989544a1f99a63dd86e0cc1c47e33397ba0fd917b20e16bc221213930204aee7",
+      "size": 18000000
+    }
+  ],
+  "op": "zstd@1",
+  "params": {
+    "frames": [
+      {
+        "encoder": {
+          "checksum": true,
+          "jobs": true,
+          "known": true,
+          "level": 1,
+          "overlap": 9,
+          "release": 10502,
+          "window": 20
+        },
+        "sizes": [
+          18000000
+        ]
+      }
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "b51139a905b1708ef9e2bf5373247f5c6cbd67db4b1b6a486da45def34d09a16",
+    "size": 1242969
+  }
+}

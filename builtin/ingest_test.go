@@ -37,6 +37,8 @@ import (
 	"github.com/W-Floyd/go-lz4/lz4frame"
 	golzma "github.com/W-Floyd/go-lzma/lzma"
 	goxz "github.com/W-Floyd/go-lzma/xz"
+	gozstd "github.com/W-Floyd/go-zstd/zstd"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/W-Floyd/go-dex"
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -378,6 +380,24 @@ func makeXZ(t *testing.T, b []byte, r golzma.XZRelease, f func(*goxz.Program)) [
 		t.Fatal(err)
 	}
 	return out
+}
+
+// makeZstd is b as e writes it.
+func makeZstd(t *testing.T, b []byte, e gozstd.Encoder) []byte {
+	out, err := e.Compress(t.Context(), nil, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// kpZstd is b by an encoder that is not zstd's own.
+func kpZstd(t *testing.T, b []byte) []byte {
+	w, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w.EncodeAll(b, nil)
 }
 
 // makeImage is an arm64 kernel of code with parts in it.
@@ -754,6 +774,8 @@ func TestIngestRebuild(t *testing.T) {
 	legacy := makeLZ4(makeTar(files), golz4.V1_8_2, lz4frame.Program{Level: 12, Legacy: true})
 	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
 	xzs := makeXZ(t, makeTar(files), golzma.XZ5_8_5, nil)
+	zst := makeZstd(t, makeTar(files), gozstd.V1_5_7.File(3))
+	zstSkip := []byte("\x50\x2a\x4d\x18\x04\x00\x00\x00abcd")
 	xzc := makeXZ(t, makeCpio(files), golzma.XZ5_8_5, nil)
 	config := slices.Concat([]byte("IKCFG_ST"), makeGzip(bytes.Repeat([]byte("CONFIG_A=y\n"), 400)), []byte("IKCFG_ED"))
 	tests := []ingestCase{
@@ -843,6 +865,16 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "xz, a byte in a block wrong", data: flip(file{data: xzs}, "", len(xzs)/2).data},
 		{name: "xz, its last byte wrong", data: flip(file{data: xzs}, "", len(xzs)-1).data},
 		{name: "xz, its header's checksum wrong", data: flip(file{data: xzs}, "", 8).data},
+		{name: "zstd of a tar", data: zst, wantOp: "zstd@1", members: 3, passes: 1},
+		{name: "zstd, 1.4.8, level 19, from a pipe", data: makeZstd(t, makeTar(files), gozstd.V1_4_8.Pipe(19)), wantOp: "zstd@1", members: 3, passes: 1},
+		{name: "zstd, by the library", data: makeZstd(t, makeTar(files), gozstd.V1_3_8.Simple(-5)), wantOp: "zstd@1", members: 3, passes: 1},
+		{name: "zstd, two frames, skippable ones about them", data: slices.Concat(zstSkip, makeZstd(t, makeTar(files)[:50_000], gozstd.V1_5_7.File(3)), zstSkip, makeZstd(t, makeTar(files)[50_000:], gozstd.V1_4_4.Simple(9)), zstSkip), wantOp: "zstd@1", members: 3, passes: 1},
+		{name: "zstd of nothing", data: makeZstd(t, nil, gozstd.V1_5_7.File(3))},
+		{name: "zstd, cut short", data: zst[:len(zst)-9]},
+		{name: "zstd, bytes after it", data: append(slices.Clone(zst), 1, 2, 3, 4)},
+		{name: "zstd, a byte in a block wrong", data: flip(file{data: zst}, "", len(zst)/2).data},
+		{name: "zstd, its last byte wrong", data: flip(file{data: zst}, "", len(zst)-1).data},
+		{name: "zstd by another encoder", data: kpZstd(t, makeTar(files))},
 		{name: "arm64 kernel, files in it", data: makeImage(config, xzc), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "arm64 kernel, its configuration last", data: makeImage(xzc, config), wantOp: "splice@1", members: 3, passes: 1},
 		{name: "arm64 kernel, two archives", data: makeImage(xzc, makeXZ(t, makeCpio(corpus(9)), golzma.XZ5_8_5, nil)), wantOp: "splice@1", members: 3, passes: 2},

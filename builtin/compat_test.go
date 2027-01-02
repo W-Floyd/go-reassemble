@@ -40,6 +40,7 @@ import (
 	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
 	"github.com/W-Floyd/go-lzx/ce"
+	gozstd "github.com/W-Floyd/go-zstd/zstd"
 
 	"github.com/W-Floyd/go-dex"
 	reassemble "github.com/W-Floyd/go-reassemble"
@@ -71,6 +72,7 @@ import (
 	zop "github.com/W-Floyd/go-reassemble/ops/zipvfs"
 	"github.com/W-Floyd/go-reassemble/ops/zlibblocks"
 	"github.com/W-Floyd/go-reassemble/ops/zlibseq"
+	"github.com/W-Floyd/go-reassemble/ops/zstd"
 	"github.com/W-Floyd/go-reassemble/optest"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -820,6 +822,54 @@ func fixtures(t *testing.T) []fixture {
 	}
 	long.recipe, long.inputs = recipe(xz.ID, longParams, ref(fixLong), ref(x)), append(long.inputs, x)
 	fs = append(fs, long)
+	// zstd: a case for each release, of a frame at levels for each of its match finders; the rest
+	// for how it is called.
+	zstdCase := func(name string, skip []byte, plain []byte, frames []zstd.Run, encoders ...gozstd.Encoder) fixture {
+		f := fixture{name: "zstd-" + name, inputs: [][]byte{plain}}
+		in := []reassemble.InputSpec{ref(plain)}
+		if skip != nil {
+			f.want, f.inputs, in = bytes.Clone(skip), append(f.inputs, skip), append(in, ref(skip))
+		}
+		at := 0
+		for i, e := range encoders {
+			n := len(plain) / len(encoders)
+			if i == len(encoders)-1 {
+				n = len(plain) - at
+			}
+			var err error
+			if f.want, err = e.Compress(t.Context(), f.want, plain[at:at+n]); err != nil {
+				t.Fatal(name, err)
+			}
+			at += n
+		}
+		f.recipe = recipe(zstd.ID, zstd.Params{Frames: frames}, in...)
+		return f
+	}
+	for _, r := range gozstd.Releases() {
+		var runs []zstd.Run
+		var encoders []gozstd.Encoder
+		for _, level := range []int{-3, 1, 3, 5, 7, 9, 13, 16, 19, 22} {
+			runs = append(runs, zstd.Run{Encoder: &zstd.Encoder{Release: int(r), Level: level, Checksum: true, Known: true}, Sizes: []int64{100_000}})
+			encoders = append(encoders, gozstd.Encoder{Release: r, Level: level, Checksum: true, SizeKnown: true})
+		}
+		fs = append(fs, zstdCase(fmt.Sprint(int(r)), nil, fixFrames, runs, encoders...))
+	}
+	zstdWindow := gozstd.V1_5_2.File(1)
+	zstdWindow.WindowLog, zstdWindow.OverlapLog = 20, 9
+	zstdLong := gozstd.V1_4_9.File(5)
+	zstdLong.Long, zstdLong.WindowLog = true, 27
+	zstdHidden := gozstd.V1_4_5.File(3)
+	zstdHidden.HideSize = true
+	n := int64(len(fixFrames))
+	fs = append(fs,
+		zstdCase("jobs", nil, fixLong, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10507, Level: 1, Jobs: true, Checksum: true, Known: true}, Sizes: []int64{18 * n}}}, gozstd.V1_5_7.File(1)),
+		zstdCase("overlap", nil, fixLong, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10502, Level: 1, Window: 20, Overlap: 9, Jobs: true, Checksum: true, Known: true}, Sizes: []int64{18 * n}}}, zstdWindow),
+		zstdCase("long", nil, fixLong, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10409, Level: 5, Window: 27, Long: true, Jobs: true, Checksum: true, Known: true}, Sizes: []int64{18 * n}}}, zstdLong),
+		zstdCase("pipe", nil, fixFrames, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10408, Level: 3, Jobs: true, Checksum: true, Apart: true}, Sizes: []int64{n}}}, gozstd.V1_4_8.Pipe(3)),
+		zstdCase("hidden", nil, fixFrames, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10405, Level: 3, Jobs: true, Checksum: true, Known: true, Hidden: true}, Sizes: []int64{n}}}, zstdHidden),
+		zstdCase("oneshot", nil, fixFrames, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10505, Level: 3, OneShot: true}, Sizes: []int64{n}}}, gozstd.V1_5_5.Simple(3)),
+		zstdCase("frames", []byte("\x50\x2a\x4d\x18\x04\x00\x00\x00abcd"), fixFrames, []zstd.Run{{Skip: 12}, {Encoder: &zstd.Encoder{Release: 10506, Level: 3, OneShot: true}, Sizes: []int64{n / 2, n / 2}}}, gozstd.V1_5_6.Simple(3), gozstd.V1_5_6.Simple(3)),
+		zstdCase("incompressible", nil, a, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10507, Level: 3, OneShot: true}, Sizes: []int64{100}}}, gozstd.V1_5_7.Simple(3)))
 	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
 	sp := sqliteParams
 	sp.Raw = sqlRaw

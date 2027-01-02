@@ -1,0 +1,128 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    }
+  ],
+  "op": "zstd@1",
+  "params": {
+    "frames": [
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": -3,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 1,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 3,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 5,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 7,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 9,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 13,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 16,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 19,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      },
+      {
+        "encoder": {
+          "checksum": true,
+          "known": true,
+          "level": 22,
+          "release": 10504
+        },
+        "sizes": [
+          100000
+        ]
+      }
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "fea0d939a379911252bf87982522bebce1a51a7fb3449ed01c58565b8ae1a4c3",
+    "size": 154673
+  }
+}

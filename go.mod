@@ -15,6 +15,7 @@ require (
 	github.com/W-Floyd/go-parttable v0.0.0-20270101043339-647c6560584b
 	github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb
 	github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366
+	github.com/W-Floyd/go-zstd v0.0.0-20270102080523-94817ffc2428
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/danielgtaylor/huma/v2 v2.41.0
 	github.com/glaslos/ssdeep v1.2.0

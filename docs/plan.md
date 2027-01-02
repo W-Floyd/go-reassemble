@@ -1382,6 +1382,13 @@ hold their own ops to the same rules.
    18 s, not the 71 s of one at a time. What a file needs is read from its headers and index
    first, as a small one may claim a dictionary of 4 GiB.
    Not yet: ranges of an `.xz` file by its index, and 7-Zip's encoders.
+   `.zst` files are built (`zstd@1`): the encoder is one of zstd's releases from 1.3.8 on, and
+   its level, or the file stays whole. How it was called decides bytes too: whether the size was
+   known, whether it came in pieces, and whether there were workers, which the program has
+   unless told otherwise. A package of 2 MB at level 20 took 4 s to find, 68 MB of a tar at
+   19 took 30 s and 8 s to rebuild, within `--tune zstd-memory`.
+   Not yet: an index, which would let a rebuild at high levels use more cores; dictionaries; and
+   the zstd blocks of kernels and file system images.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Legacy frames
    (`lz4 -l`) are too. Not yet: linked blocks, and a legacy frame with its size after it.

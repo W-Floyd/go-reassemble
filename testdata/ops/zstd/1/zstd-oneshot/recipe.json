@@ -1,0 +1,28 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    }
+  ],
+  "op": "zstd@1",
+  "params": {
+    "frames": [
+      {
+        "encoder": {
+          "level": 3,
+          "oneshot": true,
+          "release": 10505
+        },
+        "sizes": [
+          1000000
+        ]
+      }
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "8ee58772a5136081307cd732b08d29e339c73ff40d51ca74adf3f89a4bb40c8d",
+    "size": 167382
+  }
+}

@@ -114,7 +114,7 @@
     <section class="bg-white rounded-lg shadow-sm border border-slate-200">
       <div class="p-3 border-b border-slate-200 text-slate-600 break-all">
         <a href="#" class="text-blue-700 hover:underline">refs</a>
-        <template x-for="(p, i) in partAt" :key="i"><span>/ <a :href="partialHash(partAt.slice(0, i + 1))" class="text-blue-700 hover:underline" x-text="p"></a></span></template>
+        <template x-for="(c, i) in partCrumbs()" :key="i"><span>/ <a :href="c.hash" class="text-blue-700 hover:underline" x-text="c.name"></a></span></template>
         <a :href="'/api/pending?name=' + encodeURIComponent(partAt[0])" class="ml-2 hover:underline" title="Download the whole file as it is now" x-show="partAt.length === 1">↓ download</a>
       </div>
       <p class="p-3 border-b border-amber-200 bg-amber-50 text-amber-900" x-text="part.state === 'waiting' ? 'Not being stored just now: nothing in it can be listed yet.' : 'Still being taken apart: this list is not complete. ' + part.found.toLocaleString() + ' found so far.'"></p>
@@ -564,6 +564,12 @@ function browse() {
       });
       if (this.folders) folders(this.trail, split(this.dir));
       return out;
+    },
+    // partCrumbs are the file's folders, it, and the members gone through: what is in it is not listed by folder.
+    partCrumbs() {
+      const els = split(this.partAt[0]), file = els.pop();
+      return [...els.map((name, k) => ({ name, hash: this.listHash({ prefix: els.slice(0, k + 1).join('/') + '/' }) })),
+        ...this.partAt.map((p, i) => ({ name: i ? p : file, hash: this.partialHash(this.partAt.slice(0, i + 1)) }))];
     },
     // refRows are the folders, then the refs, as far as shown.
     refRows() {

@@ -108,6 +108,8 @@ func TestPassMemoryStopped(t *testing.T) {
 
 type holdingOp struct{ depthSpliceOp }
 
+func (holdingOp) ID() OpID { return OpID{Name: "hold", Version: 1} }
+
 func (holdingOp) Holds(_ json.RawMessage, in []int64) int64 { return in[0] + 5 }
 
 // TestBuildMemoryHeld: an op that holds its input does so while that is built.
@@ -135,5 +137,83 @@ func TestBuildMemoryHeld(t *testing.T) {
 		if got := a.buildMemory(tt.n); got != tt.want {
 			t.Errorf("%s: %d, want %d", tt.name, got, tt.want)
 		}
+	}
+}
+
+// weighed is a store of recipes, and of blobs of one size, that counts what is looked up.
+type weighed struct {
+	depthStore
+	blob  int64
+	looks *int
+}
+
+func (weighed) Identity() HashAlgo { return HashBLAKE3 }
+
+func (weighed) Note(string) ([]string, error) { return nil, nil }
+
+func (s weighed) BlobSize(h Hash) (int64, error) {
+	*s.looks++
+	if s.recipes[h] != nil {
+		return 0, ErrNotFound
+	}
+	return s.blob, nil
+}
+
+// TestPassMemoryWeighs: what an object holds is found without looking up all that it is built from.
+func TestPassMemoryWeighs(t *testing.T) {
+	const mb = 1 << 20
+	id := func(k byte, i int) Hash { return Hash{k, byte(i), byte(i >> 8)} }
+	over := func(op string, n int, size int64, of func(int) Hash) []*Recipe {
+		r := &Recipe{Op: op}
+		for i := range n {
+			r.Inputs = append(r.Inputs, RefTo(of(i), size))
+		}
+		return []*Recipe{r}
+	}
+	blob := func(i int) Hash { return id('b', i) }
+	top := Hash{1}
+	for _, tt := range []struct {
+		name    string
+		size    int64
+		recipes map[Hash][]*Recipe
+		blob    int64
+		want    int64
+		looks   int // at most
+	}{
+		{"too small to weigh", mb, nil, mb, 0, 0},
+		{"a blob", 100 * mb, nil, 100 * mb, 100 * mb, 1},
+		{"one that holds", 100 * mb, map[Hash][]*Recipe{top: over("hold@1", 1, 100*mb, blob)}, 100 * mb, 200*mb + 5, 2},
+		{"cut from one that holds", 100 * mb, map[Hash][]*Recipe{
+			top:     over("splice@1", 1, 300*mb, func(int) Hash { return Hash{2} }),
+			Hash{2}: over("hold@1", 1, 300*mb, blob),
+		}, 300 * mb, 400*mb + 5, 3},
+		{"made of many small ones", 100 * mb, map[Hash][]*Recipe{top: over("splice@1", 20000, 5000, blob)}, 5000, 100 * mb, 1},
+		{"made of many large ones", 100 * mb, map[Hash][]*Recipe{top: over("splice@1", 20000, 2*mb, blob)}, 2 * mb, 100 * mb, 1001},
+		{"itself among its inputs", 100 * mb, map[Hash][]*Recipe{
+			top:     over("splice@1", 1, 100*mb, func(int) Hash { return Hash{2} }),
+			Hash{2}: over("splice@1", 1, 100*mb, func(int) Hash { return top }),
+		}, 100 * mb, 100 * mb, 2},
+		{"two inputs each built from the other", 100 * mb, map[Hash][]*Recipe{
+			top:     over("splice@1", 2, 100*mb, func(i int) Hash { return Hash{byte(2 + i)} }),
+			Hash{2}: over("splice@1", 1, 100*mb, func(int) Hash { return Hash{3} }),
+			Hash{3}: over("splice@1", 1, 100*mb, func(int) Hash { return Hash{2} }),
+		}, 100 * mb, 100 * mb, 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := NewRegistry()
+			reg.RegisterOp(depthSpliceOp{})
+			reg.RegisterOp(holdingOp{})
+			sizes := map[Hash]int64{top: tt.size, {2}: tt.blob, {3}: tt.blob}
+			for h, rs := range tt.recipes {
+				rs[0].Target = Target{ID: h, Size: sizes[h]}
+			}
+			looks := 0
+			a := New(weighed{depthStore{recipes: tt.recipes}, tt.blob, &looks}, reg)
+			defer a.Close()
+			WithPassMemory(1 << 40)(a)
+			if got := a.passMemory(t.Context(), top, tt.size); got != tt.want || looks > tt.looks {
+				t.Errorf("%d, in %d lookups; want %d, in at most %d", got, looks, tt.want, tt.looks)
+			}
+		})
 	}
 }

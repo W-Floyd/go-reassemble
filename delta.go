@@ -80,18 +80,65 @@ const (
 	// analyzeHolds is the most an analyzer is taken to hold of an object: those that read all of it
 	// refuse larger ones.
 	analyzeHolds = 512 << 20
+	// weighedInput and weighedInputs bound what passMemory follows of how an object is built:
+	// inputs of that size and up, and so many.
+	weighedInput  = 1 << 20
+	weighedInputs = 1000
 )
 
-// passMemory is about what reading h, of size, and analyzing it holds.
+// passMemory is about what reading h, of size, and analyzing it holds. It is planned lazily, as
+// its analysis reads it: a pass asks this of one object at a time, and a whole plan of a file in
+// an image of 800,000 objects took 20 s.
 func (a *Archive) passMemory(ctx context.Context, h Hash, size int64) int64 {
 	if a.passMem == nil || size < passWeighed {
 		return 0
 	}
 	m := min(size, analyzeHolds)
-	if n, err := a.planFor(ctx, h); err == nil { // else the pass says why
-		m += a.buildMemory(n)
+	p := a.plannerFor(ctx)
+	p.begin()
+	l := &lazyPlan{p: p, looked: map[Hash]looked{}}
+	if n, err := l.choose(ctx, h, nil, nil, nil); err == nil { // else the pass says why
+		m += a.buildMemoryOf(n, map[*node]int64{}, l.largeInputs(ctx))
 	}
 	return min(m, a.passBudget)
+}
+
+// largeInputs gives buildMemoryOf the inputs passMemory follows, an object's node the same
+// wherever it is an input.
+func (l *lazyPlan) largeInputs(ctx context.Context) func(*node) []*node {
+	nodes := map[Hash]*node{}
+	asked := 0
+	return func(n *node) []*node {
+		out := make([]*node, len(n.inputs))
+		var at []int
+		var ask []Hash
+		for i, in := range n.recipe.Inputs {
+			if in.Ref == nil || in.Ref.Size < weighedInput {
+				continue
+			}
+			h := in.Ref.ID
+			if _, ok := nodes[h]; !ok {
+				if asked == weighedInputs {
+					continue
+				}
+				asked++
+				nodes[h] = nil
+				ask = append(ask, h)
+			}
+			at = append(at, i)
+		}
+		if l.fetch(ctx, ask) != nil {
+			return out
+		}
+		for _, i := range at {
+			h := n.recipe.Inputs[i].Ref.ID
+			if nodes[h] == nil {
+				nodes[h], _ = n.input(ctx, i) // nil if it does not build: the pass says why
+			}
+			out[i] = nodes[h]
+		}
+		return out
+	}
 }
 
 // DefaultDeltaMin is the smallest blob pack makes a delta of (WithDeltaMin). Below it a delta
@@ -242,26 +289,31 @@ type Holder interface {
 // that holds its base whole, built while it is read, holds every base in a chain of them.
 // Other ops stream, or spool to the store's temporary files. Each node is counted once: every
 // chunk of a chunked delta names its base, so a chain of them has chunks^depth paths.
-func (a *Archive) buildMemory(n *node) int64 { return a.buildMemoryOf(n, map[*node]int64{}) }
+func (a *Archive) buildMemory(n *node) int64 {
+	return a.buildMemoryOf(n, map[*node]int64{}, func(n *node) []*node { return n.inputs })
+}
 
-func (a *Archive) buildMemoryOf(n *node, known map[*node]int64) (m int64) {
+// buildMemoryOf is buildMemory by the inputs inputsOf gives, nil for one not to count.
+func (a *Archive) buildMemoryOf(n *node, known map[*node]int64, inputsOf func(*node) []*node) (m int64) {
 	if n.recipe == nil {
 		return 0
 	}
 	if m, ok := known[n]; ok {
 		return m
 	}
+	known[n] = 0 // met again beneath itself, which only inputs chosen lazily can be
 	defer func() { known[n] = m }()
-	if d, ok := a.deltaOp(n.recipe.Op); ok && len(n.inputs) > 0 && n.inputs[0] != nil {
-		b := n.inputs[0]
+	inputs := inputsOf(n)
+	if d, ok := a.deltaOp(n.recipe.Op); ok && len(inputs) > 0 && inputs[0] != nil {
+		b := inputs[0]
 		if d.HoldsBase(b.blob || b.isHeld()) {
-			return max(b.size+a.buildMemoryOf(b, known), d.DecodeMemory(b.size, n.size))
+			return max(b.size+a.buildMemoryOf(b, known, inputsOf), d.DecodeMemory(b.size, n.size))
 		}
-		return a.buildMemoryOf(b, known) + d.DecodeMemory(b.size, n.size) // the base builds as it is read
+		return a.buildMemoryOf(b, known, inputsOf) + d.DecodeMemory(b.size, n.size) // the base builds as it is read
 	}
-	for _, c := range n.inputs {
+	for _, c := range inputs {
 		if c != nil {
-			m = max(m, a.buildMemoryOf(c, known))
+			m = max(m, a.buildMemoryOf(c, known, inputsOf))
 		}
 	}
 	if h, ok := n.op.(Holder); ok {

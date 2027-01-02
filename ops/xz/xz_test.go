@@ -38,7 +38,7 @@ func noise(seed byte, n int) []byte {
 func file(t *testing.T, plain []byte, block int64) []byte {
 	p := xz.New(lzma.XZ5_8_5, 6, false)
 	p.Threaded, p.BlockSize = false, block
-	b, err := p.Compress(nil, plain)
+	b, err := p.Compress(t.Context(), nil, plain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestShapeOf(t *testing.T) {
 		p := xz.New(lzma.XZ5_8_5, 6, false)
 		p.Threaded = false
 		f(&p)
-		b, err := p.Compress(nil, noise(1, plain))
+		b, err := p.Compress(t.Context(), nil, noise(1, plain))
 		if err != nil {
 			t.Fatal(err)
 		}

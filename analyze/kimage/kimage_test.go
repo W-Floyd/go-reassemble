@@ -12,7 +12,7 @@ import (
 
 func TestFiles(t *testing.T) {
 	pack := func(plain []byte) []byte {
-		b, err := goxz.New(lzma.XZ5_8_5, 6, false).Compress(nil, plain)
+		b, err := goxz.New(lzma.XZ5_8_5, 6, false).Compress(t.Context(), nil, plain)
 		if err != nil {
 			t.Fatal(err)
 		}

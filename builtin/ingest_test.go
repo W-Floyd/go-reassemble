@@ -373,7 +373,7 @@ func makeXZ(t *testing.T, b []byte, r golzma.XZRelease, f func(*goxz.Program)) [
 	if f != nil {
 		f(&p)
 	}
-	out, err := p.Compress(nil, b)
+	out, err := p.Compress(t.Context(), nil, b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +508,7 @@ func makeEFD(e lzma.Settings, images ...[]byte) []byte {
 		}
 		plain := le.AppendUint32(make([]byte, 4), uint32(len(im)))
 		plain = append(append(plain, make([]byte, 6)...), im...)
-		if b, err = enc.CompressRaw(b, plain, true); err != nil {
+		if b, err = enc.CompressRaw(context.Background(), b, plain, true); err != nil {
 			panic(err)
 		}
 	}

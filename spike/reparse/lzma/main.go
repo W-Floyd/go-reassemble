@@ -515,7 +515,7 @@ func one(plain, packed string, depth int, base bool, dict uint32, nice int) erro
 		x := lzma.XZ{Release: lzma.XZ5_8_5, Props: lzma.Props{LC: 3, LP: 0, PB: 2}, DictSize: dict, Finder: lzma.BT4, Nice: nice, Depth: cut}
 		for _, x.Workers = range []int{0, workers} {
 			t = time.Now()
-			b, err := x.CompressRaw(nil, data, d.Ended)
+			b, err := x.CompressRaw(context.Background(), nil, data, d.Ended)
 			if err != nil {
 				return err
 			}

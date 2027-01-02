@@ -732,7 +732,7 @@ func fixtures(t *testing.T) []fixture {
 		if err != nil {
 			t.Fatal(name, err)
 		}
-		want, err := e.CompressRaw(slices.Clone(header), slices.Concat(prefix, plain), true)
+		want, err := e.CompressRaw(t.Context(), slices.Clone(header), slices.Concat(prefix, plain), true)
 		if err != nil {
 			t.Fatal(name, err)
 		}
@@ -769,7 +769,7 @@ func fixtures(t *testing.T) []fixture {
 	// releases that write other bytes.
 	xzCase := func(name string, f goxz.Program, p xz.Params, plain []byte) fixture {
 		f.Threaded = f.BlockSize > 0 // the default from 5.6.0 on
-		want, err := f.Compress(nil, plain)
+		want, err := f.Compress(t.Context(), nil, plain)
 		if err != nil {
 			t.Fatal(name, err)
 		}

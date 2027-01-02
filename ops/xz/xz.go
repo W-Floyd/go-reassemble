@@ -196,7 +196,7 @@ func Compress(ctx context.Context, p Params, plain []byte) (file, index []byte, 
 		return nil, nil, fmt.Errorf("xz: %d bytes for a file of %d", len(plain), n)
 	}
 	if n < 2*spacing {
-		file, err = r.Compress(nil, plain)
+		file, err = r.Compress(ctx, nil, plain)
 		return file, nil, err
 	}
 	file, splits, err := r.Split(ctx, nil, plain, spacing)
@@ -294,7 +294,7 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 		return err
 	}
 	if splits == nil {
-		if file, err = r.Compress(nil, plain); err != nil {
+		if file, err = r.Compress(ctx, nil, plain); err != nil {
 			return err
 		}
 	}

@@ -48,7 +48,7 @@ func xz(name string) error {
 	}
 	find := time.Since(start)
 	start = time.Now()
-	if _, err := r.Compress(nil, plain); err != nil {
+	if _, err := r.Compress(context.Background(), nil, plain); err != nil {
 		return err
 	}
 	check := time.Since(start)

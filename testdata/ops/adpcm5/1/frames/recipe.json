@@ -1,0 +1,19 @@
+{
+  "inputs": [
+    {
+      "id": "af143006bd565cf7f99b8dbe44cfe18fd0ab1420d4bf15770ff9b3b7b0eb4f94",
+      "size": 1051180
+    },
+    {
+      "id": "1ff568e7a1d9416d9faa707a18c483b64274a832857bf0df49b6c67ee353698a",
+      "size": 802662
+    }
+  ],
+  "op": "adpcm5@1",
+  "params": {},
+  "reassemble": 1,
+  "target": {
+    "id": "64ec8aabd3015d59e38c4d7a4d91f55bf206d4cd1cc4931b40e8ffbd531df0f4",
+    "size": 340798
+  }
+}

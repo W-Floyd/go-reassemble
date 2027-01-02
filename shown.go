@@ -49,7 +49,7 @@ var (
 )
 
 // layerOf is the outer layer of data of a kind, the ops that rebuild it from their first
-// input, and that input's kind. The kinds are analyze/zip's.
+// input, and that input's kind. The kinds are analyze/zip's, and analyze/adpcm5's.
 func layerOf(kind string) (l Layer, ops []string, in string) {
 	if rest, ok := strings.CutPrefix(kind, "zipcrypto-"); ok {
 		switch method, _, _ := strings.Cut(rest, "-"); method {
@@ -64,6 +64,8 @@ func layerOf(kind string) (l Layer, ops []string, in string) {
 	switch {
 	case kind == "deflate":
 		return Compressed, deflatedBy, ""
+	case strings.HasPrefix(kind, "adpcm5/"):
+		return Compressed, []string{"adpcm5"}, ""
 	case strings.HasPrefix(kind, "zip-method-"):
 		return Compressed, nil, ""
 	case kind == "zip-encrypted":
@@ -130,7 +132,7 @@ type EncodedAs struct {
 // Decodes is EncodingsOf for a store: it calls fn with each object that recipes rs's target
 // decodes to, and the layer that takes off.
 func Decodes(rs []*Recipe, fn func(to Hash, l Layer)) {
-	for _, kind := range []string{"deflate", "zipcrypto-0"} {
+	for _, kind := range []string{"deflate", "adpcm5/", "zipcrypto-0"} {
 		l, ops, _ := layerOf(kind)
 		if r := rebuiltBy(rs, ops); r != nil && r.Inputs[0].Ref != nil {
 			fn(r.Inputs[0].Ref.ID, l)

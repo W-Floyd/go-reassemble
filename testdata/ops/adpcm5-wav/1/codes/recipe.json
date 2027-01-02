@@ -1,0 +1,20 @@
+{
+  "inputs": [
+    {
+      "id": "db0292ba29b3533ec807e3c9587c1f51305c48a9c94ce69a0e3f3c40725ac40c",
+      "size": 550000
+    },
+    {
+      "data": "AAAAKOgDAWQ8GPwAAAA="
+    }
+  ],
+  "op": "adpcm5-wav@1",
+  "params": {
+    "rate": 22050
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "a08d902083e83a5315c092ffe01cd099e9308fdbd878530c8755cf02c2fc2781",
+    "size": 1100044
+  }
+}

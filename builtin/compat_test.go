@@ -43,6 +43,7 @@ import (
 	"github.com/W-Floyd/go-dex"
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
+	"github.com/W-Floyd/go-reassemble/internal/adpcm5"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/internal/listtest"
 	"github.com/W-Floyd/go-reassemble/internal/ndsc"
@@ -143,6 +144,7 @@ var (
 	};
 };
 `)
+	fixCodes = bytes.Repeat([]byte{0, 3, 9, 15, 31, 16, 20, 7, 23, 28, 1}, 50_000) // adpcm5-wav@1's, over a group
 	fixNames = []byte("unused\x00reg\x00")
 	fixRuns  = []blockmap.Run{{Block: 1, Input: 1, InputBlock: 0, Count: 3}, {Block: 6, Input: 2, InputBlock: 0, Count: 2}}
 )
@@ -351,10 +353,24 @@ func synthetic() optest.Source {
 		gens = append(gens, rnd(36, 4096*blocks))
 	}
 	gens = append(gens, aerithSlots()...)
+	_, wav, notes := adpcm5Fixture()
+	gens = append(gens, wav, notes, fixCodes)
 	for _, f := range storeFiles() {
 		gens = append(gens, f.data)
 	}
 	return optest.Generated(gens...)
+}
+
+// adpcm5Fixture is over a group of frames that do not follow from each other, the WAV file they
+// decode to, and the notes that put them back.
+func adpcm5Fixture() (coded, wav, notes []byte) {
+	coded = rnd(37, (adpcm5.GroupFrames+10)*adpcm5.FrameLen)
+	pcm := make([]byte, len(coded)/adpcm5.FrameLen*adpcm5.FrameSamples*2)
+	notes = adpcm5.Append(nil, []adpcm5.Group{
+		adpcm5.Unpack(pcm[:adpcm5.GroupPCM], coded[:adpcm5.GroupCoded]),
+		adpcm5.Unpack(pcm[adpcm5.GroupPCM:], coded[adpcm5.GroupCoded:]),
+	})
+	return coded, append(adpcm5.WAVHeader(22050, int64(len(pcm))), pcm...), notes
 }
 
 // countFrames counts the frames of preflate@1 corrections: uvarint plain length, uvarint
@@ -902,6 +918,12 @@ func fixtures(t *testing.T) []fixture {
 		return fixture{name, recipe(lguxor.ID, p, ref(payload)), [][]byte{payload}, want, false}
 	}
 	fs = append(fs, lguCase("lgu0", fixText), lguCase("empty-input", empty))
+	adCoded, adWAV, adNotes := adpcm5Fixture()
+	fs = append(fs,
+		fixture{"frames", recipe(ID("adpcm5", 1), struct{}{}, ref(adWAV), ref(adNotes)), [][]byte{adWAV, adNotes}, adCoded, false},
+		// Two groups' starts, and in the first a sample no code gives.
+		fixture{"codes", recipe(ID("adpcm5-wav", 1), map[string]int{"rate": 22050}, ref(fixCodes), reassemble.InputSpec{Data: []byte{0, 0, 0, 40, 0xe8, 3, 1, 100, 60, 0x18, 0xfc, 0, 0, 0}}), [][]byte{fixCodes}, nil, false},
+	)
 	// aerithhdr: want is each plaintext slot RC4-encrypted under its password, by
 	// crypto/rc4 here as an independent check.
 	aerithSlotEnc := func(pw string, pt []byte) []byte {
@@ -1057,7 +1079,7 @@ func fixtures(t *testing.T) []fixture {
 	sizes := map[string]int64{
 		"ranges-zeros-backwards": 87, "inline-data": 19, "empty-input-unused": 3,
 		"runs": 10 * 4096, "runs-input": 10*4096 + 77, "unaligned-size": 3*512 + 9, "no-runs": 4096,
-		"edit": int64(len(target)), "zstd-cli": int64(len(target)),
+		"edit": int64(len(target)), "zstd-cli": int64(len(target)), "codes": 1_100_044,
 	}
 	for i := range fs {
 		if fs[i].want != nil {

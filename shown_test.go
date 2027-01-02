@@ -20,6 +20,7 @@ func TestFilesOf(t *testing.T) {
 	rebuilt(7, "preflate@1", 2, RefTo(h(3), 30))
 	rebuilt(7, "preflate@1", 3, RefTo(h(8), 80))
 	rebuilt(7, "preflate@1", 1, RefTo(h(9), 90))
+	rebuilt(10, "adpcm5@1", 1, RefTo(h(11), 110))
 	const locked = "zipcrypto-%d-0badcafe-100-1234"
 	for _, tt := range []struct {
 		name string
@@ -34,6 +35,8 @@ func TestFilesOf(t *testing.T) {
 		{"deflate", ListedMember{Member: h(2), Size: 9, Kind: "deflate"}, MemberFile{Member: h(3), Size: 30}},
 		{"of bytes in the recipe", ListedMember{Member: h(4), Size: 9, Kind: "deflate"}, MemberFile{Size: 4, Data: []byte("kept")}},
 		{"by the latest version", ListedMember{Member: h(7), Size: 9, Kind: "deflate"}, MemberFile{Member: h(8), Size: 80}},
+		{"speech", ListedMember{Member: h(10), Size: 9, Kind: "adpcm5/22050"}, MemberFile{Member: h(11), Size: 110}},
+		{"speech kept", ListedMember{Member: h(2), Size: 9, Kind: "adpcm5/22050"}, MemberFile{Member: h(2), Size: 9, Stopped: Compressed}},
 		{"stream kept", ListedMember{Member: h(3), Size: 9, Kind: "deflate"}, MemberFile{Member: h(3), Size: 9, Stopped: Compressed}},
 		{"other method", ListedMember{Member: h(2), Size: 9, Kind: "zip-method-12"}, MemberFile{Member: h(2), Size: 9, Stopped: Compressed}},
 		{"both layers", ListedMember{Member: h(1), Size: 9, Kind: fmt.Sprintf(locked, 8)}, MemberFile{Member: h(3), Size: 30}},

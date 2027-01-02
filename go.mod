@@ -15,7 +15,7 @@ require (
 	github.com/W-Floyd/go-parttable v0.0.0-20270101043339-647c6560584b
 	github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb
 	github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366
-	github.com/W-Floyd/go-squashfs v0.0.0
+	github.com/W-Floyd/go-squashfs v0.0.0-20270102091826-48b6f79d3521
 	github.com/W-Floyd/go-zstd v0.0.0-20270102084624-8ada6d71d5aa
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/danielgtaylor/huma/v2 v2.41.0
@@ -57,5 +57,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/W-Floyd/go-squashfs => ../go-squashfs

@@ -348,25 +348,24 @@ function kidsOf(s, under) {
     return k ? [{ id: nextToCome--, row: s.row, op: 'build', name: k.op, total: k.total, state: WAITING, per: 1, under: s.id, at, len, below: id, ends: k.ends, states: k.states, kept: [], packed: [], windows: null, front: 0, shown: 0 }] : [];
   });
 }
-// shownFor is the task whose chunks to show for s: its own, or those of one over the whole of it: a
-// delta's, or else the nearest, the largest of them, kept while it lasts. With no chunks known, the
-// one with something at a place in it; one all of one chunk says less than that. One under way goes before any ended, whose chunks say nothing
-// of what is being done: a file is read through to name it, then again to go on with it.
-// What was joined from its members (joinedIn) is left to blocksOf, unless there is nothing else.
-function shownFor(s, under, all) {
+// shownFor is the task to show for s if nothing of it has chunks or something at a place in it (stepsOf): what
+// was joined from its members (joinedIn), too. One under way goes before any ended, then one with chunks, a
+// delta's first, the nearest, and the largest of them, kept while it lasts.
+function shownFor(s, under) {
   let best = null, rank = null;
   const walk = (w, depth) => {
     const kids = kidsOf(w, under);
-    const live = w.state === ACTIVE ? 2 : 1, mine = [w.ends.length || kids.some(k => k.len) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
+    const live = w.state === ACTIVE ? 2 : 1, mine = [tells(w, kids) ? live : 0, w.ends.length > 1 ? 2 : kids.some(k => k.len) ? 1 : 0, w.windows ? 1 : 0, -depth, w.id === s.shown ? 1 : 0, w.total, -w.id];
     const i = rank ? mine.findIndex((v, i) => v !== rank[i]) : 0;
     if (i >= 0 && (!rank || mine[i] > rank[i])) { best = w; rank = mine; }
-    for (const k of kids) if (!k.len && k.op !== 'check' && (all || !joinedIn(kids, k))) walk(k, depth + 1);
+    for (const k of kids) if (!k.len && k.op !== 'check') walk(k, depth + 1);
   };
   walk(s, 0);
-  if (!all && !rank[0]) return shownFor(s, under, true);
   s.shown = best.id;
   return best;
 }
+// tells is whether t has chunks, or something at a place in it.
+const tells = (t, kids) => t.ends.length > 0 || kids.some(k => k.len);
 // joinedIn is whether k, of kids, is of a file joined from a container's members, which is at no one
 // place in it: the joining, or the file, gone on with.
 const joinedIn = (kids, k) => !k.len && (k.op === 'join' || k.op === 'object' && kids.some(j => j.op === 'join' && !j.len && j.name === k.name));
@@ -392,16 +391,18 @@ function doneOf(t) {
   t.ends.forEach((end, i) => { done += t.states[i] >= DONE ? end - at : t.states[i] === ACTIVE ? Math.max(0, Math.min(end, t.front) - at) : 0; at = end; });
   return Math.min(1, (t.ends.length ? done : t.front) / (Math.max(t.total, at) || 1));
 }
-// stepsOf is what to show for s, a row each: what shownFor gives and, above it, what it gave before that
-// had more done, as a file read through before it is unpacked. What was shown as done stays so.
+// stepsOf is what to show for s, a row each, in the order begun: itself, and all that was done or is being done
+// over the whole of it, as a file read through to name it, then again to go on with it. What is under a build is
+// blocksOf's to show. It is all from what the server says, so a page opened late shows what was done before.
 function stepsOf(s, under) {
-  const now = shownFor(s, under), has = t => t === s || strips.get(t.id) === t;
-  const steps = (s.steps || []).filter(has), last = steps.at(-1);
-  if (!steps.includes(now)) {
-    if (last && doneOf(last) <= doneOf(now) + .02) steps.pop();
-    steps.push(now);
-  }
-  return s.steps = steps;
+  const out = [];
+  const walk = w => {
+    const kids = kidsOf(w, under);
+    if (w.op === 'build' || tells(w, kids)) out.push(w);
+    if (w.op !== 'build') for (const k of kids) if (!k.len && k.op !== 'check' && !joinedIn(kids, k)) walk(k);
+  };
+  walk(s);
+  return out.length ? out.sort((a, b) => a.id - b.id) : [shownFor(s, under)];
 }
 // blocksOf lays out s, all of a job, and what is under it: each block's task, whose chunks it shows,
 // its level, and where across the job it is. A build shows its own, and each build of an input that goes

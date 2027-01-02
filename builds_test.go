@@ -12,19 +12,24 @@ import (
 	"time"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
+	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
 // TestBuildsShared checks that reads at random of an object that is built share its build:
 // those at once one build, those after it the build kept, the costliest for its size kept
-// longest.
+// longest. So do those of parts of it, in order, which its op cannot build alone.
 func TestBuildsShared(t *testing.T) {
-	const size = 64 << 10
+	const (
+		size  = 64 << 10
+		wide  = 8 << 20 // "wide"'s, read in parts
+		parts = 4       // each an eighth of it, from its start on
+	)
 	tests := []struct {
 		name  string
 		cache int64
 		// steps: "dear" or "cheap" reads that base through a target, "dear*4" four at once,
-		// "cache=N" sets the cache at run time
+		// "cache=N" sets the cache at run time; "wide" reads its parts in turn, "wide*4" at once
 		steps []string
 		want  map[string]int64 // builds of each base
 	}{
@@ -36,6 +41,9 @@ func TestBuildsShared(t *testing.T) {
 		{"cache raised at run time", 0, []string{"dear", "cache=1048576", "dear", "dear"}, map[string]int64{"dear": 2}},
 		// room for one: the cheap base goes, though the dear one was read longer ago
 		{"costliest stays", size + size/2, []string{"dear", "cheap", "dear", "cheap"}, map[string]int64{"dear": 1, "cheap": 2}},
+		{"parts at once", 0, []string{"wide*4"}, map[string]int64{"wide": 1}},
+		{"parts, kept", 2 * wide, []string{"wide", "wide"}, map[string]int64{"wide": 1}},
+		{"parts, none kept", 0, []string{"wide"}, map[string]int64{"wide": parts}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -44,11 +52,22 @@ func TestBuildsShared(t *testing.T) {
 			bases := map[string]*countOp{
 				"dear":  {name: "dear", speed: 1e3},
 				"cheap": {name: "cheap", speed: 1e9},
+				"wide":  {name: "wide", speed: 1e3},
 			}
+			var wides []reassemble.Hash
 			targets := map[string]reassemble.Hash{}
 			for name, op := range bases {
 				if err := reg.RegisterOp(op); err != nil {
 					t.Fatal(err)
+				}
+				if name == "wide" {
+					content := fill(op.seed(), wide)
+					bh := putRecipe(t, st, op.ID(), content, json.RawMessage("{}"))
+					for i := range int64(parts) {
+						off, n := i*wide/8, int64(wide/8)
+						wides = append(wides, putRecipe(t, st, splice.ID, content[off:off+n], json.RawMessage(fmt.Sprintf(`{"segments":[[0,%d,%d]]}`, off, n)), reassemble.RefTo(bh, wide)))
+					}
+					continue
 				}
 				content := fill(op.seed(), size)
 				bh := putRecipe(t, st, op.ID(), content, json.RawMessage("{}"))
@@ -59,8 +78,10 @@ func TestBuildsShared(t *testing.T) {
 				targets[name] = putRecipe(t, st, flipAtOp{}.ID(), flipped, json.RawMessage("{}"),
 					reassemble.InputSpec{Ref: &reassemble.Ref{ID: bh, Size: size}})
 			}
-			if err := reg.RegisterOp(flipAtOp{}); err != nil {
-				t.Fatal(err)
+			for _, op := range []reassemble.Op{flipAtOp{}, splice.Op{}} {
+				if err := reg.RegisterOp(op); err != nil {
+					t.Fatal(err)
+				}
 			}
 			a := newArchive(t, st, reg, reassemble.WithBuildCache(tt.cache))
 			for _, step := range tt.steps {
@@ -78,19 +99,27 @@ func TestBuildsShared(t *testing.T) {
 				if b, n, ok := strings.Cut(step, "*"); ok {
 					name, k = b, int(n[0]-'0')
 				}
-				build := func() error { return a.Build(context.Background(), targets[name], io.Discard) }
+				of := []reassemble.Hash{targets[name]}
+				if name == "wide" {
+					of = wides
+				}
+				build := func(i int) error { return a.Build(context.Background(), of[i%len(of)], io.Discard) }
 				gate := make(chan struct{})
-				bases["dear"].gate, bases["cheap"].gate = gate, gate
+				for _, op := range bases {
+					op.gate = gate
+				}
 				if k == 1 {
 					close(gate)
-					if err := build(); err != nil {
-						t.Fatal(err)
+					for i := range of {
+						if err := build(i); err != nil {
+							t.Fatal(err)
+						}
 					}
 					continue
 				}
 				errs := make(chan error, k)
-				for range k {
-					go func() { errs <- build() }()
+				for i := range k {
+					go func() { errs <- build(i) }()
 				}
 				time.Sleep(100 * time.Millisecond) // every reader attached, the build held at the gate
 				close(gate)

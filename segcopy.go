@@ -574,6 +574,9 @@ func (s *segInput) open(ctx context.Context, env Env, ahead bool) error {
 	if s.part() {
 		return s.openRun()
 	}
+	if ok, err := s.openShared(); ok || err != nil {
+		return err
+	}
 	r, err := s.in.Open()
 	if err != nil {
 		return err
@@ -581,6 +584,40 @@ func (s *segInput) open(ctx context.Context, env Env, ahead bool) error {
 	s.runs = []span{{0, s.in.Size()}}
 	s.start(r)
 	return nil
+}
+
+// openShared starts reading runs, and what is between them, from a build of the input that others
+// read too, if its op builds no range and most of it is not wanted: the windows of a chunked delta,
+// some at once, each built their base from its start, and the base of that base as often again for
+// each. Not of one no larger than a delta chunk, whose file costs more than building it again.
+func (s *segInput) openShared() (bool, error) {
+	ni, ok := s.in.(*nodeInput)
+	if !ok || innerChecks(ni.ctx) || ni.Size() <= deltaChunk {
+		return false, nil
+	}
+	x := span{s.runs[0].start, 0}
+	var want int64
+	for _, r := range s.runs {
+		want += r.end - r.start
+		x.end = max(x.end, r.end)
+	}
+	if 2*want > ni.Size() {
+		return false, nil
+	}
+	n, err := ni.node()
+	if err != nil {
+		return false, err
+	}
+	if _, ok := n.op.(Ranged); ok || n.blob || n.isHeld() || n.provisional {
+		return false, nil
+	}
+	g, release, err := ni.a.attachGated(ni.ctx, n, true, true)
+	if g == nil || err != nil { // nil: it would wait for itself
+		return false, err
+	}
+	s.runs, s.pos = []span{x}, x.start
+	s.start(&sharedReader{io.NewSectionReader(g.reader(ni.ctx), x.start, x.end-x.start), release})
+	return true, nil
 }
 
 // openRun starts reading the first of runs.

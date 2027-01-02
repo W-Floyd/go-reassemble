@@ -13,6 +13,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"sync/atomic"
 
 	gosquashfs "github.com/W-Floyd/go-squashfs"
 
@@ -27,6 +28,13 @@ var ID = reassemble.OpID{Name: "squashfs", Version: 3} // 2 takes verity data of
 
 // KindMetadata marks the child holding what of an image is no file's, as ext4's does.
 const KindMetadata = "squashfs-metadata"
+
+// zlibPace and zstdPace are about how many bytes a second all cores compress together, at mksquashfs's
+// level 9 and at 19.
+const (
+	zlibPace = 68e6
+	zstdPace = 50e6
+)
 
 type Analyzer struct{}
 
@@ -70,6 +78,7 @@ type image struct {
 	blocks []*block // in order
 	files  []*file
 	empty  []reassemble.EmptyFile
+	plain  int64 // what blocks hold, about: files may share them
 }
 
 func read(ctx context.Context, fs *gosquashfs.FS) (*image, error) {
@@ -115,6 +124,7 @@ func read(ctx context.Context, fs *gosquashfs.FS) (*image, error) {
 		for b := range e.Blocks() {
 			if b.Off >= 0 {
 				to := blocks[b.Off]
+				img.plain += b.Len
 				to.from = append(to.from, source{f: f, off: off, at: b.At, n: b.Len})
 			}
 			off += b.Len
@@ -143,12 +153,27 @@ func (b *block) choose(n int64) (bool, error) {
 }
 
 // compare finds which of the image's blocks the op it gives makes to the byte.
-func (img *image) compare(ctx context.Context, fs *gosquashfs.FS) (op reassemble.OpID, params any, err error) {
+func (img *image) compare(ctx context.Context, fs *gosquashfs.FS, size int64) (op reassemble.OpID, params any, err error) {
 	bs := make([]gosquashfs.Block, len(img.blocks))
 	for i, b := range img.blocks {
 		bs[i] = b.Block
 	}
-	e, made, err := fs.Find(ctx, bs)
+	// It was read, and nothing done: what takes long is to compress all it holds.
+	reassemble.ReportBehind(ctx, 0, size)
+	pace := int64(zlibPace)
+	if fs.Compressor == gosquashfs.Zstd {
+		pace = zstdPace
+	}
+	reassemble.ReportCost(ctx, img.plain*reassemble.UsualPace/pace)
+	var packed int64
+	for _, b := range bs {
+		packed += b.Packed
+	}
+	var done atomic.Int64
+	e, made, err := fs.Find(gosquashfs.WithProgress(ctx, func(n int64) {
+		reassemble.ReportBehind(ctx, int64(float64(size)*float64(min(done.Add(n), packed))/float64(packed)), size)
+	}), bs)
+	reassemble.ReportBehind(ctx, size, size)
 	if err != nil {
 		return op, nil, err
 	}
@@ -180,7 +205,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 	if len(img.files) == 0 {
 		return nil, errors.New("no regular files")
 	}
-	op, params, err := img.compare(ctx, fs)
+	op, params, err := img.compare(ctx, fs, obj.Size())
 	if err != nil {
 		return nil, err
 	}

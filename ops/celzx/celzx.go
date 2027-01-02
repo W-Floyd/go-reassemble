@@ -48,7 +48,7 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	return nil
 }
 
-func (Op) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
+func (Op) Build(ctx context.Context, _ reassemble.Env, _ json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
 	r, err := inputs[0].Open()
 	if err != nil {
 		return err
@@ -58,7 +58,7 @@ func (Op) Build(_ context.Context, _ reassemble.Env, _ json.RawMessage, inputs [
 	if _, err := io.ReadFull(r, plain); err != nil {
 		return err
 	}
-	z, err := ce.Compress(nil, plain)
+	z, err := ce.Compress(ctx, nil, plain)
 	if err != nil {
 		return err
 	}

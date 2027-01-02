@@ -973,7 +973,7 @@ func fixtures(t *testing.T) []fixture {
 		fs = append(fs, fixture{"header", recipe(aerithhdr.ID, aerithhdr.Params{Passwords: passwords}, specs...), aerithSlots(), want, false})
 	}
 	for _, c := range celzxPlains() {
-		z, err := ce.Compress(nil, c.plain)
+		z, err := ce.Compress(t.Context(), nil, c.plain)
 		if err != nil {
 			t.Fatal(err)
 		}

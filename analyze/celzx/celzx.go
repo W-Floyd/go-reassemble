@@ -27,7 +27,7 @@ func (Analyzer) Sniff(_ []byte, size int64, h reassemble.Hint) bool {
 	return h.Kind == Kind && size <= op.MaxSize
 }
 
-func (Analyzer) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	z := make([]byte, obj.Size())
 	if _, err := io.ReadFull(io.NewSectionReader(obj, 0, obj.Size()), z); err != nil {
 		return nil, err
@@ -39,7 +39,7 @@ func (Analyzer) Analyze(_ context.Context, obj reassemble.Object, emit reassembl
 	if len(plain) == 0 {
 		return nil, errors.New("celzx: empty")
 	}
-	if got, err := ce.Compress(nil, plain); err != nil {
+	if got, err := ce.Compress(ctx, nil, plain); err != nil {
 		return nil, err
 	} else if !bytes.Equal(got, z) {
 		return nil, errors.New("celzx: another encoder's: does not rebuild")

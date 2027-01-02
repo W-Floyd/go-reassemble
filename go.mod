@@ -11,7 +11,7 @@ require (
 	github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874
 	github.com/W-Floyd/go-lzma v0.0.0-20261230072236-93cf099b2946
 	github.com/W-Floyd/go-lzo v0.0.0-20261228211025-310fd398780c
-	github.com/W-Floyd/go-lzx v0.0.0-20270102065052-ad37b6cb1fa8
+	github.com/W-Floyd/go-lzx v0.0.0-20270102070844-ae27073ff3a6
 	github.com/W-Floyd/go-parttable v0.0.0-20270101043339-647c6560584b
 	github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb
 	github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366

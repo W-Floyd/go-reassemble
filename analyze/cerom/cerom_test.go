@@ -67,7 +67,7 @@ func TestAnalyze(t *testing.T) {
 	}
 	rom := image(rnd(20_000), rnd(30_000), 30_000)
 	plain := append(rnd(6000), make([]byte, 6000)...)
-	z, err := ce.Compress(nil, plain)
+	z, err := ce.Compress(t.Context(), nil, plain)
 	if err != nil {
 		t.Fatal(err)
 	}

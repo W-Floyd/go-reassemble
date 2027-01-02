@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"slices"
 	"time"
 
@@ -151,9 +153,21 @@ func rangeCheapBut(n *node, seen map[*node]bool) bool {
 
 // windowBase is whether h is the base of a chunked delta's window.
 func (a *Archive) windowBase(h Hash) bool {
+	for range a.windowsOf(h) {
+		return true
+	}
+	return false
+}
+
+// windowsOf are the windows of chunked deltas whose base is h.
+func (a *Archive) windowsOf(h Hash) iter.Seq[Hash] {
+	return func(yield func(Hash) bool) { a.eachWindow(h, yield) }
+}
+
+func (a *Archive) eachWindow(h Hash, yield func(Hash) bool) {
 	ps, err := a.store.Parents(h)
 	if err != nil {
-		return false
+		return
 	}
 	// Containers listing h are no windows, and their recipes the costly ones to decode.
 	lists := map[Hash]bool{}
@@ -171,13 +185,141 @@ func (a *Archive) windowBase(h Hash) bool {
 		if err != nil {
 			continue
 		}
-		for _, r := range rs {
-			if r.Meta != nil && r.Meta.Analyzer == metaWindow {
-				return true
+		if recipeBy(rs, metaWindow) != nil && !yield(p) {
+			return
+		}
+	}
+}
+
+// recipeBy is the first of rs by analyzer, nil if none is.
+func recipeBy(rs []*Recipe, analyzer string) *Recipe {
+	for _, r := range rs {
+		if r.Meta != nil && r.Meta.Analyzer == analyzer {
+			return r
+		}
+	}
+	return nil
+}
+
+// windowedNote holds the objects (hex) whose blob is kept beside a recipe for windowsNeed.
+const windowedNote = "reassemble.windowed"
+
+// windowsNeed is whether h's blob is to stay although a recipe builds h: chunked deltas are read
+// by windows of it, and without the blob each window would build h whole.
+func (a *Archive) windowsNeed(ctx context.Context, h Hash) (bool, error) {
+	if need, err := a.windowsRead(ctx, h, map[Hash]bool{}); err != nil || !need {
+		return false, err
+	}
+	p := a.plannerFor(ctx)
+	p.without = &h
+	n, err := p.plan(h)
+	if err != nil { // free finds that too, and keeps the blob
+		return false, ctx.Err()
+	}
+	return !rangeCheap(n), nil
+}
+
+// windowsRead is whether an object that only a chunked delta builds is read through windows of
+// h, by way of any number of deltas. One an analyzer has decomposed since is not, but windows of
+// it may be: its delta stays the cheaper to read them from.
+func (a *Archive) windowsRead(ctx context.Context, h Hash, seen map[Hash]bool) (bool, error) {
+	for w := range a.windowsOf(h) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		chunks, err := a.store.Parents(w)
+		if err != nil {
+			return false, err
+		}
+		for _, c := range chunks {
+			targets, err := a.store.Parents(c)
+			if err != nil {
+				return false, err
+			}
+			for _, t := range targets {
+				if seen[t] {
+					continue
+				}
+				seen[t] = true
+				rs, err := a.store.Recipes(t)
+				if err != nil {
+					return false, err
+				}
+				delta := recipeBy(rs, metaChunks)
+				if delta == nil {
+					continue
+				}
+				if _, err := a.store.BlobSize(t); err == nil {
+					continue
+				} else if !errors.Is(err, ErrNotFound) {
+					return false, err
+				}
+				if !slices.ContainsFunc(rs, func(r *Recipe) bool { return outdatesDelta(r, delta) && !a.isProvisional(r, false) }) {
+					return true, nil
+				}
+				if need, err := a.windowsRead(ctx, t, seen); err != nil || need {
+					return need, err
+				}
 			}
 		}
 	}
-	return false
+	return false, nil
+}
+
+// keepWindowed is windowsNeed, noting h for freeWindowed if so.
+func (a *Archive) keepWindowed(ctx context.Context, h Hash) (bool, error) {
+	need, err := a.windowsNeed(ctx, h)
+	if err != nil || !need {
+		return false, err
+	}
+	a.logf("%s: decomposed, but keeping the blob: deltas are read by ranges of it", h)
+	return true, a.store.AddNote(windowedNote, []string{h.String()})
+}
+
+// freeWindowed deletes the blobs keepWindowed kept that no window needs any more.
+func (a *Archive) freeWindowed(ctx context.Context, rep *RescanReport) error {
+	if a.keepBlobs {
+		return nil
+	}
+	kept, err := a.store.Note(windowedNote)
+	if err != nil {
+		return err
+	}
+	for _, v := range kept {
+		h, err := ParseHash(v)
+		if err != nil {
+			return err
+		}
+		if err := func() error {
+			defer claimObject(a, h).release()
+			size, err := a.store.BlobSize(h)
+			gone := errors.Is(err, ErrNotFound)
+			if err != nil && !gone {
+				return err
+			}
+			if !gone {
+				if need, err := a.windowsNeed(ctx, h); err != nil || need {
+					return err
+				}
+			}
+			freed := false
+			if err := a.batch(func(a *Archive) error {
+				if err := a.store.DeleteNote(windowedNote, v); err != nil || gone {
+					return err
+				}
+				return a.freeOpened(ctx, h, "", &freed)
+			}); err != nil {
+				return err
+			}
+			if freed {
+				rep.Trashed += size
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // chunkedMemory is about what a chunked search holds: target and base, and a chunk's diff

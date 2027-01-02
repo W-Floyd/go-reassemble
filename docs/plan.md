@@ -1035,7 +1035,9 @@ far that position-placed windows lost, and diffed 2-3x faster in parallel. Chunk
 whose ranges read without building it whole (a blob, or Ranged ops down to blobs): against a
 whole delta every window would build it. So a target already a window's base is chunked
 whatever its size, when pack later makes it a delta, and a target whose base is a whole delta
-is diffed whole. A whole delta pack would now chunk (the size lowered since it was made) is
+is diffed whole. Nor does a rescan that decomposes a window's base into what only builds whole
+delete its blob, until what is read through its windows is decomposed too (`windowsNeed`; the
+blobs kept are in the note `reassemble.windowed`). A whole delta pack would now chunk (the size lowered since it was made) is
 diffed again in chunks against the same base, and replaced if they come within 20% of its
 patch (and 128 bytes a chunk); one kept whole is not tried again against that base at that
 allowance.

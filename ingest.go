@@ -302,8 +302,11 @@ func (a *Archive) retryObject(ctx context.Context, s *session, ans analyzers, o 
 }
 
 // freeOpened deletes h's blob, now that it has a recipe, unless something it is built from
-// needs it. freed, if set, is told whether it did.
+// needs it, or windows of it do (windowsNeed). freed, if set, is told whether it did.
 func (a *Archive) freeOpened(ctx context.Context, h Hash, path string, freed *bool) error {
+	if kept, err := a.keepWindowed(ctx, h); err != nil || kept {
+		return err
+	}
 	b := a.openToRetain(h, path)
 	if b != nil {
 		defer b.Close()

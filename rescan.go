@@ -86,9 +86,10 @@ func (a *Archive) readAgain(ctx context.Context, h Hash, read func() error) erro
 // Rescan offers stored objects to the analyzers again. It first does what Relist does, so a
 // container whose recipe only lists too little is not built and analyzed for it. It opens
 // every blob, largest first, so objects stored before an analyzer existed are decomposed; a
-// blob whose new recipe verifies is deleted, unless WithKeepBlobs. It then builds and
-// re-analyzes decomposed objects whose recipe came from an older version of an analyzer that
-// still accepts them, and blobs pack replaced with deltas, adding the new recipe beside the
+// blob whose new recipe verifies is deleted, unless WithKeepBlobs, or chunked deltas would then
+// build it whole for each window they read: that one goes once they are decomposed too. It then
+// builds and re-analyzes decomposed objects whose recipe came from an older version of an
+// analyzer that still accepts them, and blobs pack replaced with deltas, adding the new recipe beside the
 // old. A container it decomposes has its Overlayer's spans joined as Ingest joins them. Last, it
 // joins the members of files decomposed before that was done (Concatenator), and files stored cut
 // into numbered parts, where a Joinable analyzer is sure of them. Each object gets the hint its container recorded for it. Nothing is opened again
@@ -121,6 +122,9 @@ func (a *Archive) Rescan(ctx context.Context) (RescanReport, error) {
 	}
 	rep.Skipped += plan.jobsSkipped
 	if err := a.rescanBuilt(ctx, plan.jobs, plan.prov, plan.tgt, plan.hints, &rep, false); err != nil {
+		return rep, err
+	}
+	if err := a.freeWindowed(ctx, &rep); err != nil {
 		return rep, err
 	}
 	l := left{news: news}
@@ -378,6 +382,9 @@ func (a *Archive) RescanOf(ctx context.Context, hs []Hash) (RescanReport, error)
 		}
 	}
 	if err := a.rescanBuilt(ctx, jobs, prov, tgt, hints, &rep, true); err != nil {
+		return rep, err
+	}
+	if err := a.freeWindowed(ctx, &rep); err != nil {
 		return rep, err
 	}
 	return rep, a.rescanMembers(ctx, ans, members, hints, &rep, true)

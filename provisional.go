@@ -360,6 +360,9 @@ func (a *Archive) settleLocked(rec *Recipe, proven bool, why error, ev *Event) e
 			if a.keepBlobs || size <= 0 {
 				return nil
 			}
+			if kept, err := a.keepWindowed(context.Background(), h); err != nil || kept {
+				return err
+			}
 			// Since the proof was planned, what it read may have become a delta of h.
 			freed, err := a.free(context.Background(), h, del)
 			if err != nil {

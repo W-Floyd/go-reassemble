@@ -70,6 +70,9 @@ type Encoder struct {
 var releases = []int{10308, 10400, 10401, 10402, 10403, 10404, 10405, 10407, 10408, 10409,
 	10500, 10501, 10502, 10504, 10505, 10506, 10507, 10600}
 
+// Releases are those a recipe may name, the oldest first.
+func Releases() []int { return slices.Clone(releases) }
+
 // ParamsOf are the params of the file that r makes, and its skippable frames.
 func ParamsOf(r zstd.Recipe) (p Params, skipped []byte, err error) {
 	for _, f := range r.Frames {

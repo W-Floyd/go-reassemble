@@ -1352,8 +1352,11 @@ hold their own ops to the same rules.
    images seen first; only their tables, 0.7 MB each, are left. One such image takes more
    than it did (498 MB for 480): zstd does no better on the files than zlib -9 on the blocks.
    The gain is what images share: the four, 1.92 GB, take 1.00 GB, and 0.47 GB packed, where
-   kept whole they pack to 0.68 GB. Not yet: xz, lzo, lz4 and zstd blocks, versions before
-   4.0, and strategies other than the default, whose blocks stay in the metadata child.
+   kept whole they pack to 0.68 GB. Those of zstd are built too (`zstdblocks@1`):
+   the image names the level, and the release is found by trying each on 32 blocks. zstd 1.5.7
+   at 19 gives all 2,085 of a 199 MB image, which takes some 18 s on 16 cores to find. Reading
+   images and finding their encoder is go-squashfs. Not yet: xz, lzo and lz4 blocks, versions
+   before 4.0, and strategies other than the default, whose blocks stay in the metadata child.
    `HAFZ` files are built (`zlibseq@1`): one file compressed 4 or 32 KiB at a time behind an
    index of the blocks, which is read, not scanned for, and refused if anything in it is not
    so to the last byte. The plain file is its one member. A block the pinned zlib does not
@@ -1394,7 +1397,7 @@ hold their own ops to the same rules.
    19 took 8 s of one core, all of it 71 s. Jobs with `--long` depend on those before, and a frame
    made without jobs (`--single-thread`, or under one job's size) is one part.
    Not yet: an encoder's state, to start within a job (32 MiB at level 19); dictionaries; and
-   the zstd blocks of kernels and file system images.
+   the zstd blocks of kernels and of EROFS and UBIFS images.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Legacy frames
    (`lz4 -l`) are too. Not yet: linked blocks, and a legacy frame with its size after it.

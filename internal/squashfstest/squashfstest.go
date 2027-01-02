@@ -4,21 +4,22 @@ package squashfstest
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"maps"
 	"slices"
 	"strings"
 
-	"github.com/W-Floyd/go-reassemble/internal/zlib"
+	squashfs "github.com/W-Floyd/go-squashfs"
 )
 
-// Mksquashfs is how it compresses.
-var Mksquashfs = zlib.Params{Level: 9, WindowBits: 15, MemLevel: 8}
+// Mksquashfs is how it compresses unless told otherwise.
+var Mksquashfs = squashfs.Encoder{Compressor: squashfs.Zlib, Release: 0x1310, Level: 9, WindowBits: 15}
 
-// Zlib compresses with p.
-func Zlib(p zlib.Params) func([]byte) []byte {
+// By compresses with e.
+func By(e squashfs.Encoder) func([]byte) []byte {
 	return func(b []byte) []byte {
-		out, err := zlib.Deflate(nil, b, p)
+		out, err := e.Compress(context.Background(), nil, b)
 		if err != nil {
 			panic(err)
 		}
@@ -27,8 +28,9 @@ func Zlib(p zlib.Params) func([]byte) []byte {
 }
 
 type Image struct {
+	Encoder     squashfs.Encoder    // of all blocks; the zero one is Mksquashfs
 	Log         int                 // of the size of a block; 0 is 12
-	Pack        func([]byte) []byte // of files' blocks; nil is as Mksquashfs
+	Pack        func([]byte) []byte // of files' blocks; nil is as Encoder
 	Options     []byte              // the compressor's, if it is not its defaults
 	NoFragments bool                // files' ends are blocks of their own
 	Extended    bool                // inodes are of the long kinds
@@ -66,6 +68,7 @@ var le = binary.LittleEndian
 
 // meta writes a table of metadata blocks.
 type meta struct {
+	pack     func([]byte) []byte
 	out, cur []byte
 	plain    bool
 }
@@ -83,7 +86,7 @@ func (t *meta) flush(n int) {
 	if n == 0 {
 		return
 	}
-	b, h := Zlib(Mksquashfs)(t.cur[:n]), uint16(0)
+	b, h := t.pack(t.cur[:n]), uint16(0)
 	if t.plain || len(b) >= n {
 		b, h = t.cur[:n], 1<<15
 	}
@@ -101,9 +104,13 @@ type place struct {
 func (m *Image) Bytes() []byte {
 	log := cmp.Or(m.Log, 12)
 	size := 1 << log
+	e := m.Encoder
+	if e.Level == 0 {
+		e = Mksquashfs
+	}
 	pack := m.Pack
 	if pack == nil {
-		pack = Zlib(Mksquashfs)
+		pack = By(e)
 	}
 	out := make([]byte, 96)
 	flags := uint16(0x40)
@@ -161,7 +168,7 @@ func (m *Image) Bytes() []byte {
 	}
 	endBlock()
 
-	inodes, dirs := meta{plain: m.Plain}, meta{plain: m.Plain}
+	inodes, dirs := meta{plain: m.Plain, pack: By(e)}, meta{plain: m.Plain, pack: By(e)}
 	num := uint32(0)
 	ref := func(n *node) {
 		num++
@@ -282,7 +289,7 @@ func (m *Image) Bytes() []byte {
 	indexed := func(b []byte) uint64 {
 		var index []byte
 		for part := range slices.Chunk(b, 8192) {
-			var t meta
+			t := meta{pack: By(e)}
 			t.write(part)
 			index = le.AppendUint64(index, table(t))
 		}
@@ -302,7 +309,7 @@ func (m *Image) Bytes() []byte {
 	le.PutUint32(out[4:], num)
 	le.PutUint32(out[12:], uint32(size))
 	le.PutUint32(out[16:], uint32(len(fragments)/16))
-	for i, v := range []uint16{1, uint16(log), flags, 1, 4, 0} {
+	for i, v := range []uint16{uint16(e.Compressor), uint16(log), flags, 1, 4, 0} {
 		le.PutUint16(out[20+2*i:], v)
 	}
 	for i, v := range []uint64{root.ref, uint64(len(out)), idAt, 1<<64 - 1, inodeAt, dirAt, fragmentAt, 1<<64 - 1} {

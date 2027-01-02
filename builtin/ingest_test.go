@@ -37,6 +37,7 @@ import (
 	"github.com/W-Floyd/go-lz4/lz4frame"
 	golzma "github.com/W-Floyd/go-lzma/lzma"
 	goxz "github.com/W-Floyd/go-lzma/xz"
+	gosquashfs "github.com/W-Floyd/go-squashfs"
 	gozstd "github.com/W-Floyd/go-zstd/zstd"
 	"github.com/klauspost/compress/zstd"
 
@@ -631,8 +632,10 @@ func makeTagrec(files []file) []byte {
 	return out
 }
 
-func makeSquashFS(files []file) []byte {
-	var m squashfstest.Image
+func makeSquashFS(files []file) []byte { return makeSquashFSBy(files, squashfstest.Mksquashfs) }
+
+func makeSquashFSBy(files []file, e gosquashfs.Encoder) []byte {
+	m := squashfstest.Image{Encoder: e}
 	for _, f := range files {
 		m.File(f.name, f.data)
 	}
@@ -972,6 +975,7 @@ func TestIngestRebuild(t *testing.T) {
 		ingestCase{name: "efd, its size wrong", data: append(slices.Clone(ef), 0)},
 		ingestCase{name: "efd of no images", data: makeEFD(lzma.Settings{})},
 		ingestCase{name: "squashfs", data: sq, wantOp: "zlibblocks@1", members: 3},
+		ingestCase{name: "squashfs of zstd blocks", data: makeSquashFSBy(files, gosquashfs.Encoder{Compressor: gosquashfs.Zstd, Release: 10507, Level: 15}), wantOp: "zstdblocks@1", members: 3},
 		ingestCase{name: "squashfs, a byte of its inodes wrong", data: flip(file{data: sq}, "", int(binary.LittleEndian.Uint64(sq[64:]))+9).data},
 		ingestCase{name: "squashfs with verity", data: veritytest.Image(padded(slices.Clone(sq)), []byte("salt"), true), wantOp: "verity@1", members: 3},
 		ingestCase{name: "squashfs, cut short", data: sq[:len(sq)-4096]},
@@ -3907,7 +3911,7 @@ func TestFingerprintMigration(t *testing.T) {
 			switch id.Name {
 			case "ext4":
 				id.Version = ext4
-			case "bootimg", "lz4", "vdex": // whose Sniff accepted less then
+			case "bootimg", "lz4", "squashfs", "vdex": // whose Sniff accepted less then
 				id.Version = 1
 			}
 			names = append(names, id.String())

@@ -1,5 +1,5 @@
-// Package blockpack builds files of blocks compressed one by one: what lzoblocks and
-// zlibblocks share, which is all but the compressor and how a recipe says what the blocks
+// Package blockpack builds files of blocks compressed one by one: what lzoblocks,
+// zlibblocks and zstdblocks share, which is all but the compressor and how a recipe says what the blocks
 // hold.
 package blockpack
 

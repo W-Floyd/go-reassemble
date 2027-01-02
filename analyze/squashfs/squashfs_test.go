@@ -11,10 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	gosquashfs "github.com/W-Floyd/go-squashfs"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/builtin"
 	. "github.com/W-Floyd/go-reassemble/internal/squashfstest"
-	izlib "github.com/W-Floyd/go-reassemble/internal/zlib"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
@@ -44,6 +45,14 @@ func goZlib(b []byte) []byte {
 	return out.Bytes()
 }
 
+func zl(level, window int) gosquashfs.Encoder {
+	return gosquashfs.Encoder{Compressor: gosquashfs.Zlib, Release: 0x1310, Level: level, WindowBits: window}
+}
+
+func zs(release, level int) gosquashfs.Encoder {
+	return gosquashfs.Encoder{Compressor: gosquashfs.Zstd, Release: release, Level: level}
+}
+
 func TestSquashFS(t *testing.T) {
 	const bs = 4096
 	a, b, c := prose(1, 3*bs+1700), prose(2, 2*bs), noise(3, bs+50)
@@ -66,6 +75,7 @@ func TestSquashFS(t *testing.T) {
 		want want // nil if it is refused
 		// packed and copied are the runs the op gives: compressed, and stored.
 		packed, copied int
+		params         string // of a zstdblocks@1, and otherwise it is a zlibblocks@1
 	}{
 		// a's end and c's are one block, and c's other one does not shrink.
 		{name: "files", make: three, want: abc, packed: 6, copied: 1},
@@ -92,14 +102,21 @@ func TestSquashFS(t *testing.T) {
 		}, want: many, packed: -1},
 		{name: "options", make: func(m *Image) {
 			three(m)
-			m.Pack = Zlib(izlib.Params{Level: 3, WindowBits: 10, MemLevel: 8})
+			m.Pack = By(zl(3, 10))
 			m.Options = []byte{3, 0, 0, 0, 10, 0, 1, 0}
 		}, want: abc, packed: 6, copied: 1},
 		// Read, but the op does not make them.
-		{name: "another level", make: func(m *Image) { three(m); m.Pack = Zlib(izlib.Params{Level: 1, WindowBits: 15, MemLevel: 8}) }, want: abc, copied: 1},
+		{name: "another level", make: func(m *Image) { three(m); m.Pack = By(zl(1, 15)) }, want: abc, copied: 1},
 		{name: "another encoder", make: func(m *Image) { three(m); m.Pack = goZlib }, want: abc, copied: 1},
 		{name: "padded further", make: three, edit: func(b []byte) []byte { return append(b, noise(9, 5000)...) }, want: abc, packed: 6, copied: 1},
+		// The oldest release that makes the same is named.
+		{name: "zstd", make: func(m *Image) { three(m); m.Encoder = zs(10405, 15) }, want: abc, packed: 6, copied: 1, params: `{"level":15,"release":10308}`},
+		{name: "zstd, options", make: func(m *Image) { three(m); m.Encoder = zs(10507, 19); m.Options = []byte{19, 0, 0, 0} }, want: abc, packed: 6, copied: 1, params: `{"level":19,"release":10501}`},
+		{name: "zstd, another level", make: func(m *Image) { three(m); m.Encoder = zs(10507, 1) }, want: abc, copied: 1, params: `{"level":15,"release":10600}`},
 
+		{name: "zstd, level 23", make: func(m *Image) { three(m); m.Encoder = zs(10507, 15); m.Options = []byte{23, 0, 0, 0} }},
+		{name: "zstd, options of zlib's", make: func(m *Image) { three(m); m.Encoder = zs(10507, 15); m.Options = []byte{9, 0, 0, 0, 15, 0, 1, 0} }},
+		{name: "zlib blocks said to be zstd's", make: three, edit: set(20, 6)},
 		{name: "no files", make: func(m *Image) { m.Dir("d") }},
 		{name: "empty files only", make: func(m *Image) { m.File("d", nil) }},
 		{name: "cut short", make: three, edit: func(b []byte) []byte { return b[:len(b)-4096] }},
@@ -177,12 +194,15 @@ func TestSquashFS(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || l.Analyzer != "squashfs@2" {
+			if err != nil || l.Analyzer != "squashfs@3" {
 				t.Fatalf("lists %+v, %v", l, err)
 			}
 			rs, err := st.Recipes(d.ID)
-			if err != nil || len(rs) != 1 || rs[0].Op != "zlibblocks@1" {
+			if err != nil || len(rs) != 1 || (tt.params == "") != (rs[0].Op == "zlibblocks@1") {
 				t.Fatalf("recipes %+v, %v", rs, err)
+			}
+			if tt.params != "" && (rs[0].Op != "zstdblocks@1" || string(rs[0].Params) != tt.params) {
+				t.Errorf("%s of %s, want %s", rs[0].Op, rs[0].Params, tt.params)
 			}
 			got := map[string][]byte{}
 			for _, e := range rs[0].Meta.Entries {

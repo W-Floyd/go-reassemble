@@ -31,7 +31,7 @@ func registerParcel(mux *http.ServeMux, s *server) {
 	if dir == "" {
 		return
 	}
-	for _, name := range []string{"unpack.wasm", "zlib.wasm", "preflate.wasm", "wasm_exec.js", "native.js", "blobs.js", "worker.js"} {
+	for _, name := range []string{"unpack.wasm", "preflate.wasm", "wasm_exec.js", "native.js", "blobs.js", "worker.js"} {
 		mux.HandleFunc("GET /unpack/"+name, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-cache") // asked again, and answered 304
 			http.ServeFile(w, r, dir+"/"+name)

@@ -1,7 +1,7 @@
 // Package deflate decomposes a raw deflate stream, which a container (zip, gzip) emits with
 // Hint.Kind "deflate", into its plain content and preflate corrections.
 //
-// Built without cgo it has neither preflate nor zlib, only rankflate, which takes streams of
+// Built without cgo it uses neither preflate nor zlib, only rankflate, which takes streams of
 // SetRankflateFrom's size and up: smaller ones stay opaque unless the caller lowers it. A store written
 // with cgo may hold preflate@1 and zlib@1 recipes such a build cannot read: check
 // Archive.CheckOps on opening one.

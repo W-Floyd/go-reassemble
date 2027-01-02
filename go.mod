@@ -3,6 +3,7 @@ module github.com/W-Floyd/go-reassemble
 go 1.27.4
 
 require (
+	github.com/W-Floyd/go-deflate v0.0.0-20270102024944-29afdcd82c97
 	github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f
 	github.com/W-Floyd/go-exfat v0.0.0-20261231224148-9f7cab082950
 	github.com/W-Floyd/go-ext4 v0.0.0-20270101030333-bb2e89f5ca5e

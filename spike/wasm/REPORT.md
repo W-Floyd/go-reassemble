@@ -9,8 +9,8 @@ whose libc has no wasm port, and `cli`, `browse` and `tree` import it.
 
 | | builds | blocked by |
 |---|---|---|
-| core, `memstore`; tar, cpio, zip, gzip, zlibstream, deflate, ext4, partclone, bootimg, zimage, aes, zipcrypto | yes | |
-| `preflate@1`, `zlib@1`, `hdiffpatch@1`, `zipvfs`, `sqliteblob`, so `builtin` | no | cgo, which Go lacks on wasm |
+| core, `memstore`; tar, cpio, zip, gzip, zlibstream, deflate, ext4, partclone, bootimg, zimage, aes, zipcrypto; `zlib@1`, `zipvfs`, `sqliteblob` | yes | |
+| `preflate@1`, `hdiffpatch@1`, so `builtin` | no | cgo, which Go lacks on wasm |
 | `fsstore`, `tree`, `browse`, `cli` | no | SQLite first; anything behind it is untested |
 
 The tests of `analyze/{ext4,gzip,zlibstream,zipcrypto}`, `ops/{blockmap,partclone,aesctr}` and
@@ -45,7 +45,7 @@ Without preflate, streams under `deflate.SetRankflateFrom` stay whole. At 1 (eve
   0.59 s (native, all cores: 0.19 and 0.08), recreate 0.66 and 0.42 s (0.13 and 0.07).
 - A Rust panic traps on wasm: `catch_unwind` cannot turn it into an error, so the host must
   drop the instance and store the stream whole. 120 damaged streams caused none.
-- **zlib, HDiffPatch (threads off), libzstd's one file**: each C and C++ file compiles with `zig cc
+- **HDiffPatch (threads off), libzstd's one file**: each C and C++ file compiles with `zig cc
   -target wasm32-wasi`. Not linked or run; libsais and OpenMP not tried.
 
 They would be modules of their own beside Go's, called through `syscall/js` (`go:wasmimport` on
@@ -110,7 +110,7 @@ browser keeps each response and builds the file, checked against its hash. The b
 **It works** for `splice`, `blockmap`, `hdiffpatch`, `preflate` and `zlib`, which these files use. The other ops but
 the keyed ones are compiled in and untried, among them all that call zlib's `DeflateEach`. Two releases each of three files, ingested and
 packed; all six rebuilt byte-exact under node, and the second release's in Firefox (2026-12-29,
-M4 Max, loopback, one run each):
+M4 Max, loopback, one run each, with zlib still a C module, about twice as fast as the Go one is there):
 
 | | file | parcel | bundle | server CPU, `get` | server CPU, parcel | Firefox, build |
 |---|---|---|---|---|---|---|
@@ -150,8 +150,8 @@ CPU is of a whole process, opening the store included. What is left of the parce
 query an object: 0.07-0.25 s, the same for every download of an object until its recipes change, so
 it could be kept.
 
-- `hdiffpatch@1` is patched in Go (`hdiff.go`), tested against the C differ. zlib and preflate-rs, unchanged,
-  are modules beside Go's; recreation alone does not need the line analysis does.
+- `hdiffpatch@1` is patched in Go (`hdiff.go`), tested against the C differ. preflate-rs, unchanged,
+  is a module beside Go's; recreation alone does not need the line analysis does.
 - A delta brings its whole base, so a parcel can be larger than its file. The page does not compare them yet.
 - What only a recipe with a key builds is refused (409): the parcel would hold the key. Download it as before.
 - The mounted folder cannot use this: the kernel wants bytes, which something on that machine must build.

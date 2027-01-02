@@ -10,8 +10,8 @@ const load = async name => {
 };
 
 const started = (async () => {
-  const [go, zlib, preflate] = await Promise.all(['unpack.wasm', 'zlib.wasm', 'preflate.wasm'].map(load));
-  reassembleNative.init({ zlib, preflate });
+  const [go, preflate] = await Promise.all(['unpack.wasm', 'preflate.wasm'].map(load));
+  reassembleNative.init({ preflate });
   const g = new Go();
   const ready = new Promise(r => { globalThis.reassembleReady = r; });
   g.run(await WebAssembly.instantiate(go, g.importObject));

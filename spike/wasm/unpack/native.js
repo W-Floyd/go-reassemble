@@ -1,60 +1,7 @@
-// The C and Rust ops' modules, as Go calls them (internal/zlib/zlib_js.go, preflate.go).
+// The Rust op's module, as Go calls it (preflate.go).
 // Views into a module's memory are good only until its next call, which may grow it.
 globalThis.reassembleNative = (() => {
   const u8 = m => new Uint8Array(m.memory.buffer);
-
-  function zlib(mod) {
-    const wasi = new Proxy({}, { get: (_, name) => () => { throw new Error('zlib called ' + name); } });
-    const x = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi }).exports;
-    x._initialize?.();
-    // One buffer for inputs, one for outputs, grown as needed.
-    const bufs = [{ p: 0, n: 0 }, { p: 0, n: 0 }];
-    const room = (b, n) => {
-      if (b.n >= n) return b.p;
-      if (b.p) x.free(b.p);
-      b.n = Math.max(n, 2 * b.n, 1 << 16);
-      if (!(b.p = x.malloc(b.n))) throw new Error('zlib: out of memory');
-      return b.p;
-    };
-    let ends = 0, ins = 0;
-    return {
-      deflater: (l, w, m, s) => x.zs_new(l, w, m, s),
-      free: s => x.zs_free(s),
-      reserve(n, endBytes) {
-        const p = room(bufs[0], endBytes + n + 1);
-        ends = p; ins = p + endBytes; // the 8-byte ends first, aligned as malloc is
-        return [u8(x).subarray(ins, ins + n), u8(x).subarray(ends, ends + endBytes)];
-      },
-      feed(s, n, finish) {
-        let out = new Uint8Array(0);
-        for (let at = 0; ;) {
-          const cap = 1 << 18, dst = room(bufs[1], cap + 8) + 8, more = dst - 8;
-          const k = x.zs_feed(s, ins + at, n - at, dst, cap, finish ? 1 : 0, more);
-          if (k < 0) return k;
-          const d = new DataView(x.memory.buffer), got = u8(x).subarray(dst, dst + k);
-          at = n - d.getUint32(s + 4, true); // avail_in
-          if (!d.getInt32(more, true)) {
-            if (!out.length) return got;
-            const all = new Uint8Array(out.length + k); all.set(out); all.set(got, out.length); return all;
-          }
-          const all = new Uint8Array(out.length + k); all.set(out); all.set(got, out.length); out = all;
-        }
-      },
-      each(s, n, count) {
-        const d = new DataView(x.memory.buffer);
-        let cap = 1, at = 0;
-        for (let i = 0; i < count; i++) {
-          const e = Number(d.getBigInt64(ends + 8 * i, true));
-          cap += x.zs_bound(s, e - at) >>> 0; at = e;
-        }
-        const outs = room(bufs[1], 8 * count + cap), dst = outs + 8 * count;
-        const r = x.zs_each(s, dst, cap, ins, ends, outs, count);
-        if (r < 0) return r;
-        const total = Number(new DataView(x.memory.buffer).getBigInt64(outs + 8 * (count - 1), true));
-        return [u8(x).subarray(dst, dst + total), u8(x).subarray(outs, outs + 8 * count)];
-      },
-    };
-  }
 
   function preflate(mod) {
     // A Rust panic traps, and leaves the instance unfit: each stream gets its own, which also
@@ -93,5 +40,5 @@ globalThis.reassembleNative = (() => {
     return { recreator: limit => new Recreator(limit) };
   }
 
-  return { init(mods) { this.zlib = zlib(mods.zlib); this.preflate = preflate(mods.preflate); } };
+  return { init(mods) { this.preflate = preflate(mods.preflate); } };
 })();

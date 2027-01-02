@@ -78,7 +78,7 @@ not.
   while its golden fixtures still pass (see [Compatibility](#compatibility-enforcement)).
 - Ops must be deterministic: no clock, no map iteration order, no dependence on
   GOMAXPROCS, environment or host libraries. An op that compresses pins the exact encoder
-  implementation inside the module (vendored source, not a system `libz`), because
+  implementation inside the module (vendored source or a pinned Go module, not a system `libz`), because
   encoder output differs across library versions.
 - Ops that only *decode* a stable format (zstd frames, AES) may use a library, since the
   format fixes the output. Ops that *encode* may not shell out to an external binary.
@@ -197,7 +197,7 @@ image.img     = hdiffpatch@1(base, patch)
 base          = blockmap@1(file1, file2, ...)      # virtual: never stored
 ```
 
-**`zlib@1`**: `inputs: [uncompressed]`; output is that data deflated by the vendored zlib
+**`zlib@1`**: `inputs: [uncompressed]`; output is that data deflated by the zlib
 pinned in this module, with `params: { "format": "raw"|"zlib", "level": 0-9,
 "window_bits": 9-15, "mem_level": 1-9, "strategy": 0-4 }`. The analyzer tries the common
 parameter sets and proposes this only on an exact match: most deflate in the wild is plain

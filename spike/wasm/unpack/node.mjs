@@ -4,7 +4,7 @@ import vm from 'node:vm';
 const [dir, file, dest] = process.argv.slice(2);
 for (const f of ['wasm_exec.js', 'native.js']) vm.runInThisContext(fs.readFileSync(`${dir}/${f}`, 'utf8'));
 const mod = f => new WebAssembly.Module(fs.readFileSync(`${dir}/${f}`));
-reassembleNative.init({ zlib: mod('zlib.wasm'), preflate: mod('preflate.wasm') });
+reassembleNative.init({ preflate: mod('preflate.wasm') });
 const go = new Go(), ready = new Promise(r => { globalThis.reassembleReady = r; });
 go.run(new WebAssembly.Instance(mod('unpack.wasm'), go.importObject));
 await ready;

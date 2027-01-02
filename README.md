@@ -88,7 +88,7 @@ Commits are gofmt-checked by `.githooks/pre-commit`; enable it once per clone wi
 
 preflate-rs is Rust, linked into the Go binary through cgo, so building needs cgo, rustup
 (`ops/preflate/ffi/rust-toolchain` pins the version), and on macOS Homebrew's `llvm` (to
-strip bitcode Go refuses to link). HDiffPatch, zstd and zlib are vendored C and C++ that cgo
+strip bitcode Go refuses to link). HDiffPatch and zstd are vendored C and C++ that cgo
 compiles itself, with the C and C++ compilers (`CC`, `CXX`). HDiffPatch links LLVM's OpenMP
 runtime, built from source: that needs git, cmake, ninja and python3, and the first build
 fetches the LLVM sources (cached under `~/.cache/reassemble`):

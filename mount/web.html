@@ -12,6 +12,7 @@ header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; pad
 h1 { font-size: 16px; margin: 0; } h2 { font-size: 14px; margin: 0; }
 nav a { padding: 4px 10px; border-radius: 6px; color: inherit; text-decoration: none; }
 nav a[aria-current] { background: var(--line); font-weight: 600; }
+#cores { width: 4rem; font: inherit; background: var(--bg); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; } #lent { font-variant-numeric: tabular-nums; }
 #where { color: var(--dim); margin-left: auto; overflow-wrap: anywhere; }
 main { padding: 20px 24px; max-width: 72rem; width: 100%; margin: 0 auto; display: grid; gap: 16px; }
 iframe { flex: 1; border: 0; width: 100%; background: #f8fafc; }
@@ -48,6 +49,7 @@ dialog { max-width: 32rem; border: 1px solid var(--line); border-radius: 8px; ba
   <h1 id="title"></h1>
   <nav><a href="#status" id="first"></a> <a href="#deleted" class="admin">Deleted</a> <a href="#browse">Browse</a></nav>
   <span id="where"></span>
+  <span id="lending" hidden><span class="dim" id="lent"></span> <label>Cores <input type="number" id="cores" min="1" max="128"></label> <button id="lend" title="Have this browser make deltas for a pack, while this page is open. It is sent parts of the files packed"></button></span>
 </header>
 <dialog id="aged"><form method="dialog">
   <h2 id="agedTitle"></h2>
@@ -956,6 +958,22 @@ function route() {
 }
 addEventListener('hashchange', route);
 route();
+// Cores lent to the server while the page is open, if it has work for them (spike/wasm/farm).
+fetch('/api/workers/lend.js', { method: 'HEAD' }).then(r => {
+  if (!r.ok) return;
+  let lender = null;
+  const set = text => { $('lend').textContent = lender ? 'Stop lending' : 'Lend to the server'; $('cores').disabled = !!lender; $('lent').textContent = text; };
+  const stop = text => { if (lender) lender.terminate(); lender = null; set(text); };
+  $('cores').value = Math.max(1, (navigator.hardwareConcurrency || 2) - 1);
+  $('lend').onclick = () => {
+    if (lender) return stop('');
+    lender = new Worker('/api/workers/lend.js?cores=' + Math.max(1, Math.min(128, +$('cores').value || 1)));
+    lender.onmessage = ({ data: d }) => d.error ? stop('Stopped: ' + d.error) : set(`${d.busy} of ${d.cores} busy · ${d.done} deltas · ${bytes(d.got)} in, ${bytes(d.sent)} out`);
+    lender.onerror = e => stop('Stopped: ' + (e.message || 'it did not start'));
+    set('Starting…');
+  };
+  set(''); $('lending').hidden = false;
+}, () => {});
 setInterval(() => { if (!document.hidden && $('browse').hidden) refresh(); }, readOnly ? 5000 : 1500);
 </script>
 </body>

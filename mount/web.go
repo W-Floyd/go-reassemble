@@ -56,7 +56,7 @@ func (d *drops) serveWeb(addr, what, risk string, h http.Handler) (stop func(), 
 	}, nil
 }
 
-// pages is what both servers have: page, the store's browser and API, and its totals.
+// pages is what both servers have: page, the store's browser and API, its totals, and work to lend cores to.
 func (d *drops) pages(ctx context.Context, page []byte, opts ...browse.Option) (mux *http.ServeMux, store http.Handler) {
 	mux = http.NewServeMux()
 	store = browse.Handler(d.a, opts...) // its page is at /, its API and their docs at paths of their own
@@ -74,10 +74,16 @@ func (d *drops) pages(ctx context.Context, page []byte, opts ...browse.Option) (
 		s, err := d.stats(ctx)
 		reply(w, s, err)
 	})
+	// A differ may have work for the browsers looking on (spike/wasm/farm).
+	if f, ok := d.a.Registry().Differ().(interface{ Web() http.Handler }); ok {
+		h := f.Web()
+		mux.Handle("GET /api/workers/", h)
+		mux.Handle("POST /api/workers/", h)
+	}
 	return mux, store
 }
 
-// readOnly has no way to change anything, and says nothing of the mount but how many files wait.
+// readOnly has no way to change anything (a lender's deltas are checked), and says nothing of the mount but how many files wait.
 func (d *drops) readOnly(ctx context.Context) http.Handler {
 	mux, store := d.pages(ctx, bytes.Replace(webPage, []byte(`data-page="admin"`), []byte(`data-page="readonly"`), 1))
 	// A plan has recipes' params, and those of what was decrypted have the key.

@@ -917,3 +917,41 @@ func TestPartial(t *testing.T) {
 		t.Errorf("the read-only page lists what is not stored: %s", w.Body)
 	}
 }
+
+type lentDiffer struct{ reassemble.Differ }
+
+func (lentDiffer) Web() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, r.Method+" "+r.URL.Path) })
+}
+
+// TestLending: both pages have the routes of a differ with work to lend, and neither has any without.
+func TestLending(t *testing.T) {
+	for _, lent := range []bool{true, false} {
+		st, err := fsstore.Open(newStore(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		reg := builtin.Registry()
+		if lent {
+			reg.SetDiffer(lentDiffer{reg.Differ()})
+		}
+		a := reassemble.New(st, reg)
+		defer a.Close()
+		d, err := openDrops(st, a, Options{Logf: t.Logf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.lock.Close()
+		for page, h := range map[string]http.Handler{"admin": d.admin(t.Context(), ""), "read-only": d.readOnly(t.Context())} {
+			for _, ask := range []string{"GET /api/workers/lend.js", "POST /api/workers/job/1"} {
+				method, path, _ := strings.Cut(ask, " ")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+				if got := w.Code == 200 && w.Body.String() == ask; got != lent {
+					t.Errorf("%s, work to lend %v: %s: %d %q", page, lent, ask, w.Code, w.Body)
+				}
+			}
+		}
+	}
+}

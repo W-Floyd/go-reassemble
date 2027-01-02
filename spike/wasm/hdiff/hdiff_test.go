@@ -1,6 +1,4 @@
-//go:build !js
-
-package main
+package hdiff
 
 import (
 	"bufio"
@@ -50,14 +48,18 @@ func TestPatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			apply := func(p []byte) ([]byte, error) {
+			apply := func(p []byte, lim Limits) ([]byte, error) {
 				var out bytes.Buffer
-				err := patch(context.Background(), bytes.NewReader(c.old), int64(len(c.old)), bufio.NewReader(bytes.NewReader(p)), int64(len(c.new)), &out)
+				err := Patch(context.Background(), bytes.NewReader(c.old), int64(len(c.old)), bufio.NewReader(bytes.NewReader(p)), int64(len(c.new)), &out, lim)
 				return out.Bytes(), err
 			}
-			got, err := apply(p)
+			strict := Limits{Step: hdiffpatch.StepMem, Window: 1 << hdiffpatch.DictBits, Strict: true}
+			got, err := apply(p, strict)
 			if err != nil || !bytes.Equal(got, c.new) {
 				t.Fatalf("%d bytes, want %d; %v", len(got), len(c.new), err)
+			}
+			if _, err := apply(append(bytes.Clone(p), 0), strict); err == nil {
+				t.Error("a byte past the end was taken")
 			}
 			for i := range 200 {
 				bad := bytes.Clone(p)
@@ -66,7 +68,7 @@ func TestPatch(t *testing.T) {
 				} else {
 					bad[r.IntN(min(len(bad), 200))] ^= byte(1 + r.IntN(255))
 				}
-				if got, _ := apply(bad); len(got) > len(c.new) {
+				if got, _ := apply(bad, Limits{}); len(got) > len(c.new) {
 					t.Fatalf("damaged patch gave %d bytes, over %d", len(got), len(c.new))
 				}
 			}

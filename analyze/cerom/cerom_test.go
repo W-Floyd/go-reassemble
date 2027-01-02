@@ -8,9 +8,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/W-Floyd/go-lzx/ce"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/analyze/celzx"
-	icelzx "github.com/W-Floyd/go-reassemble/internal/celzx"
 	opcelzx "github.com/W-Floyd/go-reassemble/ops/celzx"
 	"github.com/W-Floyd/go-reassemble/ops/splice"
 	"github.com/W-Floyd/go-reassemble/store/memstore"
@@ -66,7 +67,11 @@ func TestAnalyze(t *testing.T) {
 	}
 	rom := image(rnd(20_000), rnd(30_000), 30_000)
 	plain := append(rnd(6000), make([]byte, 6000)...)
-	packed := image(rnd(20_000), icelzx.Pack(plain, true), len(plain))
+	z, err := ce.Compress(nil, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := image(rnd(20_000), z, len(plain))
 	badTOC := bytes.Clone(rom)
 	binary.LittleEndian.PutUint32(badTOC[magicAt+4:], 0)
 	scanned := func(roms ...[]byte) []byte {

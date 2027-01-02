@@ -3,16 +3,13 @@
     {
       "id": "025d9c10faa6911b40276874c61cb03b19743445422369690484ea0123ad57d6",
       "size": 10000
-    },
-    {
-      "data": "ACRJ1zjHvMuBrzNVNnE4LALg2YtsPeJrovAJBKee0XOhIgXHK7X6TGLLl/7WjARQIiHpXcQtQoTpHxf9"
     }
   ],
   "op": "celzx@1",
   "params": {},
   "reassemble": 1,
   "target": {
-    "id": "9643ea8d81f5912e2e94ae1263afbccf2bf076a5754e0839b33161b2b3f9d97d",
-    "size": 2670
+    "id": "66c23f00a241b1cde96d480065be0b108869dc608d42508bfbf9f437ae2a589a",
+    "size": 2548
   }
 }

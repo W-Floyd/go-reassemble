@@ -1,14 +1,16 @@
-// Package celzx decomposes what a Windows CE ROM says is compressed into its plain text and a record
-// of the encoder's choices, as a celzx@1 of the two.
+// Package celzx decomposes what a Windows CE ROM says is compressed into its plain text, as a
+// celzx@1 of it.
 package celzx
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 
+	"github.com/W-Floyd/go-lzx/ce"
+
 	reassemble "github.com/W-Floyd/go-reassemble"
-	"github.com/W-Floyd/go-reassemble/internal/celzx"
 	op "github.com/W-Floyd/go-reassemble/ops/celzx"
 )
 
@@ -22,34 +24,33 @@ type Analyzer struct{}
 func (Analyzer) ID() reassemble.OpID { return ID }
 
 func (Analyzer) Sniff(_ []byte, size int64, h reassemble.Hint) bool {
-	return h.Kind == Kind && size <= celzx.MaxPlain
+	return h.Kind == Kind && size <= op.MaxSize
 }
 
-func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
+func (Analyzer) Analyze(_ context.Context, obj reassemble.Object, emit reassemble.Emitter) (*reassemble.Proposal, error) {
 	z := make([]byte, obj.Size())
 	if _, err := io.ReadFull(io.NewSectionReader(obj, 0, obj.Size()), z); err != nil {
 		return nil, err
 	}
-	plain, record, err := celzx.Split(ctx, z)
+	plain, err := ce.Decompress(nil, z, op.MaxSize)
 	if err != nil {
 		return nil, err
+	}
+	if len(plain) == 0 {
+		return nil, errors.New("celzx: empty")
+	}
+	if got, err := ce.Compress(nil, plain); err != nil {
+		return nil, err
+	} else if !bytes.Equal(got, z) {
+		return nil, errors.New("celzx: another encoder's: does not rebuild")
 	}
 	in, err := emit.Child(bytes.NewReader(plain), reassemble.Hint{Path: obj.Hint().Path})
 	if err != nil {
 		return nil, err
 	}
-	var rec reassemble.InputSpec
-	if len(record) <= reassemble.MaxInline {
-		rec, err = emit.Data(record)
-	} else {
-		rec, err = emit.Raw(bytes.NewReader(record))
-	}
-	if err != nil {
-		return nil, err
-	}
 	return &reassemble.Proposal{
-		Op: op.ID, Params: op.Params{}, Inputs: []reassemble.InputSpec{in, rec},
+		Op: op.ID, Params: op.Params{}, Inputs: []reassemble.InputSpec{in},
 		Entries:  []reassemble.Entry{{Input: 0, Path: "content"}},
-		Verified: true, // by Split
+		Verified: true, // above
 	}, nil
 }

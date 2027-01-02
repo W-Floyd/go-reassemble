@@ -14,6 +14,8 @@ github.com/W-Floyd/go-lzma v0.0.0-20261230072236-93cf099b2946 h1:bNKG9BQHXy6OiaW
 github.com/W-Floyd/go-lzma v0.0.0-20261230072236-93cf099b2946/go.mod h1:aGNamKw0rvarG5ecR0OWQG0XXZrd0gLYLmltU5IM29s=
 github.com/W-Floyd/go-lzo v0.0.0-20261228211025-310fd398780c h1:0rIJnIPkt4uCl5udip3FWou48ThYix81gVr2AB+/OY0=
 github.com/W-Floyd/go-lzo v0.0.0-20261228211025-310fd398780c/go.mod h1:Z0cf26IMM8YtHxqzFuTsBBDo9XGITT5GmY0a+9c92Vw=
+github.com/W-Floyd/go-lzx v0.0.0-20270102065052-ad37b6cb1fa8 h1:ccNFbEAVIV4RWA8gmHQwcv+smg6AU5fyqeHOB59PFlU=
+github.com/W-Floyd/go-lzx v0.0.0-20270102065052-ad37b6cb1fa8/go.mod h1:P+UyjCJBmw3971yAib65QUsf7yy8DFKPzh6NKsXZljQ=
 github.com/W-Floyd/go-parttable v0.0.0-20270101043339-647c6560584b h1:JZ+Pxc1cvoN/En7AFzG4x+4pudybKkTcsqWotoM+bZs=
 github.com/W-Floyd/go-parttable v0.0.0-20270101043339-647c6560584b/go.mod h1:vnRWBpHb4Ig9h8EK/wQS14TOs2rsVhiLQVQC7/LOwuc=
 github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb h1:91d3VdQLIOJ46LBrDYjCXEPXQ8buytALn8MB7zAVQPc=

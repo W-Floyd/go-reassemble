@@ -8,16 +8,12 @@ The spike's code became them.
 
 ## The op
 
-Each 4 KiB of text is an LZX stream of its own. One image's 1,207 distinct blocks (1,616,685 bytes,
-3,823,601 of text) all rebuild. The encoder is predicted but for its choice of matches:
+Each 4 KiB of text is an LZX stream of its own, compressed as the ROM's tool does by
+[go-lzx](https://github.com/W-Floyd/go-lzx). All 2,128 compressed files and sections of 12 ROMs
+(11,072 blocks, 42,853,315 bytes of text) come out the same, so the recipe is the text alone.
 
-- code lengths: ar002's `maketree` (public domain), ties included, for every one of them;
-- the tables' run lengths: each run ends one short, unless it is over the longest there is;
-- one LZX block to a stream; x86 calls translated, for a file size of 12,000,000, on ARM too.
-
-The record has the rest: literal or match, how much shorter than the longest match, which of those
-as long, and the block's type, range coded. Stored blocks are in it whole. It takes 100,402 bytes,
-6.2% of the compressed.
+The spike's own encoder predicted all but the choice of matches, and needed a record of it, 6.2% of
+the compressed bytes. The sizes below are of that version.
 
 ## One 146.8 MB image, two ROMs of 32.6 MB, the same
 
@@ -34,15 +30,14 @@ zstd of the compressed parts alone, best level of the Go encoder:
 | as they are | 1,606,163 | 1,582,478 |
 | text + records | 1,675,252 | 1,535,824 |
 
-So the op saves nothing of note: it opens the files at next to no cost. Most of the ROM is not
+So the op saves little: it opens the files, now at no cost. Most of the ROM is not
 compressed: 28.8 MB of sections, to 0.8, and 2.8 MB of files, to 0.8.
 
 ## Limits
 
 - One encoder seen, in one build. Others (older releases, 1 KiB blocks, another window) are refused
   by the proof at ingest, and stay as they are.
-- 4.8 MB/s of text, split and proved. Predicting the matches too would shrink the record by 100 KB a
-  ROM at most, and be a new op version.
+- About 6 MB/s of text, 3 MB/s of what it is compressed to, to build on one core.
 - Parts of up to `MaxInline` (4 KiB) stay in the recipe's residue, compressed and not listed: 410 of
   the 470 distinct compressed ones, a quarter of their bytes.
 - `cerom-scan` reads every file of 1 MiB or more that no one else takes, unless it starts as random

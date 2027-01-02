@@ -39,12 +39,12 @@ import (
 	goxz "github.com/W-Floyd/go-lzma/xz"
 	"github.com/W-Floyd/go-lzo"
 	"github.com/W-Floyd/go-lzo/lzo1x"
+	"github.com/W-Floyd/go-lzx/ce"
 
 	"github.com/W-Floyd/go-dex"
 	reassemble "github.com/W-Floyd/go-reassemble"
 	aesana "github.com/W-Floyd/go-reassemble/analyze/aes"
 	"github.com/W-Floyd/go-reassemble/internal/adpcm5"
-	icelzx "github.com/W-Floyd/go-reassemble/internal/celzx"
 	"github.com/W-Floyd/go-reassemble/internal/hdiffpatch"
 	"github.com/W-Floyd/go-reassemble/internal/listtest"
 	"github.com/W-Floyd/go-reassemble/internal/ndsc"
@@ -326,17 +326,16 @@ func aerithSlots() [][]byte {
 type celzxPlain struct {
 	name  string
 	plain []byte
-	align bool
 }
 
 // celzxPlains are the celzx@1 fixtures' texts: one with x86 calls, for it to translate, whose last
-// block is short, and one of a byte, which is stored.
+// block is short, and ones that do not get smaller.
 func celzxPlains() []celzxPlain {
 	code := bytes.Clone(fixText[:10_000])
 	for i := 50; i+5 < len(code); i += 97 {
 		copy(code[i:], []byte{0xe8, byte(i), byte(i >> 8), 0, 0})
 	}
-	return []celzxPlain{{"verbatim", code, false}, {"aligned", code, true}, {"stored", []byte{7}, false}, {"zeros", make([]byte, 5000), true}}
+	return []celzxPlain{{"calls", code}, {"byte", []byte{7}}, {"random", rnd(38, 5000)}, {"zeros", make([]byte, 5000)}}
 }
 
 // synthetic regenerates every input the fixtures and historical stores do not commit.
@@ -974,12 +973,11 @@ func fixtures(t *testing.T) []fixture {
 		fs = append(fs, fixture{"header", recipe(aerithhdr.ID, aerithhdr.Params{Passwords: passwords}, specs...), aerithSlots(), want, false})
 	}
 	for _, c := range celzxPlains() {
-		z := icelzx.Pack(c.plain, c.align)
-		plain, record, err := icelzx.Split(t.Context(), z)
-		if err != nil || !bytes.Equal(plain, c.plain) {
-			t.Fatalf("celzx %s: another text, or %v", c.name, err)
+		z, err := ce.Compress(nil, c.plain)
+		if err != nil {
+			t.Fatal(err)
 		}
-		fs = append(fs, fixture{c.name, recipe(celzx.ID, celzx.Params{}, ref(plain), reassemble.InputSpec{Data: record}), [][]byte{plain}, z, false})
+		fs = append(fs, fixture{c.name, recipe(celzx.ID, celzx.Params{}, ref(c.plain)), [][]byte{c.plain}, z, false})
 	}
 	// Info-ZIP, whose header is random: decrypted here to make the params.
 	if _, err := exec.LookPath("zip"); err == nil {

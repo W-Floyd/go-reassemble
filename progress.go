@@ -79,6 +79,7 @@ func newProgress(a *Archive, verb string, blobs []Hash, sizes map[Hash]int64) *p
 		}
 	}
 	p.task.setChunks(p.chunks)
+	p.task.setBlobs(0, p.n)
 	return p
 }
 
@@ -266,6 +267,9 @@ func (p *progress) end(h Hash) {
 	p.doneN++
 	p.doneBytes += p.sizes[h]
 	p.task.Set(p.done(), 0) // under mu: a refresh meanwhile may count more
+	if p.chunks != nil {
+		p.task.setBlobs(p.doneN, p.n)
+	}
 	p.mu.Unlock()
 }
 

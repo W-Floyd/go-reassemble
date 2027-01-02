@@ -108,6 +108,7 @@ async function act(button, path, body) {
   button.disabled = true;
   try { await call(path, body || {}); show(null, 'click'); } catch (e) { show(e, 'click'); }
   button.disabled = false;
+  await refreshing; // it may have asked before the click
   await refresh();
 }
 const rows = (id, list, none) => $(id).replaceChildren(...(list.length ? list : [el('tr', {}, el('td', { className: 'dim' }, none))]));
@@ -179,13 +180,15 @@ function about(t) {
   else if (at.checks) out.push(at.checks.Done.toLocaleString() + ' of ' + at.checks.Total.toLocaleString() + (at.checks.Total === 1 ? ' recipe' : ' recipes') + ' checked by a rebuild');
   else if (at.done) out.push(stage + amount(at));
   else if (at.total && at.unit === 'bytes') out.push(stage + bytes(at.total));
+  if (at.blobs) out.push((at.blobsDone || 0).toLocaleString() + ' of ' + at.blobs.toLocaleString() + ' objects');
   if (st && !(at.finishing && at.finishing.Total)) {
     const of = amount(st);
     if (st.op === 'rebuildable') out.push('checking it can be rebuilt' + (of ? ', ' + of : ''));
     else out.push(st.op + (st.object ? (against[st.op] || ' ') + (/^[0-9a-f]{64}$/.test(st.object) ? st.object.slice(0, 12) : st.object) : '') + (of ? ', ' + of : ''));
   }
   if (at.expected && at.seconds > at.expected) out.push('estimated at ' + left(at.expected));
-  if (at === t && t.parts && t.parts.length) out.push((t.parts.length + t.more.n + t.idle.n).toLocaleString() + ' in hand');
+  const held = (t.parts || []).length + t.more.n + t.idle.n;
+  if (at === t && held && (t.done || t.parts && t.parts.length)) out.push(held.toLocaleString() + ' in hand');
   else if (at === t && t.idle.n) out.push('starting');
   out.push(...savedBy(t.packed));
   return out.join('; ');
@@ -912,7 +915,9 @@ async function histories() {
   rows('history', h.map(c => el('tr', {}, el('td', { className: 'name' }, c.name, el('div', { className: 'dim' }, (c.now ? 'replaced ' : 'deleted or renamed ') + new Date(c.at).toLocaleString() + ' · ' + c.id.slice(0, 12))),
     el('td', { className: 'act' }, c.kept ? el('button', { onclick: async e => { if (!c.now || confirm('Put this version of ' + c.name + ' in place of the one there now? That one is then listed here.')) await act(e.target, '/restore', { name: c.name, id: c.id }); } }, c.now ? 'Put back' : 'Restore') : el('span', { className: 'dim' }, 'past the retention')))), 'Nothing deleted or replaced.');
 }
-async function refresh() {
+let refreshing = null; // one at a time: on a busy server they would queue up, and take the browser's few connections
+const refresh = () => refreshing ||= poll().finally(() => { refreshing = null; });
+async function poll() {
   try {
     // Rebuilt only when it changed, so a button is not replaced under the pointer for nothing.
     if (!readOnly) {

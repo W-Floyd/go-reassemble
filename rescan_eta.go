@@ -1,7 +1,9 @@
 package reassemble
 
 import (
+	"cmp"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,10 +21,10 @@ import (
 // The few slow ones left at the end of thousands of quick ones are told by that alone.
 type mixEstimator struct {
 	mu      sync.Mutex
-	items   []Hash
 	jobs    int
 	sizes   map[Hash]int64
 	class   map[Hash]string
+	waiting map[string]*waiting // by class
 	started map[Hash]time.Time
 	done    map[Hash]bool
 	opened  map[Hash]bool // reported decomposed
@@ -30,6 +32,13 @@ type mixEstimator struct {
 	got     map[Hash]*headway // of those started, once reported
 	pace    pace              // of the bytes done of them past paceAfter
 	bytes   float64           // those
+}
+
+// waiting is the blobs of a class not begun, summed: an estimate that looked at each of millions
+// held up their begin and end, which wait for mu, each time a page asked.
+type waiting struct {
+	n, bytes int64
+	largest  []Hash // first, of them and those begun since; begun ones before the first go when looked at
 }
 
 // headway is how much of a blob is done, 0 to 1.
@@ -93,15 +102,19 @@ func (f *fit) add(bytes, seconds, n float64) {
 }
 
 func (f fit) at(bytes float64) float64 {
-	slope := 0.0
+	base, slope := f.line()
+	return base + slope*bytes
+}
+
+func (f fit) line() (base, slope float64) {
 	if d := f.n*f.xx - f.x*f.x; d > 0 {
 		slope = max((f.n*f.xy-f.x*f.y)/d, 0)
 	}
-	base := (f.y - slope*f.x) / f.n
+	base = (f.y - slope*f.x) / f.n
 	if base < 0 { // through the origin
 		base, slope = 0, f.xy/f.xx
 	}
-	return base + slope*bytes
+	return base, slope
 }
 
 // Assumed until measured: a decomposed byte at 50 MB/s, a rejection 20 ms, half of what is
@@ -117,15 +130,23 @@ const (
 
 // newMixEstimator estimates items, of the hint kinds kindOf gives.
 func newMixEstimator(items []Hash, jobs int, sizes map[Hash]int64, kindOf func(Hash) string) *mixEstimator {
-	e := &mixEstimator{items: items, jobs: max(jobs, 1), sizes: sizes, class: map[Hash]string{}, started: map[Hash]time.Time{}, done: map[Hash]bool{}, opened: map[Hash]bool{}, mixes: map[string]*mix{}, got: map[Hash]*headway{}}
+	e := &mixEstimator{waiting: map[string]*waiting{}, jobs: max(jobs, 1), sizes: sizes, class: map[Hash]string{}, started: map[Hash]time.Time{}, done: map[Hash]bool{}, opened: map[Hash]bool{}, mixes: map[string]*mix{}, got: map[Hash]*headway{}}
 	for _, h := range items {
+		if _, ok := e.class[h]; ok {
+			continue
+		}
 		c := kindClass(kindOf(h))
 		e.class[h] = c
 		if e.mixes[c] == nil {
 			m := &mix{}
 			m.rejects.add(0, priorReject.Seconds(), mixWeightRejects)
-			e.mixes[c] = m
+			e.mixes[c], e.waiting[c] = m, &waiting{}
 		}
+		w := e.waiting[c]
+		w.n, w.bytes, w.largest = w.n+1, w.bytes+sizes[h], append(w.largest, h)
+	}
+	for _, w := range e.waiting {
+		slices.SortStableFunc(w.largest, func(x, y Hash) int { return cmp.Compare(sizes[y], sizes[x]) })
 	}
 	return e
 }
@@ -139,10 +160,21 @@ func kindClass(kind string) string {
 	return kind
 }
 
-func (e *mixEstimator) begin(h Hash) {
+func (e *mixEstimator) begin(h Hash) { e.beginAt(h, time.Now()) }
+
+func (e *mixEstimator) beginAt(h Hash, at time.Time) {
 	e.mu.Lock()
-	e.started[h] = time.Now()
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	if w := e.waiting[e.class[h]]; w != nil && !e.begun(h) {
+		w.n, w.bytes = w.n-1, w.bytes-e.sizes[h]
+	}
+	e.started[h] = at
+}
+
+// begun is whether h was, and may have ended. mu is held.
+func (e *mixEstimator) begun(h Hash) bool {
+	_, ok := e.started[h]
+	return ok || e.done[h]
 }
 
 // reached reports how much of each of shares, 0 to 1, is done at now.
@@ -229,6 +261,14 @@ func (m *mix) expect(size float64) time.Duration {
 	return time.Duration((share*size*perByte + (1-share)*m.rejects.at(size)) * float64(time.Second))
 }
 
+// expectAll is the sum of expect for n blobs of bytes in all: it is linear in size.
+func (m *mix) expectAll(n, bytes int64) time.Duration {
+	base, slope := m.rejects.line()
+	share := m.share()
+	perByte := (m.decompTook.Seconds() + mixWeightBytes/priorDecomp) / (m.decompBytes + mixWeightBytes)
+	return time.Duration((share*float64(bytes)*perByte + (1-share)*(base*float64(n)+slope*float64(bytes))) * float64(time.Second))
+}
+
 func (e *mixEstimator) estimate() (time.Duration, []slog.Attr) { return e.estimateAt(time.Now()) }
 
 func (e *mixEstimator) estimateAt(now time.Time) (time.Duration, []slog.Attr) {
@@ -254,17 +294,21 @@ func (e *mixEstimator) estimateAt(now time.Time) (time.Duration, []slog.Attr) {
 		seen += m.seenBytes
 	}
 	var all, slowest time.Duration
-	for _, h := range e.items {
-		if e.done[h] {
-			continue
-		}
-		c := mixes[e.class[h]].expect(float64(e.sizes[h]))
-		if t, ok := e.started[h]; ok {
-			in := now.Sub(t)
-			c = max(c-in, c/10) // overrun: it is not done yet
-		}
+	for h, t := range e.started {
+		c, in := mixes[e.class[h]].expect(float64(e.sizes[h])), now.Sub(t)
+		c = max(c-in, c/10) // overrun: it is not done yet
 		all += c
 		slowest = max(slowest, c)
+	}
+	for c, w := range e.waiting {
+		for len(w.largest) > 0 && e.begun(w.largest[0]) {
+			w.largest = w.largest[1:]
+		}
+		if len(w.largest) == 0 {
+			continue
+		}
+		all += mixes[c].expectAll(w.n, w.bytes)
+		slowest = max(slowest, mixes[c].expect(float64(e.sizes[w.largest[0]])))
 	}
 	eta := max(all/time.Duration(e.jobs), slowest, e.left())
 	share := (decomp + priorShare*mixWeightBytes) / (seen + mixWeightBytes)

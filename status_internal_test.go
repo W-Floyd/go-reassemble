@@ -23,6 +23,7 @@ func TestOpsOf(t *testing.T) {
 		t.gateWaits, t.gateHolds, t.gateFor = waits, holds, since
 		return t
 	}
+	counted := func(t TaskStatus, done, of int64) TaskStatus { t.BlobsDone, t.Blobs = done, of; return t }
 	elsewhere := func(t TaskStatus, d time.Duration) TaskStatus { t.elsewhere = d; return t }
 	step := func(kind, name string, done, total int64) *Step {
 		return &Step{Kind: kind, Name: name, Unit: "bytes", Done: done, Total: total}
@@ -69,6 +70,7 @@ func TestOpsOf(t *testing.T) {
 				{ID: 3, Op: "pack", Object: "a", Unit: "bytes", Total: 50, Step: step("diff", "base", 7, 50)},
 				{ID: 4, Op: "pack", Object: "b", Unit: "bytes", Total: 50},
 			}}, {}}},
+		{"a pass, its blobs counted", []TaskStatus{counted(task(1, 0, "rescanning", "", 99, 100), 7, 5000)}, []OpStatus{{BlobsDone: 7, Blobs: 5000}}},
 		{"an object's stage", []TaskStatus{staged(task(1, 0, "storing", "x", 9950, 20000)), task(2, 1, "ingest", "x", 9950, 10000), task(3, 2, "check", "cat@1", 5, 9)},
 			[]OpStatus{{Parts: []OpStatus{{ID: 2, Op: "ingest", Object: "x", Unit: "bytes", Done: 9950, Total: 10000, Step: step("check", "cat@1", 5, 9), Finishing: &Finishing{Checks: 1, Done: 5, Total: 9}}}}}},
 		{"read to its end, its analysis behind", []TaskStatus{task(1, 0, "ingest", "x", 100, 100), task(2, 1, "object", "y", 90, 90), behind(task(3, 2, "analyze", "erofs@2", 30, 90)), behind(task(4, 2, "analyze", "xz@1", 90, 90))},

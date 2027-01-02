@@ -50,6 +50,9 @@ type OpStatus struct {
 	// Parts are what a pass over many objects (a pack, a rescan) has in hand, oldest first, or the
 	// stage one object is at (Stages).
 	Parts []OpStatus `json:",omitempty"`
+	// BlobsDone and Blobs are TaskStatus's.
+	BlobsDone int64 `json:",omitempty"`
+	Blobs     int64 `json:",omitempty"`
 	// Packed is what a pack has come to so far.
 	Packed *PackTotals `json:",omitempty"`
 }
@@ -113,7 +116,7 @@ func opsOf(ts []TaskStatus) []OpStatus {
 }
 
 func (kids subtasks) op(t TaskStatus) OpStatus {
-	op := OpStatus{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, Started: t.Started,
+	op := OpStatus{ID: t.ID, Op: t.Kind, Object: t.Name, Unit: t.Unit, Done: t.Done, Total: t.Total, BlobsDone: t.BlobsDone, Blobs: t.Blobs, Started: t.Started,
 		Elapsed: t.Elapsed, Expected: t.Expected, ETA: t.ETA, Rate: t.Rate, RateOver: t.RateOver, Step: kids.step(t), Finishing: kids.finishing(t), Packed: t.Packed}
 	if op.Finishing != nil {
 		op.ETA = 0 // the reading's

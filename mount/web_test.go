@@ -312,7 +312,10 @@ func TestWebTasks(t *testing.T) {
 		}
 		// As the parts of a pass, too.
 		ts, more, idle := webTasks(beside, true)
-		pass, _, _ := webTasks([]reassemble.OpStatus{{Op: "packing", Unit: "bytes", Done: 1, Total: 2, Parts: tt.ops}}, true)
+		pass, _, _ := webTasks([]reassemble.OpStatus{{Op: "packing", Unit: "bytes", Done: 1, Total: 2, BlobsDone: 3, Blobs: 40, Parts: tt.ops}}, true)
+		if pass[0].BlobsDone != 3 || pass[0].Blobs != 40 {
+			t.Errorf("%s: %d of %d blobs, want 3 of 40", tt.name, pass[0].BlobsDone, pass[0].Blobs)
+		}
 		for _, got := range []webTask{{Parts: ts, More: more, Idle: idle}, pass[0]} {
 			var names []string
 			for _, p := range got.Parts {

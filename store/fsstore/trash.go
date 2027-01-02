@@ -26,6 +26,7 @@ const trashSchema = `
 CREATE TABLE IF NOT EXISTS trash (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, object BLOB NOT NULL, recipe BLOB, size INTEGER NOT NULL, stored INTEGER, zstd INTEGER NOT NULL, why TEXT NOT NULL, wall INTEGER NOT NULL, aged INTEGER NOT NULL, file TEXT, moved INTEGER NOT NULL, data BLOB); -- file: under trash/, but in blobs/ until moved; data last, which scans skip
 CREATE INDEX IF NOT EXISTS trash_object ON trash (object);
 CREATE INDEX IF NOT EXISTS trash_unmoved ON trash (seq) WHERE moved = 0;
+CREATE INDEX IF NOT EXISTS trash_totals ON trash (kind, size, stored, wall); -- small blobs' data is in their rows, which totals would read past
 CREATE TABLE IF NOT EXISTS destroying (id BLOB NOT NULL, zstd INTEGER NOT NULL, PRIMARY KEY (id, zstd)) WITHOUT ROWID; -- files under blobs/ to unlink (settleFiles)
 `
 
@@ -614,10 +615,12 @@ func (s *Store) Trash(ctx context.Context, fn func(reassemble.Trashed) error) er
 	})
 }
 
+const trashTotals = `SELECT count(CASE kind WHEN 'blob' THEN 1 END), count(CASE kind WHEN 'recipe' THEN 1 END), coalesce(sum(size), 0), coalesce(sum(coalesce(stored, size)), 0), min(wall) FROM trash`
+
 func (s *Store) TrashTotals() (reassemble.TrashTotals, error) {
 	var t reassemble.TrashTotals
 	var oldest sql.NullInt64
-	err := s.db.row(`SELECT count(CASE kind WHEN 'blob' THEN 1 END), count(CASE kind WHEN 'recipe' THEN 1 END), coalesce(sum(size), 0), coalesce(sum(coalesce(stored, size)), 0), min(wall) FROM trash`, nil,
+	err := s.db.row(trashTotals, nil,
 		&t.Blobs, &t.Recipes, &t.Bytes, &t.Stored, &oldest)
 	if oldest.Valid {
 		t.Oldest = time.Unix(0, oldest.Int64)

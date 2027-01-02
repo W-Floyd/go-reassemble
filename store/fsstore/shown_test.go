@@ -269,7 +269,7 @@ func TestEachID(t *testing.T) {
 	}
 }
 
-// TestShownPlans has each query seek by the IDs it is given.
+// TestShownPlans has each query seek by the IDs it is given, or read no more than an index.
 func TestShownPlans(t *testing.T) {
 	s, c := shownStore(t, 9, 9)
 	for _, tt := range []struct {
@@ -281,6 +281,7 @@ func TestShownPlans(t *testing.T) {
 		{refsIn, nil, []string{"SEARCH refs USING INDEX refs_id (id=?)"}},
 		{membersOfIn, []any{true}, []string{"SEARCH m USING INDEX members_member (member=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
 		{staleHolders, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH l USING PRIMARY KEY (target=?)"}},
+		{trashTotals, nil, []string{"SCAN trash USING COVERING INDEX trash_totals"}},
 		{smallParents, nil, []string{"SEARCH i USING PRIMARY KEY (input=?)", "SEARCH n USING COVERING INDEX recipe_inputs_recipe (target=? AND recipe=?)", "SEARCH r USING INDEX sqlite_autoindex_recipes_1 (target=? AND id=?)"}},
 	} {
 		var got []string

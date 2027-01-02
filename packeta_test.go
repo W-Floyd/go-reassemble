@@ -129,7 +129,7 @@ func TestRescanEstimate(t *testing.T) {
 			e.mixes[c] = &m
 		}
 		if tt.running > 0 {
-			e.started[ids[0]] = time.Now().Add(-tt.running)
+			e.beginAt(ids[0], time.Now().Add(-tt.running))
 		}
 		if got, _ := e.estimate(); got < tt.want*97/100 || got > tt.want*103/100 {
 			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
@@ -166,7 +166,7 @@ func TestMixEstimatorPace(t *testing.T) {
 		e := newMixEstimator(ids, 8, sizes, func(Hash) string { return "" })
 		e.mixes[""] = &mix{seenBytes: 1e15, decompBytes: 1e15, decompTook: 1e6 * time.Second} // 1 s for each
 		for _, h := range ids {
-			e.started[h] = start
+			e.beginAt(h, start)
 		}
 		for s := 0; s <= tt.asked[len(tt.asked)-1]; s++ {
 			now := start.Add(time.Duration(s) * time.Second)

@@ -276,17 +276,25 @@ func TestPassOfOneTimeLeft(t *testing.T) {
 	for _, tt := range []struct {
 		n       int
 		assumed bool
-	}{{1, false}, {2, true}} {
+		blobs   int64 // counted: of one there is nothing to count
+	}{{1, false, 0}, {2, true, 2}} {
 		a := &Archive{archive: &archive{jobs: 1}}
 		a.progressEvery.Store(int64(time.Hour))
 		WithLogger(discardLog)(a)
 		items := []Hash{{1}, {2}}[:tt.n]
 		first := true
 		if err := concurrently(t.Context(), a, "joining", items, func(h Hash) Hash { return h }, map[Hash]int64{{1}: 10e9, {2}: 10e9}, func(Hash) string { return "" }, func(a *Archive, h Hash, prog *progress, _ *idlePool) error {
+			s := prog.task.status(time.Now())
 			if !first {
+				if s.BlobsDone != 1 || s.Blobs != tt.blobs {
+					t.Errorf("of %d: %d of %d blobs, after one", tt.n, s.BlobsDone, s.Blobs)
+				}
 				return nil
 			}
 			first = false
+			if s.BlobsDone != 0 || s.Blobs != tt.blobs {
+				t.Errorf("of %d: %d of %d blobs, before any", tt.n, s.BlobsDone, s.Blobs)
+			}
 			_, o := a.withTask(objParent(t.Context(), prog, false, h), "object", "x", 10e9)
 			defer o.End()
 			prog.track(h, o)

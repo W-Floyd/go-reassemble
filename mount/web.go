@@ -391,6 +391,8 @@ type webTask struct {
 	Unit      string                `json:"unit"`
 	Done      int64                 `json:"done"`
 	Total     int64                 `json:"total"`
+	BlobsDone int64                 `json:"blobsDone,omitempty"`
+	Blobs     int64                 `json:"blobs,omitempty"`
 	Seconds   float64               `json:"seconds"`
 	Expected  float64               `json:"expected"`            // seconds in all; 0: unknown
 	Left      float64               `json:"left"`                // seconds; 0: unknown
@@ -455,7 +457,7 @@ func webTasks(ops []reassemble.OpStatus, top bool) (ts []webTask, more, idle web
 			more.add(o)
 			continue
 		}
-		t := webTask{ID: o.ID, Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, Seconds: o.Elapsed.Seconds(),
+		t := webTask{ID: o.ID, Op: o.Op, Object: o.Object, Unit: o.Unit, Done: o.Done, Total: o.Total, BlobsDone: o.BlobsDone, Blobs: o.Blobs, Seconds: o.Elapsed.Seconds(),
 			Expected: o.Expected.Seconds(), Left: o.ETA.Seconds(), Waiting: o.Waiting, Elsewhere: o.Elsewhere, Finishing: o.Finishing, Checks: o.Checks, Packed: (*webPackTotals)(o.Packed)}
 		if s := o.Step; s != nil {
 			t.Step = &webTask{Op: s.Kind, Object: s.Name, Unit: s.Unit, Done: s.Done, Total: s.Total, Seconds: s.Elapsed.Seconds(), Expected: s.Expected.Seconds()}

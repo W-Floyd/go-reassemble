@@ -228,6 +228,10 @@ func (b *batch) pack(ctx context.Context, p Packer) {
 	}
 }
 
+// packing is held for each batch being compressed: every build has a worker a core, and with forty at
+// once their encoders' tables took gigabytes, on no more cores.
+var packing = make(chan struct{}, runtime.GOMAXPROCS(0))
+
 var batches = sync.Pool{New: func() any { return new(batch) }}
 
 // pack writes ps to w given what they hold, end to end, by read.
@@ -250,7 +254,13 @@ func pack(ctx context.Context, w io.Writer, ps []piece, packer func() (Packer, e
 					}
 					defer p.Close()
 				}
-				b.pack(ctx, p)
+				select {
+				case packing <- struct{}{}:
+					b.pack(ctx, p)
+					<-packing
+				case <-ctx.Done():
+					b.err = ctx.Err()
+				}
 				close(b.done)
 			}
 		})

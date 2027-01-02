@@ -194,6 +194,26 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	return p.build(ctx, inputs, size, w)
 }
 
+// Holds: what the file holds, and a job's tables.
+func (Op) Holds(params json.RawMessage, inputs []int64) int64 {
+	var p Params
+	if json.Unmarshal(params, &p) != nil || len(inputs) == 0 {
+		return 0
+	}
+	return p.holds(inputs)
+}
+
+func (p Params) holds(inputs []int64) int64 {
+	var most int64
+	for _, r := range p.Frames {
+		if r.Encoder != nil && len(r.Sizes) > 0 {
+			each, _ := r.Encoder.encoder().Memory(int(slices.Max(r.Sizes)))
+			most = max(most, each)
+		}
+	}
+	return inputs[0] + most
+}
+
 func (p Params) build(ctx context.Context, inputs []reassemble.Input, size int64, w io.Writer) error {
 	plain, err := read(inputs[0])
 	if err != nil {

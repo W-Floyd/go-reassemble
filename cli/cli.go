@@ -233,6 +233,7 @@ func (c *command) setup(cmd *cobra.Command) (stop func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	limitHeap()
 	g := c.global
 	end := func() {}
 	if *g.cpuProfile != "" {

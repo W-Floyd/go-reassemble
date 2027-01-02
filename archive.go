@@ -104,9 +104,12 @@ type archive struct {
 	// deltaMem holds delta searches to deltaBudget bytes of memory at once.
 	deltaMem    *memBudget
 	deltaBudget int64
-	probeMin    int64 // WithDeltaProbe's
-	packMu      sync.Mutex
-	packSet     packSettings // under packMu
+	// passMem is WithPassMemory's, of passBudget bytes.
+	passMem    *memBudget
+	passBudget int64
+	probeMin   int64 // WithDeltaProbe's
+	packMu     sync.Mutex
+	packSet    packSettings // under packMu
 	// gate admits alias work onto idle cores, shared by every ingest's alias pool alive.
 	gateMu               sync.Mutex
 	gate                 *idleGate
@@ -161,6 +164,7 @@ func New(store Store, reg *Registry, opts ...Option) *Archive {
 	WithProgressEvery(DefaultProgressEvery)(a)
 	WithPlanCache(DefaultPlanCache)(a)
 	WithDeltaMemory(4 << 30)(a)
+	WithPassMemory(DefaultPassMemory)(a)
 	WithDeltaProbe(256 << 20)(a)
 	WithDeltaChunks(DefaultChunkMin)(a)
 	WithDeltaMin(DefaultDeltaMin)(a)

@@ -22,12 +22,10 @@ github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb h1:91d3VdQLIO
 github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb/go.mod h1:EGnYvGQZCB/8GoKcq0zESUndanG+ldxaBljIJy0pp98=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366 h1:RO/vnZPKbptbigJnbQJ23NWOO2GTcO5reVJIi5yHaJM=
 github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366/go.mod h1:Ja4ODUyMG+NPq8KmAAIkcXGmF1HVK/R6BoNozZzOKtU=
-github.com/W-Floyd/go-squashfs v0.0.0-20270102091826-48b6f79d3521 h1:5Lo0nqgntSe6E3hXeZbicqyr9F9mo9i+yG9Ycs1CtPk=
-github.com/W-Floyd/go-squashfs v0.0.0-20270102091826-48b6f79d3521/go.mod h1:K9FoAcU7cWfBovE4qacOEBBahRhJ1Sk/KloIPi7paec=
 github.com/W-Floyd/go-squashfs v0.0.0-20270102093343-555dbbdffd49 h1:LISz4fZlDk+xejqdWsavFqbwXhb9CznuNgYZlnr4fl4=
 github.com/W-Floyd/go-squashfs v0.0.0-20270102093343-555dbbdffd49/go.mod h1:K9FoAcU7cWfBovE4qacOEBBahRhJ1Sk/KloIPi7paec=
-github.com/W-Floyd/go-zstd v0.0.0-20270102084624-8ada6d71d5aa h1:Tq/NoiwOTcDS87AjJ3cIsfCx/hqDM/w1XfDgth2B7Gw=
-github.com/W-Floyd/go-zstd v0.0.0-20270102084624-8ada6d71d5aa/go.mod h1:/lSEvWAkO9tzbb6X4zOuKrnNX3O32rl8cAX5flbrDI8=
+github.com/W-Floyd/go-zstd v0.0.0-20270102100817-05242952fe4c h1:a2rD/g099Eker787Xc9nFic0IW51H6dHqa2jPGbNSZ0=
+github.com/W-Floyd/go-zstd v0.0.0-20270102100817-05242952fe4c/go.mod h1:/lSEvWAkO9tzbb6X4zOuKrnNX3O32rl8cAX5flbrDI8=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=

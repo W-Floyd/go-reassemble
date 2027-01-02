@@ -137,6 +137,20 @@ func TestMemory(t *testing.T) {
 			held.Release(n)
 		}
 	}
+	each, _ := e.Memory(len(plain))
+	for _, op := range []interface {
+		Holds(json.RawMessage, []int64) int64
+	}{Op{}, Op2{}} {
+		if got := op.Holds(json.RawMessage(`{"frames":[]}`), []int64{1000}); got != 1000 {
+			t.Errorf("with no frames: holds %d, want 1000", got)
+		}
+		if got := op.Holds(json.RawMessage(`x`), nil); got != 0 {
+			t.Errorf("of no params: holds %d, want 0", got)
+		}
+	}
+	if got := (Op{}).Holds(params, []int64{7_200_000}); got != 7_200_000+each {
+		t.Errorf("holds %d, want %d and %d", got, 7_200_000, each)
+	}
 	if err := (Op{}).Build(t.Context(), nil, params, []reassemble.Input{memInput(plain)}, int64(want.Len())-1, io.Discard); err == nil {
 		t.Error("another size than asked for")
 	}

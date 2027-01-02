@@ -194,6 +194,11 @@ var tunables = []tunable{
 			}
 			return nil, err
 		}},
+	{"pass-memory", "memory the objects a rescan works on at once may take, by estimate (their own size, and what building them holds); past it the next waits, however many -j allows", "8G",
+		func(v string) (reassemble.Option, error) {
+			n, err := parseSize(v)
+			return reassemble.WithPassMemory(n), err
+		}},
 	{"lzma-workers", "goroutines that search for matches ahead of each LZMA encoder at ingest, some 100 MB more an encoder; over 4 hardly help; 0: none", strconv.Itoa(lzma.DefaultWorkers),
 		func(v string) (reassemble.Option, error) {
 			n, err := strconv.Atoi(v)

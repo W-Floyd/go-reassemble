@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -61,6 +62,36 @@ const (
 // whole budget is not encoded.
 func WithDeltaMemory(n int64) Option {
 	return func(a *Archive) { a.deltaBudget, a.deltaMem = n, newMemBudget(n) }
+}
+
+// DefaultPassMemory is WithPassMemory's default.
+const DefaultPassMemory = 8 << 30
+
+// WithPassMemory bounds what the objects a rescan or join works on at once hold, by estimate: past
+// it the next waits, however many WithConcurrency allows. One over all of it goes alone.
+func WithPassMemory(n int64) Option {
+	return func(a *Archive) { a.passBudget, a.passMem = n, newMemBudget(n) }
+}
+
+const (
+	// passWeighed is the size from which a pass weighs an object: smaller ones hold little, and there
+	// may be millions to plan.
+	passWeighed = 16 << 20
+	// analyzeHolds is the most an analyzer is taken to hold of an object: those that read all of it
+	// refuse larger ones.
+	analyzeHolds = 512 << 20
+)
+
+// passMemory is about what reading h, of size, and analyzing it holds.
+func (a *Archive) passMemory(ctx context.Context, h Hash, size int64) int64 {
+	if a.passMem == nil || size < passWeighed {
+		return 0
+	}
+	m := min(size, analyzeHolds)
+	if n, err := a.planFor(ctx, h); err == nil { // else the pass says why
+		m += a.buildMemory(n)
+	}
+	return min(m, a.passBudget)
 }
 
 // DefaultDeltaMin is the smallest blob pack makes a delta of (WithDeltaMin). Below it a delta
@@ -201,7 +232,13 @@ func (a *Archive) deltaOp(op string) (DeltaOp, bool) {
 	return d, ok
 }
 
-// buildMemory is about what building n holds at its peak. Only deltas are counted: one
+// Holder is an op whose builds hold more than they stream.
+type Holder interface {
+	// Holds is about how many bytes Build holds, inputs of these sizes being read or built.
+	Holds(params json.RawMessage, inputs []int64) int64
+}
+
+// buildMemory is about what building n holds at its peak. Only deltas and Holders are counted: one
 // that holds its base whole, built while it is read, holds every base in a chain of them.
 // Other ops stream, or spool to the store's temporary files. Each node is counted once: every
 // chunk of a chunked delta names its base, so a chain of them has chunks^depth paths.
@@ -226,6 +263,13 @@ func (a *Archive) buildMemoryOf(n *node, known map[*node]int64) (m int64) {
 		if c != nil {
 			m = max(m, a.buildMemoryOf(c, known))
 		}
+	}
+	if h, ok := n.op.(Holder); ok {
+		sizes := make([]int64, len(n.recipe.Inputs))
+		for i, in := range n.recipe.Inputs {
+			sizes[i] = in.Size()
+		}
+		m += h.Holds(n.recipe.Params, sizes)
 	}
 	return m
 }

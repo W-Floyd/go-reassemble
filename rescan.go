@@ -899,10 +899,28 @@ func concurrently[T any](ctx context.Context, a *Archive, verb string, items []T
 				break
 			}
 			h := id(it)
+			var holds int64
+			if len(ids) > 1 {
+				// Before its turn begins, and before it claims what others may wait for.
+				if holds = a.passMemory(going, h, sizes[h]); holds > 0 {
+					err := a.passMem.acquire(going, holds)
+					if err == nil && going.Err() != nil { // what failed gave it back
+						a.passMem.release(holds)
+						err = going.Err()
+					}
+					if err != nil {
+						<-slots
+						break
+					}
+				}
+			}
 			prog.begin(h)
 			prog.mix.begin(h)
 			g.Go(func() error {
 				defer func() { <-slots }()
+				if holds > 0 {
+					defer a.passMem.release(holds)
+				}
 				defer prog.end(h)
 				defer prog.mix.end(h)
 				err := fn(a, it, prog, pool)

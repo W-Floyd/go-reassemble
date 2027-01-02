@@ -192,6 +192,14 @@ func (Op2) Check(params json.RawMessage, inputs []int64, size int64) error {
 	return err
 }
 
+func (Op2) Holds(params json.RawMessage, inputs []int64) int64 {
+	var p Params2
+	if json.Unmarshal(params, &p) != nil || len(inputs) == 0 {
+		return 0
+	}
+	return p.whole().holds(inputs)
+}
+
 func (Op2) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, inputs []reassemble.Input, size int64, w io.Writer) error {
 	var p Params2
 	if err := json.Unmarshal(params, &p); err != nil {

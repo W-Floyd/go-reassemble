@@ -681,7 +681,10 @@ func fixtures(t *testing.T) []fixture {
 	machines := map[string]golz4.Machine{"le32": golz4.LittleEndian32, "arm64": golz4.ARM64, "be64": golz4.BigEndian64}
 	lz4Case := func(name string, p lz4.Params, f lz4frame.Program, plain []byte) fixture {
 		f.Version, f.Level, f.BlockSize = golz4.Version{Release: golz4.Release(p.Release), Machine: machines[p.Machine]}, max(p.Level, 1), lz4frame.Block256K
-		want := f.Compress(nil, plain)
+		want, err := f.Compress(t.Context(), nil, plain)
+		if err != nil {
+			t.Fatal(name, err)
+		}
 		h, err := lz4.ParseHeader(want)
 		if err != nil {
 			t.Fatal(name, err)
@@ -1324,7 +1327,7 @@ func lzoFixture(level int) (file []byte, inputs [][]byte) {
 	between(48)
 	pack := func(off, n int) {
 		at := len(file)
-		file = lzo1x.Compress(file, plain[off:off+n], level)
+		file, _ = lzo1x.Compress(context.Background(), file, plain[off:off+n], level)
 		runs = append(runs, lzoblocks.Run{Off: int64(at), InputOff: int64(off), Input: 2, Len: uint32(n), Packed: uint32(len(file) - at)})
 	}
 	for off := 0; off < len(plain); off += 4096 {
@@ -1369,7 +1372,7 @@ func lzoFixture2() (file []byte, inputs [][]byte) {
 		by := lzo.Encoder{Format: e.Format, Variant: e.Variant, Level: e.Level, Build: e.Build, Optimized: e.Optimized}
 		for _, n := range []int{4096, 30_000} {
 			at, off := len(file), 30_000-n/2-i
-			file = by.Compress(file, plain[off:off+n])
+			file, _ = by.Compress(context.Background(), file, plain[off:off+n])
 			runs = append(runs, lzoblocks.Run{Off: int64(at), InputOff: int64(off), Input: 2, Len: uint32(n), Packed: uint32(len(file) - at), Encoder: uint32(i)})
 		}
 	}
@@ -1415,9 +1418,9 @@ func lz4BlocksFixture(l lz4.Library) (file []byte, inputs [][]byte) {
 		var b []byte
 		n := 0
 		if l.Level == 0 {
-			b, n = v.CompressDestSize(nil, plain[off:ahead], size)
+			b, n, _ = v.CompressDestSize(context.Background(), nil, plain[off:ahead], size)
 		} else {
-			b, n = v.CompressHCDestSize(nil, plain[off:ahead], size, l.Level)
+			b, n, _ = v.CompressHCDestSize(context.Background(), nil, plain[off:ahead], size, l.Level)
 		}
 		gap := bytes.Repeat([]byte{0xee}, size-len(b))
 		residue = append(residue, gap...)

@@ -183,8 +183,11 @@ func plan(inputs []reassemble.Input, size int64) (*blockpack.Plan, error) {
 
 type packer struct{ d *zlib.Deflater }
 
-func (p packer) Pack(dst, plain []byte, _ int) ([]byte, error) { return p.d.Deflate(dst, plain) }
-func (p packer) Close()                                        { p.d.Close() }
+func (p packer) Pack(ctx context.Context, dst, plain []byte, _ int) ([]byte, error) {
+	return p.d.Deflate(ctx, dst, plain)
+}
+
+func (p packer) Close() { p.d.Close() }
 
 func packers(p Params) func() (blockpack.Packer, error) {
 	return func() (blockpack.Packer, error) {

@@ -60,8 +60,8 @@ func parse2(params json.RawMessage) (packer2, error) {
 
 type packer2 []lzo.Encoder
 
-func (es packer2) Pack(dst, plain []byte, how int) ([]byte, error) {
-	return es[how].Compress(dst, plain), nil
+func (es packer2) Pack(ctx context.Context, dst, plain []byte, how int) ([]byte, error) {
+	return es[how].Compress(ctx, dst, plain)
 }
 
 func (packer2) Close() {}

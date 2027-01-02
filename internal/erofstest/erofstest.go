@@ -3,6 +3,7 @@
 package erofstest
 
 import (
+	"context"
 	"encoding/binary"
 	"maps"
 	"path"
@@ -17,11 +18,13 @@ const Block = 4096
 // LZ4 fills clusters as a release of the library does; level 0 is its fast compressor.
 func LZ4(r lz4.Release, level int) func(plain []byte, size int) ([]byte, int) {
 	v := lz4.Version{Release: r}
-	return func(plain []byte, size int) ([]byte, int) {
+	return func(plain []byte, size int) (b []byte, n int) {
 		if level == 0 {
-			return v.CompressDestSize(nil, plain, size)
+			b, n, _ = v.CompressDestSize(context.Background(), nil, plain, size)
+		} else {
+			b, n, _ = v.CompressHCDestSize(context.Background(), nil, plain, size, level)
 		}
-		return v.CompressHCDestSize(nil, plain, size, level)
+		return b, n
 	}
 }
 

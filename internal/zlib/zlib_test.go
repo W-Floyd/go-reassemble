@@ -47,10 +47,10 @@ func TestDeflate(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer d.Close()
-			if _, err := d.Deflate(nil, text.Bytes()[:5000]); err != nil {
+			if _, err := d.Deflate(t.Context(), nil, text.Bytes()[:5000]); err != nil {
 				t.Fatal(err)
 			}
-			if again, err := d.Deflate(out[:0:0], text.Bytes()); err != nil || !bytes.Equal(again, out) {
+			if again, err := d.Deflate(t.Context(), out[:0:0], text.Bytes()); err != nil || !bytes.Equal(again, out) {
 				t.Errorf("a reused Deflater writes otherwise: %v", err)
 			}
 			// DeflateEach writes what Deflate does, input by input, an empty one included.
@@ -60,7 +60,7 @@ func TestDeflate(t *testing.T) {
 			for _, b := range srcs {
 				cat = append(cat, b...)
 				ends = append(ends, int64(len(cat)))
-				if want, err = d.Deflate(want, b); err != nil {
+				if want, err = d.Deflate(t.Context(), want, b); err != nil {
 					t.Fatal(err)
 				}
 			}

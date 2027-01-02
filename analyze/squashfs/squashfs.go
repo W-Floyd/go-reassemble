@@ -570,7 +570,7 @@ func compare(ctx context.Context, obj io.ReaderAt, bs []*block, most int64, p zl
 					return err
 				}
 				if b.same && !b.stored {
-					if again, err = def.Deflate(again[:0], plain); err != nil {
+					if again, err = def.Deflate(ctx, again[:0], plain); err != nil {
 						return err
 					}
 					b.same = bytes.Equal(again, packed)

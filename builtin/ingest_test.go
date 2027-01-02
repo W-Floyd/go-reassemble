@@ -366,7 +366,8 @@ func makeZImage(gz []byte) []byte {
 // makeLZ4 is b as the program lz4 of release r writes it, by options f.
 func makeLZ4(b []byte, r golz4.Release, f lz4frame.Program) []byte {
 	f.Version.Release = r
-	return f.Compress(nil, b)
+	out, _ := f.Compress(context.Background(), nil, b)
+	return out
 }
 
 // makeXZ is b as the program xz of release r writes it at level 6, by options f.

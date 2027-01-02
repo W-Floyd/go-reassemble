@@ -101,7 +101,7 @@ func Cached(env reassemble.Env, make func() (*Plan, error)) (*Plan, error) {
 // Packer compresses blocks, one at a time.
 type Packer interface {
 	// Pack appends plain, compressed as its Block's how says, to dst.
-	Pack(dst, plain []byte, how int) ([]byte, error)
+	Pack(ctx context.Context, dst, plain []byte, how int) ([]byte, error)
 	Close()
 }
 
@@ -208,7 +208,7 @@ type batch struct {
 	done    chan struct{}
 }
 
-func (b *batch) pack(p Packer) {
+func (b *batch) pack(ctx context.Context, p Packer) {
 	in := b.in
 	b.out = b.out[:0]
 	for _, q := range b.parts {
@@ -216,7 +216,7 @@ func (b *batch) pack(p Packer) {
 			b.out = append(b.out, in[:q.len]...)
 		} else {
 			n := len(b.out)
-			if b.out, b.err = p.Pack(b.out, in[:q.len], q.how); b.err != nil {
+			if b.out, b.err = p.Pack(ctx, b.out, in[:q.len], q.how); b.err != nil {
 				return
 			}
 			if got := len(b.out) - n; got != q.packed {
@@ -250,7 +250,7 @@ func pack(ctx context.Context, w io.Writer, ps []piece, packer func() (Packer, e
 					}
 					defer p.Close()
 				}
-				b.pack(p)
+				b.pack(ctx, p)
 				close(b.done)
 			}
 		})

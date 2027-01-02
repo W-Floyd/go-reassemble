@@ -741,7 +741,9 @@ func NewCompressor(zp zlib.Params) (*Compressor, error) {
 }
 
 // Compress appends plain's stream to dst.
-func (c *Compressor) Compress(dst, plain []byte) ([]byte, error) { return c.d.Deflate(dst, plain) }
+func (c *Compressor) Compress(dst, plain []byte) ([]byte, error) {
+	return c.d.Deflate(context.Background(), dst, plain)
+}
 
 // CompressEach appends the streams of plain texts lying end to end in src, the ith ending at
 // ends[i], to dst end to end, returning where each ends: as Compress does each, in one call.

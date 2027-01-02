@@ -24,13 +24,13 @@ func TestRuns(t *testing.T) {
 	other := bytes.Repeat([]byte("ends "), 100)
 	hc, fast := lz4.Library{Release: 10904, Level: 9}, lz4.Library{Release: 10904}
 	pack := func(plain []byte, size int) ([]byte, int64) {
-		b, n := golz4.Version{Release: golz4.V1_9_4}.CompressHCDestSize(nil, plain, size, 9)
+		b, n, _ := golz4.Version{Release: golz4.V1_9_4}.CompressHCDestSize(t.Context(), nil, plain, size, 9)
 		return b, int64(n)
 	}
 	one, n1 := pack(plain, 4096)
 	two, n2 := pack(plain[n1:], 4096)
 	big, nb := pack(plain, 65536)
-	fst, nf := golz4.Version{Release: golz4.V1_9_4}.CompressDestSize(nil, plain, 4096)
+	fst, nf, _ := golz4.Version{Release: golz4.V1_9_4}.CompressDestSize(t.Context(), nil, plain, 4096)
 	p1, p2 := int64(len(one)), int64(len(two))
 	size := int64(len(plain))
 	if n1+n2+100 > size || nb <= 4096 {

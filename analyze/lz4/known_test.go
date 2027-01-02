@@ -31,7 +31,8 @@ func text(seed uint64, n int) []byte {
 func TestKnownLibraries(t *testing.T) {
 	frame := func(seed uint64, level int, f lz4frame.Program) []byte {
 		f.Version.Release, f.Level = golz4.V1_9_4, level
-		return f.Compress(nil, text(seed, 150_000))
+		b, _ := f.Compress(t.Context(), nil, text(seed, 150_000))
+		return b
 	}
 	legacy := lz4frame.Program{Legacy: true}
 	small := lz4frame.Program{BlockSize: lz4frame.Block64K}
@@ -42,7 +43,7 @@ func TestKnownLibraries(t *testing.T) {
 		for i, level := range []int{12, 9} {
 			f := small
 			f.Version.Release, f.Level, f.NoContentChecksum = golz4.V1_9_4, level, true
-			c := f.Compress(nil, plain)
+			c, _ := f.Compress(t.Context(), nil, plain)
 			at := []int{7}
 			for at[len(at)-1] < len(c)-4 {
 				p := at[len(at)-1]

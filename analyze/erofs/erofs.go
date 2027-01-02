@@ -85,15 +85,15 @@ func (img *image) unpack(e extent) (packed, plain []byte, err error) {
 // 5,153 blocks of 4 KiB, 4,925 need none, all but one 64, and that one under 256.
 var aheads = []int64{0, 64, 1 << 10, 64 << 10}
 
-// check finds whether e makes b, and with how much ahead.
-func (b *block) check(e lz4.Encoder, packed, plain []byte) bool {
+// check finds whether e makes b, and with how much ahead. It does not once ctx is done.
+func (b *block) check(ctx context.Context, e lz4.Encoder, packed, plain []byte) bool {
 	last := int64(-1)
 	for _, n := range aheads {
 		if n = min(n, int64(len(plain))-b.n); n == last {
 			break
 		}
 		last = n
-		if again, _ := e.Fill(nil, plain[:b.n+n], b.extent.packed); bytes.Equal(again, packed) {
+		if again, _, err := e.Fill(ctx, nil, plain[:b.n+n], b.extent.packed); err == nil && bytes.Equal(again, packed) {
 			b.ahead, b.lead, b.same = n, b.extent.packed-len(packed), true
 			return true
 		}
@@ -113,7 +113,7 @@ func (img *image) each(ctx context.Context, bs []*block, fn func(b *block, packe
 			for {
 				from := int(next.Add(batch)) - batch
 				if from >= len(bs) {
-					return nil
+					return ctx.Err() // fn may have given up
 				}
 				bs := bs[from:min(len(bs), from+batch)]
 				if err := ctx.Err(); err != nil {
@@ -199,7 +199,7 @@ func (img *image) library(ctx context.Context, bs []*block) (best lz4.Library, e
 		var wg sync.WaitGroup
 		for _, b := range some {
 			wg.Go(func() {
-				if c := *b; c.check(e, held[b].packed, held[b].plain) {
+				if c := *b; c.check(ctx, e, held[b].packed, held[b].plain) {
 					same.Add(1)
 				}
 			})
@@ -212,7 +212,7 @@ func (img *image) library(ctx context.Context, bs []*block) (best lz4.Library, e
 			break
 		}
 	}
-	return best, nil
+	return best, ctx.Err()
 }
 
 // plains keeps the last blocks unpacked, for reads smaller than one.
@@ -393,7 +393,7 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		var same, done atomic.Int64
 		if err := img.each(ctx, packed, func(b *block, want, plain []byte) {
-			if b.check(e, want, plain) {
+			if b.check(ctx, e, want, plain) {
 				same.Add(1)
 			}
 			reassemble.ReportBehind(ctx, int64(float64(compared)*float64(done.Add(1))/float64(len(packed))), 0)

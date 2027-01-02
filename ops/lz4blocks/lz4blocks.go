@@ -214,9 +214,9 @@ func plan(inputs []reassemble.Input, size int64) (*blockpack.Plan, error) {
 
 type packer struct{ lz4.Encoder }
 
-func (p packer) Pack(dst, plain []byte, size int) ([]byte, error) {
-	dst, _ = p.Fill(dst, plain, size)
-	return dst, nil
+func (p packer) Pack(ctx context.Context, dst, plain []byte, size int) ([]byte, error) {
+	dst, _, err := p.Fill(ctx, dst, plain, size)
+	return dst, err
 }
 
 func (packer) Close() {}

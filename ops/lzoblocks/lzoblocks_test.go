@@ -19,10 +19,17 @@ import (
 
 func TestRuns(t *testing.T) {
 	plain := bytes.Repeat([]byte("what a block holds, "), 60_000)
-	big := lzo1x.Compress(nil, plain[:lzoblocks.MaxBlock], 8)
-	one, two := lzo1x.Compress(nil, plain[:4096], 8), lzo1x.Compress(nil, plain[4096:4196], 8)
+	must := func(b []byte, err error) []byte {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	ctx := t.Context()
+	big := must(lzo1x.Compress(ctx, nil, plain[:lzoblocks.MaxBlock], 8))
+	one, two := must(lzo1x.Compress(ctx, nil, plain[:4096], 8)), must(lzo1x.Compress(ctx, nil, plain[4096:4196], 8))
 	n1, n2, nb := uint32(len(one)), uint32(len(two)), uint32(len(big))
-	kernel, older := lzo1x.CompressLinux(nil, plain[:4096]), lzo1x.CompressLinuxOld(nil, plain[:4096])
+	kernel, older := must(lzo1x.CompressLinux(ctx, nil, plain[:4096])), must(lzo1x.CompressLinuxOld(ctx, nil, plain[:4096]))
 	nk, no := uint32(len(kernel)), uint32(len(older))
 	encs := []lzoblocks.Encoder{{Level: 8}, {Variant: lzo.Variant1v15}, {Variant: lzo.Variant1, Build: lzo.BuildOld}}
 	type runs = []lzoblocks.Run

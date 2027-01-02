@@ -15,9 +15,9 @@ import (
 	"io"
 	"runtime"
 	"slices"
-	"sync"
 
 	"github.com/W-Floyd/go-lz4/lz4"
+	"golang.org/x/sync/errgroup"
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/internal/xxh32"
@@ -123,11 +123,11 @@ func (p Library) Encoder() (Encoder, error) {
 }
 
 // Compress appends plain to dst as a block's compressed bytes.
-func (e Encoder) Compress(dst, plain []byte) []byte {
+func (e Encoder) Compress(ctx context.Context, dst, plain []byte) ([]byte, error) {
 	if e.level == 0 {
-		return e.v.Compress(dst, plain)
+		return e.v.Compress(ctx, dst, plain)
 	}
-	return e.v.CompressHC(dst, plain, e.level)
+	return e.v.CompressHC(ctx, dst, plain, e.level)
 }
 
 // Fills reports whether the release has a function that fills a given size.
@@ -140,18 +140,21 @@ func (e Encoder) Fills() bool {
 
 // Fill appends to dst as much of the start of plain as compresses to at most size bytes, and
 // returns how much that is (LZ4_compress_destSize, LZ4_compress_HC_destSize).
-func (e Encoder) Fill(dst, plain []byte, size int) ([]byte, int) {
+func (e Encoder) Fill(ctx context.Context, dst, plain []byte, size int) ([]byte, int, error) {
 	if e.level == 0 {
-		return e.v.CompressDestSize(dst, plain, size)
+		return e.v.CompressDestSize(ctx, dst, plain, size)
 	}
-	return e.v.CompressHCDestSize(dst, plain, size, e.level)
+	return e.v.CompressHCDestSize(ctx, dst, plain, size, e.level)
 }
 
 // AppendBlock appends plain to dst as a block of h's frame: its length, its bytes, compressed
 // if that is shorter or the frame is a legacy one, and their checksum.
-func (e Encoder) AppendBlock(dst, plain []byte, h Header) []byte {
+func (e Encoder) AppendBlock(ctx context.Context, dst, plain []byte, h Header) ([]byte, error) {
 	le, at := binary.LittleEndian, len(dst)
-	dst = e.Compress(le.AppendUint32(dst, 0), plain)
+	dst, err := e.Compress(ctx, le.AppendUint32(dst, 0), plain)
+	if err != nil {
+		return dst[:at], err
+	}
 	n := uint32(len(dst) - at - 4)
 	if int(n) >= len(plain) && !h.Legacy {
 		dst = append(dst[:at+4], plain...)
@@ -161,7 +164,7 @@ func (e Encoder) AppendBlock(dst, plain []byte, h Header) []byte {
 	if h.BlockChecksum {
 		dst = le.AppendUint32(dst, xxh32.Sum(dst[at+4:]))
 	}
-	return dst
+	return dst, nil
 }
 
 type Op struct{}
@@ -233,24 +236,29 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	plain, packed := make([]byte, workers*h.BlockSize), make([][]byte, workers)
 	sum := xxh32.New()
 	for done := false; !done; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		k, err := io.ReadFull(r, plain)
 		if done = err == io.EOF || err == io.ErrUnexpectedEOF; err != nil && !done {
 			return err
 		}
-		var wg sync.WaitGroup
+		var g errgroup.Group
 		if h.ContentChecksum {
-			wg.Go(func() { sum.Write(plain[:k]) })
+			g.Go(func() error {
+				sum.Write(plain[:k])
+				return nil
+			})
 		}
 		blocks := 0
 		for b := range slices.Chunk(plain[:k], h.BlockSize) {
 			i := blocks
 			blocks++
-			wg.Go(func() { packed[i] = e.AppendBlock(packed[i][:0], b, h) })
+			g.Go(func() (err error) {
+				packed[i], err = e.AppendBlock(ctx, packed[i][:0], b, h)
+				return err
+			})
 		}
-		wg.Wait()
+		if err := g.Wait(); err != nil {
+			return err
+		}
 		for _, b := range packed[:blocks] {
 			if err := write(b); err != nil {
 				return err

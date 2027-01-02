@@ -413,7 +413,9 @@ func compare(ctx context.Context, obj io.ReaderAt, files []*file) (encoders []lz
 			if err != nil {
 				return err
 			}
-			bufs.again = e.Compress(bufs.again[:0], bufs.plain[:b.n])
+			if bufs.again, err = e.Compress(ctx, bufs.again[:0], bufs.plain[:b.n]); err != nil {
+				return err
+			}
 			b.same, b.encoder = bytes.Equal(bufs.again, payload), which
 			return nil
 		})

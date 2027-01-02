@@ -9,6 +9,7 @@ package zlib
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -170,7 +171,9 @@ func NewDeflater(p Params) (*Deflater, error) {
 }
 
 // Deflate compresses src as a stream of its own, appending to dst.
-func (d *Deflater) Deflate(dst, src []byte) ([]byte, error) { return d.p.Compress(dst, src) }
+func (d *Deflater) Deflate(ctx context.Context, dst, src []byte) ([]byte, error) {
+	return d.p.Compress(ctx, dst, src)
+}
 
 func (d *Deflater) Close() {}
 
@@ -180,7 +183,7 @@ func Deflate(dst, src []byte, p Params) ([]byte, error) {
 	if err != nil {
 		return dst, err
 	}
-	return z.Compress(dst, src)
+	return z.Compress(context.Background(), dst, src)
 }
 
 // Bound is the most deflateBound returns for n bytes at any settings (a gzip wrapper with
@@ -240,7 +243,7 @@ func (f *Inflater) InflatePrefix(dst, src []byte, max int) ([]byte, int, error) 
 
 // DeflateEach compresses inputs lying end to end in src, input i ending at ends[i], each as
 // a stream of its own, appending them end to end to dst; it returns dst and where each
-// stream ends in it.
+// stream ends in it. It takes no context: its callers cancel between batches.
 func (d *Deflater) DeflateEach(dst, src []byte, ends []int64) ([]byte, []int64, error) {
 	if len(ends) == 0 {
 		return dst, nil, nil
@@ -249,7 +252,7 @@ func (d *Deflater) DeflateEach(dst, src []byte, ends []int64) ([]byte, []int64, 
 	outs := make([]int64, len(ends))
 	for i, e := range ends {
 		var err error
-		if dst, err = d.p.Compress(dst, src[in:e]); err != nil {
+		if dst, err = d.p.Compress(context.Background(), dst, src[in:e]); err != nil {
 			return dst[:off], nil, err
 		}
 		outs[i], in = int64(len(dst)), e

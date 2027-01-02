@@ -133,7 +133,9 @@ func (approx) Analyze(ctx context.Context, obj reassemble.Object, emit reassembl
 		}
 		got := bytes.Clone(head)
 		for at := 0; at < len(plain); at += h.BlockSize {
-			got = e.AppendBlock(got, plain[at:min(len(plain), at+h.BlockSize)], h)
+			if got, err = e.AppendBlock(ctx, got, plain[at:min(len(plain), at+h.BlockSize)], h); err != nil {
+				return nil, err
+			}
 		}
 		got = append(got, 0, 0, 0, 0)
 		if h.ContentChecksum {

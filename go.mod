@@ -3,15 +3,15 @@ module github.com/W-Floyd/go-reassemble
 go 1.27.4
 
 require (
-	github.com/W-Floyd/go-deflate v0.0.0-20270102024944-29afdcd82c97
+	github.com/W-Floyd/go-deflate v0.0.0-20270102080719-1c87c199ef99
 	github.com/W-Floyd/go-dex v0.0.0-20261231183126-40a73022248f
 	github.com/W-Floyd/go-exfat v0.0.0-20261231224148-9f7cab082950
 	github.com/W-Floyd/go-ext4 v0.0.0-20270101030333-bb2e89f5ca5e
 	github.com/W-Floyd/go-fat v0.0.0-20261231224148-06155cd4fa32
-	github.com/W-Floyd/go-lz4 v0.0.0-20261224184755-c38520a67874
+	github.com/W-Floyd/go-lz4 v0.0.0-20270102082904-f718f9c90fad
 	github.com/W-Floyd/go-lzma v0.0.0-20270102072506-87858c87ce20
-	github.com/W-Floyd/go-lzo v0.0.0-20261228211025-310fd398780c
-	github.com/W-Floyd/go-lzx v0.0.0-20270102070844-ae27073ff3a6
+	github.com/W-Floyd/go-lzo v0.0.0-20270102075116-584aa8f167b4
+	github.com/W-Floyd/go-lzx v0.0.0-20270102073141-b8a37bd63fb6
 	github.com/W-Floyd/go-parttable v0.0.0-20270101043339-647c6560584b
 	github.com/W-Floyd/go-rankflate v0.0.0-20261223032618-4861958d84eb
 	github.com/W-Floyd/go-rapidgzip v0.0.0-20261222155557-ce0d7be6c366

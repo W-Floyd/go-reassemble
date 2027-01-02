@@ -3,6 +3,7 @@ package ubifstest
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"slices"
@@ -100,12 +101,19 @@ func Stored(b []byte) ([]byte, uint16) { return b, 0 }
 
 // LZO is as mkfs.ubifs packs at level 8.
 func LZO(level int) Packer {
-	return func(b []byte) ([]byte, uint16) { return lzo1x.Compress(nil, b, level), 1 }
+	return func(b []byte) ([]byte, uint16) { return lzoed(lzo1x.Compress(context.Background(), nil, b, level)) }
 }
 
 // LZOBy is as e packs: Variant1v15 is the kernel's since 3.9, Variant1 of BuildOld before.
 func LZOBy(e lzo.Encoder) Packer {
-	return func(b []byte) ([]byte, uint16) { return e.Compress(nil, b), 1 }
+	return func(b []byte) ([]byte, uint16) { return lzoed(e.Compress(context.Background(), nil, b)) }
+}
+
+func lzoed(b []byte, err error) ([]byte, uint16) {
+	if err != nil {
+		panic(err)
+	}
+	return b, 1
 }
 
 // Literals is LZO1X no compressor writes, if b repeats: b, of 4 to 238 bytes, as it is.

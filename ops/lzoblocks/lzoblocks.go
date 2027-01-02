@@ -173,8 +173,8 @@ func plan(inputs []reassemble.Input, size int64, each, encoders int) (*blockpack
 // packer is a level of LZO1X-999.
 type packer int
 
-func (l packer) Pack(dst, plain []byte, _ int) ([]byte, error) {
-	return lzo1x.Compress(dst, plain, int(l)), nil
+func (l packer) Pack(ctx context.Context, dst, plain []byte, _ int) ([]byte, error) {
+	return lzo1x.Compress(ctx, dst, plain, int(l))
 }
 
 func (packer) Close() {}

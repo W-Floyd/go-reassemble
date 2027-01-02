@@ -277,7 +277,11 @@ func (f *frame) madeBy(ctx context.Context, l op.Library) (bool, error) {
 			same := false
 			switch {
 			case b.stored:
-				same = len(e.Compress(nil, src)) >= len(src)
+				again, err := e.Compress(gctx, nil, src)
+				if err != nil {
+					return err
+				}
+				same = len(again) >= len(src)
 			case f.Legacy || b.size < b.plain:
 				same = e.CompressesTo(gctx, packed, src)
 			}

@@ -119,7 +119,7 @@ func put(b []byte, off int, v uint32) []byte {
 
 func TestBootImage(t *testing.T) {
 	kernel, disk, dt := zImage(text(1)), gz(text(2)), bytes.Repeat([]byte("dt"), 5000)
-	legacy := lz4frame.Program{Version: lz4.Version{Release: lz4.V1_8_2}, Level: 12, Legacy: true}.Compress(nil, text(3))
+	legacy, _ := lz4frame.Program{Version: lz4.Version{Release: lz4.V1_8_2}, Level: 12, Legacy: true}.Compress(t.Context(), nil, text(3))
 	config := bytes.Repeat([]byte("key=value\n"), 900)
 	one, two := ramdisk{"", legacy}, []ramdisk{{"", legacy}, {"dlkm", gz(text(2))}}
 	v4 := vendor(4, dt, config, two...)

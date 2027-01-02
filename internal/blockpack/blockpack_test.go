@@ -38,7 +38,7 @@ type half struct{}
 
 func packer() (blockpack.Packer, error) { return half{}, nil }
 func (half) Close()                     {}
-func (half) Pack(dst, plain []byte, _ int) ([]byte, error) {
+func (half) Pack(_ context.Context, dst, plain []byte, _ int) ([]byte, error) {
 	for i := 0; i < len(plain); i += 2 {
 		dst = append(dst, plain[i])
 	}

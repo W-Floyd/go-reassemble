@@ -44,7 +44,9 @@ func (c Zlib) NewCompressor() (Compressor, error) {
 
 type zlibCompressor struct{ *zlib.Deflater }
 
-func (c zlibCompressor) Compress(dst, page []byte) ([]byte, error) { return c.Deflate(dst, page) }
+func (c zlibCompressor) Compress(dst, page []byte) ([]byte, error) {
+	return c.Deflate(context.Background(), dst, page)
+}
 
 func (c zlibCompressor) CompressEach(dst, src []byte, ends []int64) ([]byte, []int64, error) {
 	return c.DeflateEach(dst, src, ends)

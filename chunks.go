@@ -473,7 +473,7 @@ func (a *Archive) Chunks(have map[uint64]uint64) []TaskChunks {
 		t.mu.Lock()
 		if t.unit == "bytes" {
 			x.c.Total = t.total
-			if x.m == nil || t.stages || x.m.segments && !x.m.anyOrder.Load() && (t.kind == "build" || t.kind == "read" || t.kind == "verify" || t.kind == "join") {
+			if x.m == nil || t.stages || x.m.segments && !x.m.anyOrder.Load() && (t.kind == "build" || t.kind == "read" || t.kind == "verify" || t.kind == "join" || t.kind == "check") {
 				x.c.Front = t.done
 			}
 		}

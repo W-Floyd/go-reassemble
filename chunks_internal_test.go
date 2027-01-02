@@ -128,7 +128,7 @@ func TestChunks(t *testing.T) {
 		kind     string
 		anyOrder bool
 		front    int64
-	}{{"build", false, 7}, {"read", false, 7}, {"verify", false, 7}, {"verify", true, 0}, {"join", false, 7}, {"object", false, 0}} {
+	}{{"build", false, 7}, {"read", false, 7}, {"verify", false, 7}, {"verify", true, 0}, {"join", false, 7}, {"check", false, 7}, {"check", true, 0}, {"object", false, 0}} {
 		ctx, k := a.withTask(context.Background(), tt.kind, "x", 10)
 		m := layChunks(ctx, len(segs), func(i int) int64 { return segs[i].Len })
 		m.anyOrder.Store(tt.anyOrder)

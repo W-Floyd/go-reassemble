@@ -240,6 +240,53 @@ func TestSharedBuildCycles(t *testing.T) {
 	}
 }
 
+// TestSharedBuildEvictions lets go, in builds still going, of what they read, with no room to keep
+// it: what goes for it may be the build letting go, or one letting go of something at the same time,
+// and none may wait for its end.
+func TestSharedBuildEvictions(t *testing.T) {
+	content := bytes.Repeat([]byte("evict "), 100)
+	size := int64(len(content))
+	params, _ := json.Marshal(content)
+	for _, tt := range []struct {
+		name   string
+		builds int
+	}{{"itself", 1}, {"each other", 2}, {"many", 16}} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := &Archive{store: tempStore{}, archive: &archive{}}
+			a.builds.max = size*int64(tt.builds) + size/2 // the builds let go of, but not what they read
+			gate := make(chan struct{})
+			var gs []*growing
+			for i := range tt.builds {
+				in := &node{hash: Hash{1, byte(i)}, size: size, cost: 1e9, recipe: &Recipe{Op: "bytes@1", Params: params}, op: bytesOp{}}
+				g, release, err := a.attach(context.Background(), &node{hash: Hash{2, byte(i)}, size: size, recipe: &Recipe{Op: "read@1", Inputs: []InputSpec{RefTo(in.hash, size)}}, op: readOp{gate: gate}, inputs: []*node{in}}, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gs = append(gs, g)
+				release() // no one reads it: it is kept, for now, still building
+			}
+			close(gate)
+			for i, g := range gs {
+				select {
+				case <-g.ended:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("build %d waits for its own end", i)
+				}
+			}
+			if err := a.dropKept(); err != nil {
+				t.Error(err)
+			}
+			for i, g := range gs {
+				g.mu.Lock()
+				if !g.discarding || g.readers != 0 {
+					t.Errorf("build %d: discarding %v, %d readers, after dropKept", i, g.discarding, g.readers)
+				}
+				g.mu.Unlock()
+			}
+		})
+	}
+}
+
 // TestStallLogged checks a pass logs which build waits for which, once nothing has moved for
 // long enough, and nothing while something does.
 func TestStallLogged(t *testing.T) {

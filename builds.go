@@ -46,12 +46,13 @@ func (a *Archive) BuildCache() BuildCache {
 // read, a byte, plus the clock, which rises to each eviction's value so that what was once
 // valued but is no longer read goes in time.
 type builds struct {
-	mu    sync.Mutex
-	m     map[Hash]*sharedBuild
-	idle  list.List // of *sharedBuild, built whole and unread
-	kept  int64
-	max   int64
-	clock float64
+	mu      sync.Mutex
+	m       map[Hash]*sharedBuild
+	idle    list.List // of *sharedBuild, built whole and unread
+	kept    int64
+	max     int64
+	clock   float64
+	closing sync.WaitGroup // builds stopped by others, which did not wait for them
 }
 
 // linger is how long a build no one reads goes on, for the next read: a browse reads an
@@ -189,7 +190,7 @@ func (a *Archive) reader(s, by *sharedBuild) func() error {
 				}
 				a.builds.mu.Unlock()
 			}
-			err = a.detach(s)
+			err = a.detach(s, by)
 			if uerr := s.g.unpin(); err == nil {
 				err = uerr
 			}
@@ -204,9 +205,9 @@ func failed(g *growing) bool {
 	return g.done && g.err != nil
 }
 
-// detach lets go of s: the last reader stops it if it is still building, and keeps it if
-// built.
-func (a *Archive) detach(s *sharedBuild) error {
+// detach lets go of s, for build by if not nil: the last reader stops it if it is still
+// building, and keeps it if built.
+func (a *Archive) detach(s, by *sharedBuild) error {
 	b := &a.builds
 	b.mu.Lock()
 	if s.refs--; s.refs > 0 {
@@ -226,7 +227,7 @@ func (a *Archive) detach(s *sharedBuild) error {
 		evict := b.trim(b.max)
 		b.mu.Unlock()
 		time.AfterFunc(linger, func() { a.expire(s) })
-		return discardAll(evict)
+		return b.discard(evict, by)
 	}
 	if ok && b.m[s.h] == s && s.g.size <= b.max {
 		s.value = b.clock + float64(s.reads)*s.cost/float64(max(s.g.size, 1))
@@ -234,13 +235,13 @@ func (a *Archive) detach(s *sharedBuild) error {
 		b.kept += s.g.size
 		evict := b.trim(b.max)
 		b.mu.Unlock()
-		return discardAll(evict)
+		return b.discard(evict, by)
 	}
 	if b.m[s.h] == s {
 		delete(b.m, s.h)
 	}
 	b.mu.Unlock()
-	return s.g.close()
+	return b.discard([]*sharedBuild{s}, by)
 }
 
 // expire stops s if no one has read it since it lingered and it is still building.
@@ -329,6 +330,24 @@ func (b *builds) trim(max int64) []*sharedBuild {
 	return out
 }
 
+// discard closes ss, let go of by build by if not nil: that waits for none still building, which
+// may be by itself, or be waiting for it.
+func (b *builds) discard(ss []*sharedBuild, by *sharedBuild) error {
+	if by == nil {
+		return discardAll(ss)
+	}
+	var ended []*sharedBuild
+	for _, s := range ss {
+		select {
+		case <-s.g.ended:
+			ended = append(ended, s)
+		default:
+			b.closing.Go(func() { s.g.close() })
+		}
+	}
+	return discardAll(ended)
+}
+
 func discardAll(ss []*sharedBuild) error {
 	var err error
 	for _, s := range ss {
@@ -344,7 +363,9 @@ func (a *Archive) dropKept() error {
 	a.builds.mu.Lock()
 	evict := a.builds.trim(0)
 	a.builds.mu.Unlock()
-	return discardAll(evict)
+	err := discardAll(evict)
+	a.builds.closing.Wait()
+	return err
 }
 
 // sharedReader reads a shared build in order, from off, for n bytes.

@@ -471,12 +471,25 @@ const stack = $('stack').firstChild;
   const at = e => { const r = stack.getBoundingClientRect(), [a, b] = viewed(); return a + (b - a) * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
   $('stack').addEventListener('wheel', e => {
     e.preventDefault(); // the page never scrolls from here, even with no further to zoom
+    if (e.target === stack && onBar(e.offsetX)) { down = Math.max(0, down + e.deltaY * (e.deltaMode ? levelHigh : 1)); return drawSoon(); }
     if (!jobs.length || Math.abs(e.deltaY) <= Math.abs(e.deltaX) || e.deltaY > 0 && !view) return;
     const x = at(e), [a, b] = viewed(), k = Math.exp(Math.max(-50, Math.min(50, e.deltaY)) / 100);
     look(x - (x - a) * k, x + (b - x) * k);
   }, { passive: false });
   let dragged = false;
+  // On the bar, the thumb is dragged; beside the thumb, it comes to the pointer first.
+  const scroll = e => {
+    dragged = true; // no click
+    if (e.button) return;
+    e.preventDefault(); stack.setPointerCapture(e.pointerId);
+    const y = e.clientY - stack.getBoundingClientRect().top, { at, long } = thumb(), held = y >= at && y <= at + long ? y - at : long / 2, ended = new AbortController();
+    const to = m => { const { room, hidden } = thumb(); down = Math.max(0, Math.min(hidden, (m.clientY - stack.getBoundingClientRect().top - held) / (room || 1) * hidden)); drawSoon(); };
+    to(e);
+    stack.addEventListener('pointermove', to, { signal: ended.signal });
+    for (const up of ['pointerup', 'pointercancel']) stack.addEventListener(up, () => ended.abort(), { signal: ended.signal });
+  };
   stack.addEventListener('pointerdown', e => {
+    if (onBar(e.offsetX)) return scroll(e);
     dragged = false;
     const x0 = e.clientX, y0 = e.clientY, down0 = down, [a, b] = viewed(), wide = stack.clientWidth, ended = new AbortController();
     addEventListener('pointermove', m => {
@@ -500,6 +513,7 @@ const stack = $('stack').firstChild;
   $('whole').onclick = all;
   stack.addEventListener('pointermove', e => {
     over = { x: e.offsetX / stack.clientWidth, y: e.offsetY, left: e.clientX, top: e.clientY };
+    stack.style.cursor = onBar(e.offsetX) ? 'default' : '';
     if (e.buttons || e.pointerType === 'touch') hideTip(); else restTip();
     drawSoon();
   });
@@ -508,6 +522,13 @@ const stack = $('stack').firstChild;
   addEventListener('scroll', hideTip, { capture: true, passive: true });
 }
 const highNow = () => tall || whole;
+const barWide = 8, barReach = 14; // the scroll bar, and how near the edge the pointer is on it
+// thumb is that of the scroll bar: where, how long, how far it can go, and how much of the stack is hidden.
+function thumb() {
+  const high = highNow(), hidden = Math.max(0, whole - high), long = Math.min(high, Math.max(24, high * high / (whole || 1))), room = high - long;
+  return { at: hidden ? room * Math.min(1, down / hidden) : 0, long, room, hidden };
+}
+const onBar = x => thumb().hidden > 0 && x >= stack.clientWidth - barReach;
 // setTall makes the view high pixels, whatever is in it; 0: as high as that is with usual strips.
 function setTall(high) {
   tall = high && Math.max(leastHigh, Math.min(2000, Math.round(high)));
@@ -532,7 +553,7 @@ const cellsOf = t => t.ends.length ? t : { ends: [t.total || 1], states: [t.stat
 // overCell is the block under the pointer and its cell there, or one beside it too narrow to point
 // at: what is between a container's files is often less than a pixel.
 function overCell() {
-  if (!over || !jobs.length) return null;
+  if (!over || !jobs.length || onBar(over.x * stack.clientWidth)) return null;
   const [v, w] = viewed(), x = v + (w - v) * over.x, y0 = over.y + down, level = Math.floor(y0 / levelHigh), [j, at] = jobAt(x), px = (w - v) / (stack.clientWidth || 1) / (j.wide || 1);
   if (y0 > levelHigh * level + stripHigh) return null;
   const off = b => Math.max(b.lo - at, at - b.hi, 0);
@@ -823,7 +844,9 @@ function drawStack() {
   g.globalAlpha = 1;
   if (hidden) { // where in the stack this is
     g.setTransform(1, 0, 0, 1, 0, 0);
-    g.fillStyle = text; g.fillRect(W - 4 * dpr, H * down / whole, 4 * dpr, H * high / whole);
+    const { at, long } = thumb(), left = W - barWide * dpr;
+    g.fillStyle = color[WAITING]; g.fillRect(left, 0, barWide * dpr, H);
+    g.fillStyle = text; g.fillRect(left, at * dpr, barWide * dpr, long * dpr);
   }
   if (moving) drawSoon();
 }

@@ -13,6 +13,7 @@ import (
 
 	reassemble "github.com/W-Floyd/go-reassemble"
 	"github.com/W-Floyd/go-reassemble/store/fsstore"
+	"github.com/W-Floyd/go-reassemble/store/memstore"
 )
 
 // flipOp is its input, each byte inverted, and only builds whole; flipRangedOp builds ranges.
@@ -172,5 +173,44 @@ func TestRescanWindowBase(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// flipOp2 is flipOp's next version, which builds ranges, and is no faster.
+type flipOp2 struct{ flipRangedOp }
+
+func (flipOp2) ID() reassemble.OpID        { return reassemble.OpID{Name: "flip", Version: 2} }
+func (flipOp2) Estimate() reassemble.Speed { return reassemble.Speed{Throughput: 1e5} }
+
+// TestPlanRanged: of an op's versions, one that builds ranges is planned though an older that
+// does not is faster, whichever recipe is stored first.
+func TestPlanRanged(t *testing.T) {
+	ctx := context.Background()
+	for _, ops := range [][]reassemble.Op{{flipOp{}, flipOp2{}}, {flipOp2{}, flipOp{}}} {
+		st := memstore.New()
+		reg := Registry()
+		reg.RegisterOp(flipOp{})
+		reg.RegisterOp(flipOp2{})
+		a := newArchive(t, st, reg)
+		in, err := a.Ingest(ctx, strings.NewReader("abc"), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := a.Ingest(ctx, strings.NewReader("\x9e\x9d\x9c"), reassemble.Hint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range ops {
+			if _, err := st.PutRecipe(&reassemble.Recipe{Schema: reassemble.SchemaVersion, Target: reassemble.TargetOf(out), Op: op.ID().String(),
+				Params: json.RawMessage("{}"), Inputs: []reassemble.InputSpec{reassemble.RefTo(in.ID, in.Size)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.TrashBlob(out.ID, reassemble.ReasonDecomposed); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := a.Plan(out.ID); err != nil || p.Recipe.Op != "flip@2" {
+			t.Errorf("%s stored first: planned %+v, %v; want flip@2", ops[0].ID(), p, err)
+		}
 	}
 }

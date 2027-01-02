@@ -1389,7 +1389,11 @@ hold their own ops to the same rules.
    known, whether it came in pieces, and whether there were workers, which the program has
    unless told otherwise. A package of 2 MB at level 20 took 4 s to find, 68 MB of a tar at
    19 took 30 s and 8 s to rebuild, within `--tune zstd-memory`.
-   Not yet: an index, which would let a rebuild at high levels use more cores; dictionaries; and
+   zstd's jobs need only the plain text before them, so a file of several is a `zstd@2`, which has
+   how long each job's output is and builds a range from those it is in: 64 KiB of 209 MB at level
+   19 took 8 s of one core, all of it 71 s. Jobs with `--long` depend on those before, and a frame
+   made without jobs (`--single-thread`, or under one job's size) is one part.
+   Not yet: an encoder's state, to start within a job (32 MiB at level 19); dictionaries; and
    the zstd blocks of kernels and file system images.
    LZ4 frames are built (`lz4@1`): the encoder is one of go-lz4's releases and levels, or the
    frame stays whole. Kernel images seen were r116's `lz4 -9 -B5 -BX`. Legacy frames

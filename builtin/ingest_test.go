@@ -776,6 +776,8 @@ func TestIngestRebuild(t *testing.T) {
 	lz := makeLZ4(makeTar(files), golz4.R116, lz4frame.Program{Level: 9, BlockSize: lz4frame.Block64K, BlockChecksum: true})
 	xzs := makeXZ(t, makeTar(files), golzma.XZ5_8_5, nil)
 	zst := makeZstd(t, makeTar(files), gozstd.V1_5_7.File(3))
+	zstdJobs := gozstd.V1_5_7.File(1)
+	zstdJobs.WindowLog = 18
 	zstSkip := []byte("\x50\x2a\x4d\x18\x04\x00\x00\x00abcd")
 	xzc := makeXZ(t, makeCpio(files), golzma.XZ5_8_5, nil)
 	config := slices.Concat([]byte("IKCFG_ST"), makeGzip(bytes.Repeat([]byte("CONFIG_A=y\n"), 400)), []byte("IKCFG_ED"))
@@ -868,6 +870,7 @@ func TestIngestRebuild(t *testing.T) {
 		{name: "xz, its header's checksum wrong", data: flip(file{data: xzs}, "", 8).data},
 		{name: "zstd of a tar", data: zst, wantOp: "zstd@1", members: 3, passes: 1},
 		{name: "zstd, 1.4.8, level 19, from a pipe", data: makeZstd(t, makeTar(files), gozstd.V1_4_8.Pipe(19)), wantOp: "zstd@1", members: 3, passes: 1},
+		{name: "zstd, by several jobs", data: makeZstd(t, makeTar(append(files, file{"long", text(8, 3<<20)})), zstdJobs), wantOp: "zstd@2", members: 3, passes: 1},
 		{name: "zstd, by the library", data: makeZstd(t, makeTar(files), gozstd.V1_3_8.Simple(-5)), wantOp: "zstd@1", members: 3, passes: 1},
 		{name: "zstd, two frames, skippable ones about them", data: slices.Concat(zstSkip, makeZstd(t, makeTar(files)[:50_000], gozstd.V1_5_7.File(3)), zstSkip, makeZstd(t, makeTar(files)[50_000:], gozstd.V1_4_4.Simple(9)), zstSkip), wantOp: "zstd@1", members: 3, passes: 1},
 		{name: "zstd of nothing", data: makeZstd(t, nil, gozstd.V1_5_7.File(3))},

@@ -1,6 +1,6 @@
-// Package zstd decomposes .zst files into what they hold, as a zstd@1 of it, if a release of zstd
-// from 1.3.8 on compresses it to the same bytes: which one, its level and how it was called is found
-// by trying them. A file that holds over 512 MiB stays whole.
+// Package zstd decomposes .zst files into what they hold, as a zstd@2 of it, or a zstd@1 if it is
+// small or all one part, if a release of zstd from 1.3.8 on compresses it to the same bytes: which
+// one, its level and how it was called is found by trying them. A file that holds over 512 MiB stays whole.
 package zstd
 
 import (
@@ -20,7 +20,8 @@ import (
 	op "github.com/W-Floyd/go-reassemble/ops/zstd"
 )
 
-var ID = reassemble.OpID{Name: "zstd", Version: 1}
+// Version 2: a file of several parts is a zstd@2, which builds ranges.
+var ID = reassemble.OpID{Name: "zstd", Version: 2}
 
 type Analyzer struct{}
 
@@ -48,6 +49,9 @@ func (Analyzer) Sniff(head []byte, _ int64, _ reassemble.Hint) bool {
 
 // workers is how many encoders are tried at once on a file, each with memory of its own.
 const workers = 4
+
+// minRanged is what a file holds from which its ranges are worth finding: less is soon built whole.
+const minRanged = 1 << 20
 
 // pace is about how many bytes a second an encoder takes at level 19.
 const pace = 3e6
@@ -83,9 +87,19 @@ func (Analyzer) Analyze(ctx context.Context, obj reassemble.Object, emit reassem
 		}
 		inputs = append(inputs, in)
 	}
+	id, ps := op.ID, any(params)
+	if len(plain) >= minRanged {
+		p2, n, err := op.Params2Of(params, file)
+		if err != nil {
+			return nil, err
+		}
+		if n > 1 {
+			id, ps = op.ID2, p2
+		}
+	}
 	return &reassemble.Proposal{
-		Op:      op.ID,
-		Params:  params,
+		Op:      id,
+		Params:  ps,
 		Inputs:  inputs,
 		Entries: []reassemble.Entry{{Input: 0, Path: name}},
 	}, nil

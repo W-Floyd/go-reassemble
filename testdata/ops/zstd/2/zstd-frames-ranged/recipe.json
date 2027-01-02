@@ -1,0 +1,40 @@
+{
+  "inputs": [
+    {
+      "id": "cd1748095a20bf1a79d428caa12be7ecea5249f001da0408b829ad90825c3e07",
+      "size": 1000000
+    },
+    {
+      "id": "954b1e9bb66d940159a5cce05bc2b8c39fcb8bedd6f51a5c24b0d74fbcbed664",
+      "size": 12
+    }
+  ],
+  "op": "zstd@2",
+  "params": {
+    "frames": [
+      {
+        "skip": 12
+      },
+      {
+        "encoder": {
+          "level": 3,
+          "oneshot": true,
+          "release": 10506
+        },
+        "parts": [
+          83857,
+          83774
+        ],
+        "sizes": [
+          500000,
+          500000
+        ]
+      }
+    ]
+  },
+  "reassemble": 1,
+  "target": {
+    "id": "e692c0ffe5ef503b06c2ff41dfb30100a36e908bdd26c2116408d9a00f8a17c2",
+    "size": 167643
+  }
+}

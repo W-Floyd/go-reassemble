@@ -873,6 +873,24 @@ func fixtures(t *testing.T) []fixture {
 		zstdCase("oneshot", nil, fixFrames, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10505, Level: 3, OneShot: true}, Sizes: []int64{n}}}, gozstd.V1_5_5.Simple(3)),
 		zstdCase("frames", []byte("\x50\x2a\x4d\x18\x04\x00\x00\x00abcd"), fixFrames, []zstd.Run{{Skip: 12}, {Encoder: &zstd.Encoder{Release: 10506, Level: 3, OneShot: true}, Sizes: []int64{n / 2, n / 2}}}, gozstd.V1_5_6.Simple(3), gozstd.V1_5_6.Simple(3)),
 		zstdCase("incompressible", nil, a, []zstd.Run{{Encoder: &zstd.Encoder{Release: 10507, Level: 3, OneShot: true}, Sizes: []int64{100}}}, gozstd.V1_5_7.Simple(3)))
+	// zstd@2: the same, with the lengths of parts.
+	for _, f := range fs {
+		var p zstd.Params
+		switch f.name {
+		case "zstd-jobs", "zstd-overlap", "zstd-pipe", "zstd-frames":
+		default:
+			continue
+		}
+		if err := json.Unmarshal(f.recipe.Params, &p); err != nil {
+			t.Fatal(f.name, err)
+		}
+		p2, _, err := zstd.Params2Of(p, f.want)
+		if err != nil {
+			t.Fatal(f.name, err)
+		}
+		f.name, f.recipe = f.name+"-ranged", recipe(zstd.ID2, p2, f.recipe.Inputs...)
+		fs = append(fs, f)
+	}
 	sqlFile, sqlBlobs, sqlSkel, sqlRaw := sqliteFixture()
 	sp := sqliteParams
 	sp.Raw = sqlRaw

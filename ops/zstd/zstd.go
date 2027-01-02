@@ -165,6 +165,10 @@ func (Op) Check(params json.RawMessage, inputs []int64, size int64) error {
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
 	}
+	return p.checkInputs(inputs)
+}
+
+func (p Params) checkInputs(inputs []int64) error {
 	plain, skipped, err := p.check()
 	if err != nil {
 		return err
@@ -184,6 +188,10 @@ func (Op) Build(ctx context.Context, _ reassemble.Env, params json.RawMessage, i
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
 	}
+	return p.build(ctx, inputs, size, w)
+}
+
+func (p Params) build(ctx context.Context, inputs []reassemble.Input, size int64, w io.Writer) error {
 	plain, err := read(inputs[0])
 	if err != nil {
 		return err

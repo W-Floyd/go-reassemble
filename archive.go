@@ -764,7 +764,7 @@ func (p *planner) plan(h Hash) (*node, error) {
 			reasons = append(reasons, err.Error())
 			continue
 		}
-		if best == nil || n.cost < best.cost {
+		if best == nil || rangedSince(n, best) || n.cost < best.cost && !rangedSince(best, n) {
 			best = n
 		}
 	}
@@ -784,6 +784,18 @@ func (p *planner) plan(h Hash) (*node, error) {
 		p.looks.putPlan(p.epoch, p.heldGen, p.key(h), best)
 	}
 	return best, nil
+}
+
+// rangedSince is whether n's op is a later version of o's that builds ranges, which o's does not:
+// how long the whole takes is then no reason for the older.
+func rangedSince(n, o *node) bool {
+	if n.recipe == nil || o.recipe == nil || n.op == nil || o.op == nil {
+		return false
+	}
+	_, now := n.op.(Ranged)
+	_, before := o.op.(Ranged)
+	x, y := n.op.ID(), o.op.ID()
+	return now && !before && x.Name == y.Name && x.Version > y.Version
 }
 
 // copyNode is h read from its copy, nil if it has none or p is not to read it.
